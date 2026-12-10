@@ -8,11 +8,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 const APPLICATION_ID: u32 = 0x4b504852;
-const SCHEMA: u32 = 6;
+const SCHEMA: u32 = 7;
 const MAX_IDENTITIES: u64 = 256;
 const MAX_ROOMS: u64 = 128;
 const MAX_RECEIPTS: u64 = 65536;
@@ -42,7 +43,9 @@ pub struct Store {
     pub(crate) options: StoreOptions,
     heartbeats: BTreeMap<(RoomId, ParticipantId), u64>,
     pub(crate) world_presence: crate::worlds::Presence,
+    pub(crate) ws_hub: Arc<crate::ws::WsHub>,
     pub(crate) pending_checkpoints: BTreeMap<photocraft_scene::CanvasId, crate::worlds::PendingCheckpointJob>,
+    pub(crate) invite_failures: BTreeMap<photocraft_scene::OwnerId, (u64, u32)>,
 }
 
 impl Store {
@@ -110,13 +113,23 @@ impl Store {
         crate::identity::hosted::initialize(&mut db, path)?;
         // Hosted tables precede world-v4 so the global version barrier and the
         // import tables can commit together, including upgrades from v1/v2.
-        crate::worlds::initialize(&db, path)?;
+        crate::worlds::initialize(&db, path, now_ms)?;
         let startup_jobs = crate::worlds::scan_pending_checkpoints(&db)?;
         let mut pending_checkpoints = BTreeMap::new();
         for job in startup_jobs {
             pending_checkpoints.insert(job.canvas, job);
         }
-        Ok(Self { db, db_path: path.to_path_buf(), options, heartbeats: BTreeMap::new(), world_presence: Default::default(), pending_checkpoints })
+        let ws_hub = Arc::new(crate::ws::WsHub::new());
+        Ok(Self {
+            db,
+            db_path: path.to_path_buf(),
+            options,
+            heartbeats: BTreeMap::new(),
+            world_presence: crate::worlds::Presence::with_hub(Arc::clone(&ws_hub)),
+            ws_hub,
+            pending_checkpoints,
+            invite_failures: BTreeMap::new(),
+        })
     }
 
     pub fn execute(&mut self, credential: Option<&str>, request: &RpcRequest, now_ms: u64) -> Result<RpcResponse> {
@@ -181,10 +194,30 @@ impl Store {
                 params![actor.id.as_str(), request.request_id.as_str(), digest, response_bytes],
             )?;
         }
+        let leave_state = if let Operation::Apply { room, action, .. } = &request.operation
+            && matches!(action.as_ref(), Action::Leave)
+        {
+            let updated = load_room(&tx, *room)?;
+            Some((*room, updated.revision(), updated.epoch(), updated.view(actor.id).is_ok()))
+        } else {
+            None
+        };
         tx.cache_flush()?;
         observe(SaveStage::BeforeCommit);
         tx.commit()?;
         observe(SaveStage::AfterCommit);
+        if let Some((room_id, rev, ep, still_member)) = leave_state {
+            if !still_member {
+                self.ws_hub.invalidate_room_member(room_id, actor.id, rev, ep);
+                self.ws_hub.kick_room_member(room_id, actor.id, ep);
+            }
+            self.ws_hub.notify_room_revision(room_id, rev, ep);
+        } else if let RpcResponse::Room { view, outcome } = &response {
+            self.ws_hub.cache_room(view);
+            if matches!(request.operation, Operation::Join { .. }) || outcome.is_some_and(|o| !o.duplicate) {
+                self.ws_hub.notify_room_revision(view.id, view.revision, view.epoch);
+            }
+        }
         if let Some(room) = room_target(&request.operation, &response) {
             if matches!(request.operation, Operation::Disconnect { .. }) {
                 self.heartbeats.remove(&(room, actor.id));
@@ -198,7 +231,9 @@ impl Store {
     /// Heartbeats are ephemeral. Disconnection/clock consequences are durably committed.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
         let tx = self.db.transaction()?;
+        let mut changed_rooms = Vec::new();
         for mut room in all_rooms(&tx)? {
+            let before_rev = room.revision();
             for member in room.participants() {
                 let seen = self.heartbeats.get(&(room.id(), member.id)).copied();
                 if seen.is_none_or(|seen| now_ms.saturating_sub(seen) >= self.options.heartbeat_timeout_ms) {
@@ -207,10 +242,73 @@ impl Store {
             }
             room.tick(now_ms)?;
             save_room(&tx, &room)?;
+            if room.revision() > before_rev {
+                changed_rooms.push((room.id(), room.revision(), room.epoch()));
+            }
         }
         tx.commit()?;
+        for (room_id, rev, ep) in changed_rooms {
+            self.ws_hub.notify_room_revision(room_id, rev, ep);
+        }
         let _ = self.incremental_vacuum(64);
         Ok(())
+    }
+
+    pub fn ws_hub(&self) -> Arc<crate::ws::WsHub> {
+        Arc::clone(&self.ws_hub)
+    }
+
+    pub(crate) fn ws_verify_canvas(
+        &self,
+        profile: photocraft_scene::OwnerId,
+        device: photocraft_scene::shared::DeviceId,
+        canvas: photocraft_scene::CanvasId,
+        epoch: u64,
+    ) -> Result<u64> {
+        crate::identity::hosted::check_admission(&self.db, profile.as_str())?;
+        let device_active: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_devices WHERE device=?1 AND profile=?2 AND revoked=0)",
+            params![device.as_str(), profile.as_str()],
+            |r| r.get(0),
+        )?;
+        if !device_active {
+            return Err(DomainError::Unauthorized.into());
+        }
+        self.ws_hub.cache_authenticated_device(device, profile);
+        let revision = self.ws_hub.refresh_canvas_auth(&self.db, canvas)?;
+        if self.ws_hub.cached_canvas_member_epoch(canvas, profile) != Some(epoch) {
+            return Err(DomainError::Unauthorized.into());
+        }
+        Ok(revision)
+    }
+
+    pub(crate) fn ws_verify_room(
+        &self,
+        profile: photocraft_scene::OwnerId,
+        device: photocraft_scene::shared::DeviceId,
+        room: photocraft_scene::world_protocol::RoomId,
+        epoch: u64,
+    ) -> Result<(u64, u64)> {
+        crate::identity::hosted::check_admission(&self.db, profile.as_str())?;
+        let device_active: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_devices WHERE device=?1 AND profile=?2 AND revoked=0)",
+            params![device.as_str(), profile.as_str()],
+            |r| r.get(0),
+        )?;
+        if !device_active {
+            return Err(DomainError::Unauthorized.into());
+        }
+        self.ws_hub.cache_authenticated_device(device, profile);
+        let party_room = RoomId::new(room.as_str())?;
+        let party_actor = ParticipantId::new(profile.as_str())?;
+        let tx = self.db.unchecked_transaction()?;
+        let loaded = load_room(&tx, party_room)?;
+        let view = loaded.view(party_actor)?;
+        if view.epoch != epoch {
+            return Err(DomainError::Unauthorized.into());
+        }
+        self.ws_hub.cache_room(&view);
+        Ok((view.epoch, view.revision))
     }
 
     pub fn db_path(&self) -> &Path {

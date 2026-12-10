@@ -315,6 +315,354 @@ fn ack_plus_peer_stroke_takes_incremental_path_while_conflicting_ack_rebuilds() 
     worker.request(conflict_key.clone(), diverged.clone()).unwrap();
     let rebuilt = wait(&worker);
     assert_eq!(rebuilt.key, conflict_key);
-    assert!(rebuilt.dirty_rects.is_none(), "diverged op IDs on ACK must trigger full rebuild");
+    let rects = rebuilt.dirty_rects.expect("diverged op IDs on ACK must emit targeted dirty rects when <= 256 items");
+    assert!(!rects.is_empty(), "targeted diverged dirty rects must cover changed strokes");
+    let new_stroke_rect = photocraft_engine::scene::spatial::stroke_world_rect(&diverged.strokes.values().last().unwrap().stroke).unwrap();
+    assert!(rects.iter().any(|r| r.intersects(&new_stroke_rect)), "targeted diverged dirty rects must intersect new diverged stroke at [-20, -20]");
     assert_eq!(rebuilt.result.unwrap().world(), &*diverged);
+}
+
+#[test]
+fn dirty_rects_merge_preserves_none_and_coalesces_above_256() {
+    let r1 = WorldRect::new(0, 0, 10, 10);
+    let r2 = WorldRect::new(20, 20, 30, 30);
+    assert_eq!(merge_dirty_rects(None, Some(vec![r1])), None);
+    assert_eq!(merge_dirty_rects(Some(vec![r1]), None), None);
+    assert_eq!(merge_dirty_rects(None, None), None);
+    assert_eq!(merge_dirty_rects(Some(vec![r1]), Some(vec![r1, r2])), Some(vec![r1, r2]));
+
+    let many: Vec<WorldRect> = (0..=256).map(|i| WorldRect::new(i * 10, 0, i * 10 + 5, 5)).collect();
+    assert_eq!(merge_dirty_rects(Some(vec![]), Some(many)), None, ">256 distinct dirty rects must coalesce to None");
+
+    // Verify Worker mailbox merges unconsumed dirty_rects when R2 overwrites unconsumed R1.
+    let mut base = (*world(1)).clone();
+    let s3 = Arc::new(base.clone());
+    let dev = DeviceId::new(&format!("{:032x}", 201)).unwrap();
+    let mut push_stroke = |rev: u64, x: f64| {
+        let seq = base.next_sequence(dev).unwrap();
+        let id = format!("{:032x}", 5000 + rev);
+        base.apply(&AcceptedOp {
+            revision: rev,
+            op: WorldOp {
+                id: OpId::new(&id).unwrap(),
+                canvas: base.canvas,
+                author: base.owner,
+                device: dev,
+                sequence: seq,
+                authority_epoch: 1,
+                action: Edit::AddStroke {
+                    stroke: Stroke {
+                        id: StrokeId::new(&id).unwrap(),
+                        canvas: base.canvas,
+                        owner: base.owner,
+                        revision: 0,
+                        anchor: Default::default(),
+                        points: vec![[x, 0.0]],
+                        width: 4.0,
+                        color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                        erase: false,
+                        brush: None,
+                        samples: None,
+                    },
+                },
+            },
+        })
+        .unwrap();
+        Arc::new(base.clone())
+    };
+    let s4 = push_stroke(4, 200.0);
+    let s5 = push_stroke(5, -200.0);
+
+    let (step_tx, step_rx) = mpsc::sync_channel(4);
+    let (go_tx, go_rx) = mpsc::sync_channel(4);
+    let worker = Worker::start_with(move |k| {
+        let _ = step_tx.send(k.clone());
+        let _ = go_rx.recv_timeout(Duration::from_secs(5));
+    })
+    .unwrap();
+    // 1. Seed worker cache at rev 3 (dirty_rects = None).
+    worker.request(key(&s3, 1), s3).unwrap();
+    step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    go_tx.send(()).unwrap();
+    let init = wait(&worker);
+    assert!(init.dirty_rects.is_none());
+
+    // 2. Request rev 4 (R1), let it complete into mailbox WITHOUT calling take(), then request rev 5 (R2).
+    worker.request(key(&s4, 1), s4).unwrap();
+    step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    go_tx.send(()).unwrap();
+    // Wait until rev 4 result sits in mailbox.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock(&worker.shared).result.is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    worker.request(key(&s5, 1), s5).unwrap();
+    step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    go_tx.send(()).unwrap();
+
+    // Wait for rev 5 to overwrite mailbox.result; R1's dirty rect MUST be preserved alongside R2!
+    let merged = loop {
+        let done = lock(&worker.shared).result.as_ref().is_some_and(|c| c.key.revision == Revision::Live { canonical: 5, display: 5, pending: 0 });
+        if done {
+            break worker.take().unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let rects = merged.dirty_rects.expect("incremental R1+R2 merge must keep bounded dirty_rects");
+    assert!(rects.len() >= 2, "expected merged dirty_rects from both rev 4 and rev 5, got {}", rects.len());
+}
+
+#[test]
+fn worker_take_runs_before_request_and_retains_non_may_show_before_dirty_rects() {
+    use photocraft_engine::world_tiles::{ScopeKey, TileBudget, WorldTileManager};
+
+    let s3 = world(1);
+    let mut s4_state = (*s3).clone();
+    let dev = DeviceId::new(&format!("{:032x}", 201)).unwrap();
+    let seq = s4_state.next_sequence(dev).unwrap();
+    s4_state
+        .apply(&AcceptedOp {
+            revision: 4,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 6004)).unwrap(),
+                canvas: s4_state.canvas,
+                author: s4_state.owner,
+                device: dev,
+                sequence: seq,
+                authority_epoch: 1,
+                action: Edit::AddStroke {
+                    stroke: Stroke {
+                        id: StrokeId::new(&format!("{:032x}", 6004)).unwrap(),
+                        canvas: s4_state.canvas,
+                        owner: s4_state.owner,
+                        revision: 0,
+                        anchor: Default::default(),
+                        points: vec![[320.0, 120.0]],
+                        width: 6.0,
+                        color: Srgba { rgba: [0.2, 0.4, 0.8, 1.0] },
+                        erase: false,
+                        brush: None,
+                        samples: None,
+                    },
+                },
+            },
+        })
+        .unwrap();
+    let s4 = Arc::new(s4_state);
+
+    let worker = Worker::start().unwrap();
+    let k3 = key(&s3, 1);
+    let mut k_rev_old = k3.clone();
+    k_rev_old.revision = Revision::Review { end: 3, position: 2 };
+    let mut k_rev_new = k3.clone();
+    k_rev_new.revision = Revision::Review { end: 4, position: 3 };
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    let mut pres = super::super::Presentation { worker: Some(worker), ..Default::default() };
+
+    // Seed initial review projection at end=3, pos=2 and attach tile manager.
+    pres.request_if_needed(&k_rev_old, || s3.clone()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while pres.ready.as_ref() != Some(&k_rev_old) {
+        assert!(Instant::now() < until);
+        pres.poll_worker(&k_rev_old);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sk = ScopeKey::new(1, "https://synthetic.invalid", s3.owner.as_str(), k3.scope.account.device.as_str(), s3.canvas, Some(3));
+    mgr.set_scope(sk, Arc::clone(pres.renderer.as_ref().unwrap().index()));
+    pres.tile_manager = Some(mgr);
+
+    // Worker completes a Live rev-3 result while UI switches to Review end=4 (non-`may_show_before`).
+    let mut k_live3 = k3.clone();
+    k_live3.revision = Revision::Live { canonical: 3, display: 3, pending: 0 };
+    pres.worker.as_ref().unwrap().request(k_live3.clone(), s3.clone()).unwrap();
+    while lock(&pres.worker.as_ref().unwrap().shared).result.is_none() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Call poll_worker BEFORE request_if_needed for a same-scope non-`may_show_before` target (k_rev_new):
+    // it must absorb the completed result's dirty metadata into pending_dirty_rects (None here),
+    // NOT install the non-may_show_before renderer, and THEN request k_rev_new.
+    pres.poll_worker(&k_rev_new);
+    assert_eq!(pres.ready.as_ref(), Some(&k_rev_old), "non-may_show_before result must not overwrite ready");
+    assert_eq!(pres.pending_dirty_rects, Some(None), "valid dirty metadata from non-may_show_before result must be retained");
+    pres.request_if_needed(&k_rev_new, || s4.clone()).unwrap();
+    assert_eq!(pres.key.as_ref(), Some(&k_rev_new));
+
+    // Wait for k_rev_new (Review end=4): because scope review_end changed (3 -> 4), set_scope consumes & clears pending_dirty_rects.
+    while pres.ready.as_ref() != Some(&k_rev_new) {
+        assert!(Instant::now() < until);
+        pres.poll_worker(&k_rev_new);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pres.pending_dirty_rects.is_none(), "pending_dirty_rects must drain once consumed by tile_manager");
+
+    // Also verify when tile_manager is None (unconsumed), dirty_rects are retained across poll_worker until consumed!
+    let mut pres2 = super::super::Presentation { worker: Some(Worker::start().unwrap()), ..Default::default() };
+    pres2.request_if_needed(&k3, || s3.clone()).unwrap();
+    while pres2.ready.as_ref() != Some(&k3) {
+        assert!(Instant::now() < until);
+        pres2.poll_worker(&k3);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let k4 = key(&s4, 1);
+    pres2.poll_worker(&k4);
+    pres2.request_if_needed(&k4, || s4.clone()).unwrap();
+    while pres2.ready.as_ref() != Some(&k4) {
+        assert!(Instant::now() < until);
+        pres2.poll_worker(&k4);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        pres2.pending_dirty_rects.as_ref().is_some_and(|d| d.as_ref().is_some_and(|v| !v.is_empty())),
+        "unconsumed dirty rects must be retained when no tile_manager has consumed them yet"
+    );
+}
+
+#[test]
+fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over_256() {
+    let base = world(1);
+    let peer_dev = DeviceId::new(&format!("{:032x}", 301)).unwrap();
+
+    // 1. Old state has pending local stroke at rev 4 at [500, 500].
+    let mut old_state = (*base).clone();
+    let local_dev = DeviceId::new(&format!("{:032x}", 200)).unwrap();
+    let s_old = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 7004)).unwrap(),
+        canvas: old_state.canvas,
+        owner: old_state.owner,
+        revision: 0,
+        anchor: Default::default(),
+        points: vec![[500.0, 500.0]],
+        width: 8.0,
+        color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+    };
+    let old_rect = photocraft_engine::scene::spatial::stroke_world_rect(&s_old).unwrap();
+    let seq_local = old_state.next_sequence(local_dev).unwrap();
+    old_state
+        .apply(&AcceptedOp {
+            revision: 4,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 7004)).unwrap(),
+                canvas: old_state.canvas,
+                author: old_state.owner,
+                device: local_dev,
+                sequence: seq_local,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: s_old },
+            },
+        })
+        .unwrap();
+
+    // New state diverges at rev 4 (peer stroke at [-600, -600] interleaved before local stroke at rev 5).
+    let mut new_state = (*base).clone();
+    let s_peer = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 7104)).unwrap(),
+        canvas: new_state.canvas,
+        owner: new_state.owner,
+        revision: 0,
+        anchor: Default::default(),
+        points: vec![[-600.0, -600.0]],
+        width: 8.0,
+        color: Srgba { rgba: [0.8, 0.2, 0.1, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+    };
+    let peer_rect = photocraft_engine::scene::spatial::stroke_world_rect(&s_peer).unwrap();
+    let seq_peer = new_state.next_sequence(peer_dev).unwrap();
+    new_state
+        .apply(&AcceptedOp {
+            revision: 4,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 7104)).unwrap(),
+                canvas: new_state.canvas,
+                author: new_state.owner,
+                device: peer_dev,
+                sequence: seq_peer,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: s_peer },
+            },
+        })
+        .unwrap();
+    let s_new_local = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 7004)).unwrap(),
+        canvas: new_state.canvas,
+        owner: new_state.owner,
+        revision: 0,
+        anchor: Default::default(),
+        points: vec![[500.0, 500.0]],
+        width: 8.0,
+        color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+    };
+    let seq_local2 = new_state.next_sequence(local_dev).unwrap();
+    new_state
+        .apply(&AcceptedOp {
+            revision: 5,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 7004)).unwrap(),
+                canvas: new_state.canvas,
+                author: new_state.owner,
+                device: local_dev,
+                sequence: seq_local2,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: s_new_local },
+            },
+        })
+        .unwrap();
+
+    let unrelated_rect = WorldRect::new(0, 0, 10, 10);
+    let diff = compute_diverged_dirty_rects(&old_state, &new_state).expect("small diverged diff must produce targeted rects");
+    assert!(diff.iter().any(|r| r.intersects(&old_rect)));
+    assert!(diff.iter().any(|r| r.intersects(&peer_rect)));
+    assert!(!diff.iter().any(|r| r.intersects(&unrelated_rect)), "unrelated origin tiles must stay clean");
+
+    // 2. Rollback (`new.revision < old.revision`): rev 4 removed -> emits old_rect.
+    let rollback_diff = compute_diverged_dirty_rects(&old_state, &base).expect("rollback must emit removed stroke rect");
+    assert_eq!(rollback_diff, vec![old_rect]);
+
+    // 3. >256 diverged items must coalesce to None.
+    let mut big = (*base).clone();
+    for i in 0..260u128 {
+        let rev = big.revision + 1;
+        let seq = big.next_sequence(peer_dev).unwrap();
+        let id = format!("{:032x}", 80_000 + i);
+        big.apply(&AcceptedOp {
+            revision: rev,
+            op: WorldOp {
+                id: OpId::new(&id).unwrap(),
+                canvas: big.canvas,
+                author: big.owner,
+                device: peer_dev,
+                sequence: seq,
+                authority_epoch: 1,
+                action: Edit::AddStroke {
+                    stroke: Stroke {
+                        id: StrokeId::new(&id).unwrap(),
+                        canvas: big.canvas,
+                        owner: big.owner,
+                        revision: 0,
+                        anchor: Default::default(),
+                        points: vec![[(i % 16) as f64 * 50.0, (i / 16) as f64 * 50.0]],
+                        width: 4.0,
+                        color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                        erase: false,
+                        brush: None,
+                        samples: None,
+                    },
+                },
+            },
+        })
+        .unwrap();
+    }
+    assert_eq!(compute_diverged_dirty_rects(&old_state, &big), None, ">256 diverged items must coalesce to None");
 }

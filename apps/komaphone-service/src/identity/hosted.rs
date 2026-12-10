@@ -125,7 +125,15 @@ pub(crate) fn profile_label(db: &Connection, profile: &str) -> Result<String> {
 
 impl Store {
     pub(crate) fn identity_participant(&self, context: AuthContext) -> Result<Participant> {
-        Ok(Participant { id: context.profile, device: context.device, display_name: profile_label(&self.db, context.profile.as_str())? })
+        let owner = photocraft_scene::OwnerId::new(context.profile.as_str()).map_err(|_| Error::Storage)?;
+        let display_name = if let Some(cached) = self.ws_hub.cached_profile_label(owner) {
+            cached
+        } else {
+            let label = profile_label(&self.db, context.profile.as_str())?;
+            self.ws_hub.cache_profile_label(owner, label.clone());
+            label
+        };
+        Ok(Participant { id: context.profile, device: context.device, display_name })
     }
     /// Administrator-only local method; never exposed as an HTTP operation.
     pub fn identity_create_admission(&mut self, lifetime_ms: u64, now_ms: u64) -> Result<String> {
@@ -153,6 +161,10 @@ impl Store {
         tx.execute("UPDATE identity_sessions SET revoked=1 WHERE device IN (SELECT device FROM identity_devices WHERE profile=?1)", [profile.as_str()])?;
         tx.execute("UPDATE identity_devices SET revoked=1,legacy_disabled=1 WHERE profile=?1", [profile.as_str()])?;
         tx.commit()?;
+        if let Ok(owner) = photocraft_scene::OwnerId::new(profile.as_str()) {
+            self.world_presence.remove_profile(owner);
+            self.ws_hub.kick_profile(owner);
+        }
         Ok(())
     }
     /// Explicit administrator readmission after comparing a restored profile with
@@ -160,6 +172,9 @@ impl Store {
     pub fn identity_admit_profile(&mut self, profile: ParticipantId) -> Result<()> {
         if self.db.execute("UPDATE hosted_profiles SET revoked=0 WHERE profile=?1", [profile.as_str()])? != 1 {
             return Err(denied());
+        }
+        if let Ok(owner) = photocraft_scene::OwnerId::new(profile.as_str()) {
+            self.ws_hub.admit_profile(owner);
         }
         Ok(())
     }
@@ -178,6 +193,8 @@ impl Store {
         // Accepted imported canvases and no-grant idempotency receipts survive.
         tx.execute("DELETE FROM world_imports", [])?;
         tx.commit()?;
+        self.world_presence.clear();
+        self.ws_hub.kick_all();
         Ok(())
     }
     pub(crate) fn identity_cancel_login(&mut self, transaction: photocraft_party::RequestId, nonce: &str) -> Result<()> {

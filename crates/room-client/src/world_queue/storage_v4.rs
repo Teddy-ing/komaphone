@@ -904,6 +904,7 @@ pub(super) fn cached_summaries_v4(db: &Connection, lease: &Activation, after: Op
             import_origin: head.import_origin,
             revision: head.revision,
             epoch,
+            updated_ms: 0,
         });
     }
     let next = if more { items.last().map(|item| item.canvas) } else { None };

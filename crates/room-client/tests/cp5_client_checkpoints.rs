@@ -133,6 +133,7 @@ fn outbox_checkpoint_staging_rejects_zipbomb_bad_hashes_invalid_state_and_resume
         revision: world.revision,
         epoch: 1,
         import_origin: None,
+        updated_ms: 0,
     };
 
     let mut queue = WorldOutbox::open(&db_path).unwrap();
@@ -144,6 +145,8 @@ fn outbox_checkpoint_staging_rejects_zipbomb_bad_hashes_invalid_state_and_resume
         camera: coordinates::home(canvas),
         bookmarks: vec![Bookmark { name: "My Spot".into(), camera: coordinates::home(canvas) }],
         review: Some(ReviewState::first_visit(canvas, profile, 0).unwrap()),
+        bookmarks_updated_ms: 0,
+        prefs_dirty: false,
     };
     queue.save_view(&lease, canvas, &viewer).unwrap();
     let offline_op = queue.enqueue(&lease, canvas, Edit::AddStroke { stroke: make_stroke(canvas, profile, 9999) }).unwrap();
@@ -253,17 +256,23 @@ fn outbox_checkpoint_staging_rejects_zipbomb_bad_hashes_invalid_state_and_resume
     assert_eq!(queue.load_snapshot(&lease, canvas).unwrap().unwrap().revision, 520);
 }
 
-fn read_request(socket: &mut TcpStream) -> wire::Request {
+fn read_request(socket: &mut TcpStream) -> Option<wire::Request> {
     socket.set_nonblocking(false).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     loop {
         let n = socket.read(&mut buffer).unwrap();
-        assert!(n > 0);
+        if n == 0 {
+            return None;
+        }
         bytes.extend_from_slice(&buffer[..n]);
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let header = String::from_utf8_lossy(&bytes[..end]);
+            if header.starts_with("GET ") {
+                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return None;
+            }
             let length = header
                 .lines()
                 .find_map(|line| {
@@ -271,7 +280,7 @@ fn read_request(socket: &mut TcpStream) -> wire::Request {
                 })
                 .unwrap();
             if bytes.len() >= end + 4 + length {
-                return wire::Request::decode(&bytes[end + 4..end + 4 + length]).unwrap();
+                return Some(wire::Request::decode(&bytes[end + 4..end + 4 + length]).unwrap());
             }
         }
     }
@@ -342,7 +351,7 @@ fn worker_downloads_checkpoint_retries_on_rotation_conflict_and_handles_mid_tran
                 }
                 Err(e) => panic!("{e}"),
             };
-            let req = read_request(&mut socket);
+            let Some(req) = read_request(&mut socket) else { continue };
             match req.action {
                 Action::List { .. } => {
                     let body = serde_json::to_vec(&Response::Canvases { items: vec![], next: None }).unwrap();
@@ -358,6 +367,7 @@ fn worker_downloads_checkpoint_retries_on_rotation_conflict_and_handles_mid_tran
                             revision: world_rot.revision,
                             epoch: 1,
                             import_origin: None,
+                            updated_ms: 0,
                         },
                     })
                     .unwrap();
@@ -373,6 +383,7 @@ fn worker_downloads_checkpoint_retries_on_rotation_conflict_and_handles_mid_tran
                             revision: world_rev.revision,
                             epoch: 1,
                             import_origin: None,
+                            updated_ms: 0,
                         },
                     })
                     .unwrap();
@@ -549,8 +560,16 @@ fn client_outbox_rev_10500_sqlite_size_append_and_cold_reopen_release() {
         }
     }
     let (ckpt_ref, compressed) = ckpt_data.unwrap();
-    let info_10240 =
-        CanvasSummary { canvas, owner: profile, name: world.name.clone(), initial_name: initial_name.clone(), revision: 10_240, epoch: 1, import_origin: None };
+    let info_10240 = CanvasSummary {
+        canvas,
+        owner: profile,
+        name: world.name.clone(),
+        initial_name: initial_name.clone(),
+        revision: 10_240,
+        epoch: 1,
+        import_origin: None,
+        updated_ms: 0,
+    };
 
     let mut queue = WorldOutbox::open(&db_path).unwrap();
     let lease = queue.activate(scope.clone()).unwrap();
@@ -589,6 +608,7 @@ fn client_outbox_rev_10500_sqlite_size_append_and_cold_reopen_release() {
             revision: ev.revision,
             epoch: 1,
             import_origin: None,
+            updated_ms: 0,
         };
         let t0 = Instant::now();
         queue.append_accepted_events(&lease, &info, std::slice::from_ref(ev), None).unwrap();
@@ -684,7 +704,7 @@ fn worker_keeps_durable_local_ack_responsive_during_large_checkpoint_verificatio
                 Err(_) => break,
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            let req = read_request(&mut stream);
+            let Some(req) = read_request(&mut stream) else { continue };
             match req.action {
                 Action::List { .. } => {
                     let body = serde_json::to_vec(&Response::Canvases {
@@ -697,6 +717,7 @@ fn worker_keeps_durable_local_ack_responsive_during_large_checkpoint_verificatio
                                 revision: ckpt_rev,
                                 epoch: 1,
                                 import_origin: None,
+                                updated_ms: 0,
                             },
                             CanvasSummary {
                                 canvas: canvas_other,
@@ -706,6 +727,7 @@ fn worker_keeps_durable_local_ack_responsive_during_large_checkpoint_verificatio
                                 revision: accepted_other,
                                 epoch: 1,
                                 import_origin: None,
+                                updated_ms: 0,
                             },
                         ],
                         next: None,
@@ -723,6 +745,7 @@ fn worker_keeps_durable_local_ack_responsive_during_large_checkpoint_verificatio
                             revision: ckpt_rev,
                             epoch: 1,
                             import_origin: None,
+                            updated_ms: 0,
                         },
                     })
                     .unwrap();
@@ -738,6 +761,7 @@ fn worker_keeps_durable_local_ack_responsive_during_large_checkpoint_verificatio
                             revision: accepted_other,
                             epoch: 1,
                             import_origin: None,
+                            updated_ms: 0,
                         },
                     })
                     .unwrap();
@@ -955,8 +979,16 @@ fn worker_keeps_durable_local_ack_responsive_during_periodic_local_checkpoint_co
         q.grant(&lease, canvas, 1, 1).unwrap();
         let prefix = seed_world.replay_to(base_ckpt_rev).unwrap();
         q.save_snapshot(&lease, &prefix).unwrap();
-        let info =
-            CanvasSummary { canvas, owner, name: world_name.clone(), initial_name: initial_name.clone(), revision: seed_rev, epoch: 1, import_origin: None };
+        let info = CanvasSummary {
+            canvas,
+            owner,
+            name: world_name.clone(),
+            initial_name: initial_name.clone(),
+            revision: seed_rev,
+            epoch: 1,
+            import_origin: None,
+            updated_ms: 0,
+        };
         let mut after = base_ckpt_rev;
         while after < seed_rev {
             let page = seed_world.events_after(after, 256).unwrap();
@@ -981,7 +1013,7 @@ fn worker_keeps_durable_local_ack_responsive_during_periodic_local_checkpoint_co
                 }
                 Err(e) => panic!("{e}"),
             };
-            let req = read_request(&mut stream);
+            let Some(req) = read_request(&mut stream) else { continue };
             match req.action {
                 Action::List { .. } => {
                     let body = serde_json::to_vec(&Response::Canvases {
@@ -993,6 +1025,7 @@ fn worker_keeps_durable_local_ack_responsive_during_periodic_local_checkpoint_co
                             revision: head_rev,
                             epoch: 1,
                             import_origin: None,
+                            updated_ms: 0,
                         }],
                         next: None,
                     })
@@ -1009,6 +1042,7 @@ fn worker_keeps_durable_local_ack_responsive_during_periodic_local_checkpoint_co
                             revision: head_rev,
                             epoch: 1,
                             import_origin: None,
+                            updated_ms: 0,
                         },
                     })
                     .unwrap();

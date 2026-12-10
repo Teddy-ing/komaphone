@@ -1876,3 +1876,70 @@ fn checkboxes_show_a_pressed_state_from_their_label() {
     assert!(*h.state(), "the release checks it");
     assert_eq!(fill(&h), Some(widgets::check_box_fill(true, false, &t)));
 }
+
+#[test]
+fn brush_settings_row_click_switches_tab_while_checkbox_toggles_flag() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(0, 0);
+    h.run_steps(1);
+    assert_eq!(h.state().ui.brush_section, 0);
+    assert!(!h.state().session.tools.brush.scattering.enabled);
+
+    // Find the Scattering row rect (Role::Button for the row).
+    let r = h.get_by_label("Scattering").rect();
+
+    // Click the label area (x = r.left() + 56): switches to tab 2 (and enables Scattering per row behavior).
+    let label_pt = egui::pos2(r.left() + 56.0, r.center().y);
+    h.hover_at(label_pt);
+    h.run_steps(1);
+    h.drag_at(label_pt);
+    h.run_steps(1);
+    h.drop_at(label_pt);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.brush_section, 2, "clicking row label selects Scattering tab");
+    assert!(h.state().session.tools.brush.scattering.enabled);
+
+    // Click Brush Pose label (tab 7) next.
+    let pose_rect = h.get_by_label("Brush Pose").rect();
+    let pose_pt = egui::pos2(pose_rect.left() + 56.0, pose_rect.center().y);
+    h.hover_at(pose_pt);
+    h.run_steps(1);
+    h.drag_at(pose_pt);
+    h.run_steps(1);
+    h.drop_at(pose_pt);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.brush_section, 7, "clicking Brush Pose label switches tab");
+
+    // Now click the Scattering checkbox at (r.left() + 12.0, r.center().y): toggles flag back off without switching back!
+    let box_pt = egui::pos2(r.left() + 12.0, r.center().y);
+    h.hover_at(box_pt);
+    h.run_steps(1);
+    h.drag_at(box_pt);
+    h.run_steps(1);
+    h.drop_at(box_pt);
+    h.run_steps(2);
+    assert!(!h.state().session.tools.brush.scattering.enabled, "clicking checkbox toggles Scattering enablement");
+    assert_eq!(h.state().ui.brush_section, 7, "clicking checkbox must not shadow/switch selected tab");
+}
+
+#[test]
+fn brush_settings_hides_dead_brushes_row_in_komaphone_workspace() {
+    fn count_brushes_text(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn visit(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == "Brushes" => 1,
+                egui::Shape::Vec(list) => list.iter().map(visit).sum(),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|c| visit(&c.shape)).sum()
+    }
+    let mut h = harness(0, 0);
+    h.run_steps(1);
+    let total_normal = count_brushes_text(&h.output().shapes);
+    assert_eq!(total_normal, 2, "normal mode shows top pill tab + docked Brushes row");
+    h.state_mut().ui.world.open = true;
+    h.run_steps(2);
+    let total_world = count_brushes_text(&h.output().shapes);
+    assert_eq!(total_world, 1, "Shared Canvases keeps top pill tab and hides dead docked Brushes row");
+}

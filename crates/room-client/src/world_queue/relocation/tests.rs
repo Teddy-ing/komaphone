@@ -43,6 +43,8 @@ fn fixture() -> (tempfile::TempDir, WorldOutbox, AccountRelocation, VerifiedWorl
         camera: photocraft_scene::coordinates::home(canvas),
         bookmarks: Vec::new(),
         review: Some(photocraft_scene::shared::ReviewState::first_visit(canvas, profile, 0).unwrap()),
+        bookmarks_updated_ms: 0,
+        prefs_dirty: false,
     };
     queue.save_view(&lease, canvas, &viewer).unwrap();
     let operation = queue.enqueue(&lease, canvas, Edit::Rename { name: "Pending".into(), expected_revision: 0 }).unwrap();

@@ -94,25 +94,22 @@ fn make_world_stroke(id: u128, writer: u128, _w: u32, _h: u32, pts: &[StrokePoin
     }
 }
 
-/// Render a sequence of `(device_layer, brush, points)` through Party's exact `photocraft_paint::render_stroke`
-/// engine over opaque white paper, preserving per-device layer isolation identically to Shared Canvas.
+/// Render a chronological sequence of `(device_layer, brush, points)` through Party's exact
+/// `photocraft_paint::render_stroke` engine onto a single shared transparent layer over opaque white paper.
 fn render_party_layers(w: u32, h: u32, strokes: &[(u128, BrushSettings, Vec<StrokePoint>)]) -> Vec<u8> {
-    let mut layers: std::collections::BTreeMap<u128, Surface> = std::collections::BTreeMap::new();
-    for (dev, brush, pts) in strokes {
-        let surf = layers.entry(*dev).or_insert_with(|| Surface::new(PixelFormat::RGBA32F));
-        render_stroke(surf, brush, pts, None, false, 1.0);
+    let mut surf = Surface::new(PixelFormat::RGBA32F);
+    for (_dev, brush, pts) in strokes {
+        render_stroke(&mut surf, brush, pts, None, false, 1.0);
     }
     let mut out = vec![[1.0f32; 4]; (w * h) as usize];
-    for surf in layers.values() {
-        for y in 0..h {
-            for x in 0..w {
-                let p = surf.rgba(x as i32, y as i32);
-                let a = p[3].clamp(0.0, 1.0);
-                if a > 0.0 {
-                    let dst = &mut out[(y * w + x) as usize];
-                    for ch in 0..3 {
-                        dst[ch] = (p[ch] * a + dst[ch] * (1.0 - a)).clamp(0.0, 1.0);
-                    }
+    for y in 0..h {
+        for x in 0..w {
+            let p = surf.rgba(x as i32, y as i32);
+            let a = p[3].clamp(0.0, 1.0);
+            if a > 0.0 {
+                let dst = &mut out[(y * w + x) as usize];
+                for ch in 0..3 {
+                    dst[ch] = (p[ch] * a + dst[ch] * (1.0 - a)).clamp(0.0, 1.0);
                 }
             }
         }
@@ -281,7 +278,7 @@ fn qol009_visual_parity_matrix_and_measurements() {
     b_sep2.seed = 23;
     let row1_strokes = vec![(0, b_self, self_pts), (0, b_sep1, vec![pt(128.0, 26.0), pt(198.0, 82.0)]), (0, b_sep2, vec![pt(198.0, 26.0), pt(128.0, 82.0)])];
 
-    // Row 2: Partial-opacity Soft Eraser on Author 2 preserving Author 1's red band.
+    // Row 2: Shared-paper partial-opacity Soft Eraser over Author 0 red + Author 1 blue.
     let mut a1 = preset_brush("Hard Round");
     a1.size = 34.0;
     a1.opacity = 1.0;
@@ -347,7 +344,7 @@ fn qol009_visual_parity_matrix_and_measurements() {
     for (row_idx, (label, strokes)) in [
         ("opacity_25_50_100", row0_strokes),
         ("self_vs_separate_overlap_50pct", row1_strokes),
-        ("soft_eraser_author_layer_isolation", row2_strokes),
+        ("soft_eraser_shared_paper_overlap", row2_strokes),
         ("airbrush_tap_vs_400ms_hold_vs_sweep", row3_strokes),
         ("behind_and_multiply_modes", row4_strokes),
     ]
@@ -853,6 +850,7 @@ fn qol009_ui_screenshots_and_controls() {
                     initial_name: world.name.clone(),
                     revision: world.revision,
                     epoch: 1,
+                    updated_ms: 0,
                     import_origin: None,
                 },
                 canonical: Arc::clone(&world),

@@ -3,7 +3,7 @@
 use crate::worker::fence::{AuthFence, Priority, Stamped};
 use crate::{
     Error, Outbox, Result, Transport,
-    world_queue::{Activation, QueuedOperation, RecoveryPage, RecoveryReason, ViewerState, WorldOutbox, WorldScope},
+    world_queue::{Activation, RecoveryPage, RecoveryReason, ViewerState, WorldOutbox, WorldScope},
     world_replica::WorldReplica,
 };
 use photocraft_scene::{
@@ -12,7 +12,7 @@ use photocraft_scene::{
     world_protocol::{self as wire, Action, Response},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -157,6 +157,9 @@ pub enum Event {
     Revoked {
         canvas: CanvasId,
     },
+    CanvasMembersChanged {
+        canvas: CanvasId,
+    },
     RecoveryPage {
         sequence: u64,
         page: RecoveryPage,
@@ -182,6 +185,33 @@ struct Envelope {
     sequence: u64,
     ticket: u64,
     command: Command,
+}
+struct PresenceEnvelope {
+    sequence: u64,
+    ticket: u64,
+    action: Action,
+}
+#[derive(Default)]
+struct Wakeup {
+    ready: Mutex<bool>,
+    cond: Condvar,
+}
+impl Wakeup {
+    fn notify(&self) {
+        let mut guard = self.ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        self.cond.notify_one();
+    }
+    fn clear(&self) {
+        let mut guard = self.ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = false;
+    }
+    fn wait_timeout(&self, duration: Duration) {
+        let guard = self.ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*guard {
+            let _ = self.cond.wait_timeout(guard, duration);
+        }
+    }
 }
 struct Job {
     ticket: u64,
@@ -215,6 +245,8 @@ pub struct WorldWorker {
     _join: JoinHandle<()>,
     auth_fence: Arc<AuthFence>,
     priority: Arc<Priority<Envelope>>,
+    presence_slot: Arc<Mutex<Option<PresenceEnvelope>>>,
+    wakeup: Arc<Wakeup>,
 }
 fn other(value: impl std::fmt::Display) -> Error {
     Error::Invalid(value.to_string())
@@ -238,21 +270,27 @@ impl WorldWorker {
         let (events, rx) = mpsc::sync_channel(32);
         let auth_fence = Arc::new(AuthFence::default());
         let priority = Arc::new(Priority::default());
+        let presence_slot = Arc::new(Mutex::new(None));
+        let wakeup = Arc::new(Wakeup::default());
         let worker_fence = Arc::clone(&auth_fence);
         let worker_priority = Arc::clone(&priority);
+        let worker_presence = Arc::clone(&presence_slot);
+        let worker_wakeup = Arc::clone(&wakeup);
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let running = Arc::clone(&alive);
         let join = std::thread::Builder::new()
             .name("komaphone-world-local".into())
             .spawn(move || {
-                if let Err(error) = run(database, trusted_certificate, commands, &events, Arc::clone(&worker_fence), worker_priority) {
+                if let Err(error) =
+                    run(database, trusted_certificate, commands, &events, Arc::clone(&worker_fence), worker_priority, worker_presence, worker_wakeup)
+                {
                     running.store(false, Ordering::Release);
                     let _ = events.try_send(Stamped { ticket: worker_fence.ticket(), value: Event::Stopped { message: error.to_string() } });
                 }
                 running.store(false, Ordering::Release);
             })
             .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, alive })
+        Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, presence_slot, wakeup, alive })
     }
     pub fn pause_authenticated(&self) {
         self.auth_fence.pause();
@@ -267,8 +305,37 @@ impl WorldWorker {
             self.pause_authenticated();
             self.priority.put(Envelope { sequence, ticket: self.auth_fence.ticket(), command });
         } else {
-            self.tx.try_send(Envelope { sequence, ticket: self.auth_fence.ticket(), command }).map_err(|_| Error::Busy)?;
+            self.tx.try_send(Envelope { sequence, ticket: self.auth_fence.ticket(), command }).map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => Error::Busy,
+                mpsc::TrySendError::Disconnected(_) => Error::Unavailable,
+            })?;
         }
+        self.wakeup.notify();
+        Ok(sequence)
+    }
+    pub fn presence(&self, action: Action) -> Result<u64> {
+        if !self.alive.load(Ordering::Acquire) {
+            self.pause_authenticated();
+            return Err(Error::Unavailable);
+        }
+        if !matches!(action, Action::Presence { .. } | Action::Peers { .. }) {
+            return Err(other("Presence lane only accepts Presence or Peers actions"));
+        }
+        let sequence = self.sequence.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Busy)?;
+        let ticket = self.auth_fence.ticket();
+        {
+            let mut slot = self.presence_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let preserve_sample = matches!(
+                (&action, slot.as_ref()),
+                (Action::Peers { canvas }, Some(existing))
+                    if existing.ticket == ticket
+                        && matches!(&existing.action, Action::Presence { canvas: c, .. } if c == canvas)
+            );
+            if !preserve_sample {
+                *slot = Some(PresenceEnvelope { sequence, ticket, action });
+            }
+        }
+        self.wakeup.notify();
         Ok(sequence)
     }
     pub fn poll(&self) -> std::result::Result<Event, TryRecvError> {
@@ -287,11 +354,14 @@ impl WorldWorker {
 impl Drop for WorldWorker {
     fn drop(&mut self) {
         self.pause_authenticated();
+        self.wakeup.notify();
     }
 }
 
 const CHECKPOINT_CATCHUP_GAP: u64 = 256;
 const MAX_CHECKPOINT_RETRIES: u8 = 3;
+const HTTP_POLL_FALLBACK: Duration = Duration::from_millis(500);
+const HTTP_POLL_WS_SAFETY_NET: Duration = Duration::from_secs(30);
 
 const MAX_CLIENT_CKPT_BACKLOG: usize = 4;
 
@@ -393,6 +463,26 @@ struct CheckpointTransfer {
     retries: u8,
 }
 
+enum WsSlot {
+    Active(crate::world_ws::WsClient),
+    KickedCanvas { canvas: CanvasId, epoch: u64 },
+}
+
+impl WsSlot {
+    fn is_canvas_subscribed(&self, canvas: CanvasId, epoch: u64) -> bool {
+        match self {
+            Self::Active(ws) => ws.is_canvas_subscribed(canvas, epoch),
+            Self::KickedCanvas { .. } => false,
+        }
+    }
+
+    fn send_presence(&self, frame: wire::WsClientFrame) {
+        if let Self::Active(ws) = self {
+            ws.send_presence(frame);
+        }
+    }
+}
+
 struct Coordinator {
     auth_fence: Arc<AuthFence>,
     auth_ticket: u64,
@@ -401,6 +491,7 @@ struct Coordinator {
     lease: Option<Activation>,
     generation: u64,
     replicas: BTreeMap<CanvasId, WorldReplica>,
+    pending_cache: HashMap<CanvasId, Vec<WorldOp>>,
     checkpoint_transfers: BTreeMap<CanvasId, CheckpointTransfer>,
     verifying_checkpoints: BTreeMap<CanvasId, wire::CheckpointRef>,
     ckpt_jobs_out: VecDeque<CkptJob>,
@@ -415,6 +506,8 @@ struct Coordinator {
     directory_start: Option<u64>,
     directory_scan: Option<directory::Scan>,
     presence: presence::Lane,
+    ws: Option<WsSlot>,
+    ws_stopped: bool,
 }
 mod directory;
 mod presence;
@@ -440,6 +533,7 @@ impl Coordinator {
         self.queue.sign_out()?;
         self.lease = None;
         self.replicas.clear();
+        self.pending_cache.clear();
         self.checkpoint_transfers.clear();
         self.verifying_checkpoints.clear();
         self.ckpt_jobs_out.clear();
@@ -450,6 +544,8 @@ impl Coordinator {
         self.cached_directory = None;
         self.directory_start = None;
         self.directory_scan = None;
+        self.ws = None;
+        self.ws_stopped = false;
         self.invalidate_presence()?;
         self.access = access;
         if let Some(access) = &self.access {
@@ -514,8 +610,10 @@ impl Coordinator {
                         initial_name: world.initial_name().to_owned(),
                         revision: world.revision,
                         epoch,
+                        updated_ms: 0,
                     };
                     self.replicas.insert(canvas, WorldReplica::open(info, Some(world))?);
+                    self.ensure_pending_cached(&lease, canvas)?;
                     self.publish(canvas)?;
                 }
                 self.requests.push_front((sequence, Action::Info { canvas }));
@@ -523,7 +621,20 @@ impl Coordinator {
             }
             Command::Edit { canvas, action } => {
                 let lease = self.lease()?.clone();
-                if self.selected != Some(canvas) || !self.replicas.get(&canvas).is_some_and(WorldReplica::complete) {
+                if self.selected != Some(canvas) {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                }
+                let Some(replica) = self.replicas.get(&canvas) else {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                };
+                let world = replica.accepted();
+                if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                }
+                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                };
+                if grant_epoch != replica.info().epoch {
                     return Err(other("Wait for the selected canvas history to finish loading"));
                 }
                 if let Edit::PlaceMedia { media } = &action {
@@ -533,6 +644,11 @@ impl Coordinator {
                     }
                 }
                 let operation = self.queue.enqueue(&lease, canvas, action)?;
+                if let Some(cached) = self.pending_cache.get_mut(&canvas) {
+                    cached.push(operation.clone());
+                } else {
+                    self.ensure_pending_cached(&lease, canvas)?;
+                }
                 self.outbound.push_back(Event::Saved { sequence, operation });
                 // Deliver durable local Event::Saved immediately before rebuilding optimistic display!
                 if let Some(events) = events {
@@ -571,27 +687,21 @@ impl Coordinator {
             }
         }
     }
-    fn canvas_pending(&self, lease: &Activation, canvas: CanvasId) -> Result<Vec<QueuedOperation>> {
-        let mut cursor = None;
-        let mut items = Vec::new();
-        let mut bytes = 0usize;
-        loop {
-            let page = self.queue.pending_page(lease, cursor, 256)?;
-            for item in page.items {
-                if item.operation.canvas == canvas {
-                    bytes = bytes.saturating_add(serde_json::to_vec(&item.operation).map_err(other)?.len());
-                    if bytes > 32 * 1024 * 1024 || items.len() >= 8192 {
-                        return Err(other("Saved offline canvas edits exceed the preview memory limit; synchronize or recover the retained queue"));
-                    }
-                    items.push(item);
-                }
-            }
-            match page.next {
-                Some(next) if next.canvas <= canvas => cursor = Some(next),
-                _ => break,
+    fn ensure_pending_cached(&mut self, lease: &Activation, canvas: CanvasId) -> Result<()> {
+        if !self.pending_cache.contains_key(&canvas) {
+            let ops = self.queue.pending_for_canvas(lease, canvas)?;
+            self.pending_cache.insert(canvas, ops);
+        }
+        Ok(())
+    }
+    fn remove_pending_cached(&mut self, canvas: CanvasId, id: OpId) {
+        if let Some(ops) = self.pending_cache.get_mut(&canvas) {
+            if ops.first().is_some_and(|op| op.id == id) {
+                ops.remove(0);
+            } else {
+                ops.retain(|op| op.id != id);
             }
         }
-        Ok(items)
     }
     fn flush_outbound(&mut self, events: &SyncSender<Stamped<Event>>) -> bool {
         while let Some(event) = self.outbound.pop_front() {
@@ -608,13 +718,17 @@ impl Coordinator {
     }
     fn publish(&mut self, canvas: CanvasId) -> Result<()> {
         let lease = self.lease()?.clone();
+        if !self.replicas.contains_key(&canvas) {
+            return Ok(());
+        }
+        self.ensure_pending_cached(&lease, canvas)?;
         let Some(replica) = self.replicas.get(&canvas) else { return Ok(()) };
-        let pending = self.canvas_pending(&lease, canvas)?.into_iter().map(|q| q.operation).collect::<Vec<_>>();
+        let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
         let canonical = replica.accepted_arc();
         let (display, notice) = if pending.is_empty() {
             (Arc::clone(&canonical), None)
         } else {
-            match replica.with_pending(lease.scope().profile, &pending) {
+            match replica.with_pending(lease.scope().profile, pending) {
                 Ok(world) => (Arc::new(world), None),
                 Err(error) => (canonical.clone(), Some(format!("Saved offline edits need recovery before preview: {error}"))),
             }
@@ -631,20 +745,29 @@ impl Coordinator {
         if !replica.complete() {
             return Ok(());
         }
-        self.queue.grant(&lease, canvas, replica.info().epoch, replica.accepted().next_sequence(lease.scope().device).map_err(other)?)?;
-        self.queue.append_accepted_events(&lease, replica.info(), &[], None)?;
-        for queued in self.canvas_pending(&lease, canvas)? {
-            if queued.operation.canvas == canvas
-                && let Some(accepted) = replica.accepted().receipt(queued.operation.id)
-            {
-                self.queue.acknowledge(&queued, accepted)?;
-            }
+        let info = replica.info().clone();
+        let next_seq = replica.accepted().next_sequence(lease.scope().device).map_err(other)?;
+        self.queue.grant(&lease, canvas, info.epoch, next_seq)?;
+        self.queue.append_accepted_events(&lease, &info, &[], None)?;
+        self.ensure_pending_cached(&lease, canvas)?;
+        let acknowledged = {
+            let Some(replica) = self.replicas.get(&canvas) else { return Ok(()) };
+            self.pending_cache
+                .get(&canvas)
+                .map(|ops| ops.iter().filter_map(|op| replica.accepted().receipt(op.id).map(|accepted| (op.clone(), accepted.clone()))).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        for (op, accepted) in acknowledged {
+            let queued = self.queue.wrap_queued(&lease, op);
+            self.queue.acknowledge(&queued, &accepted)?;
+            self.remove_pending_cached(canvas, accepted.op.id);
         }
         if self.recovery_resume.get(&canvas).is_some_and(|resume| resume.refreshed)
             && let Some(resume) = self.recovery_resume.remove(&canvas)
         {
-            let next = replica.accepted().next_sequence(lease.scope().device).map_err(other)?;
-            match self.queue.resume_after_recovery(&lease, canvas, replica.info().epoch, next) {
+            let next =
+                self.replicas.get(&canvas).ok_or_else(|| other("Canvas state unavailable"))?.accepted().next_sequence(lease.scope().device).map_err(other)?;
+            match self.queue.resume_after_recovery(&lease, canvas, info.epoch, next) {
                 Ok(()) => self.outbound.push_back(Event::RecoveryResumed { sequence: resume.sequence, canvas }),
                 Err(error) => self.outbound.push_back(Event::Error { sequence: resume.sequence, message: error.to_string() }),
             }
@@ -672,6 +795,7 @@ impl Coordinator {
                 if code == "unauthorized" && !source_rejected {
                     self.queue.revoke(lease, canvas)?;
                     self.replicas.remove(&canvas);
+                    self.pending_cache.remove(&canvas);
                     self.checkpoint_transfers.remove(&canvas);
                     if self.selected == Some(canvas) {
                         self.selected = None;
@@ -702,14 +826,20 @@ impl Coordinator {
                     | Action::RemixGame { operation, .. }
                     | Action::RemixCanvas { operation, .. }
                     | Action::RemixStroke { operation } = action
-                    && let Some(queued) = self.canvas_pending(lease, canvas)?.into_iter().find(|q| q.operation.id == operation.id)
                 {
-                    self.queue.reject(&queued, RecoveryReason::Conflict)?;
-                    self.publish(canvas)?;
-                    // A remix requires both source and destination access.
-                    // Only an independent destination Info failure proves
-                    // destination membership was removed.
-                    self.requests.push_front((0, Action::Info { canvas }));
+                    self.ensure_pending_cached(lease, canvas)?;
+                    if let Some(op) = self.pending_cache.get(&canvas).and_then(|ops| ops.iter().find(|op| op.id == operation.id).cloned()) {
+                        let queued = self.queue.wrap_queued(lease, op);
+                        self.queue.reject(&queued, RecoveryReason::Conflict)?;
+                        self.pending_cache.remove(&canvas);
+                        self.publish(canvas)?;
+                        // A remix requires both source and destination access.
+                        // Only an independent destination Info failure proves
+                        // destination membership was removed.
+                        self.requests.push_front((0, Action::Info { canvas }));
+                    }
+                } else {
+                    self.pending_cache.remove(&canvas);
                 }
             }
         }
@@ -742,6 +872,7 @@ impl Coordinator {
                 Action::Create { .. }
                 | Action::Info { .. }
                 | Action::Accept { .. }
+                | Action::AcceptCode { .. }
                 | Action::RestoreOriginal { .. }
                 | Action::ImportBegin { .. }
                 | Action::ImportCommit { .. },
@@ -761,11 +892,16 @@ impl Coordinator {
                 {
                     resume.refreshed = true;
                 }
+                let old_epoch = self.replicas.get(&info.canvas).map(|r| r.info().epoch);
                 if let Some(replica) = self.replicas.get_mut(&info.canvas) {
                     replica.update_info(info.clone())?;
+                    if old_epoch != Some(info.epoch) {
+                        self.pending_cache.remove(&info.canvas);
+                    }
                 } else {
                     let cached = self.queue.load_snapshot(&lease, info.canvas)?;
                     self.replicas.insert(info.canvas, WorldReplica::open(info.clone(), cached)?);
+                    self.ensure_pending_cached(&lease, info.canvas)?;
                 }
                 self.directory_refreshed(info.canvas);
                 self.presence_verified(info.canvas);
@@ -877,16 +1013,31 @@ impl Coordinator {
                     return Err(other("Service acknowledged different canvas content; local edit retained"));
                 }
                 self.presence_committed(operation, event.revision);
-                let matching_queued = self.canvas_pending(&lease, operation.canvas)?.into_iter().find(|q| q.operation.id == operation.id);
-                let replica = self.replicas.get_mut(&operation.canvas).ok_or_else(|| other("Canvas changed before upload finished"))?;
-                if replica.append_contiguous(event)? {
-                    let next_seq = replica.accepted().next_sequence(lease.scope().device).map_err(other)?;
-                    let info = replica.info().clone();
+                self.ensure_pending_cached(&lease, operation.canvas)?;
+                let matching_queued = self
+                    .pending_cache
+                    .get(&operation.canvas)
+                    .and_then(|ops| ops.iter().find(|op| op.id == operation.id).cloned())
+                    .map(|op| self.queue.wrap_queued(&lease, op));
+                let contiguous = {
+                    let replica = self.replicas.get_mut(&operation.canvas).ok_or_else(|| other("Canvas changed before upload finished"))?;
+                    replica.append_contiguous(event)?
+                };
+                if contiguous {
+                    let (next_seq, info, accepted_rev, world) = {
+                        let replica = self.replicas.get(&operation.canvas).ok_or_else(|| other("Canvas changed before upload finished"))?;
+                        (
+                            replica.accepted().next_sequence(lease.scope().device).map_err(other)?,
+                            replica.info().clone(),
+                            replica.accepted().revision,
+                            replica.accepted_arc(),
+                        )
+                    };
                     let ckpt_trigger = self.queue.commit_contiguous_accepted(&lease, &info, event, matching_queued.as_ref(), next_seq)?;
+                    self.remove_pending_cached(operation.canvas, event.op.id);
                     if let Some((ckpt_rev, chain_hash)) = ckpt_trigger
-                        && replica.accepted().revision == ckpt_rev
+                        && accepted_rev == ckpt_rev
                     {
-                        let world = replica.accepted_arc();
                         self.ckpt_jobs_out.push_back(CkptJob::CompressLocal { generation: self.generation, canvas: operation.canvas, world, chain_hash });
                     }
                     if self.recovery_resume.get(&operation.canvas).is_some_and(|resume| resume.refreshed) {
@@ -894,18 +1045,49 @@ impl Coordinator {
                     } else {
                         self.publish(operation.canvas)?;
                     }
-                } else if event.revision <= replica.accepted().base_revision()
-                    && let Some(queued) = matching_queued
-                {
-                    self.queue.acknowledge(&queued, event)?;
-                    self.publish(operation.canvas)?;
+                } else {
+                    let base_rev =
+                        self.replicas.get(&operation.canvas).ok_or_else(|| other("Canvas changed before upload finished"))?.accepted().base_revision();
+                    if event.revision <= base_rev
+                        && let Some(queued) = matching_queued
+                    {
+                        self.queue.acknowledge(&queued, event)?;
+                        self.remove_pending_cached(operation.canvas, event.op.id);
+                        self.publish(operation.canvas)?;
+                    }
+                    // Catch up only when noncontiguous: missing peer events exist between local head and accepted revision.
+                    self.requests.push_front((0, Action::Info { canvas: operation.canvas }));
                 }
-                // Always catch up before another upload: a noncontiguous ACK is not a local-history commit.
-                self.requests.push_front((0, Action::Info { canvas: operation.canvas }));
+            }
+            (
+                Action::GetPrefs { canvas } | Action::PutPrefs { canvas, .. },
+                Response::Prefs { canvas: got, reviewed_revision, bookmarks, bookmarks_updated_ms },
+            ) => {
+                if canvas != got {
+                    return Err(other("Service returned preferences for another canvas"));
+                }
+                if *reviewed_revision > i64::MAX as u64 || *bookmarks_updated_ms > i64::MAX as u64 {
+                    return Err(other("Invalid canvas preferences bounds"));
+                }
+                wire::validate_pref_bookmarks(*got, bookmarks).map_err(other)?;
+                if let Some(replica) = self.replicas.get(got).filter(|r| r.complete())
+                    && let Some(mut viewer) = self.queue.load_view(&lease, *got)?
+                {
+                    let _ = viewer.merge_remote_prefs(
+                        *got,
+                        lease.scope().profile,
+                        replica.accepted().revision,
+                        *reviewed_revision,
+                        bookmarks,
+                        *bookmarks_updated_ms,
+                    )?;
+                    let _ = self.queue.save_view(&lease, *got, &viewer);
+                }
             }
             (Action::Leave { canvas } | Action::Delete { canvas, .. }, Response::Done) => {
                 self.queue.revoke(&lease, *canvas)?;
                 self.replicas.remove(canvas);
+                self.pending_cache.remove(canvas);
                 self.checkpoint_transfers.remove(canvas);
                 self.verifying_checkpoints.remove(canvas);
                 if self.selected == Some(*canvas) {
@@ -1001,11 +1183,141 @@ impl Coordinator {
         }
     }
 
+    fn queue_info_if_absent(&mut self, canvas: CanvasId) {
+        if !self.requests.iter().any(|(_, action)| matches!(action, Action::Info { canvas: c } if *c == canvas)) {
+            self.requests.push_front((0, Action::Info { canvas }));
+        }
+        self.network_after = Instant::now();
+    }
+
+    fn is_ws_canvas_subscribed(&self, canvas: CanvasId) -> bool {
+        let Some(WsSlot::Active(ws)) = &self.ws else { return false };
+        let Some(replica) = self.replicas.get(&canvas) else { return false };
+        ws.is_canvas_subscribed(canvas, replica.info().epoch)
+    }
+
+    fn sync_ws(&mut self, trusted_certificate: Option<&[u8]>, wakeup: &Arc<Wakeup>) {
+        if !self.auth_fence.allowed(self.auth_ticket) {
+            self.ws = None;
+            return;
+        }
+        let Some(access) = &self.access else {
+            self.ws = None;
+            return;
+        };
+        let desired = self.selected.and_then(|canvas| self.replicas.get(&canvas).map(|r| (canvas, r.info().epoch)));
+        if let Some(WsSlot::KickedCanvas { canvas: kc, epoch: ke }) = self.ws {
+            if desired == Some((kc, ke)) {
+                return;
+            }
+            self.ws = None;
+        }
+        if self.ws.is_none() && !self.ws_stopped && desired.is_some() {
+            let wakeup_cb = Arc::clone(wakeup);
+            let cfg = crate::world_ws::WsConnectConfig {
+                endpoint: access.scope.endpoint.clone(),
+                credential: access.credential.clone(),
+                trusted_certificate_pem: trusted_certificate.map(|pem| pem.to_vec()),
+                auth: crate::world_ws::WsAuth { fence: Arc::clone(&self.auth_fence), ticket: self.auth_ticket, parent: access.auth.clone() },
+                on_wake: Arc::new(move || wakeup_cb.notify()),
+                keepalive_interval: crate::world_ws::KEEPALIVE_INTERVAL,
+                read_idle_timeout: crate::world_ws::READ_IDLE_TIMEOUT,
+            };
+            match crate::world_ws::WsClient::start(cfg) {
+                Ok(client) => self.ws = Some(WsSlot::Active(client)),
+                Err(_) => self.ws_stopped = true,
+            }
+        }
+        if let Some(WsSlot::Active(ws)) = &self.ws {
+            ws.set_canvas(desired);
+        }
+    }
+
+    fn poll_ws(&mut self) -> bool {
+        let mut events = Vec::new();
+        if let Some(WsSlot::Active(ws)) = &self.ws {
+            while let Some(ev) = ws.poll() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            match ev {
+                crate::world_ws::WsEvent::Connected | crate::world_ws::WsEvent::SubscribedRoom { .. } | crate::world_ws::WsEvent::RoomRevision { .. } => {}
+                crate::world_ws::WsEvent::Disconnected => {
+                    self.ws_presence_disconnected();
+                    self.next_poll = Instant::now();
+                }
+                crate::world_ws::WsEvent::SubscribedCanvas { canvas, epoch, revision } => {
+                    if self.selected == Some(canvas) {
+                        self.next_poll = Instant::now() + HTTP_POLL_WS_SAFETY_NET;
+                        if self.replicas.get(&canvas).is_some_and(|r| r.info().epoch != epoch || r.info().revision < revision) {
+                            self.queue_info_if_absent(canvas);
+                        }
+                    }
+                }
+                crate::world_ws::WsEvent::CanvasRevision { canvas, revision, epoch } => {
+                    if self.selected == Some(canvas) && self.replicas.get(&canvas).is_some_and(|r| r.info().epoch != epoch || r.info().revision < revision) {
+                        self.queue_info_if_absent(canvas);
+                    }
+                }
+                crate::world_ws::WsEvent::CanvasMembersChanged { canvas } => {
+                    if self.selected == Some(canvas) && !self.outbound.iter().any(|ev| matches!(ev, Event::CanvasMembersChanged { canvas: c } if *c == canvas))
+                    {
+                        self.outbound.push_back(Event::CanvasMembersChanged { canvas });
+                    }
+                }
+                crate::world_ws::WsEvent::CanvasPresence { canvas, peers } => {
+                    self.ws_presence_received(canvas, peers);
+                }
+                crate::world_ws::WsEvent::Kicked { canvas, room, .. } => {
+                    if let Some(kicked_canvas) = canvas {
+                        let kicked_epoch = self.replicas.get(&kicked_canvas).map_or(0, |r| r.info().epoch);
+                        self.ws = Some(WsSlot::KickedCanvas { canvas: kicked_canvas, epoch: kicked_epoch });
+                    } else if room.is_some() {
+                        self.ws = None;
+                    } else {
+                        self.ws = None;
+                        self.ws_stopped = true;
+                    }
+                    self.ws_presence_disconnected();
+                    let _ = self.invalidate_presence();
+                    if let Some(c) = canvas.or(self.selected)
+                        && self.selected == Some(c)
+                    {
+                        self.queue_info_if_absent(c);
+                    }
+                    self.next_poll = Instant::now();
+                }
+                crate::world_ws::WsEvent::Fatal { status, message } => {
+                    self.ws = None;
+                    self.ws_stopped = true;
+                    self.ws_presence_disconnected();
+                    if status == Some(426) {
+                        self.outbound.push_back(Event::Error { sequence: 0, message });
+                    } else if let Some(c) = self.selected {
+                        self.queue_info_if_absent(c);
+                    }
+                    self.next_poll = Instant::now();
+                }
+            }
+        }
+        true
+    }
+
     fn schedule(&mut self, sender: &SyncSender<Job>) -> Result<()> {
         if !self.auth_fence.allowed(self.auth_ticket) {
             return Ok(());
         }
-        if self.inflight || self.access.is_none() || Instant::now() < self.network_after {
+        let now = Instant::now();
+        let ws_healthy = self.selected.is_some_and(|canvas| self.is_ws_canvas_subscribed(canvas));
+        let poll_interval = if ws_healthy { HTTP_POLL_WS_SAFETY_NET } else { HTTP_POLL_FALLBACK };
+        if !ws_healthy && self.next_poll > now + HTTP_POLL_FALLBACK {
+            self.next_poll = now;
+        }
+        if self.inflight || self.access.is_none() || now < self.network_after {
             return Ok(());
         }
         let lease = self.lease()?.clone();
@@ -1018,8 +1330,8 @@ impl Coordinator {
             } else {
                 Some((0, Action::Info { canvas: queued.operation.canvas }))
             }
-        } else if Instant::now() >= self.next_poll {
-            self.next_poll = Instant::now() + Duration::from_millis(500);
+        } else if now >= self.next_poll {
+            self.next_poll = now + poll_interval;
             self.selected.map(|canvas| (0, Action::Info { canvas }))
         } else {
             None
@@ -1042,6 +1354,11 @@ impl Coordinator {
     }
 }
 
+fn take_presence(slot: &Mutex<Option<PresenceEnvelope>>) -> Option<PresenceEnvelope> {
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     database: PathBuf,
     trusted_certificate: Option<Vec<u8>>,
@@ -1049,6 +1366,8 @@ fn run(
     events: &SyncSender<Stamped<Event>>,
     auth_fence: Arc<AuthFence>,
     priority: Arc<Priority<Envelope>>,
+    presence_slot: Arc<Mutex<Option<PresenceEnvelope>>>,
+    wakeup: Arc<Wakeup>,
 ) -> Result<()> {
     let queue = WorldOutbox::open(database)?;
     let transport = Transport::new(trusted_certificate.as_deref())?;
@@ -1079,6 +1398,7 @@ fn run(
         lease: None,
         generation: 0,
         replicas: BTreeMap::new(),
+        pending_cache: HashMap::new(),
         checkpoint_transfers: BTreeMap::new(),
         verifying_checkpoints: BTreeMap::new(),
         ckpt_jobs_out: VecDeque::new(),
@@ -1093,6 +1413,8 @@ fn run(
         directory_start: None,
         directory_scan: None,
         presence: presence::Lane::default(),
+        ws: None,
+        ws_stopped: false,
     };
     loop {
         if !auth_fence.current(state.auth_ticket) {
@@ -1105,60 +1427,79 @@ fn run(
                 state.outbound.push_back(Event::Error { sequence: 0, message: error.to_string() });
             }
         }
+        wakeup.clear();
         let immediate = priority.take();
-        let wait = if state.inflight || !state.requests.is_empty() || !state.verifying_checkpoints.is_empty() {
+        let wait = if state.inflight || !state.requests.is_empty() || !state.verifying_checkpoints.is_empty() || state.presence_active() {
             Duration::from_millis(1)
         } else {
             Duration::from_millis(10)
         };
-        if immediate.is_some() || state.outbound.len() < 32 {
-            match immediate.map(Ok).unwrap_or_else(|| commands.recv_timeout(wait)) {
-                Ok(envelope) => {
+        let mut did_work = false;
+        let handle_envelope = |envelope: Envelope, state: &mut Coordinator| {
+            if !auth_fence.current(envelope.ticket) {
+                return;
+            }
+            if state.auth_ticket >> 1 != envelope.ticket >> 1 {
+                let _ = state.access(0, None);
+            }
+            state.auth_ticket = envelope.ticket;
+            let result = match envelope.command {
+                Command::Relocate { relocation, access } => (|| {
+                    state.access(envelope.sequence, None)?;
+                    let identity = access.verify_identity(trusted_certificate.as_deref())?;
                     if !auth_fence.current(envelope.ticket) {
-                        continue;
+                        return Err(other("Service move canceled by account change"));
                     }
-                    if state.auth_ticket >> 1 != envelope.ticket >> 1 {
-                        let _ = state.access(0, None);
+                    state.queue.relocate_endpoint(&relocation, &identity)?;
+                    state.outbound.push_back(Event::Relocated { sequence: envelope.sequence, id: relocation.id });
+                    Ok(())
+                })(),
+                Command::Access(access) => {
+                    let active = access.is_some();
+                    let result = state.access(envelope.sequence, access);
+                    if result.is_ok() && active && !auth_fence.resume(envelope.ticket) {
+                        let _ = state.access(envelope.sequence, None);
                     }
-                    state.auth_ticket = envelope.ticket;
-                    let result = match envelope.command {
-                        Command::Relocate { relocation, access } => (|| {
-                            state.access(envelope.sequence, None)?;
-                            let identity = access.verify_identity(trusted_certificate.as_deref())?;
-                            if !auth_fence.current(envelope.ticket) {
-                                return Err(other("Service move canceled by account change"));
-                            }
-                            state.queue.relocate_endpoint(&relocation, &identity)?;
-                            state.outbound.push_back(Event::Relocated { sequence: envelope.sequence, id: relocation.id });
-                            Ok(())
-                        })(),
-                        Command::Access(access) => {
-                            let active = access.is_some();
-                            let result = state.access(envelope.sequence, access);
-                            if result.is_ok() && active && !auth_fence.resume(envelope.ticket) {
-                                let _ = state.access(envelope.sequence, None);
-                            }
-                            result
-                        }
-                        command => {
-                            if auth_fence.allowed(envelope.ticket) {
-                                state.command_with_events(envelope.sequence, command, Some(events))
-                            } else {
-                                Err(other("Canvas account is paused; reconnect before sharing"))
-                            }
-                        }
-                    };
-                    if let Err(error) = result {
-                        state.outbound.push_back(Event::Error { sequence: envelope.sequence, message: error.to_string() });
+                    result
+                }
+                command => {
+                    if auth_fence.allowed(envelope.ticket) {
+                        state.command_with_events(envelope.sequence, command, Some(events))
+                    } else {
+                        Err(other("Canvas account is paused; reconnect before sharing"))
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            };
+            if let Err(error) = result {
+                state.outbound.push_back(Event::Error { sequence: envelope.sequence, message: error.to_string() });
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(envelope) = immediate {
+            did_work = true;
+            handle_envelope(envelope, &mut state);
+        } else if state.outbound.len() < 32 {
+            if let Some(presence_env) = take_presence(&presence_slot) {
+                did_work = true;
+                if auth_fence.current(presence_env.ticket)
+                    && auth_fence.allowed(presence_env.ticket)
+                    && state.auth_ticket >> 1 == presence_env.ticket >> 1
+                    && state.lease().is_ok()
+                {
+                    state.auth_ticket = presence_env.ticket;
+                    state.presence_enqueue(presence_env.sequence, presence_env.action);
+                }
+            }
+            match commands.try_recv() {
+                Ok(envelope) => {
+                    did_work = true;
+                    handle_envelope(envelope, &mut state);
+                }
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {}
+            }
         }
         if let Ok(reply) = receive.try_recv() {
+            did_work = true;
             let sequence = reply.sequence;
             if !auth_fence.allowed(state.auth_ticket) {
                 state.inflight = false;
@@ -1175,17 +1516,24 @@ fn run(
             ckpt_queue.1.notify_one();
         }
         // Poll completed off-thread checkpoint jobs (at most 1 per loop turn so local edits stay immediate).
-        if let Ok(done) = ckpt_done_rx.try_recv()
-            && auth_fence.allowed(state.auth_ticket)
-            && let Err(error) = state.handle_checkpoint_result(done)
-        {
-            state.outbound.push_back(Event::Error { sequence: 0, message: error.to_string() });
+        if let Ok(done) = ckpt_done_rx.try_recv() {
+            did_work = true;
+            if auth_fence.allowed(state.auth_ticket)
+                && let Err(error) = state.handle_checkpoint_result(done)
+            {
+                state.outbound.push_back(Event::Error { sequence: 0, message: error.to_string() });
+            }
+        }
+        state.sync_ws(trusted_certificate.as_deref(), &wakeup);
+        if state.outbound.len() < 32 && state.poll_ws() {
+            did_work = true;
         }
         for _ in 0..presence::SLOTS {
             if state.outbound.len() >= 32 {
                 break;
             }
             let Some((slot, reply)) = presence_pool.poll() else { break };
+            did_work = true;
             state.presence_reply(slot, reply, Instant::now());
         }
         if state.outbound.len() < 32
@@ -1207,7 +1555,11 @@ fn run(
         if !state.flush_outbound(events) {
             return Ok(());
         }
+        if !did_work {
+            wakeup.wait_timeout(if state.outbound.len() >= 32 { Duration::from_millis(10) } else { wait });
+        }
     }
+    state.ws = None;
     drop(sender);
     drop(receive);
     drop(ckpt_done_rx);

@@ -198,7 +198,7 @@ fn shared_cadence_stays_below_rate_bucket_and_does_not_catch_up_in_bursts() {
     assert!(receivers.iter().all(|rx| rx.try_recv().is_err()));
 }
 #[test]
-fn all_presence_slots_held_do_not_block_local_durability_and_commit_clears_queued_preview() {
+fn all_presence_slots_held_do_not_block_local_durability_and_commit_retains_queued_preview_without_128_stall() {
     let (_root, mut state, canvas) = fixture();
     let now = Instant::now();
     let (senders, receivers) = channels();
@@ -222,7 +222,7 @@ fn all_presence_slots_held_do_not_block_local_durability_and_commit_clears_queue
         samples: style.samples,
     };
     let start = Instant::now();
-    state.command(5, Command::Edit { canvas, action: Edit::AddStroke { stroke } }).unwrap();
+    state.command(5, Command::Edit { canvas, action: Edit::AddStroke { stroke: stroke.clone() } }).unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
     let operation = state
         .outbound
@@ -234,10 +234,51 @@ fn all_presence_slots_held_do_not_block_local_durability_and_commit_clears_queue
         .unwrap();
     assert_eq!(state.queue.pending(state.lease().unwrap(), 10).unwrap().len(), 1);
     state.presence_committed(&operation, 1);
-    assert!(matches!(&state.presence.pending.front().unwrap().1,Action::Presence {stroke:None,preview,..} if preview.is_empty()));
-    let mut later = sample(canvas, 3.);
-    state.strip_committed_preview(&mut later);
-    assert!(matches!(later,Action::Presence {stroke:None,preview,..} if preview.is_empty()));
+    // Queued preview is retained so remote peers still observe it until durable Append arrives.
+    assert!(matches!(&state.presence.pending.front().unwrap().1, Action::Presence { stroke: Some(s), preview, .. } if s.id == style.id && !preview.is_empty()));
+
+    // Committing > COMPLETED_LIMIT (128) strokes rotates the FIFO without stalling presence scheduling.
+    for idx in 1..=140_u32 {
+        let mut s = stroke.clone();
+        s.id = StrokeId::new(&format!("{:032x}", 1000 + idx)).unwrap();
+        let op = super::super::WorldOp {
+            id: OpId::new(&format!("{:032x}", 2000 + idx)).unwrap(),
+            canvas,
+            author: operation.author,
+            device: operation.device,
+            sequence: u64::from(idx) + 1,
+            authority_epoch: 1,
+            action: Edit::AddStroke { stroke: s },
+        };
+        state.presence_committed(&op, u64::from(idx) + 1);
+    }
+    assert_eq!(state.presence.completed.len(), COMPLETED_LIMIT);
+    // Free a physical slot and confirm schedule_presence is NOT stalled after 128+ commits.
+    let (slot, job) = (
+        0,
+        Flight {
+            scope: state.presence.scope,
+            generation: state.generation,
+            canvas,
+            epoch: 1,
+            sequence: Some(1),
+            dispatch: 1,
+            stream: Some(state.presence.stream.as_ref().unwrap().id),
+            action: sample(canvas, 1.),
+        },
+    );
+    let stream_id = state.presence.stream.as_ref().unwrap().id;
+    state.presence.slots[slot] = Some(job);
+    let dummy_reply = Reply {
+        generation: state.generation,
+        sequence: 1,
+        action: Action::PresenceRead { canvas, stream: stream_id },
+        result: Ok(Response::PresenceSnapshot { canvas, stream: stream_id, observation: 1, peers: vec![] }),
+    };
+    state.presence_reply(slot, dummy_reply, now + CADENCE * 5);
+    state.schedule_presence(&senders, now + CADENCE * 6).unwrap();
+    let (_sent_slot, sent_job) = next(&receivers);
+    assert!(matches!(sent_job.action, Action::PresenceUpdate { .. }));
 }
 #[test]
 fn membership_denial_coalesces_verification_and_session_denial_pauses_without_revoking_edits() {

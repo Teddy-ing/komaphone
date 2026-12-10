@@ -74,6 +74,7 @@ fn summary(world: &WorldState) -> wire::CanvasSummary {
         import_origin: world.import_origin.clone(),
         revision: world.revision,
         epoch: 1,
+        updated_ms: 0,
     }
 }
 

@@ -175,6 +175,8 @@ mod worker;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod world_queue;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod world_ws;
+#[cfg(not(target_arch = "wasm32"))]
 pub use credentials::{CredentialStore, WindowsCredentials};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::Outbox;

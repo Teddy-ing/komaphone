@@ -573,21 +573,28 @@ fn worker_recovers_stale_paused_and_rejected_leave_requests_and_joins_another_ro
             stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut buffer = Vec::new();
             let mut chunk = [0u8; 2048];
-            let req: RpcRequest = loop {
+            let req: Option<RpcRequest> = loop {
                 let n = stream.read(&mut chunk).unwrap();
-                assert!(n > 0);
+                if n == 0 {
+                    break None;
+                }
                 buffer.extend_from_slice(&chunk[..n]);
                 if let Some(split) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&buffer[..split]);
+                    if headers.starts_with("GET ") {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        break None;
+                    }
                     let len = headers
                         .lines()
                         .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
                         .unwrap();
                     if buffer.len() >= split + 4 + len {
-                        break RpcRequest::decode(&buffer[split + 4..split + 4 + len]).unwrap();
+                        break Some(RpcRequest::decode(&buffer[split + 4..split + 4 + len]).unwrap());
                     }
                 }
             };
+            let Some(req) = req else { continue };
             let current_mode = *server_mode.lock().unwrap();
             let (http_status, body) = match (&req.operation, current_mode) {
                 (Operation::Join { room, .. }, _) if *room == new_room_id => {

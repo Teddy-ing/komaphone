@@ -882,29 +882,34 @@ fn submission_preparation_error_persists_across_250ms_room_polls_and_clears_on_d
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut req_buf = Vec::new();
             let mut chunk = [0u8; 2048];
-            let rpc: RpcRequest = loop {
+            let rpc: Option<RpcRequest> = loop {
                 let n = match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => {
-                        break RpcRequest {
+                        break Some(RpcRequest {
                             protocol_version: photocraft_party::protocol::PROTOCOL_VERSION,
                             request_id: RequestId::new(&"1".repeat(32)).unwrap(),
                             operation: Operation::Disconnect { room: server_view.id },
-                        };
+                        });
                     }
                     Ok(n) => n,
                 };
                 req_buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                    if hdr.lines().next().is_some_and(|line| line.starts_with("GET ")) {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        break None;
+                    }
                     let len = hdr
                         .lines()
                         .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
                         .unwrap_or(0);
                     if req_buf.len() >= pos + 4 + len {
-                        break serde_json::from_slice(&req_buf[pos + 4..pos + 4 + len]).unwrap();
+                        break Some(serde_json::from_slice(&req_buf[pos + 4..pos + 4 + len]).unwrap());
                     }
                 }
             };
+            let Some(rpc) = rpc else { continue };
             let current_view = || {
                 let mut v = server_view.clone();
                 if server_submitted_bg.load(Ordering::Acquire) {

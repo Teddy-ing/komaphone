@@ -186,6 +186,7 @@ fn spawn_eframe_harness(fx: &DenseFixture, review: Option<ReviewState>, view: &V
                     initial_name: world.name.clone(),
                     revision: world.revision,
                     epoch: 1,
+                    updated_ms: 0,
                     import_origin: None,
                 },
                 canonical: Arc::clone(&world),

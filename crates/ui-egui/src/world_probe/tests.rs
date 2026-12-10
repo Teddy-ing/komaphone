@@ -27,7 +27,16 @@ fn fixture() -> (PhotocraftApp, Context) {
     app.session.worlds.account =
         Some(Account { endpoint: "http://127.0.0.1:43127".into(), profile: owner, device: DeviceId::new("55555555555555555555555555555555").unwrap() });
     app.session.worlds.active = Some(Canvas {
-        info: CanvasSummary { canvas, owner, name: "Probe fixture".into(), initial_name: "Probe fixture".into(), revision: 0, epoch: 1, import_origin: None },
+        info: CanvasSummary {
+            canvas,
+            owner,
+            name: "Probe fixture".into(),
+            initial_name: "Probe fixture".into(),
+            revision: 0,
+            epoch: 1,
+            updated_ms: 0,
+            import_origin: None,
+        },
         canonical: world.clone(),
         display: world,
         pending: 0,

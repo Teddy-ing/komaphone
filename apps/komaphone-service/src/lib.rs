@@ -10,6 +10,7 @@ pub mod server;
 mod store;
 pub mod tls;
 pub mod worlds;
+pub mod ws;
 pub use assets::encode_png;
 pub use store::{SaveStage, Store, StoreOptions};
 

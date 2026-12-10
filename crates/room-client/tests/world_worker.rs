@@ -45,18 +45,24 @@ impl CredentialStore for Credentials {
         Ok(())
     }
 }
-fn read_request(socket: &mut TcpStream) -> wire::Request {
+fn read_request(socket: &mut TcpStream) -> Option<wire::Request> {
     socket.set_nonblocking(false).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     loop {
         let n = socket.read(&mut buffer).unwrap();
-        assert!(n > 0);
+        if n == 0 {
+            return None;
+        }
         bytes.extend_from_slice(buffer.get(..n).unwrap());
         assert!(bytes.len() < wire::MAX_REQUEST_BYTES + 8192);
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let header = String::from_utf8_lossy(bytes.get(..end).unwrap());
+            if header.starts_with("GET ") {
+                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return None;
+            }
             let length = header
                 .lines()
                 .find_map(|line| {
@@ -64,7 +70,7 @@ fn read_request(socket: &mut TcpStream) -> wire::Request {
                 })
                 .unwrap();
             if bytes.len() >= end + 4 + length {
-                return wire::Request::decode(bytes.get(end + 4..end + 4 + length).unwrap()).unwrap();
+                return Some(wire::Request::decode(bytes.get(end + 4..end + 4 + length).unwrap()).unwrap());
             }
         }
     }
@@ -117,7 +123,7 @@ fn slow_http_upload_does_not_delay_second_local_durable_save() {
                 }
                 Err(e) => panic!("{e}"),
             };
-            let request = read_request(&mut socket);
+            let Some(request) = read_request(&mut socket) else { continue };
             let result = match request.action {
                 Action::List { .. } => Response::Canvases { items: vec![], next: None },
                 Action::Info { .. } => Response::Canvas {
@@ -129,6 +135,7 @@ fn slow_http_upload_does_not_delay_second_local_durable_save() {
                         initial_name: "Fixture".into(),
                         revision: world.revision,
                         epoch: 1,
+                        updated_ms: 0,
                     },
                 },
                 Action::Events { after, through, limit, .. } => Response::Events {
@@ -225,7 +232,7 @@ fn three_held_presence_http_requests_leave_local_saves_responsive() {
                 }
                 Err(e) => panic!("{e}"),
             };
-            let request = read_request(&mut socket);
+            let Some(request) = read_request(&mut socket) else { continue };
             let world = world.clone();
             let held = flags.0.clone();
             let release = flags.1.clone();
@@ -243,6 +250,7 @@ fn three_held_presence_http_requests_leave_local_saves_responsive() {
                                 initial_name: "Pipeline".into(),
                                 revision: world.revision,
                                 epoch: 1,
+                                updated_ms: 0,
                             },
                         }
                     }

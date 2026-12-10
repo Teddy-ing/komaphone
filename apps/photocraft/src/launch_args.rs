@@ -316,6 +316,10 @@ mod tests {
         assert!(usage_error(&["--safegpu", "--", "--help"]).contains("unexpected argument '--safegpu'"));
         let parsed = parse_args(&["a.psd", "--", "--help", "-x"]).unwrap();
         assert_eq!(parsed.file_names().openable, ["a.psd", "--help", "-x"]);
+
+        let uri = "komaphone://join/ABCD-EFGH?endpoint=https://sync.example.com";
+        let parsed = parse_args(&[uri]).unwrap();
+        assert_eq!(parsed.file_names().openable, [uri]);
     }
 
     #[test]

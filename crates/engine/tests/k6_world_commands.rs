@@ -32,7 +32,16 @@ fn fixture() -> Session {
         device: DeviceId::new(&format!("{:032x}", 20)).unwrap(),
     });
     s.worlds.active = Some(photocraft_engine::worlds::Canvas {
-        info: CanvasSummary { canvas, owner, name: world.name.clone(), import_origin: None, initial_name: world.name.clone(), revision: 0, epoch: 1 },
+        info: CanvasSummary {
+            canvas,
+            owner,
+            name: world.name.clone(),
+            import_origin: None,
+            initial_name: world.name.clone(),
+            revision: 0,
+            epoch: 1,
+            updated_ms: 0,
+        },
         canonical: world.clone(),
         display: world,
         pending: 0,

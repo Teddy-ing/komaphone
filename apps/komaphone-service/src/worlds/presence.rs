@@ -1,11 +1,12 @@
 //! Transient ordered presence; never part of the durable world or its event sequence.
-use super::{Limits, grant};
+use super::Limits;
 use crate::{Error, Result, Store};
 use photocraft_party::Error as Domain;
 use photocraft_scene::shared::{DeviceId, Edit, OpId, WorldOp};
 use photocraft_scene::world_protocol::{self as wire, Action, Response};
 use photocraft_scene::{CanvasId, OwnerId, StrokeId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 const PEER_TTL_MS: u64 = 2_000;
 const LEASE_TTL_MS: u64 = 30_000;
@@ -16,6 +17,7 @@ type Key = (CanvasId, DeviceId);
 pub(crate) struct Presence {
     // One entry per connection, including leases whose visible peer has expired.
     connections: BTreeMap<Key, Connection>,
+    ws_hub: Arc<crate::ws::WsHub>,
 }
 struct Connection {
     profile: OwnerId,
@@ -29,42 +31,49 @@ struct Lease {
     serial: u64,
     observation: u64,
     expires_at_ms: u64,
-    completed: BTreeSet<StrokeId>,
+    completed: VecDeque<StrokeId>,
 }
 
 impl Presence {
+    pub(crate) fn with_hub(ws_hub: Arc<crate::ws::WsHub>) -> Self {
+        Self { connections: BTreeMap::new(), ws_hub }
+    }
     pub(super) fn remove_canvas(&mut self, canvas: CanvasId) {
         self.connections.retain(|(scope, _), _| *scope != canvas);
+        self.ws_hub.remove_http_canvas(canvas);
     }
     pub(super) fn remove_member(&mut self, canvas: CanvasId, profile: OwnerId) {
         self.connections.retain(|(scope, _), connection| *scope != canvas || connection.profile != profile);
+        self.ws_hub.remove_http_member(canvas, profile);
+    }
+    pub(crate) fn remove_profile(&mut self, profile: OwnerId) {
+        self.connections.retain(|_, connection| connection.profile != profile);
+    }
+    pub(crate) fn clear(&mut self) {
+        self.connections.clear();
     }
     pub(crate) fn remove_device(&mut self, device: &str) {
         self.connections.retain(|(_, id), _| id.as_str() != device);
+        self.ws_hub.kick_device_str(device);
     }
     pub(super) fn committed(&mut self, operation: &WorldOp) {
+        self.ws_hub.record_committed_stroke(operation);
         let (Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. }) = &operation.action else { return };
-        self.connections.retain(|(canvas, device), connection| {
+        for ((canvas, device), connection) in &mut self.connections {
             if *canvas != operation.canvas {
-                return true;
+                continue;
             }
             let matching = connection.peer.as_ref().is_some_and(|peer| peer.stroke.as_ref().is_some_and(|style| style.id == stroke.id));
-            if matching && let Some(peer) = &mut connection.peer {
-                peer.stroke = None;
-                peer.preview.clear();
-            }
             if (*device == operation.device || matching)
                 && let Some(lease) = &mut connection.lease
+                && !lease.completed.contains(&stroke.id)
             {
-                if !lease.completed.contains(&stroke.id) && lease.completed.len() >= MAX_COMPLETED {
-                    // Never evict a tombstone while its stream could still accept delayed packets.
-                    // The durable save already succeeded; only this disposable connection rotates.
-                    return false;
+                if lease.completed.len() >= MAX_COMPLETED {
+                    lease.completed.pop_front();
                 }
-                lease.completed.insert(stroke.id);
+                lease.completed.push_back(stroke.id);
             }
-            true
-        });
+        }
     }
     fn prune(&mut self, now: u64) {
         self.connections.retain(|_, connection| {
@@ -152,7 +161,7 @@ impl Store {
         };
         // Authentication already checked the device. Current membership/epoch precedes all
         // transient mutation and stream errors, including expired or guessed stream tokens.
-        let epoch = grant(&self.db, canvas, profile)?;
+        let epoch = self.ws_hub.cached_canvas_grant(&self.db, canvas, profile)?;
         if let Action::Presence { epoch: requested, .. } | Action::PresenceOpen { epoch: requested, .. } | Action::PresenceUpdate { epoch: requested, .. } =
             action
             && *requested != epoch
@@ -187,7 +196,7 @@ impl Store {
                             serial: 0,
                             observation: 0,
                             expires_at_ms: now.saturating_add(LEASE_TTL_MS),
-                            completed: BTreeSet::new(),
+                            completed: VecDeque::new(),
                         }),
                     },
                 );
@@ -211,7 +220,8 @@ impl Store {
                     let lease = connection.lease.as_mut().ok_or(Error::PresenceStream)?;
                     lease.serial = *serial;
                     lease.expires_at_ms = now.saturating_add(LEASE_TTL_MS);
-                    connection.peer = Some(sample);
+                    connection.peer = Some(sample.clone());
+                    self.ws_hub.set_http_peer_and_fanout(canvas, device, profile, epoch, sample, now);
                 }
                 self.presence_snapshot(key, *stream, observation, now)
             }
@@ -227,7 +237,8 @@ impl Store {
                 }
                 self.world_presence.prune(now);
                 self.world_presence.capacity(key, limits)?;
-                self.world_presence.connections.insert(key, Connection { profile, epoch, peer: Some(sample), lease: None });
+                self.world_presence.connections.insert(key, Connection { profile, epoch, peer: Some(sample.clone()), lease: None });
+                self.ws_hub.set_http_peer_and_fanout(canvas, device, profile, epoch, sample, now);
                 Ok(Response::Peers { peers: self.presence_peers(canvas, now)? })
             }
             Action::Peers { .. } => {
@@ -238,26 +249,34 @@ impl Store {
         }
     }
     fn presence_peers(&self, canvas: CanvasId, now: u64) -> Result<Vec<wire::Peer>> {
-        let mut peers = Vec::new();
+        match self.ws_hub.ensure_canvas_cached(&self.db, canvas) {
+            Ok(()) => {}
+            Err(Error::Domain(Domain::Unauthorized)) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+        let mut by_device: HashMap<DeviceId, wire::Peer> = HashMap::new();
         for ((scope, device), connection) in &self.world_presence.connections {
             if *scope != canvas {
                 continue;
             }
             let Some(peer) = connection.peer.as_ref().filter(|peer| peer.expires_at_ms > now) else { continue };
-            let device_active: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM identity_devices WHERE device=?1 AND profile=?2 AND revoked=0)",
-                rusqlite::params![device.as_str(), connection.profile.as_str()],
-                |row| row.get(0),
-            )?;
-            if !device_active {
+            if !self.ws_hub.is_device_active_cached(&self.db, *device, connection.profile)? {
                 continue;
             }
-            match grant(&self.db, canvas, connection.profile) {
-                Ok(epoch) if epoch == connection.epoch => peers.push(peer.clone()),
-                Ok(_) | Err(Error::Domain(Domain::Unauthorized)) => {}
-                Err(error) => return Err(error),
+            if self.ws_hub.cached_canvas_member_epoch(canvas, connection.profile) == Some(connection.epoch) {
+                by_device.insert(*device, peer.clone());
             }
         }
+        for ws_peer in self.ws_hub.active_ws_peers(canvas, now) {
+            match by_device.get(&ws_peer.device) {
+                Some(existing) if existing.expires_at_ms >= ws_peer.expires_at_ms => {}
+                _ => {
+                    by_device.insert(ws_peer.device, ws_peer);
+                }
+            }
+        }
+        let mut peers: Vec<wire::Peer> = by_device.into_values().collect();
+        peers.sort_by(|a, b| a.profile.cmp(&b.profile).then_with(|| a.device.cmp(&b.device)));
         Ok(peers)
     }
     fn presence_snapshot(&mut self, key: Key, stream: OpId, observation: u64, now: u64) -> Result<Response> {
@@ -398,5 +417,206 @@ mod tests {
             panic!()
         };
         assert_eq!(info.revision, 0);
+    }
+
+    #[test]
+    fn committed_retains_peer_stroke_preview_and_rotates_fifo_without_dropping_connection() {
+        let (_root, mut store, token, profile, device, canvas) = fixture();
+        let nonce = OpId::new(&format!("{:032x}", 4)).unwrap();
+        let Response::PresenceReady { stream, .. } =
+            store.world_presence_request(profile, device, &Action::PresenceOpen { canvas, epoch: 1, nonce }, 100, Limits::default()).unwrap()
+        else {
+            panic!()
+        };
+        let first_stroke = StrokeId::new(&format!("{:032x}", 500)).unwrap();
+        let update = Action::PresenceUpdate {
+            canvas,
+            epoch: 1,
+            stream,
+            serial: 1,
+            camera: coordinates::home(canvas),
+            preview: vec![[1.0, 2.0], [3.0, 4.0]],
+            cursor: Some(Default::default()),
+            stroke: Some(wire::PreviewStyle {
+                id: first_stroke,
+                anchor: Default::default(),
+                width: 3.0,
+                color: Srgba { rgba: [0., 0., 0., 1.] },
+                erase: false,
+                brush: None,
+                samples: None,
+            }),
+        };
+        store.world_execute(&token, &wire::Request { version: wire::VERSION, action: update }, 101).unwrap();
+
+        let make_op = |seq: u64, stroke_id: StrokeId| WorldOp {
+            id: OpId::new(&format!("{:032x}", 10_000 + seq)).unwrap(),
+            canvas,
+            author: profile,
+            device,
+            sequence: seq,
+            authority_epoch: 1,
+            action: Edit::AddStroke {
+                stroke: photocraft_scene::Stroke {
+                    id: stroke_id,
+                    canvas,
+                    owner: profile,
+                    revision: 0,
+                    anchor: Default::default(),
+                    points: vec![[1.0, 2.0], [3.0, 4.0]],
+                    width: 3.0,
+                    color: Srgba { rgba: [0., 0., 0., 1.] },
+                    erase: false,
+                    brush: None,
+                    samples: None,
+                },
+            },
+        };
+
+        store.world_execute(&token, &wire::Request { version: wire::VERSION, action: Action::Append { operation: make_op(1, first_stroke) } }, 102).unwrap();
+        // Peer stroke preview remains visible until TTL or a newer presence update replaces it.
+        let Response::PresenceSnapshot { peers, .. } =
+            store.world_execute(&token, &wire::Request { version: wire::VERSION, action: Action::PresenceRead { canvas, stream } }, 103).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].stroke.as_ref().map(|s| s.id), Some(first_stroke));
+        assert_eq!(peers[0].preview, vec![[1.0, 2.0], [3.0, 4.0]]);
+
+        // Replaying the committed stroke ID on a newer serial still deduplicates via completed FIFO.
+        let replay = Action::PresenceUpdate {
+            canvas,
+            epoch: 1,
+            stream,
+            serial: 2,
+            camera: coordinates::home(canvas),
+            preview: vec![[1.0, 2.0]],
+            cursor: Some(Default::default()),
+            stroke: Some(wire::PreviewStyle {
+                id: first_stroke,
+                anchor: Default::default(),
+                width: 3.0,
+                color: Srgba { rgba: [0., 0., 0., 1.] },
+                erase: false,
+                brush: None,
+                samples: None,
+            }),
+        };
+        let Response::PresenceSnapshot { peers, .. } = store.world_execute(&token, &wire::Request { version: wire::VERSION, action: replay }, 104).unwrap()
+        else {
+            panic!()
+        };
+        assert!(peers[0].stroke.is_none());
+
+        // Committing > MAX_COMPLETED (128) strokes must rotate FIFO without dropping the connection.
+        for seq in 2..=140_u64 {
+            let sid = StrokeId::new(&format!("{:032x}", 500 + seq)).unwrap();
+            store.world_execute(&token, &wire::Request { version: wire::VERSION, action: Action::Append { operation: make_op(seq, sid) } }, 105 + seq).unwrap();
+        }
+        let next_stroke = StrokeId::new(&format!("{:032x}", 999)).unwrap();
+        let after = Action::PresenceUpdate {
+            canvas,
+            epoch: 1,
+            stream,
+            serial: 3,
+            camera: coordinates::home(canvas),
+            preview: vec![[5.0, 6.0]],
+            cursor: Some(Default::default()),
+            stroke: Some(wire::PreviewStyle {
+                id: next_stroke,
+                anchor: Default::default(),
+                width: 3.0,
+                color: Srgba { rgba: [0., 0., 0., 1.] },
+                erase: false,
+                brush: None,
+                samples: None,
+            }),
+        };
+        let Response::PresenceSnapshot { peers, .. } = store.world_execute(&token, &wire::Request { version: wire::VERSION, action: after }, 300).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].stroke.as_ref().map(|s| s.id), Some(next_stroke));
+    }
+
+    #[test]
+    fn presence_peers_eliminates_per_peer_sqlite_queries_after_cache_warmup() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("service.db"), Default::default(), 0).unwrap();
+        let canvas = CanvasId::new(&format!("{:032x}", 50)).unwrap();
+        let mut tokens = Vec::new();
+        for n in 1..=16_u16 {
+            let profile = OwnerId::new(&format!("{n:032x}")).unwrap();
+            let device = DeviceId::new(&format!("{:032x}", 1000 + n)).unwrap();
+            let tok = format!("{:064x}", 2000 + n);
+            store
+                .execute(
+                    None,
+                    &RpcRequest {
+                        protocol_version: photocraft_party::protocol::PROTOCOL_VERSION,
+                        request_id: RequestId::new(&format!("{:032x}", 3000 + n)).unwrap(),
+                        operation: Operation::Pair {
+                            participant: Participant {
+                                id: ParticipantId::new(profile.as_str()).unwrap(),
+                                device: PartyDevice::new(device.as_str()).unwrap(),
+                                display_name: format!("Peer {n}"),
+                            },
+                            credential: tok.clone(),
+                        },
+                    },
+                    100,
+                )
+                .unwrap();
+            tokens.push((profile, device, tok));
+        }
+        store
+            .world_execute(&tokens[0].2, &wire::Request { version: wire::VERSION, action: Action::Create { canvas, name: "Cached presence".into() } }, 100)
+            .unwrap();
+        for (idx, (profile, _, _)) in tokens.iter().enumerate().skip(1) {
+            let inv_id = OpId::new(&format!("{:032x}", 4000 + idx)).unwrap();
+            let sec = format!("{:064x}", 5000 + idx);
+            store
+                .world_execute(
+                    &tokens[0].2,
+                    &wire::Request {
+                        version: wire::VERSION,
+                        action: Action::Invite { canvas, id: inv_id, recipient: *profile, secret: sec.clone(), expires_at_ms: 100_000 },
+                    },
+                    100,
+                )
+                .unwrap();
+            store
+                .world_execute(&tokens[idx].2, &wire::Request { version: wire::VERSION, action: Action::Accept { canvas, id: inv_id, secret: sec } }, 100)
+                .unwrap();
+        }
+        // First presence tick warms canvas & device caches.
+        for (idx, (_, _, tok)) in tokens.iter().enumerate() {
+            let action = Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None };
+            store.world_execute(tok, &wire::Request { version: wire::VERSION, action }, 200 + idx as u64).unwrap();
+        }
+        let misses_after_warmup = store.ws_hub.cache_miss_queries();
+        // Subsequent ticks across all 16 peers must execute ZERO per-peer SQLite queries.
+        for tick in 0..10_u64 {
+            for (_, _, tok) in &tokens {
+                let action = Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None };
+                let Response::Peers { peers } = store.world_execute(tok, &wire::Request { version: wire::VERSION, action }, 300 + tick).unwrap() else {
+                    panic!("peers")
+                };
+                assert_eq!(peers.len(), 16);
+            }
+        }
+        assert_eq!(store.ws_hub.cache_miss_queries(), misses_after_warmup);
+        // Removing a member invalidates cleanly in memory without per-peer SQLite queries for remaining peers.
+        store.world_execute(&tokens[0].2, &wire::Request { version: wire::VERSION, action: Action::Remove { canvas, member: tokens[15].0 } }, 400).unwrap();
+        let Response::Peers { peers } =
+            store.world_execute(&tokens[0].2, &wire::Request { version: wire::VERSION, action: Action::Peers { canvas } }, 401).unwrap()
+        else {
+            panic!("peers")
+        };
+        assert_eq!(peers.len(), 15);
+        assert!(!peers.iter().any(|p| p.profile == tokens[15].0));
+        assert_eq!(store.ws_hub.cache_miss_queries(), misses_after_warmup);
     }
 }

@@ -108,6 +108,7 @@ fn tour_cancel_survives_concurrent_deletion_of_the_playing_route() {
             initial_name: world.name.clone(),
             revision: 0,
             epoch: 1,
+            updated_ms: 0,
         },
         canonical: world.clone(),
         display: world.clone(),
@@ -142,6 +143,7 @@ fn imported_stroke_copy_keeps_archive_credit_without_live_people_lookup() {
             import_origin: world.import_origin.clone(),
             revision: world.revision,
             epoch: 1,
+            updated_ms: 0,
         },
         canonical: world.clone(),
         display: world.clone(),
@@ -173,4 +175,103 @@ fn imported_stroke_copy_keeps_archive_credit_without_live_people_lookup() {
     assert_eq!(pasted.stroke.owner, profile(11));
     assert_eq!(pasted.provenance.as_ref().unwrap().author.profile, source.owner);
     assert_eq!(world.revision, 1);
+}
+
+#[test]
+fn undo_redo_enabled_reflects_history_target_and_rapid_clicks_target_distinct_strokes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut world = fixture();
+    add(&mut world, 20, 10, 100);
+    add(&mut world, 20, 10, 101);
+    add(&mut world, 20, 10, 102);
+
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(crate::worlds::Account { endpoint: "https://localhost:43195".into(), profile: profile(10), device: device(20) });
+    session.worlds.selected = Some(world.canvas);
+    let world_canvas = world.canvas;
+    let world_arc = std::sync::Arc::new(world);
+    session.worlds.active = Some(crate::worlds::Canvas {
+        info: wire::CanvasSummary {
+            canvas: world_arc.canvas,
+            owner: world_arc.owner,
+            name: world_arc.name.clone(),
+            import_origin: None,
+            initial_name: world_arc.name.clone(),
+            revision: world_arc.revision,
+            epoch: 1,
+            updated_ms: 0,
+        },
+        canonical: world_arc.clone(),
+        display: world_arc,
+        pending: 0,
+        notice: None,
+        viewer: crate::worlds::Viewer { camera: photocraft_scene::coordinates::home(world_canvas), bookmarks: vec![], review: None },
+    });
+
+    let specs = specs();
+    let undo_spec = specs.iter().find(|s| s.id == "komaphone.world.undo").unwrap();
+    let redo_spec = specs.iter().find(|s| s.id == "komaphone.world.redo").unwrap();
+
+    // Initially undo is enabled and redo is disabled.
+    assert!((undo_spec.enabled)(&session).is_ok());
+    assert!((redo_spec.enabled)(&session).is_err());
+
+    // 3 rapid Undo clicks before any worker Event::State returns must target 3 distinct strokes (102, 101, 100)!
+    for _ in 0..3 {
+        (undo_spec.run)(&mut session, &json!({})).unwrap();
+    }
+    assert!(session.worlds.busy());
+    for id_num in [100, 101, 102] {
+        let sid = StrokeId::new(&hex(id_num)).unwrap();
+        assert!(!session.worlds.active.as_ref().unwrap().display.strokes[&sid].visible, "stroke {id_num} must be optimistically hidden");
+    }
+    assert!((undo_spec.enabled)(&session).is_err(), "no visible strokes remain to undo");
+    assert!((redo_spec.enabled)(&session).is_ok(), "hidden strokes are now ready to redo");
+
+    // 3 rapid Redo clicks restore all 3 strokes in LIFO order.
+    for _ in 0..3 {
+        (redo_spec.run)(&mut session, &json!({})).unwrap();
+    }
+    for id_num in [100, 101, 102] {
+        let sid = StrokeId::new(&hex(id_num)).unwrap();
+        assert!(session.worlds.active.as_ref().unwrap().display.strokes[&sid].visible, "stroke {id_num} must be optimistically restored");
+    }
+    assert!((undo_spec.enabled)(&session).is_ok());
+    assert!((redo_spec.enabled)(&session).is_err());
+}
+
+#[test]
+fn accept_and_preview_invite_commands_validate_both_short_codes_and_full_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(crate::worlds::Account { endpoint: "https://localhost:43195".into(), profile: profile(10), device: device(20) });
+
+    let specs = specs();
+    let preview = specs.iter().find(|s| s.id == "komaphone.world.previewInvite").unwrap();
+    let cancel = specs.iter().find(|s| s.id == "komaphone.world.previewInvite.cancel").unwrap();
+    let accept = specs.iter().find(|s| s.id == "komaphone.world.accept").unwrap();
+
+    assert!((preview.run)(&mut session, &json!({"code_or_token": "ABCD-EFGH"})).is_ok());
+    assert!((preview.run)(&mut session, &json!({"code_or_token": ""})).is_err());
+    assert!((preview.run)(&mut session, &json!({"code_or_token": "ABCD\0EFGH"})).is_err());
+    assert!((preview.run)(&mut session, &json!({"code_or_token": "A".repeat(600)})).is_err());
+
+    assert!((accept.run)(&mut session, &json!({"code_or_token": "ABCD-EFGH"})).is_ok());
+    assert!((accept.run)(&mut session, &json!({"canvas": hex(1), "id": hex(2), "secret": "a".repeat(64)})).is_ok());
+    assert!((accept.run)(&mut session, &json!({"code_or_token": ""})).is_err());
+
+    session.worlds.invite_preview = Some(crate::worlds::InvitePreview {
+        canvas: CanvasId::new(&hex(1)).unwrap(),
+        invite: OpId::new(&hex(2)).unwrap(),
+        name: "Canvas".into(),
+        owner_label: "Owner".into(),
+        member_count: 1,
+        expires_at_ms: 99999,
+        code_or_token: "ABCD-EFGH".into(),
+        endpoint: None,
+    });
+    assert!((cancel.run)(&mut session, &json!({})).is_ok());
+    assert!(session.worlds.invite_preview.is_none());
 }

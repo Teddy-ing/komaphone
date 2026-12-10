@@ -20,6 +20,7 @@ fn info() -> CanvasSummary {
         initial_name: "Before".into(),
         epoch: 1,
         revision: 1,
+        updated_ms: 0,
     }
 }
 fn server(responses: Vec<(Action, Response)>) -> (ThumbnailReader, std::thread::JoinHandle<()>) {

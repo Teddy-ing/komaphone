@@ -495,7 +495,7 @@ fn world_v1_migration_keeps_a_verified_backup_and_all_existing_grants_events() {
     drop(f.store);
     let db = Connection::open(&path).unwrap();
     db.execute("UPDATE worlds SET state=?1,hash=?2 WHERE id=?3", rusqlite::params![&legacy_bytes, &legacy_hash, canvas(100).as_str()]).unwrap();
-    db.execute_batch("DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_import_assets; DROP TABLE world_imports; DROP TABLE world_import_receipts; DROP TABLE world_import_origins; DROP TABLE world_trash; DROP TABLE world_blobs; DROP TABLE world_media_sources; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=1)); INSERT INTO world_schema VALUES(1); PRAGMA user_version=3;").unwrap();
+    db.execute_batch("DROP TABLE IF EXISTS profile_prefs; DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_import_assets; DROP TABLE world_imports; DROP TABLE world_import_receipts; DROP TABLE world_import_origins; DROP TABLE world_trash; DROP TABLE world_blobs; DROP TABLE world_media_sources; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=1)); INSERT INTO world_schema VALUES(1); PRAGMA user_version=3;").unwrap();
     drop(db);
     let mut migrated = Store::open(&path, StoreOptions::default(), 100).unwrap();
     assert_eq!(events(&mut migrated, 2, 100), before);

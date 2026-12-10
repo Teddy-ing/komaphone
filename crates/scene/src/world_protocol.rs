@@ -5,11 +5,24 @@ use crate::shared::media::{AssetHash, MediaFrame, Provenance};
 use crate::shared::{AcceptedOp, DeviceId, MediaId, OpId, SourceId, WorldOp};
 use crate::{Camera, CanvasId, OwnerId, Point, RegionKey, Srgba, StrokeId};
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 6;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_PREVIEW_POINTS: usize = 128;
+pub const MAX_PREF_BOOKMARKS: usize = 128;
+pub const MAX_PREF_BOOKMARKS_BYTES: usize = 32 * 1024;
+pub const SHORT_INVITE_ALPHABET: &[u8; 30] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const SHORT_INVITE_LEN: usize = 8;
+pub const MAX_INVITE_CODE_OR_TOKEN_BYTES: usize = 512;
+pub type PrefBookmark = crate::Bookmark;
+/// Default and hard per-chunk wire cap for media transfers (`32 KiB` raw).
+pub const MAX_MEDIA_CHUNK_BYTES: usize = 32 * 1024;
+/// Hard per-frame wire cap for WebSocket control/presence frames (`64 KiB`).
+pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_WS_PEERS: usize = 128;
+pub const MAX_WS_REASON_BYTES: usize = 256;
+pub type RoomId = SourceId;
 /// Default chunk size for pinned checkpoint transfers (`256 KiB` raw -> well inside `MAX_RESPONSE_BYTES`).
 pub const CHECKPOINT_CHUNK_BYTES: u32 = 262_144;
 /// Hard per-chunk wire cap for checkpoint transfers (`1 MiB`).
@@ -54,6 +67,7 @@ pub enum Action {
         id: OpId,
         object: ImportObject,
         offset: u64,
+        #[serde(with = "serde_import_b64")]
         bytes: Vec<u8>,
     },
     ImportCommit {
@@ -123,10 +137,27 @@ pub enum Action {
         canvas: CanvasId,
         id: OpId,
     },
+    PreviewInvite {
+        code_or_token: String,
+    },
     Accept {
         canvas: CanvasId,
         id: OpId,
         secret: String,
+    },
+    AcceptCode {
+        code_or_token: String,
+    },
+    GetPrefs {
+        canvas: CanvasId,
+    },
+    PutPrefs {
+        canvas: CanvasId,
+        reviewed_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bookmarks: Option<Vec<PrefBookmark>>,
+        #[serde(default)]
+        bookmarks_updated_ms: u64,
     },
     Remove {
         canvas: CanvasId,
@@ -241,6 +272,8 @@ pub struct CanvasSummary {
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_origin: Option<Box<crate::shared::ImportOrigin>>,
+    #[serde(default)]
+    pub updated_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +294,7 @@ pub struct TrashedCanvas {
     pub owner_epoch: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub profile: OwnerId,
@@ -353,12 +386,29 @@ pub enum Response {
         media: Box<PreparedMedia>,
     },
     MediaChunk {
+        #[serde(with = "serde_media_b64")]
         bytes: Vec<u8>,
         total: u64,
     },
     Invited {
         id: OpId,
         expires_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        short_code: Option<String>,
+    },
+    InvitePreview {
+        canvas: CanvasId,
+        invite: OpId,
+        name: String,
+        owner_label: String,
+        member_count: u32,
+        expires_at_ms: u64,
+    },
+    Prefs {
+        canvas: CanvasId,
+        reviewed_revision: u64,
+        bookmarks: Vec<PrefBookmark>,
+        bookmarks_updated_ms: u64,
     },
     Done,
     Accepted {
@@ -433,31 +483,453 @@ impl Request {
             {
                 return Err(crate::Error::Limit("checkpoint chunk bounds"));
             }
+            Action::PreviewInvite { code_or_token } | Action::AcceptCode { code_or_token } => {
+                let trimmed = code_or_token.trim();
+                if trimmed.is_empty() || code_or_token.len() > MAX_INVITE_CODE_OR_TOKEN_BYTES || code_or_token.chars().any(char::is_control) {
+                    return Err(crate::Error::Invalid("invite code or token"));
+                }
+            }
+            Action::PutPrefs { canvas, reviewed_revision, bookmarks, bookmarks_updated_ms } => {
+                if *reviewed_revision > i64::MAX as u64 || *bookmarks_updated_ms > i64::MAX as u64 {
+                    return Err(crate::Error::Limit("profile preferences bounds"));
+                }
+                if let Some(bookmarks) = bookmarks {
+                    validate_pref_bookmarks(*canvas, bookmarks)?;
+                }
+            }
             _ => {}
         }
         Ok(())
     }
 }
 
-mod serde_b64 {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
+pub enum WsClientFrame {
+    SubscribeCanvas {
+        canvas: CanvasId,
+        epoch: u64,
+    },
+    UnsubscribeCanvas {
+        canvas: CanvasId,
+    },
+    SubscribeRoom {
+        room: RoomId,
+        epoch: u64,
+    },
+    UnsubscribeRoom {
+        room: RoomId,
+    },
+    Presence {
+        canvas: CanvasId,
+        epoch: u64,
+        camera: Camera,
+        preview: Vec<[f64; 2]>,
+        #[serde(default)]
+        cursor: Option<Point>,
+        #[serde(default)]
+        stroke: Option<PreviewStyle>,
+    },
+    Ping {
+        seq: u64,
+    },
+}
+
+pub fn validate_pref_bookmarks(canvas: CanvasId, bookmarks: &[PrefBookmark]) -> crate::Result<()> {
+    if bookmarks.len() > MAX_PREF_BOOKMARKS {
+        return Err(crate::Error::Limit("canvas bookmarks"));
+    }
+    for bookmark in bookmarks {
+        if bookmark.camera.canvas != canvas {
+            return Err(crate::Error::Canvas);
+        }
+        crate::validate_name(&bookmark.name)?;
+        crate::coordinates::center(&bookmark.camera)?;
+    }
+    let bytes = serde_json::to_vec(bookmarks).map_err(|_| crate::Error::Invalid("canvas bookmarks"))?;
+    if bytes.len() > MAX_PREF_BOOKMARKS_BYTES {
+        return Err(crate::Error::Limit("canvas bookmarks bytes"));
+    }
+    Ok(())
+}
+
+pub fn normalize_short_invite_code(raw: &str) -> crate::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 12 || !trimmed.bytes().all(|b| b == b'-' || b.is_ascii_alphanumeric()) {
+        return Err(crate::Error::Invalid("short invite code"));
+    }
+    let mut canonical = String::with_capacity(SHORT_INVITE_LEN);
+    let mut dashes = 0usize;
+    for byte in trimmed.bytes() {
+        if byte == b'-' {
+            dashes += 1;
+            continue;
+        }
+        let upper = byte.to_ascii_uppercase();
+        if !SHORT_INVITE_ALPHABET.contains(&upper) {
+            return Err(crate::Error::Invalid("short invite code"));
+        }
+        canonical.push(char::from(upper));
+    }
+    if dashes > 3 || canonical.len() != SHORT_INVITE_LEN {
+        return Err(crate::Error::Invalid("short invite code"));
+    }
+    Ok(canonical)
+}
+
+pub fn format_short_invite_code(canonical: &str) -> crate::Result<String> {
+    let normalized = normalize_short_invite_code(canonical)?;
+    if canonical != normalized {
+        return Err(crate::Error::Invalid("short invite code"));
+    }
+    let (left, right) = normalized.split_at(4);
+    Ok(format!("{left}-{right}"))
+}
+
+pub fn short_invite_code_from_bytes(random: &[u8; 16]) -> String {
+    const SPACE: u128 = 656_100_000_000; // 30^8
+    let mut value = u128::from_le_bytes(*random) % SPACE;
+    let mut chars = [b'2'; SHORT_INVITE_LEN];
+    for slot in chars.iter_mut().rev() {
+        let digit = (value % 30) as usize;
+        value /= 30;
+        *slot = SHORT_INVITE_ALPHABET[digit];
+    }
+    String::from_utf8(chars.to_vec()).unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WsServerFrame {
+    SubscribedCanvas { canvas: CanvasId, epoch: u64, revision: u64 },
+    SubscribedRoom { room: RoomId, epoch: u64, revision: u64 },
+    CanvasRevision { canvas: CanvasId, revision: u64, epoch: u64 },
+    CanvasMembersChanged { canvas: CanvasId },
+    CanvasPresence { canvas: CanvasId, peers: Vec<Peer> },
+    RoomRevision { room: RoomId, revision: u64, epoch: u64 },
+    Kicked { canvas: Option<CanvasId>, room: Option<RoomId>, reason: String },
+    Pong { seq: u64 },
+}
+
+fn validate_presence_fields(
+    canvas: CanvasId,
+    owner: OwnerId,
+    camera: &Camera,
+    preview: &[[f64; 2]],
+    cursor: Option<Point>,
+    stroke: Option<&PreviewStyle>,
+) -> crate::Result<()> {
+    if camera.canvas != canvas || preview.len() > MAX_PREVIEW_POINTS || preview.iter().flatten().any(|n| !n.is_finite() || n.abs() > crate::MAX_STROKE_LOCAL) {
+        return Err(crate::Error::Invalid("canvas presence"));
+    }
+    crate::coordinates::center(camera).map_err(|_| crate::Error::Invalid("presence camera"))?;
+    if let Some(cursor) = cursor {
+        crate::coordinates::validate_point(cursor).map_err(|_| crate::Error::Invalid("presence cursor"))?;
+    }
+    if let Some(style) = stroke {
+        let candidate = crate::Stroke {
+            id: style.id,
+            canvas,
+            owner,
+            revision: 0,
+            anchor: style.anchor,
+            points: preview.to_vec(),
+            width: style.width,
+            color: style.color,
+            erase: style.erase,
+            brush: style.brush.clone(),
+            samples: style.samples.clone(),
+        };
+        candidate.validate_preview().map_err(|_| crate::Error::Invalid("presence stroke preview"))?;
+    } else if !preview.is_empty() {
+        return Err(crate::Error::Invalid("preview points require a stable stroke identity/style"));
+    }
+    Ok(())
+}
+
+impl WsClientFrame {
+    pub fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        if bytes.len() > MAX_WS_FRAME_BYTES {
+            return Err(crate::Error::Limit("ws client frame bytes"));
+        }
+        let frame: Self = serde_json::from_slice(bytes).map_err(|_| crate::Error::Invalid("ws client frame"))?;
+        frame.validate_bounds()?;
+        Ok(frame)
+    }
+
+    pub fn validate_bounds(&self) -> crate::Result<()> {
+        if let Self::Presence { canvas, camera, preview, cursor, stroke, .. } = self {
+            let placeholder_owner = OwnerId::new("11111111111111111111111111111111")?;
+            validate_presence_fields(*canvas, placeholder_owner, camera, preview, *cursor, stroke.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+impl WsServerFrame {
+    pub fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        if bytes.len() > MAX_WS_FRAME_BYTES {
+            return Err(crate::Error::Limit("ws server frame bytes"));
+        }
+        let frame: Self = serde_json::from_slice(bytes).map_err(|_| crate::Error::Invalid("ws server frame"))?;
+        frame.validate_bounds()?;
+        Ok(frame)
+    }
+
+    pub fn validate_bounds(&self) -> crate::Result<()> {
+        match self {
+            Self::CanvasPresence { canvas, peers } => {
+                if peers.len() > MAX_WS_PEERS {
+                    return Err(crate::Error::Limit("ws presence peers"));
+                }
+                for peer in peers {
+                    validate_presence_fields(*canvas, peer.profile, &peer.camera, &peer.preview, peer.cursor, peer.stroke.as_ref())?;
+                }
+            }
+            Self::Kicked { reason, .. } if reason.len() > MAX_WS_REASON_BYTES => {
+                return Err(crate::Error::Limit("ws kick reason"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn serialize_b64<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    serializer.serialize_str(&encoded)
+}
+
+fn deserialize_b64<'de, D: serde::Deserializer<'de>>(deserializer: D, max_bytes: usize, label: &'static str) -> Result<Vec<u8>, D::Error> {
+    use base64::Engine;
+    let s = String::deserialize(deserializer)?;
+    let max_b64_len = max_bytes.div_ceil(3).saturating_mul(4);
+    if s.len() > max_b64_len {
+        return Err(serde::de::Error::custom(format!("{label} exceeds maximum size")));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD.decode(&s).map_err(serde::de::Error::custom)?;
+    if decoded.len() > max_bytes {
+        return Err(serde::de::Error::custom(format!("{label} exceeds maximum size")));
+    }
+    Ok(decoded)
+}
+
+mod serde_b64 {
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        serializer.serialize_str(&encoded)
+        super::serialize_b64(bytes, serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        let max_b64_len = ((super::MAX_CHECKPOINT_CHUNK_BYTES as usize) / 3 + 2) * 4;
-        if s.len() > max_b64_len {
-            return Err(serde::de::Error::custom("checkpoint chunk exceeds maximum size"));
+        super::deserialize_b64(deserializer, super::MAX_CHECKPOINT_CHUNK_BYTES as usize, "checkpoint chunk")
+    }
+}
+
+mod serde_import_b64 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        super::serialize_b64(bytes, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        super::deserialize_b64(deserializer, crate::shared::archive_import::MAX_CHUNK_BYTES, "archive import chunk")
+    }
+}
+
+mod serde_media_b64 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        super::serialize_b64(bytes, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        super::deserialize_b64(deserializer, super::MAX_MEDIA_CHUNK_BYTES, "media chunk")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinates;
+    use crate::shared::archive_import::MAX_CHUNK_BYTES;
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+
+    #[test]
+    fn wire_version_is_v6_and_chunks_use_compact_base64() {
+        assert_eq!(VERSION, 6);
+        let id = OpId::new(&hex(1)).unwrap();
+        let req =
+            Request { version: VERSION, action: Action::ImportChunk { id, object: ImportObject::Manifest {}, offset: 0, bytes: vec![0xAB; MAX_CHUNK_BYTES] } };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(!text.contains("[171,171"), "ImportChunk must encode as base64, not JSON integer array");
+        assert!(encoded.len() < MAX_REQUEST_BYTES);
+        let decoded = Request::decode(&encoded).unwrap();
+        assert!(matches!(decoded.action, Action::ImportChunk { bytes, .. } if bytes.len() == MAX_CHUNK_BYTES && bytes.iter().all(|b| *b == 0xAB)));
+
+        // Legacy raw integer array on ImportChunk is rejected on v5 wire.
+        let legacy_import = serde_json::json!({
+            "version": VERSION,
+            "action": {
+                "kind": "import_chunk",
+                "id": hex(1),
+                "object": { "kind": "manifest" },
+                "offset": 0,
+                "bytes": [1, 2, 3],
+            }
+        });
+        assert!(Request::decode(&serde_json::to_vec(&legacy_import).unwrap()).is_err());
+
+        // Oversized base64 ImportChunk is rejected even when under MAX_REQUEST_BYTES.
+        let oversized_import = serde_json::to_vec(&Request {
+            version: VERSION,
+            action: Action::ImportChunk { id, object: ImportObject::Manifest {}, offset: 0, bytes: vec![1; MAX_CHUNK_BYTES + 1] },
+        })
+        .unwrap();
+        assert!(Request::decode(&oversized_import).is_err());
+
+        // MediaChunk uses base64 bounded to MAX_MEDIA_CHUNK_BYTES.
+        let media = Response::MediaChunk { bytes: vec![0xCD; MAX_MEDIA_CHUNK_BYTES], total: MAX_MEDIA_CHUNK_BYTES as u64 };
+        let media_json = serde_json::to_vec(&media).unwrap();
+        assert!(!std::str::from_utf8(&media_json).unwrap().contains("[205,205"));
+        let decoded_media: Response = serde_json::from_slice(&media_json).unwrap();
+        assert!(matches!(decoded_media, Response::MediaChunk { bytes, .. } if bytes.len() == MAX_MEDIA_CHUNK_BYTES));
+
+        let oversized_media = serde_json::to_vec(&Response::MediaChunk { bytes: vec![1; MAX_MEDIA_CHUNK_BYTES + 1], total: 1 }).unwrap();
+        assert!(serde_json::from_slice::<Response>(&oversized_media).is_err());
+        let legacy_media = serde_json::json!({
+            "kind": "media_chunk",
+            "bytes": [1, 2, 3],
+            "total": 3,
+        });
+        assert!(serde_json::from_slice::<Response>(&serde_json::to_vec(&legacy_media).unwrap()).is_err());
+    }
+
+    #[test]
+    fn ws_frames_round_trip_and_reject_oversized_or_invalid_payloads() {
+        let canvas = CanvasId::new(&hex(10)).unwrap();
+        let room = RoomId::new(&hex(20)).unwrap();
+        let profile = OwnerId::new(&hex(30)).unwrap();
+        let device = DeviceId::new(&hex(40)).unwrap();
+        let camera = coordinates::home(canvas);
+        let style = PreviewStyle {
+            id: StrokeId::new(&hex(50)).unwrap(),
+            anchor: camera.region,
+            width: 4.0,
+            color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+        };
+
+        let client_frames = [
+            WsClientFrame::SubscribeCanvas { canvas, epoch: 1 },
+            WsClientFrame::UnsubscribeCanvas { canvas },
+            WsClientFrame::SubscribeRoom { room, epoch: 0 },
+            WsClientFrame::UnsubscribeRoom { room },
+            WsClientFrame::Presence {
+                canvas,
+                epoch: 1,
+                camera: camera.clone(),
+                preview: vec![[0.0, 0.0], [10.0, 10.0]],
+                cursor: Some(Point::default()),
+                stroke: Some(style.clone()),
+            },
+            WsClientFrame::Ping { seq: 42 },
+        ];
+        for frame in &client_frames {
+            let encoded = serde_json::to_vec(frame).unwrap();
+            let decoded = WsClientFrame::decode(&encoded).unwrap();
+            assert_eq!(&decoded, frame);
         }
-        let decoded = base64::engine::general_purpose::STANDARD.decode(&s).map_err(serde::de::Error::custom)?;
-        if decoded.len() > super::MAX_CHECKPOINT_CHUNK_BYTES as usize {
-            return Err(serde::de::Error::custom("checkpoint chunk exceeds maximum size"));
+
+        let server_frames = [
+            WsServerFrame::SubscribedCanvas { canvas, epoch: 1, revision: 9 },
+            WsServerFrame::SubscribedRoom { room, epoch: 0, revision: 3 },
+            WsServerFrame::CanvasRevision { canvas, revision: 10, epoch: 1 },
+            WsServerFrame::CanvasMembersChanged { canvas },
+            WsServerFrame::CanvasPresence {
+                canvas,
+                peers: vec![Peer {
+                    profile,
+                    device,
+                    camera: camera.clone(),
+                    preview: vec![[1.0, 2.0]],
+                    cursor: None,
+                    stroke: Some(style),
+                    expires_at_ms: 99_999,
+                }],
+            },
+            WsServerFrame::RoomRevision { room, revision: 4, epoch: 1 },
+            WsServerFrame::Kicked { canvas: Some(canvas), room: None, reason: "revoked".into() },
+            WsServerFrame::Pong { seq: 42 },
+        ];
+        for frame in &server_frames {
+            let encoded = serde_json::to_vec(frame).unwrap();
+            let decoded = WsServerFrame::decode(&encoded).unwrap();
+            assert_eq!(&decoded, frame);
         }
-        Ok(decoded)
+
+        // Oversized frame rejected.
+        assert!(WsClientFrame::decode(&vec![b' '; MAX_WS_FRAME_BYTES + 1]).is_err());
+        assert!(WsServerFrame::decode(&vec![b' '; MAX_WS_FRAME_BYTES + 1]).is_err());
+
+        // Unknown fields rejected.
+        let unknown = serde_json::json!({"kind": "ping", "seq": 1, "extra": true});
+        assert!(WsClientFrame::decode(&serde_json::to_vec(&unknown).unwrap()).is_err());
+
+        // Preview points without stroke style rejected; mismatched camera canvas rejected.
+        let bad_preview = WsClientFrame::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![[0.0, 0.0]], cursor: None, stroke: None };
+        assert!(WsClientFrame::decode(&serde_json::to_vec(&bad_preview).unwrap()).is_err());
+
+        let wrong_canvas = CanvasId::new(&hex(99)).unwrap();
+        let bad_cam = WsClientFrame::Presence { canvas, epoch: 1, camera: coordinates::home(wrong_canvas), preview: vec![], cursor: None, stroke: None };
+        assert!(WsClientFrame::decode(&serde_json::to_vec(&bad_cam).unwrap()).is_err());
+
+        let long_kick = WsServerFrame::Kicked { canvas: None, room: Some(room), reason: "x".repeat(MAX_WS_REASON_BYTES + 1) };
+        assert!(WsServerFrame::decode(&serde_json::to_vec(&long_kick).unwrap()).is_err());
+    }
+
+    #[test]
+    fn short_invite_code_normalization_formatting_and_prefs_bounds() {
+        let code = short_invite_code_from_bytes(&[0x5A; 16]);
+        assert_eq!(code.len(), SHORT_INVITE_LEN);
+        assert!(code.bytes().all(|b| SHORT_INVITE_ALPHABET.contains(&b)));
+        let formatted = format_short_invite_code(&code).unwrap();
+        assert_eq!(formatted.len(), 9);
+        assert_eq!(formatted.as_bytes()[4], b'-');
+        assert_eq!(normalize_short_invite_code(&formatted).unwrap(), code);
+        assert_eq!(normalize_short_invite_code(&formatted.to_ascii_lowercase()).unwrap(), code);
+        assert_eq!(normalize_short_invite_code(&format!("  {}  ", code.to_ascii_lowercase())).unwrap(), code);
+
+        // Ambiguous characters (0/O, 1/I/L, U), wrong lengths, and control chars rejected.
+        for bad in
+            ["", "ABCD", "ABCD-EFG", "ABCD-EFGHJ", "0BCD-EFGH", "OBCD-EFGH", "1BCD-EFGH", "IBCD-EFGH", "LBCD-EFGH", "UBCD-EFGH", "ABCD EFGH", "ABCD\nEFGH"]
+        {
+            assert!(normalize_short_invite_code(bad).is_err(), "expected {bad:?} to fail");
+        }
+
+        let canvas = CanvasId::new(&hex(77)).unwrap();
+        let other = CanvasId::new(&hex(78)).unwrap();
+        let cam = coordinates::home(canvas);
+        let valid_bm = PrefBookmark { name: "Detail".into(), camera: cam.clone() };
+        validate_pref_bookmarks(canvas, std::slice::from_ref(&valid_bm)).unwrap();
+        assert!(validate_pref_bookmarks(other, std::slice::from_ref(&valid_bm)).is_err());
+        assert!(validate_pref_bookmarks(canvas, &vec![valid_bm.clone(); MAX_PREF_BOOKMARKS + 1]).is_err());
+
+        // > 32 KiB JSON rejected even when entry count <= 128.
+        let wide_name = "\\".repeat(96);
+        let many_long: Vec<PrefBookmark> = (0..128).map(|i| PrefBookmark { name: format!("{}{i:03}", &wide_name[..93]), camera: cam.clone() }).collect();
+        let req = Request { version: VERSION, action: Action::PutPrefs { canvas, reviewed_revision: 1, bookmarks: Some(many_long), bookmarks_updated_ms: 10 } };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        assert!(Request::decode(&encoded).is_err());
     }
 }

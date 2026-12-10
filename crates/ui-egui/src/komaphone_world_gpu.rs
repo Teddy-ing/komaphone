@@ -22,8 +22,11 @@ use photocraft_engine::{
 use photocraft_engine::{
     scene::{
         StrokeId, Viewport,
-        shared::{DeviceId, SharedStroke, media::MediaFrame},
-        spatial::{MAX_TILE_LOD, TILE_PHYSICAL, TileKey, WorldRect, fallback_quads, select_target_lod, stroke_world_rect, visible_tiles},
+        shared::{DeviceId, Edit, SharedStroke, WorldState, media::MediaFrame},
+        spatial::{
+            MAX_TILE_LOD, TILE_PHYSICAL, TileKey, WorldRect, fallback_quads, select_target_lod, stroke_world_rect, tile_bounds_for_rect, viewport_world_rect,
+            visible_tiles,
+        },
     },
     world_brush::LiveTileBrush,
     world_tiles::{RgbaFrame, SplitWarmJob, TileBudget, WorldTileManager},
@@ -40,6 +43,9 @@ use geometry::{ALIGNED_ROW_BYTES, STAGING_TILE_BYTES, SlotKind, SlotMeta, TileAt
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_PIXELS: u64 = 8_388_608;
+const MAX_HELD_UNDO_FRAMES: u32 = 15;
+const MAX_FALLBACK_CHILD_QUADS_PER_FRAME: usize = 256;
+const RAPID_ZOOM_PARENT_PREFETCH_CAP: usize = 16;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -92,8 +98,16 @@ pub struct WorldGpu {
     targets: Option<Targets>,
     last_scope_gen: u64,
     last_lod: Option<u8>,
+    last_zoom_sample: Option<(u8, f64)>,
+    rapid_zoom_prefetch_frames: u8,
     last_presented_view: Option<Viewport>,
     held_review_frames: u32,
+    last_edit_seq: u64,
+    last_world_rev: u64,
+    last_visible_objects: usize,
+    last_total_objects: usize,
+    undo_barrier_target_seq: Option<u64>,
+    held_undo_frames: u32,
     frame_counter: u64,
     pub stats: Stats,
 }
@@ -231,8 +245,16 @@ impl WorldGpu {
             targets: None,
             last_scope_gen: 0,
             last_lod: None,
+            last_zoom_sample: None,
+            rapid_zoom_prefetch_frames: 0,
             last_presented_view: None,
             held_review_frames: 0,
+            last_edit_seq: 0,
+            last_world_rev: 0,
+            last_visible_objects: 0,
+            last_total_objects: 0,
+            undo_barrier_target_seq: None,
+            held_undo_frames: 0,
             frame_counter: 0,
             stats: Stats::default(),
         })
@@ -247,6 +269,18 @@ impl WorldGpu {
         self.held_review_frames
     }
 
+    #[cfg(test)]
+    pub(crate) fn held_undo_frames(&self) -> u32 {
+        self.held_undo_frames
+    }
+
+    pub(crate) fn begin_undo_barrier(&mut self, target_seq: u64) {
+        if self.undo_barrier_target_seq != Some(target_seq) {
+            self.undo_barrier_target_seq = Some(target_seq);
+            self.held_undo_frames = 0;
+        }
+    }
+
     /// Resolve the active target LOD using the presenter's hysteresis state so
     /// `LiveTileBrush` and `present_interactive` always target the exact same LOD.
     pub fn target_lod(&self, view: &Viewport, density: f32) -> Result<u8> {
@@ -256,8 +290,16 @@ impl WorldGpu {
     pub fn purge_slots(&mut self) {
         self.atlas.clear();
         self.last_lod = None;
+        self.last_zoom_sample = None;
+        self.rapid_zoom_prefetch_frames = 0;
         self.last_presented_view = None;
         self.held_review_frames = 0;
+        self.last_edit_seq = 0;
+        self.last_world_rev = 0;
+        self.last_visible_objects = 0;
+        self.last_total_objects = 0;
+        self.undo_barrier_target_seq = None;
+        self.held_undo_frames = 0;
     }
 
     /// Non-blocking interactive tile presentation: never rasterizes static committed
@@ -282,8 +324,16 @@ impl WorldGpu {
             self.atlas.clear();
             self.last_scope_gen = scope_gen;
             self.last_lod = None;
+            self.last_zoom_sample = None;
+            self.rapid_zoom_prefetch_frames = 0;
             self.last_presented_view = None;
             self.held_review_frames = 0;
+            self.last_edit_seq = 0;
+            self.last_world_rev = 0;
+            self.last_visible_objects = 0;
+            self.last_total_objects = 0;
+            self.undo_barrier_target_seq = None;
+            self.held_undo_frames = 0;
         }
         self.frame_counter = self.frame_counter.saturating_add(1);
         let frame = self.frame_counter;
@@ -291,8 +341,21 @@ impl WorldGpu {
         // Drain completed worker static AND async dynamic tiles into CPU caches.
         let _completed = mgr.poll_completed();
 
-        let target_lod = select_target_lod(view, density, self.budget.max_visible_tiles, self.last_lod).map_err(|e| e.to_string())?;
+        let prev_lod = self.last_lod;
+        let target_lod = select_target_lod(view, density, self.budget.max_visible_tiles, prev_lod).map_err(|e| e.to_string())?;
         self.last_lod = Some(target_lod);
+        let rapid_zoom = self.last_zoom_sample.is_some_and(|(prev_depth, prev_zoom)| {
+            prev_depth != view.camera.region.depth
+                || (prev_zoom > 0.0 && (view.camera.zoom / prev_zoom >= 1.25 || prev_zoom / view.camera.zoom >= 1.25))
+                || prev_lod.is_some_and(|p| p != target_lod)
+        });
+        if rapid_zoom {
+            self.rapid_zoom_prefetch_frames = 4;
+        } else {
+            self.rapid_zoom_prefetch_frames = self.rapid_zoom_prefetch_frames.saturating_sub(1);
+        }
+        let prefetch_parents = rapid_zoom || self.rapid_zoom_prefetch_frames > 0;
+        self.last_zoom_sample = Some((view.camera.region.depth, view.camera.zoom));
         let visible = visible_tiles(view, target_lod, self.budget.max_visible_tiles).map_err(|e| e.to_string())?;
         if let Some(lb) = live_tile_brush.as_deref_mut() {
             lb.ensure_lod(target_lod);
@@ -345,6 +408,28 @@ impl WorldGpu {
         let mut missing_no_fallback = Vec::new();
         let mut async_jobs_to_schedule: Vec<(TileKey, u64, u64)> = Vec::new();
         let edit_seq = mgr.edit_seq();
+        if let Some(scene) = mgr.scene() {
+            let world = scene.world();
+            let vis_count = visible_object_count(world);
+            let total_count = world.strokes.len().saturating_add(world.media.len());
+            if !retain_stale_for_review
+                && self.last_edit_seq != 0
+                && edit_seq != self.last_edit_seq
+                && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)
+            {
+                self.begin_undo_barrier(edit_seq);
+            }
+            self.last_edit_seq = edit_seq;
+            self.last_world_rev = world.revision;
+            self.last_visible_objects = vis_count;
+            self.last_total_objects = total_count;
+        }
+        if retain_stale_for_review {
+            self.undo_barrier_target_seq = None;
+            self.held_undo_frames = 0;
+        }
+        let undo_barrier_active = !retain_stale_for_review && self.undo_barrier_target_seq == Some(edit_seq);
+        let mut fallback_child_quads_remaining = MAX_FALLBACK_CHILD_QUADS_PER_FRAME;
 
         let local_counts = self.present_local_brush_tiles(
             mgr,
@@ -385,6 +470,8 @@ impl WorldGpu {
             &mut async_dyn_uploads_used,
             &mut missing_no_fallback,
             &mut async_jobs_to_schedule,
+            undo_barrier_active,
+            &mut fallback_child_quads_remaining,
         )?;
         pending_assets = pending_assets.saturating_add(dyn_counts.pending_assets);
         anim_pending_tiles = anim_pending_tiles.saturating_add(dyn_counts.anim_pending_tiles);
@@ -428,40 +515,24 @@ impl WorldGpu {
             }
 
             // 3c. Target tile is not yet uploaded: hold fresher same-tile resident GPU pixels
-            // (never dropping out to white during live edits or review!) or draw layered fallback.
+            // (inside active undo barrier, or when no fresher ancestor/descendant exists) or
+            // draw layered fallback (preferring fresher `lod - 1` / `lod - 2` children or `lod + 1` ancestor).
             pending_tiles += 1;
-            let stat_peek = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen);
-            let dyn_peek = self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen);
-            let (drew_fallback, fully_covered) = if let Some((_, dmeta)) = dyn_peek
-                && !dmeta.provisional
-                && stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq)
-                && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
-            {
-                // Seamless bridge right after mouse-up while committed static tile finishes.
-                self.quads.push_tile(tile, layer, view)?;
-                (true, true)
-            } else if stat_peek.is_some()
-                && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
-            {
-                // Hold the tile's own previous resident VRAM pixels instead of flashing white!
-                self.quads.push_tile(tile, layer, view)?;
-                (true, true)
-            } else {
-                let fb = self.try_draw_fallback(mgr, tile, view, scope_gen, frame, &mut uploads, &mut static_uploads_used)?;
-                let mut drew = fb.drew_any;
-                if !drew
-                    && dyn_peek.is_some()
-                    && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
-                {
-                    self.quads.push_tile(tile, layer, view)?;
-                    drew = true;
-                }
-                (drew, fb.fully_covered)
-            };
-            if drew_fallback {
+            let fb = self.present_cold_or_stale_tile(
+                mgr,
+                tile,
+                view,
+                scope_gen,
+                frame,
+                undo_barrier_active,
+                &mut uploads,
+                &mut static_uploads_used,
+                &mut fallback_child_quads_remaining,
+            )?;
+            if fb.drew_any {
                 fallback_tiles += 1;
             }
-            if !fully_covered {
+            if !fb.fully_covered {
                 missing_no_fallback.push(tile);
             }
         }
@@ -476,6 +547,13 @@ impl WorldGpu {
                 static_schedule.push(tile);
             }
         }
+        // Eagerly enqueue zoom-out parent LOD tiles (`lod + 1`, `lod + 2`) when camera zoom changes rapidly.
+        if prefetch_parents
+            && local_brush_tiles.is_empty()
+            && let Ok(vrect) = viewport_world_rect(view)
+        {
+            enqueue_rapid_zoom_parents(mgr, target_lod, vrect, &mut static_schedule);
+        }
         // Schedule missing static tiles, cold `lod + 2` preview tiles, and (when idle) zoom-out parents + pan ring.
         mgr.schedule_view_interactive(view, target_lod, &static_schedule, &missing_no_fallback, local_brush_tiles.is_empty());
 
@@ -487,12 +565,22 @@ impl WorldGpu {
             && self.held_review_frames < 20
             && self.targets.as_ref().is_some_and(|t| t.size == size)
             && self.last_presented_view.as_ref() == Some(view);
+        let can_hold_undo = undo_barrier_active
+            && incomplete
+            && self.held_undo_frames < MAX_HELD_UNDO_FRAMES
+            && self.targets.as_ref().is_some_and(|t| t.size == size)
+            && self.last_presented_view.as_ref() == Some(view);
 
         let id = if can_hold_review {
             self.held_review_frames = self.held_review_frames.saturating_add(1);
             self.targets.as_ref().ok_or("Missing GPU output target")?.id
+        } else if can_hold_undo {
+            self.held_undo_frames = self.held_undo_frames.saturating_add(1);
+            self.targets.as_ref().ok_or("Missing GPU output target")?.id
         } else {
             self.held_review_frames = 0;
+            self.undo_barrier_target_seq = None;
+            self.held_undo_frames = 0;
             let id = self.render_quads(size)?;
             self.last_presented_view = Some(view.clone());
             id
@@ -514,7 +602,7 @@ impl WorldGpu {
             anim_pending_tiles,
             uploads_this_frame: uploads_count,
             target_lod,
-            is_refining: pending_tiles > 0 || (retain_stale_for_review && incomplete),
+            is_refining: pending_tiles > 0 || ((retain_stale_for_review || can_hold_undo) && incomplete),
         };
         if let Some(fault) = self.health.fault() {
             return Err(fault.to_string());
@@ -664,6 +752,62 @@ impl WorldGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn present_cold_or_stale_tile(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        tile: TileKey,
+        view: &Viewport,
+        scope_gen: u64,
+        frame: u64,
+        undo_barrier_active: bool,
+        uploads: &mut Vec<PendingUpload>,
+        static_uploads_used: &mut usize,
+        fallback_child_quads_remaining: &mut usize,
+    ) -> Result<FallbackResult> {
+        let stat_peek = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen);
+        let dyn_peek = self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen);
+        let dyn_fresher_than_stat =
+            dyn_peek.is_some_and(|(_, dmeta)| !dmeta.provisional && stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq));
+        if dyn_fresher_than_stat
+            && let Some((_, dmeta)) = dyn_peek
+            && (undo_barrier_active
+                || mgr.is_tile_valid_at(tile, dmeta.validated_seq)
+                || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, dmeta.validated_seq))
+            && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
+        {
+            self.quads.push_tile(tile, layer, view)?;
+            return Ok(FallbackResult { drew_any: true, fully_covered: true });
+        }
+        if let Some((_, smeta)) = stat_peek
+            && (undo_barrier_active
+                || mgr.is_tile_valid_at(tile, smeta.validated_seq)
+                || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, smeta.validated_seq))
+            && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
+        {
+            // Hold the tile's own previous resident VRAM pixels instead of flashing white!
+            self.quads.push_tile(tile, layer, view)?;
+            return Ok(FallbackResult { drew_any: true, fully_covered: true });
+        }
+        let fb = self.try_draw_fallback(mgr, tile, view, scope_gen, frame, uploads, static_uploads_used, fallback_child_quads_remaining)?;
+        if fb.drew_any {
+            return Ok(fb);
+        }
+        if stat_peek.is_some()
+            && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
+        {
+            self.quads.push_tile(tile, layer, view)?;
+            return Ok(FallbackResult { drew_any: true, fully_covered: true });
+        }
+        if dyn_peek.is_some()
+            && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
+        {
+            self.quads.push_tile(tile, layer, view)?;
+            return Ok(FallbackResult { drew_any: true, fully_covered: false });
+        }
+        Ok(fb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn present_async_dynamic_tiles(
         &mut self,
         mgr: &mut WorldTileManager,
@@ -679,6 +823,8 @@ impl WorldGpu {
         async_dyn_uploads_used: &mut usize,
         missing_no_fallback: &mut Vec<TileKey>,
         async_jobs_to_schedule: &mut Vec<(TileKey, u64, u64)>,
+        undo_barrier_active: bool,
+        fallback_child_quads_remaining: &mut usize,
     ) -> Result<AsyncDynCounts> {
         let mut counts = AsyncDynCounts::default();
         for &tile in async_dynamic_tiles {
@@ -737,30 +883,23 @@ impl WorldGpu {
                 continue;
             }
             // Cold/post-edit tile with no valid dynamic presentation yet: hold previous GPU slot
-            // (during live edits or review swaps) or layered coarse/fine fallback while first frame builds.
+            // (during live edits or undo/review swaps) or layered coarse/fine fallback while first frame builds.
             counts.pending_tiles += 1;
-            let stat_peek = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen);
-            let dyn_peek = self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen);
-            let (drew_fallback, fully_covered) = if let Some((_, dmeta)) = dyn_peek
-                && !dmeta.provisional
-                && stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq)
-                && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
-            {
-                self.quads.push_tile(tile, layer, view)?;
-                (true, true)
-            } else if stat_peek.is_some()
-                && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
-            {
-                self.quads.push_tile(tile, layer, view)?;
-                (true, true)
-            } else {
-                let fb = self.try_draw_fallback(mgr, tile, view, scope_gen, frame, uploads, static_uploads_used)?;
-                (fb.drew_any, fb.fully_covered)
-            };
-            if drew_fallback {
+            let fb = self.present_cold_or_stale_tile(
+                mgr,
+                tile,
+                view,
+                scope_gen,
+                frame,
+                undo_barrier_active,
+                uploads,
+                static_uploads_used,
+                fallback_child_quads_remaining,
+            )?;
+            if fb.drew_any {
                 counts.fallback_tiles += 1;
             }
-            if !fully_covered {
+            if !fb.fully_covered {
                 missing_no_fallback.push(tile);
             }
         }
@@ -777,7 +916,44 @@ impl WorldGpu {
         frame: u64,
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
+        child_quad_budget: &mut usize,
     ) -> Result<FallbackResult> {
+        let (backdrop_quads, backdrop_all_valid, backdrop_min_seq) = self.collect_layer_a_backdrop(mgr, target, scope_gen, frame, uploads, static_uploads_used);
+        let (child_quads, children_full, children_all_valid) = self.collect_layer_b_children(
+            mgr,
+            target,
+            scope_gen,
+            frame,
+            backdrop_quads.is_empty(),
+            backdrop_all_valid,
+            backdrop_min_seq,
+            uploads,
+            static_uploads_used,
+            child_quad_budget,
+        );
+
+        // Emit Layer A backdrop (unless children already cover 100% of `target`), then Layer B on top.
+        if !children_full {
+            for (rect, uv, layer) in &backdrop_quads {
+                self.quads.push_rect(*rect, *uv, *layer, view)?;
+            }
+        }
+        for (rect, uv, layer) in &child_quads {
+            self.quads.push_rect(*rect, *uv, *layer, view)?;
+        }
+        Ok(FallbackResult { drew_any: !backdrop_quads.is_empty() || !child_quads.is_empty(), fully_covered: backdrop_all_valid || children_all_valid })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn collect_layer_a_backdrop(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        target: TileKey,
+        scope_gen: u64,
+        frame: u64,
+        uploads: &mut Vec<PendingUpload>,
+        static_uploads_used: &mut usize,
+    ) -> (Vec<(WorldRect, [f32; 4], u32)>, bool, u64) {
         let cur_seq = mgr.edit_seq();
         // Layer A: pick the best coarse ancestor level (`lod + 1 ..= lod + 8`) without mutating
         // `atlas` during candidate search, strictly ranking valid ancestors above stale ones so
@@ -808,6 +984,8 @@ impl WorldGpu {
                 let dynm = self.atlas.peek_slot(fkey, true).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
                 let stat_valid = stat.is_some_and(|(_, m)| mgr.is_tile_valid_at(fkey, m.validated_seq));
                 let dyn_valid = dynm.is_some_and(|(_, m)| mgr.is_tile_valid_at(fkey, m.validated_seq));
+                let gpu_stale = best_resident_meta(stat, dynm);
+                let cpu_any = mgr.get_any_cpu_tile(fkey);
                 if stat_valid || dyn_valid {
                     resolved_count += 1;
                     min_seq = min_seq.min(cur_seq);
@@ -815,7 +993,20 @@ impl WorldGpu {
                     resolved_count += 1;
                     uploads_needed += 1;
                     min_seq = min_seq.min(cur_seq);
-                } else if let Some((_, m)) = best_resident_meta(stat, dynm) {
+                } else if let Some((_, m)) = gpu_stale
+                    && cpu_any.as_ref().is_none_or(|c| m.validated_seq >= c.validated_seq)
+                {
+                    resolved_count += 1;
+                    all_valid = false;
+                    min_seq = min_seq.min(m.validated_seq);
+                } else if uploads_needed < remaining_uploads
+                    && let Some(cpu) = cpu_any
+                {
+                    resolved_count += 1;
+                    uploads_needed += 1;
+                    all_valid = false;
+                    min_seq = min_seq.min(cpu.validated_seq);
+                } else if let Some((_, m)) = gpu_stale {
                     resolved_count += 1;
                     all_valid = false;
                     min_seq = min_seq.min(m.validated_seq);
@@ -848,6 +1039,8 @@ impl WorldGpu {
             for (fkey, rect, uv) in quads {
                 let stat = self.atlas.peek_slot(fkey, false).filter(|(_, m)| m.scope_gen == scope_gen);
                 let dynm = self.atlas.peek_slot(fkey, true).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
+                let gpu_stale = best_resident_meta(stat, dynm);
+                let cpu_any = mgr.get_any_cpu_tile(fkey);
                 if let Some((_, m)) = stat
                     && mgr.is_tile_valid_at(fkey, m.validated_seq)
                     && let Some((layer, _)) = self.atlas.get_slot(fkey, false, frame)
@@ -868,7 +1061,23 @@ impl WorldGpu {
                     *static_uploads_used += 1;
                     backdrop_quads.push((rect, uv, layer));
                     min_seq = min_seq.min(cpu.validated_seq);
-                } else if let Some((_, meta)) = best_resident_meta(stat, dynm)
+                } else if let Some((_, meta)) = gpu_stale
+                    && cpu_any.as_ref().is_none_or(|c| meta.validated_seq >= c.validated_seq)
+                    && let Some((layer, _)) = self.atlas.get_slot(fkey, meta.dynamic, frame)
+                {
+                    backdrop_quads.push((rect, uv, layer));
+                    all_valid = false;
+                    min_seq = min_seq.min(meta.validated_seq);
+                } else if *static_uploads_used < self.budget.max_uploads_per_frame
+                    && let Some(cpu) = cpu_any
+                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::CoarseFallback, cpu.validated_seq, scope_gen, frame)
+                {
+                    uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
+                    *static_uploads_used += 1;
+                    backdrop_quads.push((rect, uv, layer));
+                    all_valid = false;
+                    min_seq = min_seq.min(cpu.validated_seq);
+                } else if let Some((_, meta)) = gpu_stale
                     && let Some((layer, _)) = self.atlas.get_slot(fkey, meta.dynamic, frame)
                 {
                     backdrop_quads.push((rect, uv, layer));
@@ -882,24 +1091,46 @@ impl WorldGpu {
             backdrop_all_valid = backdrop_full && all_valid;
             backdrop_min_seq = if backdrop_quads.is_empty() { 0 } else { min_seq };
         }
+        (backdrop_quads, backdrop_all_valid, backdrop_min_seq)
+    }
 
-        // Layer B: paint sharper/fresher finer children (`lod - 1`, or `lod - 2` on fast wheel zoom-out)
-        // ON TOP of the coarse backdrop using `max_quads = 16` so `1.5625×` cross-depth boundaries
-        // (`3×3 = 9` children) never silently return empty!
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn collect_layer_b_children(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        target: TileKey,
+        scope_gen: u64,
+        frame: u64,
+        backdrop_empty: bool,
+        backdrop_all_valid: bool,
+        backdrop_min_seq: u64,
+        uploads: &mut Vec<PendingUpload>,
+        static_uploads_used: &mut usize,
+        child_quad_budget: &mut usize,
+    ) -> (Vec<(WorldRect, [f32; 4], u32)>, bool, bool) {
+        // Layer B: paint sharper/fresher finer children (`lod - 1 ..= lod - 4`) ON TOP of the coarse
+        // backdrop, bounded by `child_quad_budget` (`<= 256` sub-quads per frame across viewport).
         let mut child_quads: Vec<(WorldRect, [f32; 4], u32)> = Vec::new();
         let mut children_full = false;
         let mut children_all_valid = false;
-        for step in [1u8, 2u8] {
+        if *child_quad_budget == 0 {
+            return (child_quads, children_full, children_all_valid);
+        }
+        for step in 1u8..=4u8 {
             let Some(child_lod) = target.lod.checked_sub(step) else {
-                continue;
+                break;
             };
-            let quads = fallback_quads(target, child_lod, 16);
+            let quads = fallback_quads(target, child_lod, 256);
             if quads.is_empty() {
                 continue;
             }
             let expected = quads.len();
             let mut all_valid = true;
             for (fkey, rect, uv) in quads {
+                if child_quads.len() >= *child_quad_budget {
+                    all_valid = false;
+                    break;
+                }
                 let stat = self.atlas.peek_slot(fkey, false).filter(|(_, m)| m.scope_gen == scope_gen);
                 let dynm = self.atlas.peek_slot(fkey, true).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
                 let stat_valid = stat.is_some_and(|(_, m)| mgr.is_tile_valid_at(fkey, m.validated_seq));
@@ -916,9 +1147,18 @@ impl WorldGpu {
                     *static_uploads_used += 1;
                     child_quads.push((rect, uv, layer));
                 } else if let Some((_, meta)) = best_resident_meta(stat, dynm)
-                    && (backdrop_quads.is_empty() || (!backdrop_all_valid && meta.validated_seq > backdrop_min_seq))
+                    && (backdrop_empty || (!backdrop_all_valid && meta.validated_seq > backdrop_min_seq))
                     && let Some((layer, _)) = self.atlas.get_slot(fkey, meta.dynamic, frame)
                 {
+                    child_quads.push((rect, uv, layer));
+                    all_valid = false;
+                } else if *static_uploads_used < self.budget.max_uploads_per_frame
+                    && let Some(cpu) = mgr.get_any_cpu_tile(fkey)
+                    && (backdrop_empty || (!backdrop_all_valid && cpu.validated_seq > backdrop_min_seq))
+                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::Static, cpu.validated_seq, scope_gen, frame)
+                {
+                    uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
+                    *static_uploads_used += 1;
                     child_quads.push((rect, uv, layer));
                     all_valid = false;
                 } else {
@@ -928,20 +1168,11 @@ impl WorldGpu {
             if !child_quads.is_empty() {
                 children_full = child_quads.len() == expected;
                 children_all_valid = children_full && all_valid;
+                *child_quad_budget = child_quad_budget.saturating_sub(child_quads.len());
                 break;
             }
         }
-
-        // Emit Layer A backdrop (unless children already cover 100% of `target`), then Layer B on top.
-        if !children_full {
-            for (rect, uv, layer) in &backdrop_quads {
-                self.quads.push_rect(*rect, *uv, *layer, view)?;
-            }
-        }
-        for (rect, uv, layer) in &child_quads {
-            self.quads.push_rect(*rect, *uv, *layer, view)?;
-        }
-        Ok(FallbackResult { drew_any: !backdrop_quads.is_empty() || !child_quads.is_empty(), fully_covered: backdrop_all_valid || children_all_valid })
+        (child_quads, children_full, children_all_valid)
     }
 
     #[cfg(test)]
@@ -1011,6 +1242,7 @@ impl WorldGpu {
         let mut decoded_cache: BTreeMap<AssetHash, Arc<RgbaFrame>> = BTreeMap::new();
         let mut pending_assets: BTreeSet<AssetHash> = BTreeSet::new();
         let mut devices_seen: BTreeSet<DeviceId> = BTreeSet::new();
+        let mut has_summary = false;
         let mut uploads: Vec<PendingUpload> = Vec::new();
         let index = renderer.index();
         let live_tile_arg = live.filter(|(_, r)| r.phys_w == TILE_PHYSICAL && r.phys_h == TILE_PHYSICAL);
@@ -1022,8 +1254,8 @@ impl WorldGpu {
                     devices_seen.insert(e.device);
                 }
             }
-            for (_, dev, _) in &query.summaries {
-                devices_seen.insert(*dev);
+            if !query.summaries.is_empty() {
+                has_summary = true;
             }
             for p in previews {
                 if p.visible && !index.world().strokes.contains_key(&p.stroke.id) {
@@ -1067,7 +1299,7 @@ impl WorldGpu {
         self.stats = Stats {
             vertices: self.quads.vertex_count(),
             indices: self.quads.index_count() as usize,
-            layers: devices_seen.len(),
+            layers: devices_seen.len().max(usize::from(has_summary)),
             texture_bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
             uploaded_asset_bytes,
             pending_assets: pending_assets.len(),
@@ -1134,6 +1366,7 @@ impl WorldGpu {
             self.targets = Some(Targets { size, output: OutputSurface { _texture: texture, view }, id });
             self.last_presented_view = None;
             self.held_review_frames = 0;
+            self.held_undo_frames = 0;
         }
         self.targets.as_ref().map(|t| t.id).ok_or_else(|| "Missing GPU world output surface".into())
     }
@@ -1238,7 +1471,7 @@ fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 pub(crate) fn collect_dynamic_items(mgr: &WorldTileManager, view: &Viewport, previews: &[SharedStroke], elapsed_ms: u64) -> Result<DynamicItems> {
-    let mut prev_list = Vec::new();
+    let mut ordered_previews: Vec<(u64, DeviceId, StrokeId, WorldRect, u64)> = Vec::new();
     for p in previews {
         if p.visible {
             let rect = stroke_world_rect(&p.stroke).map_err(|e| e.to_string())?;
@@ -1253,9 +1486,11 @@ pub(crate) fn collect_dynamic_items(mgr: &WorldTileManager, view: &Viewport, pre
             if let Some(last_s) = p.stroke.samples.as_ref().and_then(|s| s.last()) {
                 sig = fnv_u64(sig, last_s.time_ms.to_bits());
             }
-            prev_list.push((rect, (p.stroke.id, sig)));
+            ordered_previews.push((p.created_revision, p.device, p.stroke.id, rect, sig));
         }
     }
+    ordered_previews.sort_unstable_by_key(|&(rev, dev, sid, _, _)| (rev, dev, sid));
+    let prev_list = ordered_previews.into_iter().map(|(_, _, sid, rect, sig)| (rect, (sid, sig))).collect();
     let mut anim_list = Vec::new();
     if let Some(scene) = mgr.scene()
         && let Ok(vrect) = photocraft_engine::scene::spatial::viewport_world_rect(view)
@@ -1403,6 +1638,138 @@ fn best_resident_meta(stat: Option<(u32, SlotMeta)>, dynm: Option<(u32, SlotMeta
     }
 }
 
+fn tile_fallback_seq(mgr: &WorldTileManager, atlas: &TileAtlas, fkey: TileKey, scope_gen: u64) -> Option<(bool, u64)> {
+    let stat = atlas.peek_slot(fkey, false).filter(|(_, m)| m.scope_gen == scope_gen);
+    let dynm = atlas.peek_slot(fkey, true).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
+    let gpu = best_resident_meta(stat, dynm).map(|(_, m)| (mgr.is_tile_valid_at(fkey, m.validated_seq), m.validated_seq));
+    let cpu = mgr.get_any_cpu_tile(fkey).map(|c| (mgr.is_tile_valid_at(fkey, c.validated_seq), c.validated_seq));
+    match (gpu, cpu) {
+        (Some(g), Some(c)) => {
+            if c.0 && !g.0 {
+                Some(c)
+            } else if g.0 && !c.0 {
+                Some(g)
+            } else if c.1 > g.1 {
+                Some(c)
+            } else {
+                Some(g)
+            }
+        }
+        (Some(g), None) => Some(g),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+fn has_fresher_fallback(mgr: &WorldTileManager, atlas: &TileAtlas, target: TileKey, scope_gen: u64, stale_seq: u64) -> bool {
+    for step in [1u8, 2u8] {
+        let Some(child_lod) = target.lod.checked_sub(step) else {
+            continue;
+        };
+        let quads = fallback_quads(target, child_lod, 16);
+        if quads.is_empty() {
+            continue;
+        }
+        let mut any_strictly_fresher = false;
+        let mut all_covered = true;
+        for &(fkey, _, _) in &quads {
+            match tile_fallback_seq(mgr, atlas, fkey, scope_gen) {
+                Some((valid, seq)) if valid || seq > stale_seq => {
+                    if seq > stale_seq {
+                        any_strictly_fresher = true;
+                    }
+                }
+                _ => {
+                    all_covered = false;
+                    break;
+                }
+            }
+        }
+        if all_covered && any_strictly_fresher {
+            return true;
+        }
+    }
+    if let Some(parent_lod) = target.lod.checked_add(1).filter(|&l| l <= MAX_TILE_LOD) {
+        let quads = fallback_quads(target, parent_lod, 4);
+        if !quads.is_empty() {
+            let mut any_strictly_fresher = false;
+            let mut all_covered = true;
+            for &(fkey, _, _) in &quads {
+                match tile_fallback_seq(mgr, atlas, fkey, scope_gen) {
+                    Some((valid, seq)) if valid || seq > stale_seq => {
+                        if seq > stale_seq {
+                            any_strictly_fresher = true;
+                        }
+                    }
+                    _ => {
+                        all_covered = false;
+                        break;
+                    }
+                }
+            }
+            if all_covered && any_strictly_fresher {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn enqueue_rapid_zoom_parents(mgr: &WorldTileManager, target_lod: u8, vrect: WorldRect, static_schedule: &mut Vec<TileKey>) {
+    let mut added = 0usize;
+    for delta in [1u8, 2u8] {
+        let Some(p_lod) = target_lod.checked_add(delta).filter(|&l| l <= MAX_TILE_LOD) else {
+            continue;
+        };
+        let (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(vrect, p_lod);
+        let nx = tx1.saturating_sub(tx0).saturating_add(1);
+        let ny = ty1.saturating_sub(ty0).saturating_add(1);
+        if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > RAPID_ZOOM_PARENT_PREFETCH_CAP as i128 {
+            continue;
+        }
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if added >= RAPID_ZOOM_PARENT_PREFETCH_CAP {
+                    return;
+                }
+                let pkey = TileKey { lod: p_lod, tx, ty };
+                if !mgr.has_valid_cpu_tile(pkey) && !static_schedule.contains(&pkey) {
+                    static_schedule.push(pkey);
+                    added += 1;
+                }
+            }
+        }
+    }
+}
+
+fn visible_object_count(world: &WorldState) -> usize {
+    let s = world.strokes.values().filter(|s| s.visible).count();
+    let m = world.media.values().filter(|m| m.visible).count();
+    s.saturating_add(m)
+}
+
+fn is_undo_or_visibility_edit(
+    world: &WorldState,
+    prev_world_rev: u64,
+    prev_visible_objects: usize,
+    prev_total_objects: usize,
+    cur_visible_objects: usize,
+    cur_total_objects: usize,
+) -> bool {
+    if world.revision < prev_world_rev {
+        return true;
+    }
+    let delta = world.revision.saturating_sub(prev_world_rev);
+    if delta > 0
+        && delta <= 64
+        && prev_world_rev >= world.base_revision()
+        && let Ok(events) = world.events_after(prev_world_rev, delta as usize)
+    {
+        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. }));
+    }
+    cur_visible_objects < prev_visible_objects || (cur_total_objects == prev_total_objects && cur_visible_objects != prev_visible_objects)
+}
+
 fn preregister_visible_anim_frames(
     mgr: &mut WorldTileManager,
     view: &Viewport,
@@ -1467,3 +1834,260 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     return textureSample(tiles, tile_sampler, v.uv, i32(v.layer));
 }
 "#;
+
+#[cfg(test)]
+mod w1_m4_tests {
+    use super::tests::readback;
+    use super::*;
+    use photocraft_engine::paint::presets;
+    use photocraft_engine::scene::{
+        CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, coordinates,
+        shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, WorldState},
+    };
+    use photocraft_engine::world_brush::to_stroke_brush;
+    use photocraft_engine::world_media::WorldRenderer;
+    use photocraft_engine::world_tiles::ScopeKey;
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+
+    fn make_brush_stroke(canvas: CanvasId, owner: OwnerId, id: u128, pts: Vec<[f64; 2]>, size: f32, color: [f32; 4]) -> Stroke {
+        let all = presets::builtin();
+        let mut b = presets::find(&all, "Hard Round").unwrap().brush.clone();
+        b.size = size;
+        b.color = color;
+        let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+        Stroke {
+            id: StrokeId::new(&hex(id)).unwrap(),
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: pts,
+            width: f64::from(size),
+            color: Srgba { rgba: color },
+            erase: false,
+            brush: Some(Box::new(sb)),
+            samples: None,
+        }
+    }
+
+    fn apply_op(world: &mut WorldState, author: OwnerId, device: DeviceId, op_id: u128, action: Edit) -> AcceptedOp {
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(device).unwrap();
+        let ev = AcceptedOp {
+            revision: rev,
+            op: WorldOp { id: OpId::new(&hex(op_id)).unwrap(), canvas: world.canvas, author, device, sequence: seq, authority_epoch: 1, action },
+        };
+        world.apply(&ev).unwrap();
+        ev
+    }
+
+    #[test]
+    fn step_3c_prefers_fresher_lod_minus_1_children_over_stale_stat_peek() {
+        let _lock = photocraft_testkit::gpu_lock();
+        let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+        let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+        let canvas = CanvasId::new(&hex(301)).unwrap();
+        let author = OwnerId::new(&hex(302)).unwrap();
+        let device = DeviceId::new(&hex(303)).unwrap();
+        let world0 = WorldState::new(canvas, author, "Step 3c Freshness".into()).unwrap();
+        let mut renderer = WorldRenderer::new(&world0).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        mgr.set_scope(ScopeKey::new(1, "https://step3c.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+        // 1. Settle rev-0 blank white at lod 94 (`zoom: 1.0`, `256x256`) so `stat_peek` at lod 94 is white at seq=1.
+        let view94 = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        for _ in 0..80 {
+            gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining);
+
+        // 2. Apply rev-1 solid red stroke covering the entire viewport and invalidate via `update_scene`.
+        let mut world1 = world0;
+        let red = make_brush_stroke(canvas, author, 310, vec![[-220.0, 0.0], [220.0, 0.0]], 500.0, [0.95, 0.05, 0.05, 1.0]);
+        let ev = apply_op(&mut world1, author, device, 311, Edit::AddStroke { stroke: red });
+        let dirty: Vec<_> = renderer.apply_accepted(&ev).unwrap().into_iter().collect();
+        mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty));
+
+        // Pre-populate ONLY the `lod - 1` (`lod 93`) child tiles at seq=2 into CPU cache (not `lod 94`!).
+        let lod94 = gpu.target_lod(&view94, 1.0).unwrap();
+        let vis94 = visible_tiles(&view94, lod94, gpu.budget().max_visible_tiles).unwrap();
+        for &t94 in &vis94 {
+            for (c93, _, _) in fallback_quads(t94, lod94 - 1, 16) {
+                mgr.render_static_tile_blocking(c93, 0, &mut resolve).unwrap();
+            }
+        }
+
+        // 3. Present Frame 1 at lod 94: `stat_peek` at lod 94 is stale white (seq=1), while all `lod - 1`
+        //    children are fresh red (seq=2). Step 3c MUST prefer the fresher `lod - 1` children!
+        gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        let center = readback(&gpu)[128 * 256 + 128];
+        assert!(center[0] > 200 && center[1] < 50 && center[2] < 50, "Step 3c held stale white stat_peek {center:?} over fresh lod-1 red children");
+        assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+    }
+
+    #[test]
+    fn layer_a_uses_cached_cpu_tile_and_layer_b_supports_lod_minus_4_and_rapid_zoom_prefetch() {
+        let _lock = photocraft_testkit::gpu_lock();
+        let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+        let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+        let canvas = CanvasId::new(&hex(401)).unwrap();
+        let author = OwnerId::new(&hex(402)).unwrap();
+        let device = DeviceId::new(&hex(403)).unwrap();
+        let mut world = WorldState::new(canvas, author, "Layer A & B".into()).unwrap();
+        let red = make_brush_stroke(canvas, author, 410, vec![[-220.0, 0.0], [220.0, 0.0]], 500.0, [0.95, 0.05, 0.05, 1.0]);
+        let _ = apply_op(&mut world, author, device, 411, Edit::AddStroke { stroke: red });
+        let mut renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        mgr.set_scope(ScopeKey::new(1, "https://layerab.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+        // Part A: Layer A uploads stale cached CPU ancestor tile via `get_any_cpu_tile` rather than leaving white void.
+        let view95 = Viewport { camera: coordinates::target(canvas, Default::default(), 0, 0.5).unwrap(), width: 256, height: 256 };
+        let lod95 = gpu.target_lod(&view95, 1.0).unwrap();
+        for t95 in visible_tiles(&view95, lod95, gpu.budget().max_visible_tiles).unwrap() {
+            mgr.render_static_tile_blocking(t95, 0, &mut resolve).unwrap();
+        }
+        // Invalidate scene at rev 2 far off-center so `lod 95` is stale in CPU cache (`get_valid_cpu_tile` is None,
+        // `get_any_cpu_tile` is Some) and GPU atlas is empty.
+        let far = make_brush_stroke(canvas, author, 412, vec![[0.0, 0.0], [10.0, 0.0]], 4.0, [0.05, 0.05, 0.95, 1.0]);
+        let ev2 = apply_op(&mut world, author, device, 413, Edit::AddStroke { stroke: far });
+        let dirty2: Vec<_> = renderer.apply_accepted(&ev2).unwrap().into_iter().collect();
+        mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty2));
+        gpu.purge_slots();
+
+        let view94 = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        let px_a = readback(&gpu)[20 * 256 + 20];
+        assert!(px_a[0] > 200 && px_a[1] < 50 && px_a[2] < 50, "Layer A must use cached CPU tile via get_any_cpu_tile instead of white void: {px_a:?}");
+
+        // Part B: Fresh manager with ONLY `lod - 4` (`lod 90`) tiles cached -> zoom out to `lod 94` renders `lod - 4` fallback + rapid-zoom prefetches `lod + 1 / lod + 2`.
+        let mut mgr_b = WorldTileManager::new(TileBudget::conservative(), None);
+        mgr_b.set_scope(ScopeKey::new(2, "https://layerb.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+        gpu.purge_slots();
+
+        let view90 = Viewport { camera: coordinates::target(canvas, Default::default(), 0, 16.0).unwrap(), width: 256, height: 256 };
+        let lod90 = select_target_lod(&view90, 1.0, gpu.budget().max_visible_tiles, None).unwrap();
+        assert_eq!(lod90, 90);
+        for t90 in visible_tiles(&view90, lod90, gpu.budget().max_visible_tiles).unwrap() {
+            mgr_b.render_static_tile_blocking(t90, 0, &mut resolve).unwrap();
+        }
+        // Prime `last_zoom_sample` at zoom=16.0 (lod 90) without rendering `lod 94`, then jump rapidly to zoom=1.0 (`lod 94`, step = 4).
+        gpu.present_interactive(&mut mgr_b, &view90, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        gpu.present_interactive(&mut mgr_b, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        let center_b = readback(&gpu)[128 * 256 + 128];
+        assert!(center_b[0] > 200 || center_b[2] > 200, "Layer B must paint lod-4 fallback instead of white void: {center_b:?}");
+        assert!(gpu.stats.fallback_tiles > 0);
+
+        // Drive until rapid-zoom parent prefetch (`lod + 1` = 95, `lod + 2` = 96) finishes.
+        let lod95_tiles = visible_tiles(&view94, 95, gpu.budget().max_visible_tiles).unwrap();
+        for _ in 0..150 {
+            gpu.present_interactive(&mut mgr_b, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            let _ = mgr_b.poll_completed();
+            if !gpu.stats.is_refining && lod95_tiles.iter().all(|&t| mgr_b.has_valid_cpu_tile(t)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(lod95_tiles.iter().all(|&t| mgr_b.has_valid_cpu_tile(t)), "rapid zoom must eagerly enqueue and populate lod+1 parent tiles");
+        assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+    }
+
+    #[test]
+    fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
+        let _lock = photocraft_testkit::gpu_lock();
+        let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+        // Use `max_uploads_per_frame = 1` on a 4-tile (`512x512`) viewport so atomic multi-frame barrier is 100% deterministic.
+        let mut budget = TileBudget::conservative();
+        budget.max_uploads_per_frame = 1;
+        let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), budget).unwrap();
+
+        let canvas = CanvasId::new(&hex(501)).unwrap();
+        let author = OwnerId::new(&hex(502)).unwrap();
+        let device = DeviceId::new(&hex(503)).unwrap();
+        let mut world = WorldState::new(canvas, author, "Live Undo Barrier".into()).unwrap();
+        let red = make_brush_stroke(canvas, author, 510, vec![[-240.0, 0.0], [240.0, 0.0]], 600.0, [0.95, 0.05, 0.05, 1.0]);
+        let blue = make_brush_stroke(canvas, author, 511, vec![[-240.0, 0.0], [240.0, 0.0]], 600.0, [0.05, 0.1, 0.95, 1.0]);
+        let blue_id = blue.id;
+        let _ = apply_op(&mut world, author, device, 520, Edit::AddStroke { stroke: red });
+        let _ = apply_op(&mut world, author, device, 521, Edit::AddStroke { stroke: blue });
+        let mut renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(budget, None);
+        mgr.set_scope(ScopeKey::new(1, "https://undobarrier.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+        let view = Viewport { camera: coordinates::home(canvas), width: 512, height: 512 };
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+        for _ in 0..120 {
+            gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining);
+        let pre_undo = readback(&gpu);
+        assert!(pre_undo[256 * 512 + 256][2] > 200, "pre-undo canvas must be blue");
+
+        // Undo blue stroke: all visible tiles become dirty!
+        let ev_undo = apply_op(&mut world, author, device, 522, Edit::SetStrokeVisible { stroke: blue_id, visible: false });
+        let dirty: Vec<_> = renderer.apply_accepted(&ev_undo).unwrap().into_iter().collect();
+        mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty));
+
+        // Drive until all background static tiles finish; while incomplete (with 1 upload/frame across >=4 tiles),
+        // the undo barrier MUST hold the exact pre-undo image with ZERO partial-tile tears, then swap all tiles atomically!
+        let mut saw_held = false;
+        let mut swapped = false;
+        for _ in 0..40 {
+            gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            let px = readback(&gpu);
+            if gpu.held_undo_frames() > 0 {
+                saw_held = true;
+                assert!(gpu.held_undo_frames() <= MAX_HELD_UNDO_FRAMES);
+                assert_eq!(px, pre_undo, "held undo frame must keep exact pre-undo presentation without partial tile tears");
+            } else if !gpu.stats.is_refining {
+                // Atomic swap landed: ALL 4 quadrants must now be pure red!
+                for (qx, qy) in [(64, 64), (448, 64), (64, 448), (448, 448)] {
+                    let q = px[qy * 512 + qx];
+                    assert!(q[0] > 200 && q[2] < 50, "post-undo quadrant ({qx},{qy}) not atomically swapped: {q:?}");
+                }
+                swapped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(saw_held, "multi-tile undo with bounded uploads must hold pre-undo frames");
+        assert!(swapped, "atomic undo swap must complete once dirty visible tiles finish");
+
+        // Verify the hard 15-frame timeout cap on a 25-tile viewport (`1024x1024` with `max_uploads_per_frame = 1`).
+        let big_view = Viewport { camera: coordinates::home(canvas), width: 1024, height: 1024 };
+        for _ in 0..150 {
+            gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining);
+        let ev_redo = apply_op(&mut world, author, device, 523, Edit::SetStrokeVisible { stroke: blue_id, visible: true });
+        let dirty_redo: Vec<_> = renderer.apply_accepted(&ev_redo).unwrap().into_iter().collect();
+        mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty_redo));
+        for frame_idx in 1..=16 {
+            gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            if frame_idx <= MAX_HELD_UNDO_FRAMES {
+                assert_eq!(gpu.held_undo_frames(), frame_idx, "expected undo barrier to hold on frame {frame_idx}");
+            } else {
+                assert_eq!(gpu.held_undo_frames(), 0, "undo barrier MUST release at frame 16 after 15-frame timeout");
+            }
+        }
+        assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+    }
+}

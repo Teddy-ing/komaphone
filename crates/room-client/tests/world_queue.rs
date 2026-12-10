@@ -87,6 +87,7 @@ fn partial_import_cache_survives_restart_and_completes_after_reconnect() {
         import_origin: imported.import_origin.clone(),
         revision: imported.revision,
         epoch: 1,
+        updated_ms: 0,
     };
     let mut replica = WorldReplica::open(summary, Some(retained)).unwrap();
     replica.apply_page(&Response::Events { events: imported.events_after(1, 128).unwrap().to_vec(), through: imported.revision, next: None }).unwrap();
@@ -342,7 +343,13 @@ fn viewer_camera_bookmarks_and_fixed_review_interval_survive_restart_without_mar
     review.begin(1).unwrap();
     review.scrub(1).unwrap();
     let camera = coordinates::home(canvas());
-    let view = ViewerState { camera: camera.clone(), bookmarks: vec![Bookmark { name: "Home".into(), camera }], review: Some(review) };
+    let view = ViewerState {
+        camera: camera.clone(),
+        bookmarks: vec![Bookmark { name: "Home".into(), camera }],
+        review: Some(review),
+        bookmarks_updated_ms: 0,
+        prefs_dirty: false,
+    };
     queue.save_view(&active, canvas(), &view).unwrap();
     let second = queue.enqueue(&active, canvas(), Edit::Rename { name: "Second".into(), expected_revision: 1 }).unwrap();
     state.apply(&AcceptedOp { revision: 2, op: second }).unwrap();

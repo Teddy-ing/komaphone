@@ -16,6 +16,7 @@ fn info() -> CanvasSummary {
         initial_name: "Original".into(),
         revision: 0,
         epoch: 1,
+        updated_ms: 0,
     }
 }
 
@@ -33,6 +34,7 @@ fn imported_history_replays_and_reopens_with_provenance_intact() {
         import_origin: imported.import_origin.clone(),
         revision: imported.revision,
         epoch: 1,
+        updated_ms: 0,
     };
     let mut replica = WorldReplica::open(summary.clone(), None).unwrap();
     let mut truncated = summary.clone();

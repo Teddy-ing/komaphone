@@ -7,6 +7,198 @@
 
 use crate::{PhotocraftApp, notices};
 use photocraft_engine::file_cmds::{is_template, untitled_name};
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
+
+pub const MAX_DEEP_LINK_BYTES: usize = 512;
+const MAX_ENDPOINT_BYTES: usize = 256;
+
+/// Parsed `komaphone://join/<CODE_OR_TOKEN>[?endpoint=<https_or_loopback_url>]` launch URI.
+/// Debug output redacts `code_or_token` so secrets are never written to logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeepLinkJoin {
+    pub code_or_token: String,
+    pub endpoint: Option<String>,
+}
+
+impl fmt::Debug for DeepLinkJoin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeepLinkJoin").field("code_or_token", &"<redacted>").field("endpoint", &self.endpoint).finish()
+    }
+}
+
+pub fn is_komaphone_uri(raw: &str) -> bool {
+    raw.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("komaphone://"))
+}
+
+pub fn encode_uri_component_simple(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn percent_decode_ascii(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some(&hi) = bytes.get(i + 1) else {
+                return Err("Incomplete percent-encoding in URI".into());
+            };
+            let Some(&lo) = bytes.get(i + 2) else {
+                return Err("Incomplete percent-encoding in URI".into());
+            };
+            let hex = [hi, lo];
+            let hex_str = std::str::from_utf8(&hex).map_err(|_| "Invalid percent-encoding in URI".to_owned())?;
+            let byte = u8::from_str_radix(hex_str, 16).map_err(|_| "Invalid percent-encoding in URI".to_owned())?;
+            if !byte.is_ascii_graphic() {
+                return Err("Control or non-ASCII bytes are not allowed in endpoint URI".into());
+            }
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Invalid UTF-8 in URI".into())
+}
+
+fn validate_endpoint_url(raw: &str) -> Result<String, String> {
+    let decoded = percent_decode_ascii(raw)?;
+    if decoded.is_empty()
+        || decoded.len() > MAX_ENDPOINT_BYTES
+        || decoded.chars().any(|c| c.is_control() || c.is_whitespace())
+        || decoded.contains("..")
+        || decoded.contains('@')
+        || decoded.contains('?')
+        || decoded.contains('#')
+        || decoded.contains('\\')
+    {
+        return Err("Invalid endpoint URL in komaphone:// link".into());
+    }
+    let trimmed = decoded.strip_suffix('/').unwrap_or(&decoded);
+    let (scheme, authority) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err("Endpoint URL must use HTTPS or loopback HTTP".into());
+    };
+    if authority.is_empty() || authority.contains('/') {
+        return Err("Endpoint URL must be an origin without a path".into());
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_str, tail)) = after_open.split_once(']') else {
+            return Err("Invalid IPv6 host in endpoint URL".into());
+        };
+        let ip: Ipv6Addr = ipv6_str.parse().map_err(|_| "Invalid IPv6 host in endpoint URL".to_owned())?;
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let p: u16 = port_str.parse().map_err(|_| "Invalid port in endpoint URL".to_owned())?;
+            if p == 0 {
+                return Err("Endpoint port must be nonzero".into());
+            }
+            Some(p)
+        } else {
+            return Err("Invalid host/port in endpoint URL".into());
+        };
+        (format!("[{ip}]"), port)
+    } else {
+        let (host_str, port) = match authority.split_once(':') {
+            Some((h, p_str)) => {
+                if p_str.contains(':') {
+                    return Err("Invalid host/port in endpoint URL".into());
+                }
+                let p: u16 = p_str.parse().map_err(|_| "Invalid port in endpoint URL".to_owned())?;
+                if p == 0 {
+                    return Err("Endpoint port must be nonzero".into());
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        if host_str.is_empty()
+            || host_str.starts_with('.')
+            || host_str.ends_with('.')
+            || host_str.starts_with('-')
+            || host_str.ends_with('-')
+            || !host_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err("Invalid host in endpoint URL".into());
+        }
+        (host_str.to_ascii_lowercase(), port)
+    };
+    if scheme == "http" {
+        let is_loopback = host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            return Err("HTTP endpoints are only allowed for numeric loopback addresses".into());
+        }
+    }
+    Ok(match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+pub fn parse_komaphone_join_uri(raw: &str) -> Result<DeepLinkJoin, String> {
+    if raw.is_empty() || raw.len() > MAX_DEEP_LINK_BYTES {
+        return Err("komaphone:// URI is empty or exceeds 512 bytes".into());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("komaphone:// URI contains control or whitespace characters".into());
+    }
+    if raw.contains('#') || raw.contains("..") || raw.contains('\\') {
+        return Err("komaphone:// URI contains disallowed characters".into());
+    }
+    let Some(after_scheme) = raw.get(12..).filter(|_| is_komaphone_uri(raw)) else {
+        return Err("Unsupported URI scheme".into());
+    };
+    let (authority_and_path, query) = match after_scheme.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (after_scheme, None),
+    };
+    if authority_and_path.contains('@') {
+        return Err("Credentials are not allowed in komaphone:// URIs".into());
+    }
+    let Some((host, code_or_token)) = authority_and_path.split_once('/') else {
+        return Err("komaphone:// URI must have the form komaphone://join/<CODE_OR_TOKEN>".into());
+    };
+    if !host.eq_ignore_ascii_case("join") {
+        return Err("Unsupported komaphone:// action".into());
+    }
+    if code_or_token.is_empty() || code_or_token.contains('/') || !code_or_token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("Invalid invite code or token in komaphone:// URI".into());
+    }
+    let mut endpoint = None;
+    if let Some(q) = query {
+        if q.is_empty() {
+            return Err("Empty query string in komaphone:// URI".into());
+        }
+        for pair in q.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return Err("Malformed query parameter in komaphone:// URI".into());
+            };
+            if key != "endpoint" {
+                return Err("Unsupported query parameter in komaphone:// URI".into());
+            }
+            if endpoint.is_some() {
+                return Err("Duplicate endpoint parameter in komaphone:// URI".into());
+            }
+            endpoint = Some(validate_endpoint_url(value)?);
+        }
+    }
+    Ok(DeepLinkJoin { code_or_token: code_or_token.to_owned(), endpoint })
+}
 
 /// A request from the operating system, delivered by the platform shell through
 /// [`Services::os_events`](crate::Services::os_events).
@@ -185,15 +377,54 @@ impl PhotocraftApp {
     /// are resolved against the working directory so the remembered path stays valid. The files
     /// open in name order ([`natural_cmp`]: `File_2` before `File_10`), and their tabs keep that
     /// order however long each takes to open in the background (#3248). Returns how many opened.
+    pub fn open_komaphone_uri(&mut self, uri: &str) -> Result<(), String> {
+        let join = parse_komaphone_join_uri(uri)?;
+        crate::komaphone_world::open(self);
+        if !self.ui.world.open {
+            return Err(self.ui.canvas.message.clone().unwrap_or_else(|| "Unable to open shared canvases right now.".into()));
+        }
+        self.ui.komaphone.enabled = true;
+        self.ui.chrome.home = None;
+        self.ui.world.accept_code = join.code_or_token.clone();
+        self.ui.world.pending_invite_endpoint = join.endpoint.clone();
+        self.ui.world.message = None;
+        if self.session.worlds.connected() {
+            self.ui.world.pending_deep_link = None;
+            if let Err(err) = self.run("komaphone.world.previewInvite", serde_json::json!({ "code_or_token": join.code_or_token })) {
+                let msg = err.to_string();
+                self.ui.world.message = Some(msg.clone());
+                return Err(msg);
+            }
+        } else {
+            self.ui.world.pending_deep_link = Some(join);
+            self.ui.world.message = Some("Connect your profile in Private room to preview and join this shared canvas invitation.".into());
+        }
+        Ok(())
+    }
+
     pub fn open_paths(&mut self, paths: &[String]) -> usize {
         // The command line's files open before the first frame, which otherwise applies the
         // interface language: their status lines and notices would come out in English.
         crate::i18n::set_current(crate::i18n::Lang::from_pref(&self.session.prefs().interface.language));
-        let mut paths: Vec<String> = paths.iter().map(|p| absolute(p)).collect();
-        paths.sort_by(|a, b| natural_cmp(a, b));
-        let batch = crate::jobs_ui::begin_batch(self);
         let mut opened = 0;
-        for (seq, abs) in paths.iter().enumerate() {
+        let mut file_paths = Vec::new();
+        for raw in paths {
+            let trimmed = raw.trim();
+            if is_komaphone_uri(trimmed) {
+                match self.open_komaphone_uri(trimmed) {
+                    Ok(()) => opened += 1,
+                    Err(e) => self.open_failed("komaphone:// link", &e),
+                }
+            } else {
+                file_paths.push(absolute(raw));
+            }
+        }
+        if file_paths.is_empty() {
+            return opened;
+        }
+        file_paths.sort_by(|a, b| natural_cmp(a, b));
+        let batch = crate::jobs_ui::begin_batch(self);
+        for (seq, abs) in file_paths.iter().enumerate() {
             // Not a member of the set: its tab is already in place.
             if self.show_if_open(abs) {
                 continue;

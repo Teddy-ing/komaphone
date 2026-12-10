@@ -17,6 +17,7 @@ fn world_frame_inspection_can_omit_hash_without_changing_scene_or_default_eviden
             initial_name: "Hash probe".into(),
             revision: 0,
             epoch: 1,
+            updated_ms: 0,
             import_origin: None,
         },
         canonical: Arc::clone(&state),

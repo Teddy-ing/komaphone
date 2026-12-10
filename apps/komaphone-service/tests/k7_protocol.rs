@@ -41,7 +41,7 @@ async fn canvas_version_mismatch_is_upgrade_required_and_preserves_existing_canv
         .unwrap();
     assert_eq!(created.status(), StatusCode::OK);
     let before: serde_json::Value = created.json().await.unwrap();
-    for version in [0, 1, VERSION + 1, u16::MAX] {
+    for version in [0, 1, 4, VERSION + 1, u16::MAX] {
         let failed = client
             .post(&endpoint)
             .bearer_auth(&token)
@@ -135,7 +135,7 @@ async fn party_rpc_v1_client_gets_upgrade_required_and_preserves_room() {
     assert_eq!(created.status(), StatusCode::OK);
     let before: serde_json::Value = created.json().await.unwrap();
     let room_id: photocraft_party::RoomId = serde_json::from_value(before["view"]["id"].clone()).unwrap();
-    for bad_version in [0u16, 1, PROTOCOL_VERSION + 1] {
+    for bad_version in [0u16, 1, 2, PROTOCOL_VERSION + 1] {
         let failed = client
             .post(format!("{base}/v1/rpc"))
             .bearer_auth(&token)

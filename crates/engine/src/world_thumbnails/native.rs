@@ -5,7 +5,7 @@ use photocraft_scene::{CanvasId, Viewport, shared::WorldState, world_protocol::C
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -21,6 +21,8 @@ const DISK_ITEMS: usize = 256;
 const DISK_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHE_FILE: u64 = 512 * 1024;
 const MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+const OBSERVE_DEBOUNCE: Duration = Duration::from_millis(750);
+const MAX_FRAME_SCAN: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,7 +64,7 @@ fn lock(shared: &Shared) -> MutexGuard<'_, Mailbox> {
 }
 fn current(shared: &Shared, key: &Key, generation: u64) -> bool {
     let state = lock(shared);
-    !state.closed && state.generation == generation && state.allowed.get(&key.info.canvas) == Some(key)
+    !state.closed && state.generation == generation && state.allowed.get(&key.info.canvas).is_some_and(|allowed| same_grant(key, allowed))
 }
 struct Worker {
     shared: Arc<Shared>,
@@ -92,6 +94,9 @@ pub(super) struct State {
     lru: VecDeque<CanvasId>,
     pending: BTreeMap<CanvasId, Key>,
     failures: BTreeMap<CanvasId, (Instant, String)>,
+    last_observe_at: BTreeMap<CanvasId, Instant>,
+    debounced: BTreeSet<CanvasId>,
+    active_canvas: Option<CanvasId>,
 }
 fn same_grant(stored: &Key, current: &Key) -> bool {
     stored.scope == current.scope
@@ -101,6 +106,9 @@ fn same_grant(stored: &Key, current: &Key) -> bool {
         && stored.info.initial_name == current.info.initial_name
         && stored.info.import_origin == current.info.import_origin
         && stored.info.revision <= current.info.revision
+}
+fn is_blank_thumbnail(thumb: &Thumbnail) -> bool {
+    thumb.rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255])
 }
 
 impl State {
@@ -119,6 +127,9 @@ impl State {
         self.lru.clear();
         self.pending.clear();
         self.failures.clear();
+        self.last_observe_at.clear();
+        self.debounced.clear();
+        self.active_canvas = None;
         if let Some(worker) = &self.worker {
             let mut state = lock(&worker.shared);
             state.generation = state.generation.saturating_add(1);
@@ -135,14 +146,16 @@ impl State {
     }
     fn reconcile(&mut self) {
         self.memory.retain(|canvas, (key, _)| self.catalog.get(canvas).is_some_and(|cur| same_grant(key, cur)));
-        self.pending.retain(|canvas, key| self.catalog.get(canvas) == Some(key));
+        self.pending.retain(|canvas, key| self.catalog.get(canvas).is_some_and(|cur| same_grant(key, cur)));
         self.failures.retain(|canvas, _| self.catalog.contains_key(canvas));
+        self.last_observe_at.retain(|canvas, _| self.catalog.contains_key(canvas));
+        self.debounced.retain(|canvas| self.catalog.contains_key(canvas));
         self.lru.retain(|canvas| self.memory.contains_key(canvas));
         if let Some(worker) = &self.worker {
             let mut state = lock(&worker.shared);
             state.allowed.clone_from(&self.catalog);
-            state.requests.retain(|job| self.catalog.get(&job.key.info.canvas) == Some(&job.key));
-            state.completed.retain(|job| self.catalog.get(&job.key.info.canvas) == Some(&job.key));
+            state.requests.retain(|job| self.catalog.get(&job.key.info.canvas).is_some_and(|cur| same_grant(&job.key, cur)));
+            state.completed.retain(|job| self.catalog.get(&job.key.info.canvas).is_some_and(|cur| same_grant(&job.key, cur)));
             worker.shared.wake.notify_one();
         }
     }
@@ -151,10 +164,22 @@ impl State {
             self.reset();
             return;
         };
+        let previous = self.catalog.clone();
         self.catalog = items.iter().take(16_384).map(|info| (info.canvas, Key { scope: access.scope().clone(), info: info.clone() })).collect();
+        for (canvas, key) in &self.catalog {
+            if previous.get(canvas).is_some_and(|old| old.info.revision < key.info.revision) {
+                self.failures.remove(canvas);
+            }
+        }
         self.reconcile();
     }
     pub fn observe(&mut self, info: &CanvasSummary) {
+        if let Some(prev) = self.active_canvas
+            && prev != info.canvas
+        {
+            self.flush(prev);
+        }
+        self.active_canvas = Some(info.canvas);
         if let Some(key) = self.catalog.get_mut(&info.canvas)
             && key.info.epoch == info.epoch
             && key.info.revision < info.revision
@@ -162,50 +187,93 @@ impl State {
         {
             key.info = info.clone();
             let key = key.clone();
-            // Retain the prior authorized thumbnail image in `self.memory` so the sidebar
-            // never flashes back to "Loading…" after every stroke while the updated preview renders.
-            self.pending.remove(&info.canvas);
             self.failures.remove(&info.canvas);
+            let now = Instant::now();
+            let in_burst = self.pending.contains_key(&info.canvas) || self.last_observe_at.get(&info.canvas).is_some_and(|at| at.elapsed() < OBSERVE_DEBOUNCE);
+            self.last_observe_at.insert(info.canvas, now);
+            if in_burst {
+                self.debounced.insert(info.canvas);
+            }
             if let Some(worker) = &self.worker {
                 let mut state = lock(&worker.shared);
-                state.allowed.insert(info.canvas, key.clone());
-                state.requests.retain(|job| job.key.info.canvas != info.canvas || job.key == key);
-                state.completed.retain(|job| job.key.info.canvas != info.canvas || job.key == key);
+                // Keep in-flight forward renders alive (`same_grant`) instead of cancelling every edit!
+                state.allowed.insert(info.canvas, key);
                 worker.shared.wake.notify_one();
             }
         }
+    }
+    pub fn flush(&mut self, canvas: CanvasId) {
+        self.debounced.remove(&canvas);
+        let Some(key) = self.catalog.get(&canvas).cloned() else { return };
+        if self.memory.get(&canvas).is_some_and(|(stored, _)| *stored == key) {
+            return;
+        }
+        if self.pending.get(&canvas).is_some_and(|p| same_grant(p, &key)) {
+            return;
+        }
+        self.enqueue_job(key, None);
+    }
+    fn enqueue_job(&mut self, key: Key, source: Option<Arc<WorldState>>) {
+        let canvas = key.info.canvas;
+        let (Some(worker), Some(access)) = (&self.worker, &self.access) else { return };
+        let mut state = lock(&worker.shared);
+        if state.requests.len() >= JOBS || state.completed.len() >= JOBS {
+            return;
+        }
+        let generation = state.generation;
+        state.requests.push_back(Job { key: key.clone(), generation, access: access.copy_for_worker(), source });
+        self.pending.insert(canvas, key);
+        worker.shared.wake.notify_one();
     }
     pub fn contains(&self, canvas: CanvasId) -> bool {
         self.catalog.contains_key(&canvas)
     }
     pub fn is_pending(&self, canvas: CanvasId) -> bool {
-        self.catalog.get(&canvas).is_some_and(|key| self.pending.get(&canvas) == Some(key))
+        self.catalog.get(&canvas).is_some_and(|key| self.pending.get(&canvas).is_some_and(|p| same_grant(p, key)))
     }
     pub fn remove(&mut self, canvas: CanvasId) {
         self.catalog.remove(&canvas);
+        if self.active_canvas == Some(canvas) {
+            self.active_canvas = None;
+        }
         self.reconcile();
     }
     pub fn error(&self, canvas: CanvasId) -> Option<&str> {
         self.failures.get(&canvas).map(|(_, message)| message.as_str())
     }
     pub fn poll(&mut self) {
-        let Some(worker) = &self.worker else { return };
-        let (generation, completed) = {
+        let completed = {
+            let Some(worker) = &self.worker else { return };
             let mut state = lock(&worker.shared);
-            (state.generation, std::mem::take(&mut state.completed))
+            let generation = state.generation;
+            let items = std::mem::take(&mut state.completed);
+            worker.shared.wake.notify_one();
+            (generation, items)
         };
-        worker.shared.wake.notify_one();
-        for item in completed {
+        let (generation, items) = completed;
+        for item in items {
             let canvas = item.key.info.canvas;
-            if item.generation != generation || self.catalog.get(&canvas) != Some(&item.key) {
+            let Some(cur_key) = self.catalog.get(&canvas).cloned() else {
+                continue;
+            };
+            if item.generation != generation || !same_grant(&item.key, &cur_key) {
                 continue;
             }
-            if self.pending.get(&canvas) == Some(&item.key) {
+            if self.pending.get(&canvas).is_some_and(|p| same_grant(p, &item.key) && p.info.revision <= item.key.info.revision) {
                 self.pending.remove(&canvas);
             }
             match item.result {
                 Ok(image) => {
                     self.failures.remove(&canvas);
+                    let keep_existing = self.memory.get(&canvas).is_some_and(|(stored, existing)| {
+                        stored.info.revision > item.key.info.revision
+                            || (existing.revision > 0
+                                && !is_blank_thumbnail(existing)
+                                && (image.revision == 0 || (is_blank_thumbnail(&image) && image.revision < cur_key.info.revision)))
+                    });
+                    if keep_existing {
+                        continue;
+                    }
                     self.lru.retain(|id| *id != canvas);
                     self.lru.push_back(canvas);
                     self.memory.insert(canvas, (item.key, Arc::new(image)));
@@ -218,15 +286,39 @@ impl State {
                     }
                 }
                 Err(message) => {
-                    self.failures.insert(canvas, (Instant::now(), message));
+                    if self.memory.get(&canvas).is_none_or(|(stored, _)| stored.info.revision < item.key.info.revision) {
+                        self.failures.insert(canvas, (Instant::now(), message));
+                    }
                 }
+            }
+        }
+        let ready_debounced: Vec<Key> = self
+            .debounced
+            .iter()
+            .filter(|canvas| !self.pending.contains_key(*canvas) && self.last_observe_at.get(*canvas).is_none_or(|at| at.elapsed() >= OBSERVE_DEBOUNCE))
+            .filter_map(|canvas| self.catalog.get(canvas).cloned())
+            .collect();
+        for key in ready_debounced {
+            let canvas = key.info.canvas;
+            self.debounced.remove(&canvas);
+            if !self.memory.get(&canvas).is_some_and(|(stored, _)| *stored == key) {
+                self.enqueue_job(key, None);
             }
         }
     }
     pub fn get(&mut self, canvas: CanvasId, source: Option<Arc<WorldState>>) -> Result<Option<Arc<Thumbnail>>> {
+        if let Some(prev) = self.active_canvas
+            && prev != canvas
+        {
+            self.flush(prev);
+        }
+        self.active_canvas = Some(canvas);
         let Some(key) = self.catalog.get(&canvas).cloned() else { return Ok(None) };
+        let valid_source = source.filter(|world| world.canvas == canvas && world.revision >= key.info.revision && world.owner == key.info.owner);
         let fallback = if let Some((stored, image)) = self.memory.get(&canvas) {
             if *stored == key {
+                self.failures.remove(&canvas);
+                self.debounced.remove(&canvas);
                 self.lru.retain(|id| *id != canvas);
                 self.lru.push_back(canvas);
                 return Ok(Some(Arc::clone(image)));
@@ -235,18 +327,27 @@ impl State {
         } else {
             None
         };
-        if self.pending.get(&canvas) == Some(&key) || self.failures.get(&canvas).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(10)) {
+        if let Some((at, message)) = self.failures.get(&canvas).cloned() {
+            if valid_source.is_some() {
+                self.failures.remove(&canvas);
+            } else if at.elapsed() < Duration::from_secs(10) {
+                let stale_blank_rev0 = key.info.revision > 0 && fallback.as_ref().is_none_or(|img| img.revision == 0 || is_blank_thumbnail(img));
+                if stale_blank_rev0 {
+                    return Err(error(message));
+                }
+                return Ok(fallback);
+            }
+        }
+        if self.pending.get(&canvas).is_some_and(|p| same_grant(p, &key)) {
             return Ok(fallback);
         }
-        let (Some(worker), Some(access)) = (&self.worker, &self.access) else { return Ok(fallback) };
-        let mut state = lock(&worker.shared);
-        if state.requests.len() >= JOBS || state.completed.len() >= JOBS {
-            return Ok(fallback);
+        if self.debounced.contains(&canvas) {
+            if self.last_observe_at.get(&canvas).is_some_and(|at| at.elapsed() < OBSERVE_DEBOUNCE) {
+                return Ok(fallback);
+            }
+            self.debounced.remove(&canvas);
         }
-        let generation = state.generation;
-        state.requests.push_back(Job { key: key.clone(), generation, access: access.copy_for_worker(), source });
-        self.pending.insert(canvas, key);
-        worker.shared.wake.notify_one();
+        self.enqueue_job(key, valid_source);
         Ok(fallback)
     }
 }
@@ -268,7 +369,7 @@ fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
         }
         let result = prepare(&root, &shared, &job, certificate.as_deref()).map_err(|e| e.to_string());
         let mut state = lock(&shared);
-        if !state.closed && state.generation == job.generation && state.allowed.get(&job.key.info.canvas) == Some(&job.key) {
+        if !state.closed && state.generation == job.generation && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed)) {
             // Completed outcomes are small decoded previews; the UI drains this
             // bounded mailbox, never a whole scene or a secret-bearing job.
             if state.completed.len() < JOBS {
@@ -304,6 +405,9 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
             &loaded
         }
     };
+    if job.key.info.revision > 0 && source.revision < job.key.info.revision {
+        return Err(error("Thumbnail source history is incomplete"));
+    }
     if source.name != job.key.info.name || source.replay_to(0).map_err(error)?.name != job.key.info.initial_name {
         return Err(error("Thumbnail source identity differs from its catalog"));
     }
@@ -325,27 +429,115 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
     }
     Ok(thumbnail)
 }
+fn stroke_is_visible_on_white(stroke: &photocraft_scene::Stroke) -> bool {
+    if stroke.erase || stroke.points.is_empty() {
+        return false;
+    }
+    let alpha = stroke.effective_opacity();
+    if !alpha.is_finite() || alpha <= 0.0 {
+        return false;
+    }
+    let rgb = stroke.color.rgba;
+    if rgb.iter().any(|c| !c.is_finite()) {
+        return false;
+    }
+    let max_channel_dist = (1.0 - rgb[0].clamp(0.0, 1.0)).abs().max((1.0 - rgb[1].clamp(0.0, 1.0)).abs()).max((1.0 - rgb[2].clamp(0.0, 1.0)).abs());
+    max_channel_dist * alpha.clamp(0.0, 1.0) > 0.02
+}
+
+fn collect_visible_bounds(source: &WorldState) -> Result<Vec<(photocraft_scene::spatial::WorldRect, u64)>> {
+    let total = source.strokes.len().saturating_add(source.media.len());
+    let stride = (total / MAX_FRAME_SCAN).max(1);
+    let mut bounds = Vec::with_capacity(total.min(MAX_FRAME_SCAN));
+    for (idx, shared) in source.strokes.values().enumerate() {
+        if idx % stride != 0 {
+            continue;
+        }
+        if !shared.visible || !stroke_is_visible_on_white(&shared.stroke) {
+            continue;
+        }
+        let rect = photocraft_scene::spatial::stroke_world_rect(&shared.stroke).map_err(error)?;
+        bounds.push((rect, shared.changed_revision.max(shared.created_revision)));
+    }
+    for (idx, shared) in source.media.values().enumerate() {
+        if idx % stride != 0 || !shared.visible {
+            continue;
+        }
+        let rect = photocraft_scene::spatial::media_world_rect(&shared.media).map_err(error)?;
+        bounds.push((rect, shared.changed_revision.max(shared.created_revision)));
+    }
+    Ok(bounds)
+}
+
+fn compute_thumbnail_viewport(source: &WorldState) -> Result<Viewport> {
+    use photocraft_scene::{MAX_DEPTH, Point, Wide, coordinates, spatial::WorldRect};
+    const VIEW_W: u32 = 640;
+    const VIEW_H: u32 = 400;
+    let items = collect_visible_bounds(source)?;
+    if items.is_empty() {
+        let mut camera = coordinates::home(source.canvas);
+        camera.zoom = coordinates::MIN_ROOT_ZOOM;
+        return Ok(Viewport { camera, width: VIEW_W, height: VIEW_H });
+    }
+    let d0_unit = coordinates::local_unit(0).map_err(error)? as f64;
+    let max_tpp = d0_unit / coordinates::MIN_ROOT_ZOOM;
+    let max_span_x = f64::from(VIEW_W) * max_tpp;
+    let max_span_y = f64::from(VIEW_H) * max_tpp;
+    let fits_root = |r: WorldRect| -> bool {
+        let w = (r.max_x.saturating_sub(r.min_x) as f64) * 1.2;
+        let h = (r.max_y.saturating_sub(r.min_y) as f64) * 1.2;
+        w.is_finite() && h.is_finite() && w <= max_span_x && h <= max_span_y
+    };
+
+    let mut union = items[0].0;
+    for &(rect, _) in items.iter().skip(1) {
+        union = union.union(&rect);
+    }
+    let target_rect = if fits_root(union) {
+        union
+    } else {
+        // Artwork spans wider than MIN_ROOT_ZOOM: frame the cluster around the most recent visible edit.
+        let anchor_rect = items.iter().max_by_key(|(_, rev)| *rev).map_or(items[0].0, |(r, _)| *r);
+        let mut cluster = anchor_rect;
+        for &(rect, _) in &items {
+            let expanded = cluster.union(&rect);
+            if fits_root(expanded) {
+                cluster = expanded;
+            }
+        }
+        cluster
+    };
+
+    let limit = coordinates::extent().map_err(error)?;
+    let mid_x = target_rect.min_x.saturating_add(target_rect.max_x.saturating_sub(target_rect.min_x) / 2).clamp(-limit, limit - 1);
+    let mid_y = target_rect.min_y.saturating_add(target_rect.max_y.saturating_sub(target_rect.min_y) / 2).clamp(-limit, limit - 1);
+    let padded_w = (target_rect.max_x.saturating_sub(target_rect.min_x) as f64).max(1.0) * 1.2;
+    let padded_h = (target_rect.max_y.saturating_sub(target_rect.min_y) as f64).max(1.0) * 1.2;
+    let dmax_unit = coordinates::local_unit(MAX_DEPTH).map_err(error)? as f64;
+    let min_tpp = (dmax_unit / (coordinates::MAX_LOCAL_ZOOM * 0.5)).max(1.0);
+    let tpp = (padded_w / f64::from(VIEW_W)).max(padded_h / f64::from(VIEW_H)).clamp(min_tpp, max_tpp);
+
+    let mut depth = 0u8;
+    for d in 0..=MAX_DEPTH {
+        if (coordinates::local_unit(d).map_err(error)? as f64) >= tpp {
+            depth = d;
+        } else {
+            break;
+        }
+    }
+    let unit_d = coordinates::local_unit(depth).map_err(error)? as f64;
+    let zoom = (unit_d / tpp).clamp(if depth == 0 { coordinates::MIN_ROOT_ZOOM } else { 1.0 }, coordinates::MAX_LOCAL_ZOOM * 0.99);
+    let camera = coordinates::target(source.canvas, Point { x: Wide(mid_x), y: Wide(mid_y) }, depth, zoom).map_err(error)?;
+    Ok(Viewport { camera, width: VIEW_W, height: VIEW_H })
+}
+
 fn render_scene(
     source: &WorldState,
     resolve: &mut dyn FnMut(&photocraft_scene::shared::media::MediaFrame) -> Result<Vec<u8>>,
     alive: &mut dyn FnMut() -> bool,
 ) -> Result<Thumbnail> {
     let mut renderer = world_media::WorldRenderer::new(source)?;
-    let mut camera = photocraft_scene::coordinates::home(source.canvas);
-    camera.zoom = photocraft_scene::coordinates::MIN_ROOT_ZOOM;
-    let mut view = Viewport { camera, width: 640, height: 400 };
-    if !visible_at_thumbnail_scale(&mut renderer, &view)? {
-        let target = source
-            .strokes
-            .values()
-            .find(|stroke| stroke.visible && !stroke.stroke.erase && stroke.stroke.effective_opacity() > 0.0)
-            .and_then(|stroke| stroke.stroke.points.first().map(|point| (stroke.stroke.anchor, *point)))
-            .or_else(|| source.media.values().find(|media| media.visible).map(|media| (media.media.anchor, media.media.offset)));
-        if let Some((region, local)) = target {
-            let point = photocraft_scene::coordinates::point(&region, local).map_err(error)?;
-            view.camera = photocraft_scene::coordinates::target(source.canvas, point, region.depth, 1.0).map_err(error)?;
-        }
-    }
+    let view = compute_thumbnail_viewport(source)?;
     let image = renderer.render_with(&view, 0, resolve, alive)?;
     if !alive() {
         return Err(error("Thumbnail scope changed"));
@@ -357,11 +549,12 @@ fn render_scene(
 
 /// An index candidate is not necessarily visible in a small preview: deep art
 /// can intersect Home while occupying much less than one output pixel.
+#[cfg(test)]
 fn visible_at_thumbnail_scale(renderer: &mut world_media::WorldRenderer, view: &Viewport) -> Result<bool> {
     for object in renderer.visible_content(view)? {
         match object {
             world_media::VisibleObject::Stroke(shared) => {
-                if shared.stroke.erase || shared.stroke.effective_opacity() == 0.0 {
+                if !stroke_is_visible_on_white(&shared.stroke) {
                     continue;
                 }
                 let Some(projected) = photocraft_scene::render::project(&shared.stroke, view).map_err(error)? else { continue };
@@ -398,6 +591,7 @@ fn visible_at_thumbnail_scale(renderer: &mut world_media::WorldRenderer, view: &
     }
     Ok(false)
 }
+#[cfg(test)]
 fn thumbnail_footprint(min: [f64; 2], max: [f64; 2], padding: f64, view: &Viewport) -> bool {
     if min.into_iter().chain(max).any(|value| !value.is_finite()) {
         return false;
@@ -501,3 +695,248 @@ fn make_room(root: &Path, incoming: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave1_tests {
+    use super::*;
+    use photocraft_scene::{
+        OwnerId, RegionKey, Srgba, Stroke, StrokeId,
+        shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp},
+    };
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+    fn make_key(number: u64) -> Key {
+        let canvas = CanvasId::new(&hex(1)).unwrap();
+        let profile = OwnerId::new(&hex(u128::from(number))).unwrap();
+        Key {
+            scope: WorldScope::new("https://example.invalid", profile, DeviceId::new(&hex(u128::from(number) + 100)).unwrap()).unwrap(),
+            info: CanvasSummary {
+                canvas,
+                owner: profile,
+                name: "Artwork".into(),
+                import_origin: None,
+                initial_name: "Artwork".into(),
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+            },
+        }
+    }
+    fn append_stroke(world: &mut WorldState, writer: u128, stroke: Stroke) {
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(DeviceId::new(&hex(100 + writer)).unwrap()).unwrap();
+        world
+            .apply(&AcceptedOp {
+                revision: rev,
+                op: WorldOp {
+                    id: OpId::new(&hex(70_000 + u128::from(rev))).unwrap(),
+                    canvas: world.canvas,
+                    author: OwnerId::new(&hex(10 + writer)).unwrap(),
+                    device: DeviceId::new(&hex(100 + writer)).unwrap(),
+                    sequence: seq,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke { stroke },
+                },
+            })
+            .unwrap();
+    }
+    fn simple_stroke(id: u128, writer: u128, canvas: CanvasId, pts: Vec<[f64; 2]>, rgba: [f32; 4], erase: bool) -> Stroke {
+        Stroke {
+            id: StrokeId::new(&hex(id)).unwrap(),
+            canvas,
+            owner: OwnerId::new(&hex(10 + writer)).unwrap(),
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: pts,
+            width: 40.0,
+            color: Srgba { rgba },
+            erase,
+            brush: None,
+            samples: None,
+        }
+    }
+
+    #[test]
+    fn contrast_visibility_ignores_white_faint_and_eraser_while_framing_off_home_art() {
+        let cid = CanvasId::new(&hex(1)).unwrap();
+        let mut world = WorldState::new(cid, OwnerId::new(&hex(11)).unwrap(), "Framing".into()).unwrap();
+        // 1. Lowest UUID stroke is pure white at (0,0) — MUST NOT anchor framing!
+        append_stroke(&mut world, 1, simple_stroke(1, 1, cid, vec![[0.0, 0.0], [50.0, 0.0]], [1.0, 1.0, 1.0, 1.0], false));
+        // 2. Eraser-only stroke far away — MUST NOT anchor framing!
+        append_stroke(&mut world, 1, simple_stroke(2, 1, cid, vec![[-8000.0, -8000.0]], [0.0, 0.0, 0.0, 1.0], true));
+        // 3. Faint near-white stroke — `max_channel_dist * alpha <= 0.02` -> ignored!
+        append_stroke(&mut world, 1, simple_stroke(3, 1, cid, vec![[2000.0, -2000.0]], [0.99, 0.99, 0.99, 1.0], false));
+        // 4. Highest UUID stroke is bright red way off-home at (5000, 5000) -> MUST be framed cleanly!
+        append_stroke(&mut world, 1, simple_stroke(0xFFFF_FFFF, 1, cid, vec![[4950.0, 5000.0], [5050.0, 5000.0]], [1.0, 0.0, 0.0, 1.0], false));
+
+        assert!(!stroke_is_visible_on_white(&world.strokes[&StrokeId::new(&hex(1)).unwrap()].stroke));
+        assert!(!stroke_is_visible_on_white(&world.strokes[&StrokeId::new(&hex(2)).unwrap()].stroke));
+        assert!(!stroke_is_visible_on_white(&world.strokes[&StrokeId::new(&hex(3)).unwrap()].stroke));
+        assert!(stroke_is_visible_on_white(&world.strokes[&StrokeId::new(&hex(0xFFFF_FFFF)).unwrap()].stroke));
+
+        let thumb = render_scene(&world, &mut |_| Err(error("no media")), &mut || true).unwrap();
+        assert!(
+            thumb.rgba.chunks_exact(4).any(|px| px[0] > 200 && px[1] < 100 && px[2] < 100),
+            "thumbnail must frame off-home red ink rather than (0,0) white/faint strokes"
+        );
+    }
+
+    #[test]
+    fn thumbnail_uses_shared_paper_chronological_eraser() {
+        let cid = CanvasId::new(&hex(1)).unwrap();
+        let mut world = WorldState::new(cid, OwnerId::new(&hex(11)).unwrap(), "Shared Eraser".into()).unwrap();
+        // Author 1 draws blue stroke at (0,0), Author 2 erases center on shared paper.
+        append_stroke(&mut world, 1, simple_stroke(1, 1, cid, vec![[-80.0, 0.0], [80.0, 0.0]], [0.0, 0.0, 1.0, 1.0], false));
+        append_stroke(&mut world, 2, simple_stroke(2, 2, cid, vec![[0.0, -40.0], [0.0, 40.0]], [0.0, 0.0, 0.0, 1.0], true));
+
+        let thumb = render_scene(&world, &mut |_| Err(error("no media")), &mut || true).unwrap();
+        let center_off = ((HEIGHT as usize / 2) * WIDTH as usize + (WIDTH as usize / 2)) * 4;
+        let center = &thumb.rgba[center_off..center_off + 4];
+        assert!(center[0] > 220 && center[1] > 220 && center[2] > 220, "shared eraser must erase author 1's ink to white paper: {center:?}");
+    }
+
+    fn make_access(root: &Path) -> WorldAccess {
+        #[derive(Default)]
+        struct Credentials(Mutex<BTreeMap<(String, String), String>>);
+        impl photocraft_room_client::CredentialStore for Credentials {
+            fn get(&self, namespace: &str, key: &str) -> photocraft_room_client::Result<Option<String>> {
+                Ok(self.0.lock().unwrap().get(&(namespace.into(), key.into())).cloned())
+            }
+            fn set(&self, namespace: &str, key: &str, secret: &str) -> photocraft_room_client::Result<()> {
+                self.0.lock().unwrap().insert((namespace.into(), key.into()), secret.into());
+                Ok(())
+            }
+            fn remove(&self, namespace: &str, key: &str) -> photocraft_room_client::Result<()> {
+                self.0.lock().unwrap().remove(&(namespace.into(), key.into()));
+                Ok(())
+            }
+        }
+        let mut room = photocraft_room_client::Outbox::open(root.join("room.sqlite"), Box::<Credentials>::default()).unwrap();
+        room.configure("https://example.invalid", "Thumbnail test").unwrap();
+        let pair = room.next().unwrap().unwrap();
+        room.acknowledge(&pair, &photocraft_party::protocol::RpcResponse::Paired { participant: room.status().profile.unwrap() }).unwrap();
+        WorldAccess::from_room(&room).unwrap().unwrap()
+    }
+
+    #[test]
+    fn observe_debounces_burst_without_cancelling_inflight_and_flushes_on_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let shared = Arc::new(Shared::default());
+        let mut state = State { worker: Some(Worker { shared: Arc::clone(&shared) }), ..Default::default() };
+        state.access(Some(&access));
+
+        let mut k1 = make_key(1);
+        k1.scope = access.scope().clone();
+        k1.info.owner = k1.scope.profile;
+        k1.info.revision = 1;
+        let c1 = k1.info.canvas;
+
+        let mut k2 = make_key(2);
+        k2.scope = access.scope().clone();
+        k2.info.owner = k2.scope.profile;
+        k2.info.canvas = CanvasId::new(&hex(2)).unwrap();
+        k2.info.revision = 1;
+        let c2 = k2.info.canvas;
+
+        state.catalog(&[k1.info.clone(), k2.info.clone()]);
+        let generation = lock(&shared).generation;
+
+        // First render starts for rev 1.
+        assert!(state.get(c1, None).unwrap().is_none());
+        assert!(state.is_pending(c1));
+        assert!(current(&shared, &k1, generation));
+
+        // Rapid observe edits to rev 2 and rev 3 while rev 1 is in-flight:
+        // 1. MUST NOT cancel rev 1 in-flight!
+        // 2. MUST coalesce rev 2 & rev 3 under debounce!
+        let mut info2 = k1.info.clone();
+        info2.revision = 2;
+        state.observe(&info2);
+        assert!(current(&shared, &k1, generation), "forward observe must let in-flight rev 1 finish");
+        assert!(state.is_pending(c1));
+
+        let mut info3 = k1.info.clone();
+        info3.revision = 3;
+        state.observe(&info3);
+        assert!(state.debounced.contains(&c1));
+
+        // Rev 1 finishes and is accepted without Loading flash.
+        let non_blank = vec![120u8; (WIDTH * HEIGHT * 4) as usize];
+        lock(&shared).completed.push_back(Completed {
+            key: k1.clone(),
+            generation,
+            result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: non_blank, revision: 1 }),
+        });
+        state.poll();
+        assert_eq!(state.get(c1, None).unwrap().unwrap().revision, 1);
+        assert!(!state.is_pending(c1), "coalesced rev 3 must wait for 750ms debounce during active editing");
+
+        // Switching to canvas c2 immediately flushes c1's pending debounced rev 3!
+        let _ = state.get(c2, None).unwrap();
+        assert!(state.is_pending(c1), "switching away from c1 must flush debounced rev 3 immediately");
+    }
+
+    #[test]
+    fn get_surfaces_errors_instead_of_stale_blank_rev0_and_protects_nonblank_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let shared = Arc::new(Shared::default());
+        let mut state = State { worker: Some(Worker { shared: Arc::clone(&shared) }), ..Default::default() };
+        state.access(Some(&access));
+
+        let mut k = make_key(1);
+        k.scope = access.scope().clone();
+        k.info.owner = k.scope.profile;
+        k.info.revision = 0;
+        let canvas = k.info.canvas;
+        state.catalog(std::slice::from_ref(&k.info));
+        let generation = lock(&shared).generation;
+
+        // Seed stale blank Rev 0 thumbnail.
+        let blank_rgba = vec![255u8; (WIDTH * HEIGHT * 4) as usize];
+        lock(&shared).completed.push_back(Completed {
+            key: k.clone(),
+            generation,
+            result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: blank_rgba, revision: 0 }),
+        });
+        state.poll();
+
+        // Canvas advances to rev 2 and prepare fails: `get()` MUST return Err instead of stale blank Rev 0!
+        let mut rev2_info = k.info.clone();
+        rev2_info.revision = 2;
+        state.observe(&rev2_info);
+        let mut rev2_key = k.clone();
+        rev2_key.info = rev2_info;
+        lock(&shared).completed.push_back(Completed { key: rev2_key.clone(), generation, result: Err("network error".into()) });
+        state.poll();
+        assert!(state.get(canvas, None).is_err(), "errors at rev > 0 must NOT be masked by stale blank Rev 0 fallback");
+
+        // Now deliver healthy non-blank rev 2 thumbnail: failures clear immediately.
+        let art_rgba = vec![64u8; (WIDTH * HEIGHT * 4) as usize];
+        lock(&shared).completed.push_back(Completed {
+            key: rev2_key.clone(),
+            generation,
+            result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: art_rgba.clone(), revision: 2 }),
+        });
+        state.poll();
+        assert!(state.error(canvas).is_none(), "healthy completion must clear failures immediately");
+        assert_eq!(state.get(canvas, None).unwrap().unwrap().rgba, art_rgba);
+
+        // Incomplete catch-up blank Rev 0 render MUST NOT overwrite non-blank cached thumbnail!
+        let mut rev3_info = rev2_key.info.clone();
+        rev3_info.revision = 3;
+        state.observe(&rev3_info);
+        lock(&shared).completed.push_back(Completed {
+            key: rev2_key,
+            generation,
+            result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![255u8; (WIDTH * HEIGHT * 4) as usize], revision: 0 }),
+        });
+        state.poll();
+        let kept = state.get(canvas, None).unwrap().unwrap();
+        assert_eq!(kept.revision, 2);
+        assert_eq!(kept.rgba, art_rgba);
+    }
+}

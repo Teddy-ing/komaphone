@@ -1,9 +1,9 @@
 //! Bounded HTTP front end and serial database worker.
-use crate::{Error, Result, Store, StoreOptions};
+use crate::{Error, Result, Store, StoreOptions, ws};
 use axum::{
     Json, Router,
     body::to_bytes,
-    extract::{Request, State},
+    extract::{FromRequestParts as _, Request, State, WebSocketUpgrade},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -13,7 +13,7 @@ use photocraft_party::{Error as DomainError, MAX_MESSAGE_BYTES};
 use std::{
     collections::BTreeMap,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
@@ -31,11 +31,17 @@ enum ServiceRequest {
     Room(RpcRequest),
     World(Box<photocraft_scene::world_protocol::Request>),
     Identity(crate::identity::wire::VerifiedRequest),
+    WsAuth,
+    WsVerifyCanvas { profile: photocraft_scene::OwnerId, device: photocraft_scene::shared::DeviceId, canvas: photocraft_scene::CanvasId, epoch: u64 },
+    WsVerifyRoom { profile: photocraft_scene::OwnerId, device: photocraft_scene::shared::DeviceId, room: photocraft_scene::world_protocol::RoomId, epoch: u64 },
 }
 enum ServiceResponse {
     Room(RpcResponse),
     World(photocraft_scene::world_protocol::Response),
     Identity(crate::identity::wire::Response),
+    WsAuth(crate::identity::AuthContext),
+    WsVerifyCanvas(u64),
+    WsVerifyRoom(u64, u64),
 }
 #[derive(Clone)]
 struct Shared {
@@ -44,25 +50,36 @@ struct Shared {
     clock: Clock,
     rates: Arc<Mutex<Rates>>,
     google: Option<crate::identity::google::GoogleVerifier>,
+    ws_hub: Arc<ws::WsHub>,
+    verify_tx: tokio::sync::mpsc::Sender<ws::VerifyRequest>,
 }
-#[derive(Clone)]
-struct Clock {
-    start: Instant,
-    origin: u64,
-}
-impl Clock {
-    fn new() -> Result<Self> {
-        Ok(Self { start: Instant::now(), origin: u64::try_from(chrono::Utc::now().timestamp_millis()).map_err(|_| Error::Invalid("service clock"))? })
-    }
-    fn now(&self) -> u64 {
-        self.origin.saturating_add(u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX))
-    }
-}
+type Clock = ws::Clock;
+const MAX_INVITE_IP_FAILURES_PER_MINUTE: u32 = 10;
+const MAX_INVITE_IP_TRACKED: usize = 4096;
+
 #[derive(Default)]
 struct Rates {
     entries: BTreeMap<(String, u8), (u64, u32)>,
+    invite_ip_failures: BTreeMap<IpAddr, (u64, u32)>,
 }
 impl Rates {
+    fn invite_ip_allowed(&mut self, ip: IpAddr, now: u64) -> bool {
+        let minute = now / 60000;
+        self.invite_ip_failures.retain(|_, (old, _)| *old == minute);
+        self.invite_ip_failures.get(&ip).is_none_or(|(m, count)| *m != minute || *count < MAX_INVITE_IP_FAILURES_PER_MINUTE)
+    }
+    fn record_invite_ip_failure(&mut self, ip: IpAddr, now: u64) {
+        let minute = now / 60000;
+        self.invite_ip_failures.retain(|_, (old, _)| *old == minute);
+        if !self.invite_ip_failures.contains_key(&ip)
+            && self.invite_ip_failures.len() >= MAX_INVITE_IP_TRACKED
+            && let Some(evict) = self.invite_ip_failures.keys().next().copied()
+        {
+            self.invite_ip_failures.remove(&evict);
+        }
+        let counter = self.invite_ip_failures.entry(ip).or_insert((minute, 0));
+        counter.1 = counter.1.saturating_add(1);
+    }
     fn allow(&mut self, principal: &str, op: &Operation, now: u64) -> bool {
         let (kind, limit) = match op {
             Operation::Pair { .. } => (0, 32),
@@ -212,13 +229,32 @@ fn spawn_checkpoint_worker(
     })
 }
 
-async fn serve<L: axum::serve::Listener<Addr = SocketAddr>>(
+#[derive(Clone, Copy)]
+struct PeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, crate::tls::TlsListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, crate::tls::TlsListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+async fn serve<L>(
     listener: L,
     mut store: Store,
     clock: Clock,
     google: Option<crate::identity::google::GoogleVerifier>,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<()> {
+) -> Result<()>
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+    for<'a> PeerAddr: axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
+{
     let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE);
     let ckpt_queue = Arc::new((Mutex::new(CheckpointQueueState::default()), Condvar::new()));
     let (prepared_tx, prepared_rx) = mpsc::sync_channel::<crate::worlds::PreparedCheckpoint>(crate::worlds::MAX_CHECKPOINT_BACKLOG);
@@ -234,6 +270,7 @@ async fn serve<L: axum::serve::Listener<Addr = SocketAddr>>(
             ckpt_queue.1.notify_one();
         }
     }
+    let ws_hub = store.ws_hub();
     let authority_ckpt_queue = Arc::clone(&ckpt_queue);
     let worker_clock = clock.clone();
     let client_id = google.as_ref().map(|g| g.client_id().to_owned());
@@ -247,14 +284,59 @@ async fn serve<L: axum::serve::Listener<Addr = SocketAddr>>(
                         ServiceRequest::World(request) => store
                             .world_execute(job.credential.as_deref().ok_or(DomainError::Unauthorized)?, &request, worker_clock.now())
                             .map(ServiceResponse::World),
-                        ServiceRequest::Identity(request) => store
-                            .identity_execute(
+                        ServiceRequest::Identity(request) => {
+                            let is_revoke = matches!(request, crate::identity::wire::VerifiedRequest::Revoke);
+                            let pre_auth = if is_revoke {
+                                job.credential.as_deref().and_then(|tok| store.identity_authenticate(tok, worker_clock.now()).ok())
+                            } else {
+                                None
+                            };
+                            let outcome = store.identity_execute(
                                 request,
                                 job.credential.as_deref(),
                                 client_id.as_deref().ok_or(Error::Invalid("hosted login disabled"))?,
                                 worker_clock.now(),
-                            )
-                            .map(ServiceResponse::Identity),
+                            )?;
+                            if is_revoke {
+                                if let Some(tok) = job.credential.as_deref() {
+                                    store.ws_hub.kick_token_digest(&crate::store::digest(tok.as_bytes()));
+                                }
+                                if let Some(auth) = pre_auth {
+                                    if let (Ok(profile), Ok(device)) =
+                                        (photocraft_scene::OwnerId::new(auth.profile.as_str()), photocraft_scene::shared::DeviceId::new(auth.device.as_str()))
+                                    {
+                                        store.ws_hub.kick_device(profile, device);
+                                    }
+                                    store.world_presence.remove_device(auth.device.as_str());
+                                }
+                            } else if let crate::identity::wire::Response::Session { profile, device, label, .. } = &outcome
+                                && let (Ok(owner), Ok(dev)) =
+                                    (photocraft_scene::OwnerId::new(profile.as_str()), photocraft_scene::shared::DeviceId::new(device.as_str()))
+                            {
+                                store.ws_hub.cache_authenticated_device(dev, owner);
+                                store.ws_hub.cache_profile_label(owner, label.clone());
+                            }
+                            Ok(ServiceResponse::Identity(outcome))
+                        }
+                        ServiceRequest::WsAuth => {
+                            let token = job.credential.as_deref().ok_or(Error::Session)?;
+                            let auth = store.identity_authenticate(token, worker_clock.now()).map_err(|error| match error {
+                                Error::Domain(DomainError::Unauthorized) => Error::Session,
+                                other => other,
+                            })?;
+                            if let (Ok(profile), Ok(device)) =
+                                (photocraft_scene::OwnerId::new(auth.profile.as_str()), photocraft_scene::shared::DeviceId::new(auth.device.as_str()))
+                            {
+                                store.ws_hub.cache_authenticated_device(device, profile);
+                            }
+                            Ok(ServiceResponse::WsAuth(auth))
+                        }
+                        ServiceRequest::WsVerifyCanvas { profile, device, canvas, epoch } => {
+                            store.ws_verify_canvas(profile, device, canvas, epoch).map(ServiceResponse::WsVerifyCanvas)
+                        }
+                        ServiceRequest::WsVerifyRoom { profile, device, room, epoch } => {
+                            store.ws_verify_room(profile, device, room, epoch).map(|(ep, rev)| ServiceResponse::WsVerifyRoom(ep, rev))
+                        }
                     }))
                     .unwrap_or(Err(Error::Storage));
                     let _ = job.reply.send(result);
@@ -283,11 +365,77 @@ async fn serve<L: axum::serve::Listener<Addr = SocketAddr>>(
             }
         }
     })?;
+    let (verify_tx, mut verify_rx) = tokio::sync::mpsc::channel::<ws::VerifyRequest>(128);
+    let verify_sender = sender.clone();
+    let verify_relay = tokio::spawn(async move {
+        while let Some(req) = verify_rx.recv().await {
+            let (svc_req, reply_kind) = match req {
+                ws::VerifyRequest::Canvas { profile, device, canvas, epoch, reply } => {
+                    (ServiceRequest::WsVerifyCanvas { profile, device, canvas, epoch }, VerifyReply::Canvas(reply))
+                }
+                ws::VerifyRequest::Room { profile, device, room, epoch, reply } => {
+                    (ServiceRequest::WsVerifyRoom { profile, device, room, epoch }, VerifyReply::Room(reply))
+                }
+            };
+            let (tx, rx) = oneshot::channel();
+            let mut job = Some(Job { credential: None, request: svc_req, reply: tx });
+            let mut dispatched = false;
+            for _ in 0..250 {
+                let Some(pending) = job.take() else { break };
+                match verify_sender.try_send(pending) {
+                    Ok(()) => {
+                        dispatched = true;
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        job = Some(returned);
+                        tokio::time::sleep(Duration::from_millis(4)).await;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+            if !dispatched {
+                match reply_kind {
+                    VerifyReply::Canvas(r) => {
+                        let _ = r.send(Err(Error::Busy));
+                    }
+                    VerifyReply::Room(r) => {
+                        let _ = r.send(Err(Error::Busy));
+                    }
+                }
+                continue;
+            }
+            tokio::spawn(async move {
+                let outcome = match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                    Ok(Ok(res)) => res,
+                    _ => Err(Error::Busy),
+                };
+                match reply_kind {
+                    VerifyReply::Canvas(r) => {
+                        let _ = r.send(match outcome {
+                            Ok(ServiceResponse::WsVerifyCanvas(rev)) => Ok(rev),
+                            Err(e) => Err(e),
+                            _ => Err(Error::Storage),
+                        });
+                    }
+                    VerifyReply::Room(r) => {
+                        let _ = r.send(match outcome {
+                            Ok(ServiceResponse::WsVerifyRoom(ep, rev)) => Ok((ep, rev)),
+                            Err(e) => Err(e),
+                            _ => Err(Error::Storage),
+                        });
+                    }
+                }
+            });
+        }
+    });
     let hosted = google.is_some();
-    let shared = Shared { sender, semaphore: Arc::new(Semaphore::new(QUEUE)), clock, rates: Arc::new(Mutex::new(Rates::default())), google };
+    let shutdown_hub = Arc::clone(&ws_hub);
+    let shared = Shared { sender, semaphore: Arc::new(Semaphore::new(QUEUE)), clock, rates: Arc::new(Mutex::new(Rates::default())), google, ws_hub, verify_tx };
     let router = Router::new()
         .route("/v1/rpc", post(rpc))
         .route("/v1/canvas", post(world_rpc))
+        .route("/v1/ws", get(ws_rpc))
         .route("/v1/auth", post(auth_rpc))
         .route("/v1/auth/config", get(auth_config))
         .route(
@@ -297,7 +445,14 @@ async fn serve<L: axum::serve::Listener<Addr = SocketAddr>>(
             }),
         )
         .with_state(shared);
-    let result = axum::serve(listener, router).with_graceful_shutdown(shutdown).await;
+    let result = axum::serve(listener, router.into_make_service_with_connect_info::<PeerAddr>())
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            shutdown_hub.kick_all();
+        })
+        .await;
+    verify_relay.abort();
+    let _ = verify_relay.await;
     // Router has been dropped by serve; wake checkpoint worker, stop authority worker first
     // (dropping prepared_rx so checkpoint worker cannot block on send), then join checkpoint worker.
     {
@@ -356,6 +511,17 @@ async fn rpc(State(shared): State<Shared>, request: Request) -> Response {
     }
 }
 
+fn client_ip(request: &Request) -> IpAddr {
+    let peer = request.extensions().get::<axum::extract::ConnectInfo<PeerAddr>>().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.0.ip());
+    if peer.is_loopback()
+        && let Some(xff) = request.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(ip) = xff.split(',').rev().find_map(|part| part.trim().parse::<IpAddr>().ok())
+    {
+        return ip;
+    }
+    peer
+}
+
 async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
     use photocraft_scene::world_protocol as wire;
     let Ok(_permit) = shared.semaphore.clone().try_acquire_owned() else { return fault(Error::Busy) };
@@ -369,6 +535,7 @@ async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
         Some(value) if photocraft_party::protocol::validate_secret(value).is_ok() => value.to_owned(),
         _ => return fault(DomainError::Unauthorized.into()),
     };
+    let ip = client_ip(&request);
     let bytes = match tokio::time::timeout(Duration::from_secs(10), to_bytes(request.into_body(), wire::MAX_REQUEST_BYTES)).await {
         Ok(Ok(bytes)) => bytes,
         _ => return fault(DomainError::Limit("canvas request size or transfer time").into()),
@@ -385,6 +552,14 @@ async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
     }
     if request.validate_bounds().is_err() {
         return fault(DomainError::Limit("canvas request bounds").into());
+    }
+    let is_invite_lookup = matches!(request.action, wire::Action::PreviewInvite { .. } | wire::Action::Accept { .. } | wire::Action::AcceptCode { .. });
+    if is_invite_lookup {
+        let now = shared.clock.now();
+        let allowed = shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invite_ip_allowed(ip, now);
+        if !allowed {
+            return fault(Error::Busy);
+        }
     }
     // Presence has a distinct bucket so dropped previews cannot exhaust durable writes.
     let kind = if matches!(
@@ -424,7 +599,13 @@ async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
             Ok(bytes) if bytes.len() <= wire::MAX_RESPONSE_BYTES => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
             _ => fault(DomainError::Limit("canvas response").into()),
         },
-        Ok(Ok(Err(error))) => fault(error),
+        Ok(Ok(Err(error))) => {
+            if is_invite_lookup && matches!(error, Error::Domain(DomainError::Unauthorized) | Error::Invalid(_)) {
+                let now = shared.clock.now();
+                shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_invite_ip_failure(ip, now);
+            }
+            fault(error)
+        }
         _ => fault(Error::Busy),
     }
 }
@@ -500,6 +681,84 @@ async fn auth_rpc(State(shared): State<Shared>, request: Request) -> Response {
         _ => fault(Error::Busy),
     }
 }
+enum VerifyReply {
+    Canvas(oneshot::Sender<Result<u64>>),
+    Room(oneshot::Sender<Result<(u64, u64)>>),
+}
+
+async fn ws_rpc(State(shared): State<Shared>, request: Request) -> Response {
+    if request.headers().contains_key(header::ORIGIN) {
+        return fault(DomainError::Unauthorized.into());
+    }
+    if request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| host.trim().is_empty() || host.chars().any(char::is_control))
+    {
+        return fault(DomainError::Unauthorized.into());
+    }
+    let credential = match request.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
+        Some(value) if photocraft_party::protocol::validate_secret(value).is_ok() => value.to_owned(),
+        _ => return fault(Error::Session),
+    };
+    let allowed = {
+        let mut rates = shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let minute = shared.clock.now() / 60000;
+        rates.entries.retain(|_, (old, _)| *old == minute);
+        let key = (crate::store::digest(credential.as_bytes()), 8);
+        if !rates.entries.contains_key(&key) && rates.entries.len() >= 1024 {
+            false
+        } else {
+            let counter = rates.entries.entry(key).or_insert((minute, 0));
+            counter.1 = counter.1.saturating_add(1);
+            counter.1 <= 120
+        }
+    };
+    if !allowed {
+        return fault(Error::Busy);
+    }
+
+    let auth = {
+        let Ok(_permit) = shared.semaphore.clone().try_acquire_owned() else {
+            return fault(Error::Busy);
+        };
+        let (reply, receive) = oneshot::channel();
+        if shared.sender.try_send(Job { credential: Some(credential.clone()), request: ServiceRequest::WsAuth, reply }).is_err() {
+            return fault(Error::Busy);
+        }
+        match tokio::time::timeout(Duration::from_secs(10), receive).await {
+            Ok(Ok(Ok(ServiceResponse::WsAuth(auth)))) => auth,
+            Ok(Ok(Err(error))) => return fault(error),
+            _ => return fault(Error::Busy),
+        }
+    };
+
+    let Ok(profile) = photocraft_scene::OwnerId::new(auth.profile.as_str()) else {
+        return fault(Error::Storage);
+    };
+    let Ok(device) = photocraft_scene::shared::DeviceId::new(auth.device.as_str()) else {
+        return fault(Error::Storage);
+    };
+    if !shared.ws_hub.can_accept(profile) {
+        return fault(Error::Busy);
+    }
+
+    let (mut parts, _body) = request.into_parts();
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &shared).await {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+
+    let hub = Arc::clone(&shared.ws_hub);
+    let verify_tx = shared.verify_tx.clone();
+    let clock = shared.clock.clone();
+    let token_digest = crate::store::digest(credential.as_bytes());
+    ws.max_message_size(photocraft_scene::world_protocol::MAX_WS_FRAME_BYTES)
+        .max_frame_size(photocraft_scene::world_protocol::MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| ws::serve_socket(socket, hub, verify_tx, clock, profile, device, token_digest))
+}
+
 fn fault(error: Error) -> Response {
     let (status, code) = match &error {
         Error::Session => (StatusCode::UNAUTHORIZED, "session"),

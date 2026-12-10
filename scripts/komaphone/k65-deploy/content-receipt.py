@@ -18,6 +18,7 @@ TABLES = {"rooms": "id", "archives": "room,revision", "objects": "id", "worlds":
 SCHEMA6_TABLES = {"world_meta": "canvas", "world_devices": "canvas,device",
                   "world_strokes_idx": "canvas,stroke", "world_media_idx": "canvas,media",
                   "world_tours_idx": "canvas,tour", "world_checkpoints": "canvas,revision"}
+SCHEMA7_TABLES = {**SCHEMA6_TABLES, "profile_prefs": "profile,canvas"}
 EVENT_ZLIB_MAGIC = b"KZ1\x00"
 MAX_CELL = 64 * 1024 * 1024
 
@@ -131,6 +132,8 @@ def inspect(path, expectations=None, require_populated=False):
         active_tables = dict(TABLES)
         if wschema == 6:
             active_tables.update(SCHEMA6_TABLES)
+        elif wschema == 7:
+            active_tables.update(SCHEMA7_TABLES)
         tables = {table: table_receipt(database, table, order) for table, order in active_tables.items()}
         objects = {}
         complete_bytes = complete_count = 0
@@ -172,16 +175,45 @@ def inspect(path, expectations=None, require_populated=False):
             if key not in games or games[key]["revision"] < summary["revision"]:
                 games[key] = summary
         canvases = {}
-        if wschema == 6:
+        if wschema in (6, 7):
+            if wschema == 7:
+                invite_cols = {row[1] for row in database.execute('PRAGMA table_info("world_invites")').fetchall()}
+                require("short_code_verifier" in invite_cols, "Schema 7 world_invites.short_code_verifier missing")
+                bad_codes = database.execute(
+                    "SELECT COUNT(*) FROM world_invites WHERE short_code_verifier IS NOT NULL AND "
+                    "(typeof(short_code_verifier)!='text' OR length(CAST(short_code_verifier AS BLOB))!=64 OR short_code_verifier GLOB '*[^0-9a-f]*')"
+                ).fetchone()[0]
+                require(bad_codes == 0, "Invalid Schema 7 short_code_verifier")
+                meta_cols = {row[1] for row in database.execute('PRAGMA table_info("world_meta")').fetchall()}
+                require("updated_ms" in meta_cols, "Schema 7 world_meta.updated_ms missing")
+                pref_cols = {row[1] for row in database.execute('PRAGMA table_info("profile_prefs")').fetchall()}
+                require({"profile", "canvas", "reviewed_revision", "bookmarks_json", "bookmarks_updated_ms", "updated_ms"}.issubset(pref_cols),
+                        "Schema 7 profile_prefs columns missing")
+                for p_prof, p_canvas, p_rev, p_bm_json, p_bm_ms, p_upd_ms in database.execute(
+                    "SELECT profile,canvas,reviewed_revision,bookmarks_json,bookmarks_updated_ms,updated_ms FROM profile_prefs"
+                ):
+                    identifier(p_prof)
+                    identifier(p_canvas)
+                    require(type(p_rev) is int and p_rev >= 0, "Invalid profile_prefs reviewed_revision")
+                    require(type(p_bm_ms) is int and p_bm_ms >= 0, "Invalid profile_prefs bookmarks_updated_ms")
+                    require(type(p_upd_ms) is int and p_upd_ms >= 0, "Invalid profile_prefs updated_ms")
+                    require(isinstance(p_bm_json, str) and len(p_bm_json.encode("utf-8")) <= 32 * 1024,
+                            "Invalid profile_prefs bookmarks_json")
+                    bookmarks = json.loads(p_bm_json)
+                    require(isinstance(bookmarks, list) and len(bookmarks) <= 128, "Invalid profile_prefs bookmarks list")
             for canvas, owner, initial_name, revision, state_body, digest in database.execute(
                 "SELECT id,owner,initial_name,revision,state,hash FROM worlds ORDER BY id"
             ):
-                require(len(state_body) == 0, "Schema 6 worlds.state must be empty")
+                require(len(state_body) == 0, "Schema 6/7 worlds.state must be empty")
                 meta = database.execute(
                     "SELECT chain_hash,stroke_count,media_count,tour_count FROM world_meta WHERE canvas=?",
                     (canvas,),
                 ).fetchone()
-                require(meta is not None and meta[0] == digest, "Canvas schema 6 metadata mismatch")
+                require(meta is not None and meta[0] == digest, "Canvas schema 6/7 metadata mismatch")
+                if wschema == 7:
+                    updated_ms = database.execute("SELECT updated_ms FROM world_meta WHERE canvas=?", (canvas,)).fetchone()
+                    require(updated_ms is not None and type(updated_ms[0]) is int and updated_ms[0] >= 0,
+                            "Canvas schema 7 updated_ms mismatch")
                 meta_chain, stroke_count, media_count, tour_count = meta
                 chain = chain_hash_init(canvas, owner, initial_name)
                 event_count = 0

@@ -99,7 +99,7 @@ fn shared_gpu_author_erase_readback_matches_cpu_oracle_at_native_and_high_dpi() 
         let side = (64.0 * density) as usize;
         let at = |x: usize, y: usize| pixels[y * side + x];
         let k = density as usize;
-        assert_eq!(at(32 * k, 32 * k), [255, 0, 0, 255], "erase must reveal lower author");
+        assert_eq!(at(32 * k, 32 * k), [255, 255, 255, 255], "shared-paper erase must erase all earlier authors to white paper");
         assert_eq!(at(32 * k, 20 * k), [0, 0, 255, 255]);
         assert_eq!(at(20 * k, 32 * k), [255, 0, 0, 255]);
         assert_eq!(at(2 * k, 2 * k), [255; 4]);
@@ -153,9 +153,30 @@ fn transient_preview_eraser_uses_its_author_layer_without_changing_retained_scen
     gpu.render(&mut indexed, &view, 1., 0, &mut |_| panic!()).unwrap();
     assert_eq!(readback(&gpu)[32 * 64 + 32], [0, 0, 255, 255]);
     gpu.render_with_previews(&mut indexed, &view, 1., 0, &mut |_| panic!(), std::slice::from_ref(&preview)).unwrap();
-    assert_eq!(readback(&gpu)[32 * 64 + 32], [255, 0, 0, 255]);
+    assert_eq!(readback(&gpu)[32 * 64 + 32], [255, 255, 255, 255]);
     assert_eq!(indexed.world().canonical_hash().unwrap(), hash);
-    assert!(gpu.render_with_previews(&mut indexed, &view, 1., 0, &mut |_| panic!(), &[preview.clone(), preview]).is_err());
+    assert!(gpu.render_with_previews(&mut indexed, &view, 1., 0, &mut |_| panic!(), &[preview.clone(), preview.clone()]).is_err());
+
+    // Author-local undo of the shared eraser restores both authors' earlier ink.
+    let mut undone = complete.clone();
+    undone
+        .apply(&AcceptedOp {
+            revision: 4,
+            op: WorldOp {
+                id: OpId::new(&hex(104)).unwrap(),
+                canvas: undone.canvas,
+                author: complete.strokes[&preview.stroke.id].stroke.owner,
+                device: complete.strokes[&preview.stroke.id].device,
+                sequence: undone.next_sequence(complete.strokes[&preview.stroke.id].device).unwrap(),
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: preview.stroke.id, visible: false },
+            },
+        })
+        .unwrap();
+    let mut undone_indexed = WorldRenderer::new(&undone).unwrap();
+    gpu.render(&mut undone_indexed, &view, 1., 0, &mut |_| panic!()).unwrap();
+    assert_eq!(readback(&gpu)[32 * 64 + 32], [0, 0, 255, 255]);
+    assert_eq!(readback(&gpu)[32 * 64 + 20], [255, 0, 0, 255]);
 }
 
 #[test]
@@ -204,7 +225,10 @@ fn unavailable_verified_media_keeps_other_art_visible_and_reports_pending_assets
     let view = Viewport { camera: coordinates::home(world.canvas), width: 64, height: 64 };
     gpu.render_available(&mut indexed, &view, 1., 0, &mut |_| Ok(None), &[]).unwrap();
     assert_eq!(gpu.stats.pending_assets, 1);
-    assert_eq!(readback(&gpu)[32 * 64 + 32], [255, 0, 0, 255]);
+    let px = readback(&gpu);
+    assert_eq!(px[32 * 64 + 32], [255, 255, 255, 255]);
+    assert_eq!(px[32 * 64 + 20], [255, 0, 0, 255]);
+    assert_eq!(px[20 * 64 + 32], [0, 0, 255, 255]);
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
 
@@ -512,7 +536,7 @@ fn async_animated_media_keeps_last_valid_frame_and_preserves_w4_order() {
             })
             .unwrap();
     }
-    // Author 0 erases a band through their own animated media (must not erase author 1's media).
+    // Author 0 erases a band across the shared paper (erasing both earlier media items).
     world
         .apply(&AcceptedOp {
             revision: 3,
@@ -663,19 +687,52 @@ fn cold_tile_live_draw_stays_nonblocking_and_converges_to_exact_w4() {
     assert!(!gpu.stats.is_refining);
     assert_eq!(mgr.stats().dynamic_split_bytes, 0);
 
-    // Start live green stroke on `d1` (< `d5`): Frame 1 must return immediately with `anim_pending_tiles > 0`
-    // (off-thread `WarmSplitBands` scheduled) without populating `DynamicSplitCache` synchronously on UI thread!
+    // 1. Under Truly Shared Paper, a live Normal green stroke on `d1` (< `d5`) uses Fast Path A immediately
+    //    without `DynamicSplitCache` warming (`anim_pending_tiles == 0`, `dynamic_split_bytes == 0`)!
     let live_stroke = mk_stroke(700, a1, vec![[-30.0, -10.0], [30.0, 10.0]], 24.0, [0.1, 0.85, 0.2, 1.0], false);
     let preview = SharedStroke { stroke: live_stroke.clone(), device: d1, provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
     let target_lod = gpu.target_lod(&view, 1.0).unwrap();
     let mut live_brush = LiveTileBrush::new(&live_stroke, target_lod).unwrap();
 
     gpu.present_interactive(&mut mgr, &view, 1.0, 0, std::slice::from_ref(&preview), Some(&mut live_brush), &mut resolve, false).unwrap();
-    assert!(gpu.stats.anim_pending_tiles > 0, "cold multi-author live tile must schedule async split warming off UI thread");
+    assert_eq!(gpu.stats.anim_pending_tiles, 0, "lower DeviceId Normal live stroke must use Fast Path A without WarmSplitBands");
+    assert_eq!(mgr.stats().dynamic_split_bytes, 0);
+    let fast_converged = readback(&gpu);
+    let mut gpu_ref = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+    gpu_ref.render_available(&mut renderer, &view, 1.0, 0, &mut |_| Ok(None), std::slice::from_ref(&preview)).unwrap();
+    let fast_expected = readback(&gpu_ref);
+    let fast_delta = fast_converged.iter().zip(&fast_expected).flat_map(|(a, b)| (0..4).map(move |c| a[c].abs_diff(b[c]))).max().unwrap_or(0);
+    assert!(fast_delta <= 1, "Fast Path A lower-DeviceId live stroke diverged from oracle by {fast_delta}/255");
 
-    // Drive frames until `WarmSplitBands` finishes: final GPU output MUST match blocking exact W4 render!
+    // 2. When a live stroke needs split-band isolation (e.g. `Multiply` blend mode) on a cold `DynamicSplitCache`,
+    //    Frame 1 must return immediately with `anim_pending_tiles > 0` (off-thread `WarmSplitBands` scheduled)
+    //    and converge to the exact blocking shared-paper oracle.
+    let mut mult_b = presets::find(&all, "Hard Round").unwrap().brush.clone();
+    mult_b.size = 24.0;
+    mult_b.color = [0.2, 0.6, 0.9, 1.0];
+    mult_b.mode = photocraft_color::BlendMode::Multiply;
+    let mult_sb = to_stroke_brush(&mult_b, 1.0, false).unwrap();
+    let mult_stroke = Stroke {
+        id: StrokeId::new(&hex(701)).unwrap(),
+        canvas,
+        owner: a1,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[-30.0, 10.0], [30.0, -10.0]],
+        width: 24.0,
+        color: Srgba { rgba: mult_b.color },
+        erase: false,
+        brush: Some(Box::new(mult_sb)),
+        samples: None,
+    };
+    let mult_preview = SharedStroke { stroke: mult_stroke.clone(), device: d1, provenance: None, visible: true, created_revision: 100, changed_revision: 100 };
+    let mut mult_live_brush = LiveTileBrush::new(&mult_stroke, target_lod).unwrap();
+
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, std::slice::from_ref(&mult_preview), Some(&mut mult_live_brush), &mut resolve, false).unwrap();
+    assert!(gpu.stats.anim_pending_tiles > 0, "cold non-Normal live tile must schedule async split warming off UI thread");
+
     for _ in 0..150 {
-        gpu.present_interactive(&mut mgr, &view, 1.0, 0, std::slice::from_ref(&preview), Some(&mut live_brush), &mut resolve, false).unwrap();
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, std::slice::from_ref(&mult_preview), Some(&mut mult_live_brush), &mut resolve, false).unwrap();
         if !gpu.stats.is_refining && gpu.stats.anim_pending_tiles == 0 {
             break;
         }
@@ -684,11 +741,10 @@ fn cold_tile_live_draw_stays_nonblocking_and_converges_to_exact_w4() {
     assert_eq!(gpu.stats.anim_pending_tiles, 0, "cold live tile must converge once WarmSplitBands completes");
     let converged = readback(&gpu);
 
-    let mut gpu_ref = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
-    gpu_ref.render_available(&mut renderer, &view, 1.0, 0, &mut |_| Ok(None), std::slice::from_ref(&preview)).unwrap();
+    gpu_ref.render_available(&mut renderer, &view, 1.0, 0, &mut |_| Ok(None), std::slice::from_ref(&mult_preview)).unwrap();
     let expected = readback(&gpu_ref);
     let max_delta = converged.iter().zip(&expected).flat_map(|(a, b)| (0..4).map(move |c| a[c].abs_diff(b[c]))).max().unwrap_or(0);
-    assert!(max_delta <= 1, "converged live GPU tile diverged from blocking W4 oracle by {max_delta}/255");
+    assert!(max_delta <= 1, "converged live GPU tile diverged from blocking oracle by {max_delta}/255");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
 

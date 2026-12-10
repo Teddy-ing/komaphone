@@ -60,16 +60,27 @@ impl Coordinator {
         if limit == 0 || limit > wire::MAX_PAGE || items.len() > limit as usize {
             return Err(other("Canvas directory page exceeds its requested limit"));
         }
-        let mut previous = after;
+        let mut previous = None;
+        let mut prev_sort_key: Option<(std::cmp::Reverse<u64>, String, CanvasId)> = None;
         for item in items {
-            if previous.is_some_and(|id| item.canvas <= id) || item.epoch == 0 || item.epoch > i64::MAX as u64 || item.revision > i64::MAX as u64 {
+            if after.is_some_and(|id| item.canvas == id)
+                || item.epoch == 0
+                || item.epoch > i64::MAX as u64
+                || item.revision > i64::MAX as u64
+                || item.updated_ms > i64::MAX as u64
+            {
                 return Err(other("Invalid canvas directory page identity or ordering"));
             }
             photocraft_scene::validate_name(&item.name).map_err(other)?;
             photocraft_scene::validate_name(&item.initial_name).map_err(other)?;
+            let sort_key = (std::cmp::Reverse(item.updated_ms), item.name.to_ascii_lowercase(), item.canvas);
+            if prev_sort_key.as_ref().is_some_and(|prev| sort_key <= *prev) {
+                return Err(other("Invalid canvas directory page identity or ordering"));
+            }
             if scan.present.len() == MAX_DIRECTORY || !scan.present.insert(item.canvas) {
                 return Err(other("Canvas directory exceeds its reconciliation limit or repeats an identity"));
             }
+            prev_sort_key = Some(sort_key);
             previous = Some(item.canvas);
         }
         if next.is_some() && (items.is_empty() || next != previous) {
@@ -84,6 +95,7 @@ impl Coordinator {
         let lease = self.lease()?.clone();
         let removed = self.queue.reconcile_directory(&lease, &scan.baseline, &scan.present)?;
         self.replicas.retain(|canvas, _| !removed.contains(canvas));
+        self.pending_cache.retain(|canvas, _| !removed.contains(canvas));
         self.outbound.retain(|event| !matches!(event, Event::State { info, .. } if removed.contains(&info.canvas)));
         // Fresh directory pages already replace the gallery. Only the selected
         // canvas needs an extra presentation invalidation, keeping output bounded.

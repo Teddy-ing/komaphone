@@ -249,28 +249,30 @@ fn section_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSetting
     ui.vertical(|ui| {
         ui.set_width(150.0);
         ui.spacing_mut().item_spacing.y = 1.0;
-        let (br_rect, br_resp) = ui.allocate_exact_size(vec2(150.0, 23.0), Sense::click());
-        if br_resp.hovered() {
-            ui.painter().rect_filled(br_rect, t.radius_sm, t.hover);
+        if !app.ui.world.open && !app.ui.canvas.open {
+            let (br_rect, br_resp) = ui.allocate_exact_size(vec2(150.0, 23.0), Sense::click());
+            if br_resp.hovered() {
+                ui.painter().rect_filled(br_rect, t.radius_sm, t.hover);
+            }
+            let icon_rect = egui::Rect::from_center_size(egui::pos2(br_rect.left() + 12.0, br_rect.center().y), vec2(13.0, 13.0));
+            icons::paint(ui, icon_rect, "brush", 12.0, if br_resp.hovered() { t.text } else { t.icon });
+            let galley = ui.painter().layout_no_wrap(tl!("Brushes").to_string(), theme::semibold(12.0), if br_resp.hovered() { t.text } else { t.text_dim });
+            ui.painter().galley(egui::pos2(br_rect.left() + 26.0, br_rect.center().y - galley.size().y / 2.0), galley, t.text);
+            if br_resp.clicked() {
+                let _ = crate::menus::invoke(app, ui.ctx(), "window.panel.brushes", json!({}));
+            }
+            ui.add_space(3.0);
+            widgets::hairline(ui);
+            ui.add_space(3.0);
         }
-        let icon_rect = egui::Rect::from_center_size(egui::pos2(br_rect.left() + 12.0, br_rect.center().y), vec2(13.0, 13.0));
-        icons::paint(ui, icon_rect, "brush", 12.0, if br_resp.hovered() { t.text } else { t.icon });
-        let galley = ui.painter().layout_no_wrap(tl!("Brushes").to_string(), theme::semibold(12.0), if br_resp.hovered() { t.text } else { t.text_dim });
-        ui.painter().galley(egui::pos2(br_rect.left() + 26.0, br_rect.center().y - galley.size().y / 2.0), galley, t.text);
-        if br_resp.clicked() {
-            let _ = crate::menus::invoke(app, ui.ctx(), "window.panel.brushes", json!({}));
-        }
-        ui.add_space(3.0);
-        widgets::hairline(ui);
-        ui.add_space(3.0);
         for (i, (name, has_box)) in SECTIONS.iter().enumerate() {
             let toggle_only = checkbox_only(i);
             // Group the switches with whitespace, not separators between individual rows.
             if i == CHECKBOX_ONLY_START {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
             }
             let sel = !toggle_only && app.ui.brush_section == i;
-            let (r, resp) = ui.allocate_exact_size(vec2(150.0, 23.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(150.0, 23.0), Sense::focusable_noninteractive());
             // Named for accessibility and for tests and agents that look sections up by name.
             if toggle_only {
                 let checked = section_flag(b, i).is_some_and(|flag| *flag);
@@ -278,40 +280,43 @@ fn section_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSetting
             } else {
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, tl!(*name)));
             }
+            let has_lock = i > 0;
+            let lock_left = r.right() - 22.0;
+            let box_rect = egui::Rect::from_center_size(egui::pos2(r.left() + 12.0, r.center().y), vec2(13.0, 13.0));
+            let label_left = if !toggle_only && *has_box { r.left() + 22.0 } else { r.left() };
+            let label_right = if has_lock { lock_left } else { r.right() };
+            let label_rect = egui::Rect::from_min_max(egui::pos2(label_left, r.top()), egui::pos2(label_right, r.bottom()));
+            let label_resp = ui.interact(label_rect, ui.scope_id().with(("brush-sec-label", i)), Sense::click());
+            let box_resp = (!toggle_only && *has_box).then(|| {
+                let resp = ui.interact(box_rect, ui.scope_id().with(("brush-sec-box", i)), Sense::click());
+                let checked = section_flag(b, i).is_some_and(|flag| *flag);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, crate::i18n::fmt(tl!("Enable {name}"), &[("name", tl!(*name))]))
+                });
+                resp
+            });
+            let lock_rect = egui::Rect::from_center_size(egui::pos2(r.right() - 11.0, r.center().y), vec2(18.0, 18.0));
+            let lock_resp = has_lock.then(|| ui.interact(lock_rect, ui.scope_id().with(("brush-sec-lock", i)), Sense::click()));
+            let row_hovered =
+                label_resp.hovered() || box_resp.as_ref().is_some_and(egui::Response::hovered) || lock_resp.as_ref().is_some_and(egui::Response::hovered);
             if sel {
                 ui.painter().rect_filled(r, t.radius_sm, t.accent_soft);
-            } else if resp.hovered() {
+            } else if row_hovered {
                 ui.painter().rect_filled(r, t.radius_sm, t.hover);
             }
-            let mut x = r.left() + 6.0;
+            let space_pressed = resp.has_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Space));
             if *has_box && let Some(flag) = section_flag(b, i) {
-                let br = egui::Rect::from_center_size(egui::pos2(x + 6.0, r.center().y), vec2(13.0, 13.0));
-                // A checkbox-only row is one accessible checkbox across its whole width. A
-                // controls section keeps its separate enable box and selectable label.
-                let box_resp = (!toggle_only).then(|| {
-                    let resp = ui.interact(br, ui.scope_id().with(("brush-sec-box", i)), Sense::click());
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::Role::CheckBox, true, *flag, crate::i18n::fmt(tl!("Enable {name}"), &[("name", tl!(*name))]))
-                    });
-                    resp
-                });
-                let on_lock = resp.interact_pointer_pos().is_some_and(|p| p.x > r.right() - 22.0);
-                // A press on the row (but not its lock) presses the box too: a release there
-                // turns the section on, or toggles a checkbox-only row (#4476).
-                let pressed = box_resp.as_ref().is_some_and(|b| b.is_pointer_button_down_on()) || (resp.is_pointer_button_down_on() && !on_lock);
-                let hovered = box_resp.as_ref().is_some_and(|b| b.hovered()) || (toggle_only && resp.hovered());
-                widgets::check_box(ui.painter(), br, *flag, hovered, pressed, &t);
-                if box_resp.is_some_and(|resp| resp.clicked()) || (toggle_only && resp.clicked() && !on_lock) {
+                let pressed = box_resp.as_ref().is_some_and(egui::Response::is_pointer_button_down_on) || label_resp.is_pointer_button_down_on();
+                let hovered = box_resp.as_ref().is_some_and(egui::Response::hovered) || (toggle_only && label_resp.hovered());
+                widgets::check_box(ui.painter(), box_rect, *flag, hovered, pressed, &t);
+                if box_resp.as_ref().is_some_and(egui::Response::clicked) || (toggle_only && (label_resp.clicked() || space_pressed)) {
                     *flag = !*flag;
-                } else if !toggle_only && resp.clicked() && !on_lock {
+                } else if !toggle_only && (label_resp.clicked() || space_pressed) {
                     *flag = true;
                 }
-                x += 20.0;
-            } else {
-                // No box (Brush Tip Shape): the name still starts in the names' column,
-                // as in Photoshop (#4282).
-                x += 20.0;
             }
+            // No box (Brush Tip Shape): the name still starts in the names' column, as in Photoshop (#4282).
+            let x = r.left() + 26.0;
             let color = if sel { t.text } else { t.text_dim };
             let font = if i == 0 { theme::semibold(12.0) } else { theme::medium(12.0) };
             let mut job = egui::text::LayoutJob::simple_singleline(tl!(name).to_string(), font, color);
@@ -319,26 +324,22 @@ fn section_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSetting
             let galley = ui.painter().layout_job(job);
             let elided = galley.elided;
             ui.painter().galley(egui::pos2(x, r.center().y - galley.size().y / 2.0), galley, color);
-            let resp = if elided { resp.on_hover_text(tl!(name)) } else { resp };
-            let mut lock_clicked = false;
-            if let Some(lock) = section_lock(b, i) {
-                let lr = egui::Rect::from_center_size(egui::pos2(r.right() - 11.0, r.center().y), vec2(18.0, 18.0));
-                let lresp = ui.interact(lr, ui.scope_id().with(("brush-sec-lock", i)), Sense::click());
+            let label_resp = if elided { label_resp.on_hover_text(tl!(name)) } else { label_resp };
+            if let (Some(lock), Some(lresp)) = (section_lock(b, i), lock_resp) {
                 lresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *lock, format!("{}: {}", tl!("Lock"), tl!(*name))));
                 // Like Photoshop: lock icons stay visible on every lockable section row.
                 let tint = if *lock { t.text } else { t.text_faint };
-                icons::paint(ui, lr, if *lock { "lock" } else { "lock-open" }, 12.0, tint);
+                icons::paint(ui, lock_rect, if *lock { "lock" } else { "lock-open" }, 12.0, tint);
                 if lresp.has_focus() {
-                    ui.painter().rect_stroke(lr, t.radius_sm, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(lock_rect, t.radius_sm, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
                 }
                 let tip =
                     if *lock { tl!("Unlock: picking a preset replaces these settings") } else { tl!("Lock: keep these settings when picking another preset") };
                 if lresp.on_hover_text(tip).clicked() {
                     *lock = !*lock;
-                    lock_clicked = true;
                 }
             }
-            if !toggle_only && resp.clicked() && !lock_clicked {
+            if !toggle_only && (label_resp.clicked() || space_pressed) {
                 app.ui.brush_section = i;
             }
             if i == 0 {

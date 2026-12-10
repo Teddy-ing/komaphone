@@ -1127,3 +1127,59 @@ fn opening_an_open_file_again_shows_its_tab() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[test]
+fn parse_komaphone_join_uri_accepts_short_code_token_and_endpoint() {
+    let parsed = parse_komaphone_join_uri("komaphone://join/ABCD-EFGH?endpoint=https%3A%2F%2Fkomaphone.example.org").unwrap();
+    assert_eq!(parsed.code_or_token, "ABCD-EFGH");
+    assert_eq!(parsed.endpoint.as_deref(), Some("https://komaphone.example.org"));
+    let loopback = parse_komaphone_join_uri("komaphone://join/ABCD-EFGH?endpoint=http://127.0.0.1:8080/").unwrap();
+    assert_eq!(loopback.endpoint.as_deref(), Some("http://127.0.0.1:8080"));
+    let plain = parse_komaphone_join_uri("KOMAPHONE://join/tok_secret_123").unwrap();
+    assert_eq!(plain.code_or_token, "tok_secret_123");
+    assert_eq!(plain.endpoint, None);
+}
+
+#[test]
+fn parse_komaphone_join_uri_rejects_bad_uris_and_redacts_debug() {
+    let parsed = parse_komaphone_join_uri("komaphone://join/SECRET_TOKEN_XYZ").unwrap();
+    let dbg = format!("{parsed:?}");
+    assert!(!dbg.contains("SECRET_TOKEN_XYZ"), "Debug output must redact invite secret: {dbg}");
+    assert!(dbg.contains("<redacted>"));
+
+    for bad in [
+        "https://komaphone.example.org/join/ABCD-EFGH",
+        "komaphone://leave/ABCD-EFGH",
+        "komaphone://join/",
+        "komaphone://join/ABCD?endpoint=http://remote.example.com",
+        "komaphone://join/ABCD?endpoint=https://bad..host",
+        "komaphone://join/ABCD\nEFGH",
+    ] {
+        assert!(parse_komaphone_join_uri(bad).is_err(), "should reject invalid URI: {bad}");
+    }
+}
+
+#[test]
+fn os_event_open_routes_komaphone_uri_without_touching_local_documents() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    let queue = Arc::new(Mutex::new(VecDeque::from([crate::OsEvent::Open(vec![
+        "komaphone://join/ABCD-EFGH?endpoint=https%3A%2F%2Fkomaphone.example.org".to_owned(),
+    ])])));
+    let q = Arc::clone(&queue);
+    let services = Services { os_events: Some(Box::new(move || q.lock().unwrap().drain(..).collect())), ..Default::default() };
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+    app.ui.komaphone.enabled = true;
+
+    let ctx = egui::Context::default();
+    app.drain_os_events(&ctx);
+    assert!(app.session.documents().is_empty(), "komaphone:// deep link must never open as a local document");
+    assert!(app.ui.world.open, "komaphone:// deep link opens Shared Canvases");
+    assert_eq!(app.ui.world.accept_code, "ABCD-EFGH");
+    assert_eq!(app.ui.world.pending_invite_endpoint.as_deref(), Some("https://komaphone.example.org"));
+    assert_eq!(
+        app.ui.world.pending_deep_link.as_ref().map(|d| d.code_or_token.as_str()),
+        Some("ABCD-EFGH"),
+        "while offline/disconnected, pending_deep_link waits for connection before previewInvite"
+    );
+}

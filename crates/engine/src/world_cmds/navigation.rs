@@ -26,13 +26,35 @@ struct FlightControl {
 }
 
 pub(super) fn save(s: &mut Session, viewer: crate::worlds::Viewer) -> Result<Value> {
+    let canvas = active(s)?.info.canvas;
     let old = active(s)?.viewer.clone();
+    let old_reviewed = old.review.as_ref().map_or(0, |r| r.reviewed_revision);
+    let new_reviewed = viewer.review.as_ref().map_or(0, |r| r.reviewed_revision);
+    let reviewed_advanced = new_reviewed > old_reviewed;
+    let bookmarks_changed = old.bookmarks != viewer.bookmarks;
+    let review_closed = old.review.as_ref().is_some_and(|r| r.interval.is_some()) && viewer.review.as_ref().is_none_or(|r| r.interval.is_none());
+    let old_prefs = if reviewed_advanced || bookmarks_changed {
+        let prev = s.worlds.prefs_snapshot_for_rollback(canvas);
+        s.mark_world_prefs_changed(canvas, bookmarks_changed);
+        Some(prev)
+    } else {
+        None
+    };
     s.worlds.active.as_mut().ok_or_else(|| error("Open a shared canvas first"))?.viewer = viewer;
     if let Err(error) = s.world_save_view() {
         if let Some(active) = &mut s.worlds.active {
             active.viewer = old;
         }
+        if let Some(prev) = old_prefs {
+            s.worlds.restore_prefs_snapshot(canvas, prev);
+        }
         return Err(error);
+    }
+    if reviewed_advanced || bookmarks_changed {
+        s.push_world_prefs(canvas, bookmarks_changed);
+    }
+    if review_closed {
+        s.apply_pending_remote_prefs(canvas);
     }
     Ok(json!({"pending":true,"saved":false}))
 }

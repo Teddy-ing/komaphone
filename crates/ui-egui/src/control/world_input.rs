@@ -78,6 +78,7 @@ mod tests {
                 initial_name: "Synthetic world".into(),
                 revision: 0,
                 epoch: 1,
+                updated_ms: 0,
                 import_origin: None,
             },
             canonical: world.clone(),

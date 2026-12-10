@@ -596,6 +596,9 @@ fn parse_request(line: &str, token: &str) -> Option<(Vec<String>, Duration)> {
         return None;
     }
     let paths = open.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()?;
+    if paths.iter().any(|p| crate::komaphone_launch::is_komaphone_uri(p) && crate::komaphone_launch::parse_join_uri(p).is_err()) {
+        return None;
+    }
     let wait = Duration::from_millis(v.get("wait_ms").and_then(Value::as_u64).unwrap_or(0));
     Some((paths, wait))
 }
@@ -621,8 +624,11 @@ fn send(endpoint: &Endpoint, token: &str, paths: &[String], deadline: Instant) -
 }
 
 /// Absolute form of a command-line path, so the running instance (another working directory)
-/// opens the same file.
+/// opens the same file. `komaphone://` deep links are preserved verbatim.
 pub fn absolute(path: &str) -> String {
+    if crate::komaphone_launch::is_komaphone_uri(path) {
+        return path.to_string();
+    }
     std::path::absolute(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
 }
 

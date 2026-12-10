@@ -365,3 +365,19 @@ fn an_environment_override_counts_as_a_process_option() {
     let reason = skip_reason(&LaunchContext { launch_options: &with(&[("PHOTOCRAFT_PRESENT_MODE", "novsync")]), ..base });
     assert!(reason.as_deref().is_some_and(|r| r.contains("--present-mode")), "{reason:?}");
 }
+
+#[test]
+fn komaphone_deep_link_uris_are_not_absolutized_and_forward_verbatim() {
+    let uri = "komaphone://join/ABCD-EFGH?endpoint=https://sync.example.com";
+    assert_eq!(absolute(uri), uri);
+
+    let dir = temp_dir("komaphone-uri");
+    let primary = primary(&dir);
+    let mut ui = primary.connect(&egui::Context::default());
+    let forwarded = [absolute(uri)];
+    let second = launch(&dir, &[&forwarded[0]], TIMING);
+    assert_eq!(drain(&mut ui, 1), vec![OsEvent::Open(vec![uri.to_string()])]);
+    assert!(matches!(second.join().unwrap(), Launch::Forwarded));
+    drop(primary);
+    let _ = std::fs::remove_dir_all(&dir);
+}

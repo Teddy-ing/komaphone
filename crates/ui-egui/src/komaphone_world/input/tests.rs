@@ -17,7 +17,16 @@ fn fixture() -> (PhotocraftApp, egui::Context, Viewport) {
     app.session.worlds.account =
         Some(Account { endpoint: "http://127.0.0.1:41234".into(), profile: owner, device: DeviceId::new("33333333333333333333333333333333").unwrap() });
     app.session.worlds.active = Some(Canvas {
-        info: CanvasSummary { canvas, owner, name: world.name.clone(), initial_name: world.name.clone(), revision: 0, epoch: 1, import_origin: None },
+        info: CanvasSummary {
+            canvas,
+            owner,
+            name: world.name.clone(),
+            initial_name: world.name.clone(),
+            revision: 0,
+            epoch: 1,
+            updated_ms: 0,
+            import_origin: None,
+        },
         canonical: world.clone(),
         display: world,
         pending: 0,
@@ -187,6 +196,7 @@ fn same_stroke_identity_on_another_canvas_never_consumes_the_retained_original_d
                 initial_name: world.name.clone(),
                 revision: 1,
                 epoch: 1,
+                updated_ms: 0,
                 import_origin: None,
             },
             canonical: Arc::clone(&world),

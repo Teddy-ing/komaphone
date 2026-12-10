@@ -1,16 +1,15 @@
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use image::{ImageDecoder, ImageEncoder, ImageReader};
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{AcceptedOp, DeviceId, MediaId, WorldState};
+use photocraft_scene::shared::{AcceptedOp, MediaId, WorldState};
 use photocraft_scene::spatial::{WorldRect, viewport_world_rect, world_rect_to_screen};
 use photocraft_scene::{StrokeId, Viewport, coordinates, render, round};
 use sha2::{Digest, Sha256};
 
 use super::{RenderStats, WorldImage};
-use crate::world_tiles::{SceneObject, SummaryEpoch, SummaryKey, WorldSceneIndex};
+use crate::world_tiles::{ChronologicalKey, SceneObject, SummaryEpoch, SummaryKey, WorldSceneIndex};
 use crate::{EngineError, Result};
 
 mod exports;
@@ -35,7 +34,7 @@ enum ExportItem {
 /// A pinned scene and octave-bucketed `WorldSceneIndex`, reused across camera,
 /// incremental review/edit updates, tiled GPU presentation, and CPU exports.
 /// Lifts the legacy `MAX_VISIBLE_STROKES = 4,096` overview ceiling via bounded
-/// sparse micro-summaries while preserving exact `(DeviceId, created_revision)` order.
+/// sparse micro-summaries while preserving exact global chronological shared-paper order.
 #[derive(Clone)]
 pub struct WorldRenderer {
     index: Arc<WorldSceneIndex>,
@@ -137,7 +136,7 @@ impl WorldRenderer {
                 continue;
             }
             if let Some(entry) = self.index.entry(obj) {
-                ordered.push((entry.device, entry.created_rev, obj));
+                ordered.push((ChronologicalKey::entry(entry), obj));
             }
         }
         if !query.summaries.is_empty() && ordered.len() < 4096 {
@@ -154,13 +153,13 @@ impl WorldRenderer {
                     continue;
                 }
                 if let Some(entry) = self.index.entry(obj) {
-                    ordered.push((entry.device, entry.created_rev, obj));
+                    ordered.push((ChronologicalKey::entry(entry), obj));
                 }
             }
         }
-        ordered.sort_unstable();
+        ordered.sort_unstable_by_key(|(k, _)| *k);
         let mut result = Vec::with_capacity(ordered.len());
-        for (_, _, obj) in ordered {
+        for (_, obj) in ordered {
             match obj {
                 SceneObject::Stroke(id) => {
                     let mut shared = self.world().strokes.get(&id).ok_or_else(|| error("Missing visible stroke"))?.clone();
@@ -209,79 +208,76 @@ impl WorldRenderer {
         let mut output = vec![[1.0; 4]; count];
         let mut layer = LayerBuffer::new(count);
 
-        for items in plan.values() {
-            for (_, _, item) in items {
-                if !progress() {
-                    return Err(error("Export cancelled; saved artwork is unchanged"));
-                }
-                match item {
-                    ExportItem::Stroke(id) => {
-                        let source = &self.index.world().strokes.get(id).ok_or_else(|| error("Missing stroke"))?.stroke;
-                        let extent = stroke_extent(source);
-                        let scale = coordinates::scale_ratio(source.anchor.depth, &view.camera).map_err(other)?;
-                        let summary;
-                        let stroke = if extent * scale <= 2.0 {
-                            summary = render::decimate(source, photocraft_scene::MAX_SUMMARY_POINTS).map_err(other)?;
-                            &summary
-                        } else {
-                            source
-                        };
-                        self.stats.source_points += stroke.points.len();
-                        let mut stroke_work = 0u64;
-                        if stroke.brush.is_some() {
-                            if let Some(raster) = crate::world_brush::rasterize_world_stroke(stroke, view, 1.0, &mut stroke_work, MAX_STROKE_RASTER_SAMPLES)? {
-                                self.stats.raster_samples = self.stats.raster_samples.saturating_add(stroke_work);
-                                layer.composite_brush(&raster, view.width);
-                                self.stats.rendered_objects += 1;
-                            }
-                        } else if let Some(projected) = render::project(stroke, view).map_err(other)? {
-                            let mesh =
-                                round::mesh(&projected.paths, projected.width, [view.width, view.height], 1.0, round::MAX_MESH_VERTICES).map_err(other)?;
-                            for triangle in mesh.indices.chunks_exact(3) {
-                                let a = mesh.vertices.get(triangle[0] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
-                                let b = mesh.vertices.get(triangle[1] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
-                                let c = mesh.vertices.get(triangle[2] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
-                                layer.triangle([a.position, b.position, c.position], [a.coverage, b.coverage, c.coverage], view, &mut stroke_work)?;
-                            }
-                            for polygon in &projected.fills {
-                                if let Some(&first) = polygon.first() {
-                                    for edge in polygon.get(1..).unwrap_or_default().windows(2) {
-                                        layer.triangle([first, edge[0], edge[1]], [1.0; 3], view, &mut stroke_work)?;
-                                    }
-                                }
-                            }
+        for (_, item) in &plan {
+            if !progress() {
+                return Err(error("Export cancelled; saved artwork is unchanged"));
+            }
+            match item {
+                ExportItem::Stroke(id) => {
+                    let source = &self.index.world().strokes.get(id).ok_or_else(|| error("Missing stroke"))?.stroke;
+                    let extent = stroke_extent(source);
+                    let scale = coordinates::scale_ratio(source.anchor.depth, &view.camera).map_err(other)?;
+                    let summary;
+                    let stroke = if extent * scale <= 2.0 {
+                        summary = render::decimate(source, photocraft_scene::MAX_SUMMARY_POINTS).map_err(other)?;
+                        &summary
+                    } else {
+                        source
+                    };
+                    self.stats.source_points += stroke.points.len();
+                    let mut stroke_work = 0u64;
+                    if stroke.brush.is_some() {
+                        if let Some(raster) = crate::world_brush::rasterize_world_stroke(stroke, view, 1.0, &mut stroke_work, MAX_STROKE_RASTER_SAMPLES)? {
                             self.stats.raster_samples = self.stats.raster_samples.saturating_add(stroke_work);
-                            layer.apply_coverage(projected.color.rgba, projected.erase);
+                            layer.composite_brush(&raster, view.width);
                             self.stats.rendered_objects += 1;
                         }
-                    }
-                    ExportItem::Media(id) => {
-                        let media = self.world().media.get(id).ok_or_else(|| error("Missing media"))?.media.clone();
-                        let (_, descriptor) = media.frame_at(elapsed_ms).map_err(other)?;
-                        if self.decoded.as_ref().is_none_or(|(cached, _)| cached != descriptor) {
-                            self.decoded = Some((descriptor.clone(), decode_frame(descriptor, &resolve(descriptor)?)?));
+                    } else if let Some(projected) = render::project(stroke, view).map_err(other)? {
+                        let mesh = round::mesh(&projected.paths, projected.width, [view.width, view.height], 1.0, round::MAX_MESH_VERTICES).map_err(other)?;
+                        for triangle in mesh.indices.chunks_exact(3) {
+                            let a = mesh.vertices.get(triangle[0] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
+                            let b = mesh.vertices.get(triangle[1] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
+                            let c = mesh.vertices.get(triangle[2] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
+                            layer.triangle([a.position, b.position, c.position], [a.coverage, b.coverage, c.coverage], view, &mut stroke_work)?;
                         }
-                        let image = &self.decoded.as_ref().ok_or_else(|| error("Missing decoded frame"))?.1;
-                        self.stats.decoded_asset_bytes = image.as_raw().len();
-                        let start = coordinates::point_to_screen(view, coordinates::point(&media.anchor, media.offset).map_err(other)?).map_err(other)?;
-                        let end = coordinates::point_to_screen(
-                            view,
-                            coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(other)?,
-                        )
-                        .map_err(other)?;
-                        let mut media_work = 0u64;
-                        layer.image(image, start, end, view, &mut media_work)?;
-                        self.stats.raster_samples = self.stats.raster_samples.saturating_add(media_work);
-                        self.stats.rendered_objects += 1;
-                    }
-                    ExportItem::Summary(skey, epoch) => {
-                        layer.summary(*skey, epoch, view)?;
+                        for polygon in &projected.fills {
+                            if let Some(&first) = polygon.first() {
+                                for edge in polygon.get(1..).unwrap_or_default().windows(2) {
+                                    layer.triangle([first, edge[0], edge[1]], [1.0; 3], view, &mut stroke_work)?;
+                                }
+                            }
+                        }
+                        self.stats.raster_samples = self.stats.raster_samples.saturating_add(stroke_work);
+                        layer.apply_coverage(projected.color.rgba, projected.erase);
                         self.stats.rendered_objects += 1;
                     }
                 }
+                ExportItem::Media(id) => {
+                    let media = self.world().media.get(id).ok_or_else(|| error("Missing media"))?.media.clone();
+                    let (_, descriptor) = media.frame_at(elapsed_ms).map_err(other)?;
+                    if self.decoded.as_ref().is_none_or(|(cached, _)| cached != descriptor) {
+                        self.decoded = Some((descriptor.clone(), decode_frame(descriptor, &resolve(descriptor)?)?));
+                    }
+                    let image = &self.decoded.as_ref().ok_or_else(|| error("Missing decoded frame"))?.1;
+                    self.stats.decoded_asset_bytes = image.as_raw().len();
+                    let start = coordinates::point_to_screen(view, coordinates::point(&media.anchor, media.offset).map_err(other)?).map_err(other)?;
+                    let end = coordinates::point_to_screen(
+                        view,
+                        coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(other)?,
+                    )
+                    .map_err(other)?;
+                    let mut media_work = 0u64;
+                    layer.image(image, start, end, view, &mut media_work)?;
+                    self.stats.raster_samples = self.stats.raster_samples.saturating_add(media_work);
+                    self.stats.rendered_objects += 1;
+                }
+                ExportItem::Summary(skey, epoch) => {
+                    layer.summary(*skey, epoch, view)?;
+                    self.stats.rendered_objects += 1;
+                }
             }
-            layer.composite(&mut output);
         }
+        layer.composite(&mut output);
         Ok(WorldImage { width: view.width, height: view.height, pixels: output })
     }
 }
@@ -307,50 +303,44 @@ fn media_intersects_screen(world: &WorldState, id: MediaId, view: &Viewport) -> 
     Ok(!(end[0] <= 0.0 || end[1] <= 0.0 || start[0] >= f64::from(view.width) || start[1] >= f64::from(view.height)))
 }
 
-type ExportDeviceMap = BTreeMap<DeviceId, Vec<(u64, u8, ExportItem)>>;
-
-fn build_export_plan(index: &WorldSceneIndex, query: &crate::world_tiles::TileQuery, view: &Viewport) -> Result<ExportDeviceMap> {
-    let mut plan: ExportDeviceMap = BTreeMap::new();
-    let mut direct_revs: BTreeMap<DeviceId, Vec<(u64, WorldRect)>> = BTreeMap::new();
+fn build_export_plan(index: &WorldSceneIndex, query: &crate::world_tiles::TileQuery, view: &Viewport) -> Result<Vec<(ChronologicalKey, ExportItem)>> {
+    let mut plan: Vec<(ChronologicalKey, ExportItem)> = Vec::with_capacity(query.direct.len() + query.summaries.len());
+    let mut direct_revs: Vec<(u64, WorldRect)> = Vec::with_capacity(query.direct.len());
     for &obj in &query.direct {
         let Some(entry) = index.entry(obj) else { continue };
         match obj {
             SceneObject::Stroke(id) => {
-                plan.entry(entry.device).or_default().push((entry.created_rev, 0, ExportItem::Stroke(id)));
-                direct_revs.entry(entry.device).or_default().push((entry.created_rev, entry.rect));
+                plan.push((ChronologicalKey::stroke(entry.created_rev, entry.device, id), ExportItem::Stroke(id)));
+                direct_revs.push((entry.created_rev, entry.rect));
             }
             SceneObject::Media(id) => {
                 if !media_intersects_screen(index.world(), id, view)? {
                     continue;
                 }
-                plan.entry(entry.device).or_default().push((entry.created_rev, 1, ExportItem::Media(id)));
-                direct_revs.entry(entry.device).or_default().push((entry.created_rev, entry.rect));
+                plan.push((ChronologicalKey::media(entry.created_rev, entry.device, id), ExportItem::Media(id)));
+                direct_revs.push((entry.created_rev, entry.rect));
             }
         }
     }
-    for (skey, dev, epoch) in &query.summaries {
+    for (skey, epoch) in &query.summaries {
         let srect = skey.world_rect();
         let mut splits = Vec::new();
-        if let Some(revs) = direct_revs.get(dev) {
-            for &(rev, drect) in revs {
-                if rev > epoch.min_rev && rev < epoch.max_rev && drect.intersects(&srect) {
-                    splits.push(rev);
-                }
+        for &(rev, drect) in &direct_revs {
+            if rev > epoch.min_rev && rev < epoch.max_rev && drect.intersects(&srect) {
+                splits.push(rev);
             }
         }
         if splits.is_empty() {
-            plan.entry(*dev).or_default().push((epoch.min_rev, 2, ExportItem::Summary(*skey, epoch.clone())));
+            plan.push((ChronologicalKey::summary(epoch.min_rev, *skey), ExportItem::Summary(*skey, epoch.clone())));
         } else {
             splits.sort_unstable();
             splits.dedup();
-            for sub in index.split_summary_epochs(*skey, *dev, &splits) {
-                plan.entry(*dev).or_default().push((sub.min_rev, 2, ExportItem::Summary(*skey, sub)));
+            for sub in index.split_summary_epochs(*skey, &splits) {
+                plan.push((ChronologicalKey::summary(sub.min_rev, *skey), ExportItem::Summary(*skey, sub)));
             }
         }
     }
-    for items in plan.values_mut() {
-        items.sort_by_key(|&(rev, kind, _)| (rev, kind));
-    }
+    plan.sort_by_key(|(k, _)| *k);
     Ok(plan)
 }
 
@@ -600,4 +590,121 @@ pub fn encode_png(image: &WorldImage) -> Result<Vec<u8>> {
 
 pub fn media_asset_hash(bytes: &[u8]) -> Result<AssetHash> {
     AssetHash::new(&format!("{:x}", Sha256::digest(bytes))).map_err(other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photocraft_color::BlendMode;
+    use photocraft_paint::presets;
+    use photocraft_scene::shared::{DeviceId, Edit, OpId, WorldOp};
+    use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke};
+
+    use crate::world_brush::to_stroke_brush;
+    use crate::world_tiles::{TileComposeParams, WorldSceneIndex, compose_world_tile};
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+    fn cid() -> CanvasId {
+        CanvasId::new(&hex(1)).unwrap()
+    }
+    fn owner(n: u128) -> OwnerId {
+        OwnerId::new(&hex(10 + n)).unwrap()
+    }
+    fn dev(n: u128) -> DeviceId {
+        DeviceId::new(&hex(100 + n)).unwrap()
+    }
+    fn append(world: &mut WorldState, writer: u128, action: Edit) {
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(dev(writer)).unwrap();
+        world
+            .apply(&AcceptedOp {
+                revision: rev,
+                op: WorldOp {
+                    id: OpId::new(&hex(30_000 + u128::from(rev))).unwrap(),
+                    canvas: world.canvas,
+                    author: owner(writer),
+                    device: dev(writer),
+                    sequence: seq,
+                    authority_epoch: 1,
+                    action,
+                },
+            })
+            .unwrap();
+    }
+    fn brush_stroke(id: u128, writer: u128, color: [f32; 4], opacity: f32, erase: bool, pts: Vec<[f64; 2]>, width: f32) -> Stroke {
+        let all = presets::builtin();
+        let mut b = presets::find(&all, "Hard Round").unwrap().brush.clone();
+        b.size = width;
+        b.color = color;
+        b.opacity = opacity;
+        b.erase = erase;
+        b.mode = BlendMode::Normal;
+        let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+        Stroke {
+            id: StrokeId::new(&hex(id)).unwrap(),
+            canvas: cid(),
+            owner: owner(writer),
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: pts,
+            width: f64::from(b.size),
+            color: Srgba { rgba: b.color },
+            erase: b.erase,
+            brush: Some(Box::new(sb)),
+            samples: None,
+        }
+    }
+
+    #[test]
+    fn world_renderer_matches_shared_paper_tile_compose_across_authors_and_eraser_undo() {
+        for (a, b) in [(1u128, 8u128), (8u128, 1u128)] {
+            let mut world = WorldState::new(cid(), owner(0), "Export Parity".into()).unwrap();
+            append(&mut world, a, Edit::AddStroke { stroke: brush_stroke(1, a, [1.0, 0.0, 0.0, 1.0], 0.6, false, vec![[30.0, 50.0], [90.0, 50.0]], 20.0) });
+            append(&mut world, b, Edit::AddStroke { stroke: brush_stroke(2, b, [0.0, 0.0, 1.0, 1.0], 0.6, false, vec![[60.0, 20.0], [60.0, 80.0]], 20.0) });
+            let erase_id = StrokeId::new(&hex(3)).unwrap();
+            append(&mut world, a, Edit::AddStroke { stroke: brush_stroke(3, a, [0.0; 4], 1.0, true, vec![[60.0, 50.0]], 16.0) });
+
+            let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+            let mut no_media = |_: &MediaFrame| Err(error("unexpected media"));
+            let exported = rgba8(&render_view(&world, &view, 0, &mut no_media).unwrap()).unwrap();
+
+            let index = WorldSceneIndex::new(&world).unwrap();
+            let lod = photocraft_scene::spatial::select_target_lod(&view, 1.0, 144, None).unwrap();
+            let tile = photocraft_scene::spatial::TileKey::new(lod, 0, 0).unwrap();
+            let tiled = compose_world_tile(
+                &TileComposeParams {
+                    index: &index,
+                    tile,
+                    scope_gen: 1,
+                    validated_seq: 1,
+                    elapsed_ms: 0,
+                    previews: &[],
+                    live_brush: None,
+                    allow_parallel_brush: false,
+                    cancel: None,
+                },
+                None,
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+            // Compare world coordinates (60, 50) (erased white), (40, 50), and (60, 30) between export and tile.
+            // With `coordinates::home(cid())` on 256×256, world (0,0) maps to screen (128, 128).
+            for (x, y) in [(60usize, 50usize), (40, 50), (60, 30)] {
+                let exp_off = ((128 + y) * 256 + (128 + x)) * 4;
+                let tile_off = ((y + 2) * 260 + (x + 2)) * 4;
+                for c in 0..4 {
+                    assert!(exported[exp_off + c].abs_diff(tiled.rgba8[tile_off + c]) <= 1, "mismatch at ({x},{y}) ch {c}");
+                }
+            }
+            let erased_off = ((128 + 50) * 256 + (128 + 60)) * 4;
+            assert_eq!(&exported[erased_off..erased_off + 4], &[255, 255, 255, 255]);
+
+            // Undo eraser restores both authors' overlapping marks identically in export!
+            append(&mut world, a, Edit::SetStrokeVisible { stroke: erase_id, visible: false });
+            let restored = rgba8(&render_view(&world, &view, 0, &mut no_media).unwrap()).unwrap();
+            assert!(restored[erased_off + 2] > restored[erased_off], "blue (rev 2) should be over red (rev 1) at (60,50)");
+        }
+    }
 }

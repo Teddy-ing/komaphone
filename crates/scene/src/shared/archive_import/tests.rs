@@ -231,6 +231,7 @@ fn actor_bound_rejects_129_without_mutation_and_worst_page_fits_response_budget(
         revision: i64::MAX as u64,
         epoch: i64::MAX as u64,
         import_origin: accepted.import_origin,
+        updated_ms: u64::MAX,
     };
     let bytes = serde_json::to_vec(&Response::Canvases { items: vec![summary; 128], next: Some(canvas(99)) }).unwrap();
     assert!(bytes.len() < crate::world_protocol::MAX_RESPONSE_BYTES, "{} bytes", bytes.len());

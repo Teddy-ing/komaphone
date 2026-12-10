@@ -249,8 +249,9 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     // Escape and Enter close it once this frame's edits are in (a typed size applies), unless they
-    // end a rename in its rename bar.
+    // end a rename in its rename bar. Alt-Tab / window focus loss also closes it cleanly.
     let key_close = app.ui.brush_picker_list.renaming.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+    let focus_lost = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) || i.viewport().focused == Some(false));
     let screen = ctx.content_rect();
     // The picker's content size: the one its grip was dragged to, or the one it last closed with
     // (kept in egui's own memory, which outlives the app's), or the default. The frame's chrome
@@ -277,19 +278,26 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if let Some(new) = crate::brush_picker::resize_grip(ui, frame.response.rect, content) {
             app.ui.brush_picker_size = Some([new.x, new.y]);
         }
+        let brush_edited = before != b || !picks.is_empty();
         crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &b);
         let closes = picks.iter().any(crate::brush_picker::Pick::closes);
         crate::brush_picker::apply(app, ui.ctx(), picks);
+        if app.ui.world.open && brush_edited {
+            app.ui.world.message = None;
+            crate::komaphone_world::refresh_locked_width_from_brush(app);
+        }
         closes
     });
     // Not a press on a menu the picker opened (the gear, a preset's context menu), nor on the
-    // options-bar chip, whose click toggles the picker. A menu floats over the picker in the
-    // foreground order, so the press is told apart by the layer it lands on, not by any popup
-    // just being open: a press elsewhere closes the picker in the same click that closes the menu.
+    // options-bar chip (or shared-canvas Presets button), whose click toggles the picker.
     let press = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
     let on_menu = press.is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order == egui::Order::Foreground));
-    let outside = crate::canvas_popup::outside_pressed(ctx, id, area.response.rect) && press.is_some_and(|p| !crate::brush_picker::on_chip(ctx, p)) && !on_menu;
-    if outside || key_close || area.inner {
+    let on_toggle_button = |p: egui::Pos2| {
+        crate::brush_picker::on_chip(ctx, p)
+            || (app.ui.world.open && crate::komaphone_workspace::control_rect(ctx, "world.brush.presets").is_some_and(|r| r.contains(p)))
+    };
+    let outside = crate::canvas_popup::outside_pressed(ctx, id, area.response.rect) && press.is_some_and(|p| !on_toggle_button(p)) && !on_menu;
+    if outside || key_close || focus_lost || area.inner {
         crate::brush_picker::close(&mut app.ui);
     }
 }

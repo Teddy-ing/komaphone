@@ -10,7 +10,16 @@ fn key(number: u64) -> Key {
     let profile = OwnerId::new(&format!("{number:032x}")).unwrap();
     Key {
         scope: WorldScope::new("https://example.invalid", profile, DeviceId::new(&format!("{:032x}", number + 100)).unwrap()).unwrap(),
-        info: CanvasSummary { canvas, owner: profile, name: "Artwork".into(), import_origin: None, initial_name: "Artwork".into(), revision: 0, epoch: 1 },
+        info: CanvasSummary {
+            canvas,
+            owner: profile,
+            name: "Artwork".into(),
+            import_origin: None,
+            initial_name: "Artwork".into(),
+            revision: 0,
+            epoch: 1,
+            updated_ms: 0,
+        },
     }
 }
 fn world(key: &Key) -> WorldState {

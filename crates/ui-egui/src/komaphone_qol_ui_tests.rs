@@ -142,6 +142,7 @@ fn world_fixture() -> PhotocraftApp {
         initial_name: "Studio Canvas".into(),
         revision: 4,
         epoch: 1,
+        updated_ms: 0,
         import_origin: None,
     };
     let second_summary = CanvasSummary {
@@ -151,6 +152,7 @@ fn world_fixture() -> PhotocraftApp {
         initial_name: "Side Sketch".into(),
         revision: 2,
         epoch: 1,
+        updated_ms: 0,
         import_origin: None,
     };
     app.session.worlds.items = vec![summary.clone(), second_summary];

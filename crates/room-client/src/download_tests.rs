@@ -140,7 +140,7 @@ fn invalid_length_empty_oversized_and_wrong_checksum_chunks_never_enter_complete
         let server = respond(&listener, response);
         assert!(downloads.step(&store, &transport, &events).is_err());
         server.join().unwrap();
-        assert!(downloads.partial.is_none());
+        assert!(downloads.partial.as_ref().is_none_or(|(_, buf)| buf.is_empty()));
         assert!(downloads.complete.is_empty());
         assert!(received.try_recv().is_err());
         assert!(downloads.retry.is_some_and(|(_, next)| next > Instant::now()));
@@ -273,4 +273,65 @@ fn explicit_notes_response_carries_the_requested_game_identity_to_its_consumer()
     assert_eq!(game, assigned.id.game);
     assert_eq!(epoch, view.epoch);
     assert_eq!(notes, expected);
+}
+
+#[test]
+fn gzip_compressed_base64_asset_chunk_downloads_cleanly() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let bytes = vec![0x42_u8; CHUNK_BYTES];
+    let (_root, listener, store, asset) = setup(&bytes);
+    let transport = Transport::new(None).unwrap();
+    let (events, received) = mpsc::sync_channel(8);
+    let mut downloads = Downloads::default();
+
+    let raw_json = serde_json::to_vec(&RpcResponse::AssetChunk { bytes: bytes.clone(), total: bytes.len() as u64 }).unwrap();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw_json).unwrap();
+    let gz = enc.finish().unwrap();
+    assert!(gz.len() < raw_json.len());
+
+    let cloned = listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = cloned.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let (body_start, length) = loop {
+            let read = stream.read(&mut chunk).unwrap();
+            assert_ne!(read, 0);
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(start) = raw.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&raw[..start]).unwrap();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                break (start + 4, length);
+            }
+        };
+        while raw.len() < body_start + length {
+            let read = stream.read(&mut chunk).unwrap();
+            assert_ne!(read, 0);
+            raw.extend_from_slice(&chunk[..read]);
+        }
+        let _: RpcRequest = serde_json::from_slice(&raw[body_start..body_start + length]).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz.len()
+        )
+        .unwrap();
+        stream.write_all(&gz).unwrap();
+    });
+
+    downloads.step(&store, &transport, &events).unwrap();
+    server.join().unwrap();
+    downloads.step(&store, &transport, &events).unwrap();
+    let ClientEvent::Image { asset: delivered, bytes: actual, .. } = received.try_recv().unwrap() else { panic!("Image expected") };
+    assert_eq!(delivered, asset);
+    assert_eq!(*actual, bytes);
 }

@@ -285,9 +285,9 @@ fn adversarial_brush_inputs_and_old_protocol_version_are_rejected() {
     bad_png.brush.as_mut().unwrap().tip = BrushTip::Sampled { width: 16, height: 16, png_b64: "AAAA".repeat(8) };
     assert!(bad_png.validate().is_err());
 
-    // Wire protocol version bumped from 3 -> 4 (rejects both v2 and v3).
-    assert_eq!(VERSION, 4);
-    for old in [2u16, 3] {
+    // Wire protocol version bumped from 5 -> 6 (rejects v2, v3, v4, and v5).
+    assert_eq!(VERSION, 6);
+    for old in [2u16, 3, 4, 5] {
         let old_req = serde_json::to_vec(&Request { version: old, action: Action::Identity {} }).unwrap();
         assert!(Request::decode(&old_req).is_err());
     }

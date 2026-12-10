@@ -10,6 +10,7 @@ use crate::{Error, Result, SaveStage, Store};
 
 mod archive_import;
 mod media;
+mod prefs;
 mod presence;
 pub(crate) use presence::Presence;
 mod restore;
@@ -18,6 +19,9 @@ pub(crate) use storage_v6::{MAX_CHECKPOINT_BACKLOG, build_prepared_checkpoint_fr
 pub use storage_v6::{PendingCheckpointJob, PreparedCheckpoint};
 mod stroke_copy;
 mod trash;
+
+const MAX_INVITE_FAILURES_PER_MINUTE: u32 = 10;
+const MAX_INVITE_FAILURE_TRACKED: usize = 4096;
 
 pub(crate) fn scan_pending_checkpoints(db: &Connection) -> Result<Vec<PendingCheckpointJob>> {
     storage_v6::scan_pending_checkpoints(db, MAX_CHECKPOINT_BACKLOG)
@@ -53,7 +57,7 @@ impl Limits {
     }
 }
 
-pub(crate) fn initialize(db: &Connection, path: &std::path::Path) -> Result<()> {
+pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -> Result<()> {
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='world_schema')", [], |r| r.get(0))?;
     if exists {
         verify(db)?;
@@ -91,12 +95,19 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path) -> Result<()> 
             version = 6;
         }
         if version == 6 {
-            db.pragma_update(None, "user_version", 6)?;
+            migrate_v7(db, path, now_ms)?;
+            version = 7;
+        }
+        if version == 7 {
+            let user_ver: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if user_ver != 7 {
+                db.pragma_update(None, "user_version", 7)?;
+            }
         }
         return Ok(());
     }
     let partial: u32 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints')",
+        "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints','profile_prefs')",
         [],
         |r| r.get(0),
     )?;
@@ -104,17 +115,70 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path) -> Result<()> 
         return Err(Error::Schema);
     }
     let tx = db.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=6)); INSERT INTO world_schema VALUES(6);
+    tx.execute_batch("CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=7)); INSERT INTO world_schema VALUES(7);
         CREATE TABLE worlds(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES identity_profiles(profile), name TEXT NOT NULL, initial_name TEXT NOT NULL, revision INTEGER NOT NULL, state BLOB NOT NULL, hash TEXT NOT NULL);
         CREATE TABLE world_members(canvas TEXT NOT NULL REFERENCES worlds(id), profile TEXT NOT NULL REFERENCES identity_profiles(profile), epoch INTEGER NOT NULL CHECK(epoch>0), active INTEGER NOT NULL CHECK(active IN (0,1)), PRIMARY KEY(canvas,profile));
         CREATE INDEX world_member_list ON world_members(profile,active,canvas);
-        CREATE TABLE world_invites(canvas TEXT NOT NULL REFERENCES worlds(id), id TEXT NOT NULL, recipient TEXT NOT NULL, verifier TEXT NOT NULL, expires INTEGER NOT NULL, status INTEGER NOT NULL CHECK(status IN (0,1,2)), PRIMARY KEY(canvas,id));
+        CREATE TABLE world_invites(canvas TEXT NOT NULL REFERENCES worlds(id), id TEXT NOT NULL, recipient TEXT NOT NULL, verifier TEXT NOT NULL, expires INTEGER NOT NULL, status INTEGER NOT NULL CHECK(status IN (0,1,2)), short_code_verifier TEXT, PRIMARY KEY(canvas,id));
+        CREATE UNIQUE INDEX world_invites_short_code_idx ON world_invites(short_code_verifier) WHERE short_code_verifier IS NOT NULL;
         CREATE TABLE world_events(canvas TEXT NOT NULL REFERENCES worlds(id), revision INTEGER NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(canvas,revision), UNIQUE(canvas,id));")?;
     tx.execute_batch(media::TABLES)?;
     tx.execute_batch(trash::TABLES)?;
     tx.execute_batch(archive_import::TABLES)?;
     tx.execute_batch(storage_v6::TABLES)?;
-    tx.pragma_update(None, "user_version", 6)?;
+    tx.execute_batch("ALTER TABLE world_meta ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;")?;
+    tx.execute_batch(prefs::TABLES)?;
+    tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn column_exists(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_v7(db: &Connection, path: &std::path::Path, now_ms: u64) -> Result<()> {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let file_name = path.file_name().ok_or(Error::Invalid("canvas migration database path"))?;
+    let mut name = file_name.to_os_string();
+    name.push(format!(".before-schema7-{stamp}.sqlite3"));
+    let mut backup_path = path.with_file_name(&name);
+    if backup_path.try_exists()? {
+        let mut random = [0u8; 4];
+        getrandom::fill(&mut random).map_err(|_| Error::Storage)?;
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let mut alt = file_name.to_os_string();
+        alt.push(format!(".before-schema7-{stamp}-{suffix}.sqlite3"));
+        backup_path = path.with_file_name(alt);
+    }
+    crate::backup::copy(db, &backup_path)?;
+
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(prefs::TABLES)?;
+    if !column_exists(&tx, "world_invites", "short_code_verifier")? {
+        tx.execute_batch("ALTER TABLE world_invites ADD COLUMN short_code_verifier TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS world_invites_short_code_idx ON world_invites(short_code_verifier) WHERE short_code_verifier IS NOT NULL;",
+    )?;
+    if !column_exists(&tx, "world_meta", "updated_ms")? {
+        tx.execute_batch("ALTER TABLE world_meta ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    tx.execute(
+        "UPDATE world_meta SET updated_ms = COALESCE((SELECT CASE WHEN w.revision > 0 THEN ?1 ELSE 0 END FROM worlds w WHERE w.id = world_meta.canvas), 0) WHERE updated_ms = 0",
+        params![sql_int(now_ms)?],
+    )?;
+    tx.execute_batch("DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=7)); INSERT INTO world_schema VALUES(7);")?;
+    tx.pragma_update(None, "user_version", 7)?;
+    verify(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -139,14 +203,14 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='world_schema')", [], |r| r.get(0))?;
     if !exists {
         let partial: u32 = db.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints')",
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints','profile_prefs')",
             [],
             |r| r.get(0),
         )?;
         return if partial == 0 { Ok(()) } else { Err(Error::Schema) };
     }
     let versions: Vec<u32> = db.prepare("SELECT version FROM world_schema LIMIT 2")?.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-    if versions != [1] && versions != [2] && versions != [3] && versions != [4] && versions != [5] && versions != [6] {
+    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5] | [6] | [7]) {
         return Err(Error::Schema);
     }
     let media_tables: u32 = db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('world_media_sources','world_blobs')", [], |r| r.get(0))?;
@@ -157,7 +221,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         media::verify(db)?;
     }
     let trash_tables: u32 = db.query_row("SELECT count(*) FROM sqlite_master WHERE name='world_trash'", [], |r| r.get(0))?;
-    let has_trash = matches!(versions.as_slice(), [3] | [4] | [5] | [6]);
+    let has_trash = matches!(versions.as_slice(), [3] | [4] | [5] | [6] | [7]);
     if (has_trash && trash_tables != 1) || (!has_trash && trash_tables != 0) {
         return Err(Error::Schema);
     }
@@ -169,7 +233,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    let has_imports = matches!(versions.as_slice(), [4] | [5] | [6]);
+    let has_imports = matches!(versions.as_slice(), [4] | [5] | [6] | [7]);
     if (has_imports && import_tables != 4) || (!has_imports && import_tables != 0) {
         return Err(Error::Schema);
     }
@@ -181,8 +245,8 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    let is_v6 = versions == [6];
-    if (is_v6 && v6_tables != 6) || (!is_v6 && v6_tables != 0) {
+    let is_v6_plus = matches!(versions.as_slice(), [6] | [7]);
+    if (is_v6_plus && v6_tables != 6) || (!is_v6_plus && v6_tables != 0) {
         return Err(Error::Schema);
     }
     let invalid:u64=db.query_row("SELECT count(*) FROM world_members m LEFT JOIN worlds w ON w.id=m.canvas LEFT JOIN identity_profiles p ON p.profile=m.profile WHERE w.id IS NULL OR p.profile IS NULL OR typeof(m.epoch)!='integer' OR m.epoch<1 OR m.active NOT IN (0,1)",[],|r|read_u64(r,0))?;
@@ -199,7 +263,23 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
     if invalid_events != 0 || invalid_invites != 0 || canvas_count > 16384 {
         return Err(Error::Storage);
     }
-    if is_v6 {
+    if versions == [7] {
+        if !column_exists(db, "world_invites", "short_code_verifier")? || !column_exists(db, "world_meta", "updated_ms")? {
+            return Err(Error::Schema);
+        }
+        let invalid_short_codes: u64 = db.query_row(
+            "SELECT count(*) FROM world_invites WHERE short_code_verifier IS NOT NULL AND (typeof(short_code_verifier)!='text' OR length(CAST(short_code_verifier AS BLOB))!=64 OR short_code_verifier GLOB '*[^0-9a-f]*' OR instr(short_code_verifier,char(0))>0)",
+            [],
+            |r| read_u64(r, 0),
+        )?;
+        let invalid_updated: u64 =
+            db.query_row("SELECT count(*) FROM world_meta WHERE typeof(updated_ms)!='integer' OR updated_ms<0", [], |r| read_u64(r, 0))?;
+        if invalid_short_codes != 0 || invalid_updated != 0 {
+            return Err(Error::Storage);
+        }
+        prefs::verify(db)?;
+    }
+    if is_v6_plus {
         return storage_v6::verify_v6(db);
     }
     let mut stmt = db.prepare("SELECT CAST(substr(CAST(id AS BLOB),1,33) AS TEXT),CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),CAST(substr(CAST(name AS BLOB),1,97) AS TEXT),revision,CAST(substr(CAST(initial_name AS BLOB),1,97) AS TEXT) FROM worlds ORDER BY id")?;
@@ -275,17 +355,23 @@ fn member_epoch(db: &Connection, canvas: CanvasId, profile: OwnerId) -> Result<u
 
 fn summary(db: &Connection, canvas: CanvasId, profile: OwnerId) -> Result<CanvasSummary> {
     let epoch = grant(db, canvas, profile)?;
-    let (owner, name, initial_name, revision): (String, String, String, u64) =
-        db.query_row("SELECT CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),CAST(substr(CAST(name AS BLOB),1,97) AS TEXT),CAST(substr(CAST(initial_name AS BLOB),1,97) AS TEXT),revision FROM worlds WHERE id=?1", [canvas.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, read_u64(r, 3)?))
-        })?;
+    let (owner, name, initial_name, revision, updated_ms): (String, String, String, u64, u64) = db.query_row(
+        "SELECT CAST(substr(CAST(w.owner AS BLOB),1,33) AS TEXT),\
+                CAST(substr(CAST(w.name AS BLOB),1,97) AS TEXT),\
+                CAST(substr(CAST(w.initial_name AS BLOB),1,97) AS TEXT),\
+                w.revision,\
+                m.updated_ms \
+         FROM worlds w JOIN world_meta m ON m.canvas=w.id WHERE w.id=?1",
+        [canvas.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, read_u64(r, 3)?, read_u64(r, 4)?)),
+    )?;
     photocraft_scene::validate_name(&name).map_err(|_| Error::Storage)?;
     photocraft_scene::validate_name(&initial_name).map_err(|_| Error::Storage)?;
     let import_origin = archive_import::origin(db, canvas)?;
     if import_origin.as_ref().is_some_and(|origin| revision < origin.source_revision) {
         return Err(Error::Storage);
     }
-    Ok(CanvasSummary { canvas, owner: OwnerId::new(&owner).map_err(scene_error)?, name, initial_name, revision, epoch, import_origin })
+    Ok(CanvasSummary { canvas, owner: OwnerId::new(&owner).map_err(scene_error)?, name, initial_name, revision, epoch, import_origin, updated_ms })
 }
 fn require_owner(db: &Connection, canvas: CanvasId, profile: OwnerId) -> Result<CanvasSummary> {
     let info = summary(db, canvas, profile)?;
@@ -355,6 +441,7 @@ impl Store {
         })?;
         let profile = OwnerId::new(auth.profile.as_str()).map_err(scene_error)?;
         let device = DeviceId::new(auth.device.as_str()).map_err(scene_error)?;
+        self.ws_hub.cache_authenticated_device(device, profile);
         if matches!(
             request.action,
             Action::Presence { .. } | Action::Peers { .. } | Action::PresenceOpen { .. } | Action::PresenceUpdate { .. } | Action::PresenceRead { .. }
@@ -365,8 +452,59 @@ impl Store {
             }
             return Ok(response);
         }
+        let is_invite_lookup = matches!(request.action, Action::PreviewInvite { .. } | Action::Accept { .. } | Action::AcceptCode { .. });
+        let minute = now / 60_000;
+        if is_invite_lookup {
+            self.invite_failures.retain(|_, (old_min, _)| *old_min == minute);
+            if self.invite_failures.get(&profile).is_some_and(|(m, count)| *m == minute && *count >= MAX_INVITE_FAILURES_PER_MINUTE) {
+                return Err(Error::Busy);
+            }
+        }
+        let pre_active = match &request.action {
+            Action::Accept { canvas, .. } => {
+                self.db
+                    .query_row("SELECT active FROM world_members WHERE canvas=?1 AND profile=?2", params![canvas.as_str(), profile.as_str()], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()?
+                    .unwrap_or(0)
+                    == 1
+            }
+            Action::AcceptCode { code_or_token } => {
+                resolve_invite_row(&self.db, code_or_token)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| {
+                        self.db
+                            .query_row("SELECT active FROM world_members WHERE canvas=?1 AND profile=?2", params![row.canvas, profile.as_str()], |r| {
+                                r.get::<_, i64>(0)
+                            })
+                            .optional()
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or(0)
+                    == 1
+            }
+            _ => false,
+        };
         let tx = self.db.transaction()?;
-        let response = dispatch(&tx, profile, device, &request.action, now, limits)?;
+        let response = match dispatch(&tx, profile, device, &request.action, now, limits) {
+            Ok(response) => response,
+            Err(error) => {
+                if is_invite_lookup && matches!(error, Error::Domain(Domain::Unauthorized) | Error::Invalid(_)) {
+                    if !self.invite_failures.contains_key(&profile)
+                        && self.invite_failures.len() >= MAX_INVITE_FAILURE_TRACKED
+                        && let Some(evict) = self.invite_failures.keys().next().copied()
+                    {
+                        self.invite_failures.remove(&evict);
+                    }
+                    let entry = self.invite_failures.entry(profile).or_insert((minute, 0));
+                    entry.1 = entry.1.saturating_add(1);
+                }
+                return Err(error);
+            }
+        };
         if serde_json::to_vec(&response)?.len() > wire::MAX_RESPONSE_BYTES {
             return Err(Domain::Limit("canvas response; use a smaller page").into());
         }
@@ -377,6 +515,18 @@ impl Store {
             storage_v6::pending_job_at_head(&tx, event.op.canvas, event.revision)?
         } else {
             None
+        };
+        let post_epoch = match &request.action {
+            Action::Delete { canvas, .. } => {
+                tx.query_row("SELECT owner_epoch FROM world_trash WHERE canvas=?1", [canvas.as_str()], |r| read_u64(r, 0)).optional()?
+            }
+            Action::Remove { canvas, member } => tx
+                .query_row("SELECT epoch FROM world_members WHERE canvas=?1 AND profile=?2", params![canvas.as_str(), member.as_str()], |r| read_u64(r, 0))
+                .optional()?,
+            Action::Leave { canvas } => tx
+                .query_row("SELECT epoch FROM world_members WHERE canvas=?1 AND profile=?2", params![canvas.as_str(), profile.as_str()], |r| read_u64(r, 0))
+                .optional()?,
+            _ => None,
         };
         tx.cache_flush()?;
         observe(SaveStage::BeforeCommit);
@@ -389,13 +539,45 @@ impl Store {
             Action::Delete { canvas, .. } => {
                 self.world_presence.remove_canvas(*canvas);
                 self.pending_checkpoints.remove(canvas);
+                self.ws_hub.invalidate_canvas(*canvas);
+                self.ws_hub.kick_canvas_all(*canvas, post_epoch.unwrap_or(2));
             }
-            Action::Remove { canvas, member } => self.world_presence.remove_member(*canvas, *member),
-            Action::Leave { canvas } => self.world_presence.remove_member(*canvas, profile),
+            Action::Remove { canvas, member } => {
+                self.world_presence.remove_member(*canvas, *member);
+                self.ws_hub.invalidate_canvas_member(*canvas, *member);
+                self.ws_hub.kick_canvas_member(*canvas, *member, post_epoch.unwrap_or(1));
+                self.ws_hub.notify_canvas_members_changed(*canvas);
+            }
+            Action::Leave { canvas } => {
+                self.world_presence.remove_member(*canvas, profile);
+                self.ws_hub.invalidate_canvas_member(*canvas, profile);
+                self.ws_hub.kick_canvas_member(*canvas, profile, post_epoch.unwrap_or(1));
+                self.ws_hub.notify_canvas_members_changed(*canvas);
+            }
+            Action::RestoreOriginal { .. } => {
+                if let Response::Canvas { info } = &response {
+                    self.ws_hub.invalidate_canvas(info.canvas);
+                }
+            }
+            Action::Accept { .. } | Action::AcceptCode { .. } => {
+                if let Response::Canvas { info } = &response {
+                    self.ws_hub.cache_canvas_member_if_present(info.canvas, profile, info.epoch, info.revision);
+                    if !pre_active {
+                        self.ws_hub.notify_canvas_members_changed(info.canvas);
+                    }
+                }
+            }
+            Action::Create { .. } | Action::ImportCommit { .. } | Action::RestoreCopy { .. } => {
+                if let Response::Canvas { info } = &response {
+                    self.ws_hub.cache_canvas_new(info.canvas, profile, info.epoch, info.revision);
+                }
+            }
             _ => {}
         }
         if let Response::Accepted { event } = &response {
             self.world_presence.committed(&event.op);
+            self.ws_hub.update_canvas_revision(event.op.canvas, event.revision);
+            self.ws_hub.notify_canvas_revision(event.op.canvas, event.revision);
         }
         Ok(response)
     }
@@ -408,18 +590,54 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             archive_import::begin(db, profile, device, *id, *new_canvas, *manifest_sha256, *manifest_bytes, *total_bytes, now)
         }
         Action::ImportChunk { id, object, offset, bytes } => archive_import::chunk(db, profile, device, *id, object, *offset, bytes, now),
-        Action::ImportCommit { id } => archive_import::commit(db, profile, device, *id, now, limits),
+        Action::ImportCommit { id } => {
+            let was_committed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM world_import_receipts WHERE id=?1)", [id.as_str()], |r| r.get(0))?;
+            let response = archive_import::commit(db, profile, device, *id, now, limits)?;
+            if !was_committed && let Response::Canvas { info } = &response {
+                storage_v6::touch_updated_ms(db, info.canvas, now)?;
+                return Ok(Response::Canvas { info: summary(db, info.canvas, profile)? });
+            }
+            Ok(response)
+        }
         Action::ImportCancel { id } => archive_import::cancel(db, profile, device, *id),
         Action::Trash { after, limit } => trash::list(db, profile, *after, *limit),
         Action::Delete { canvas, expected_epoch } => trash::delete(db, profile, *canvas, *expected_epoch, now),
-        Action::RestoreOriginal { canvas, expected_epoch } => trash::restore(db, profile, *canvas, *expected_epoch),
+        Action::RestoreOriginal { canvas, expected_epoch } => {
+            let _ = trash::restore(db, profile, *canvas, *expected_epoch)?;
+            storage_v6::touch_updated_ms(db, *canvas, now)?;
+            Ok(Response::Canvas { info: summary(db, *canvas, profile)? })
+        }
         Action::RestoreCopy { source_canvas, source_revision, source_hash, new_canvas } => {
-            restore::copy(db, profile, *source_canvas, *source_revision, *source_hash, *new_canvas, limits)
+            let existed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM worlds WHERE id=?1)", [new_canvas.as_str()], |r| r.get(0))?;
+            let response = restore::copy(db, profile, *source_canvas, *source_revision, *source_hash, *new_canvas, limits)?;
+            if !existed && let Response::Canvas { info } = &response {
+                storage_v6::touch_updated_ms(db, info.canvas, now)?;
+                return Ok(Response::Canvas { info: summary(db, info.canvas, profile)? });
+            }
+            Ok(response)
         }
         Action::PrepareGameMedia { canvas, source } => media::prepare(db, profile, *canvas, source),
-        Action::RemixGame { operation, room } => media::remix_game(db, profile, device, operation, *room),
-        Action::RemixCanvas { operation, source_canvas, source_media } => media::remix_canvas(db, profile, device, operation, *source_canvas, *source_media),
-        Action::RemixStroke { operation } => stroke_copy::copy(db, profile, device, operation),
+        Action::RemixGame { operation, room } => {
+            let resp = media::remix_game(db, profile, device, operation, *room)?;
+            if let Response::Accepted { ref event } = resp {
+                storage_v6::touch_updated_ms(db, event.op.canvas, now)?;
+            }
+            Ok(resp)
+        }
+        Action::RemixCanvas { operation, source_canvas, source_media } => {
+            let resp = media::remix_canvas(db, profile, device, operation, *source_canvas, *source_media)?;
+            if let Response::Accepted { ref event } = resp {
+                storage_v6::touch_updated_ms(db, event.op.canvas, now)?;
+            }
+            Ok(resp)
+        }
+        Action::RemixStroke { operation } => {
+            let resp = stroke_copy::copy(db, profile, device, operation)?;
+            if let Response::Accepted { ref event } = resp {
+                storage_v6::touch_updated_ms(db, event.op.canvas, now)?;
+            }
+            Ok(resp)
+        }
         Action::FetchMedia { canvas, hash, offset } => media::fetch(db, profile, *canvas, *hash, *offset),
         Action::People { after, limit } => {
             let limit = page(*limit)?;
@@ -452,14 +670,49 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             }
             let world = WorldState::new(*canvas, profile, name.clone()).map_err(scene_error)?;
             storage_v6::insert_world(db, &world)?;
+            storage_v6::touch_updated_ms(db, *canvas, now)?;
             Ok(Response::Canvas { info: summary(db, *canvas, profile)? })
         }
         Action::List { after, limit } => {
             let limit = page(*limit)?;
-            let mut stmt = db.prepare("SELECT CAST(substr(CAST(canvas AS BLOB),1,33) AS TEXT) FROM world_members WHERE profile=?1 AND active=1 AND canvas>?2 AND NOT EXISTS(SELECT 1 FROM world_trash t WHERE t.canvas=world_members.canvas) ORDER BY canvas LIMIT ?3")?;
-            let ids = stmt
-                .query_map(params![profile.as_str(), after.as_ref().map_or("", CanvasId::as_str), limit + 1], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let ids: Vec<String> = if let Some(after_id) = after {
+                let cursor: Option<(u64, String)> = db
+                    .query_row(
+                        "SELECT m.updated_ms, CAST(substr(CAST(w.name AS BLOB),1,97) AS TEXT) \
+                         FROM worlds w JOIN world_meta m ON m.canvas=w.id WHERE w.id=?1",
+                        [after_id.as_str()],
+                        |r| Ok((read_u64(r, 0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((after_ms, after_name)) = cursor else {
+                    return Ok(Response::Canvases { items: Vec::new(), next: None });
+                };
+                let mut stmt = db.prepare(
+                    "SELECT CAST(substr(CAST(w.id AS BLOB),1,33) AS TEXT) \
+                     FROM world_members wm \
+                     JOIN worlds w ON w.id=wm.canvas \
+                     JOIN world_meta m ON m.canvas=w.id \
+                     WHERE wm.profile=?1 AND wm.active=1 \
+                       AND NOT EXISTS(SELECT 1 FROM world_trash t WHERE t.canvas=wm.canvas) \
+                       AND (m.updated_ms < ?2 OR (m.updated_ms = ?2 AND (w.name > ?3 COLLATE NOCASE OR (w.name = ?3 COLLATE NOCASE AND w.id > ?4)))) \
+                     ORDER BY m.updated_ms DESC, w.name COLLATE NOCASE ASC, w.id ASC \
+                     LIMIT ?5",
+                )?;
+                stmt.query_map(params![profile.as_str(), sql_int(after_ms)?, after_name, after_id.as_str(), limit + 1], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = db.prepare(
+                    "SELECT CAST(substr(CAST(w.id AS BLOB),1,33) AS TEXT) \
+                     FROM world_members wm \
+                     JOIN worlds w ON w.id=wm.canvas \
+                     JOIN world_meta m ON m.canvas=w.id \
+                     WHERE wm.profile=?1 AND wm.active=1 \
+                       AND NOT EXISTS(SELECT 1 FROM world_trash t WHERE t.canvas=wm.canvas) \
+                     ORDER BY m.updated_ms DESC, w.name COLLATE NOCASE ASC, w.id ASC \
+                     LIMIT ?2",
+                )?;
+                stmt.query_map(params![profile.as_str(), limit + 1], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?
+            };
             let mut items = Vec::new();
             for id in ids.iter().take(limit as usize) {
                 items.push(summary(db, CanvasId::new(id).map_err(scene_error)?, profile)?);
@@ -496,33 +749,40 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
                     |r| Ok((r.get(0)?, r.get(1)?, read_u64(r, 2)?, r.get(3)?)),
                 )
                 .optional()?;
-            if let Some((who, hash, expiry, status)) = old {
+            let short_code = if let Some((who, hash, expiry, status)) = old {
                 if who != recipient.as_str() || hash != digest(secret.as_bytes()) || expiry != *expires_at_ms || status != 0 {
                     return Err(Domain::Conflict.into());
                 }
+                None
             } else {
                 let count: u32 = db.query_row("SELECT count(*) FROM world_invites WHERE canvas=?1", [canvas.as_str()], |r| r.get(0))?;
                 if count >= limits.invitations_per_canvas {
                     return Err(Domain::Limit("retained canvas invitations").into());
                 }
+                let (formatted, sc_verifier) = generate_unique_short_invite(db)?;
                 db.execute(
-                    "INSERT INTO world_invites VALUES(?1,?2,?3,?4,?5,0)",
-                    params![canvas.as_str(), id.as_str(), recipient.as_str(), digest(secret.as_bytes()), sql_int(*expires_at_ms)?],
+                    "INSERT INTO world_invites(canvas,id,recipient,verifier,expires,status,short_code_verifier) VALUES(?1,?2,?3,?4,?5,0,?6)",
+                    params![canvas.as_str(), id.as_str(), recipient.as_str(), digest(secret.as_bytes()), sql_int(*expires_at_ms)?, sc_verifier],
                 )?;
-            }
-            Ok(Response::Invited { id: *id, expires_at_ms: *expires_at_ms })
+                Some(formatted)
+            };
+            Ok(Response::Invited { id: *id, expires_at_ms: *expires_at_ms, short_code })
         }
         Action::CancelInvite { canvas, id } => {
             require_owner(db, *canvas, profile)?;
             db.execute("UPDATE world_invites SET status=2 WHERE canvas=?1 AND id=?2", params![canvas.as_str(), id.as_str()])?;
             Ok(Response::Done)
         }
+        Action::PreviewInvite { code_or_token } => preview_invite(db, profile, code_or_token, now),
         Action::Accept { canvas, id, secret } => {
             trash::require_live(db, *canvas)?;
-            photocraft_party::protocol::validate_secret(secret)?;
+            photocraft_party::protocol::validate_secret(secret).map_err(|_| Error::Invalid("invitation secret"))?;
             let old: Option<(String, String, u64, u8)> = db
                 .query_row(
-                    "SELECT CAST(substr(CAST(recipient AS BLOB),1,33) AS TEXT),CAST(substr(CAST(verifier AS BLOB),1,65) AS TEXT),expires,status FROM world_invites WHERE canvas=?1 AND id=?2",
+                    "SELECT CAST(substr(CAST(recipient AS BLOB),1,33) AS TEXT),\
+                            CAST(substr(CAST(verifier AS BLOB),1,65) AS TEXT),\
+                            expires,status \
+                     FROM world_invites WHERE canvas=?1 AND id=?2",
                     params![canvas.as_str(), id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?, read_u64(r, 2)?, r.get(3)?)),
                 )
@@ -547,6 +807,11 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             )?;
             db.execute("UPDATE world_invites SET status=1 WHERE canvas=?1 AND id=?2", params![canvas.as_str(), id.as_str()])?;
             Ok(Response::Canvas { info: summary(db, *canvas, profile)? })
+        }
+        Action::AcceptCode { code_or_token } => accept_invite_by_code(db, profile, code_or_token, now, limits),
+        Action::GetPrefs { canvas } => prefs::get(db, profile, *canvas),
+        Action::PutPrefs { canvas, reviewed_revision, bookmarks, bookmarks_updated_ms } => {
+            prefs::put(db, profile, *canvas, *reviewed_revision, bookmarks.as_deref(), *bookmarks_updated_ms, now)
         }
         Action::Remove { canvas, member } => {
             let info = require_owner(db, *canvas, profile)?;
@@ -575,7 +840,7 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             if matches!(operation.action, Edit::Rename { .. }) {
                 require_owner(db, operation.canvas, profile)?;
             }
-            append_authorized(db, operation)
+            storage_v6::append_authorized_v6(db, operation, now)
         }
         Action::Events { canvas, after, through, limit } => {
             let info = summary(db, *canvas, profile)?;
@@ -650,5 +915,123 @@ fn prior_receipt(db: &Connection, operation: &WorldOp) -> Result<Option<Response
 }
 
 fn append_authorized(db: &Connection, operation: &WorldOp) -> Result<Response> {
-    storage_v6::append_authorized_v6(db, operation)
+    storage_v6::append_authorized_v6(db, operation, 0)
+}
+
+fn generate_unique_short_invite(db: &Connection) -> Result<(String, String)> {
+    for _ in 0..8 {
+        let mut entropy = [0u8; 16];
+        getrandom::fill(&mut entropy).map_err(|_| Error::Storage)?;
+        let canonical = wire::short_invite_code_from_bytes(&entropy);
+        let verifier = digest(canonical.as_bytes());
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM world_invites WHERE short_code_verifier=?1)", [&verifier], |r| r.get(0))?;
+        if !exists {
+            let formatted = wire::format_short_invite_code(&canonical).map_err(scene_error)?;
+            return Ok((formatted, verifier));
+        }
+    }
+    Err(Error::Storage)
+}
+
+struct InviteRow {
+    canvas: String,
+    invite: String,
+    recipient: String,
+    expires: u64,
+    status: u8,
+}
+
+fn resolve_invite_row(db: &Connection, code_or_token: &str) -> Result<Option<InviteRow>> {
+    let trimmed = code_or_token.trim();
+    if trimmed.is_empty() || code_or_token.len() > wire::MAX_INVITE_CODE_OR_TOKEN_BYTES || code_or_token.chars().any(char::is_control) {
+        return Ok(None);
+    }
+
+    if let Ok(canonical) = wire::normalize_short_invite_code(trimmed) {
+        let sc_verifier = digest(canonical.as_bytes());
+        return Ok(db
+            .query_row(
+                "SELECT CAST(substr(CAST(canvas AS BLOB),1,33) AS TEXT),\
+                        CAST(substr(CAST(id AS BLOB),1,33) AS TEXT),\
+                        CAST(substr(CAST(recipient AS BLOB),1,33) AS TEXT),\
+                        expires,status \
+                 FROM world_invites WHERE short_code_verifier=?1",
+                [sc_verifier],
+                |r| Ok(InviteRow { canvas: r.get(0)?, invite: r.get(1)?, recipient: r.get(2)?, expires: read_u64(r, 3)?, status: r.get(4)? }),
+            )
+            .optional()?);
+    }
+
+    let mut parts = trimmed.split(':');
+    let (Some(c_str), Some(i_str), Some(secret), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let (Ok(canvas), Ok(invite_id), Ok(())) =
+        (CanvasId::new(c_str), photocraft_scene::shared::OpId::new(i_str), photocraft_party::protocol::validate_secret(secret))
+    else {
+        return Ok(None);
+    };
+    let found: Option<(String, String, u64, u8)> = db
+        .query_row(
+            "SELECT CAST(substr(CAST(recipient AS BLOB),1,33) AS TEXT),\
+                    CAST(substr(CAST(verifier AS BLOB),1,65) AS TEXT),\
+                    expires,status \
+             FROM world_invites WHERE canvas=?1 AND id=?2",
+            params![canvas.as_str(), invite_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, read_u64(r, 2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(match found {
+        Some((who, hash, expiry, status)) if hash == digest(secret.as_bytes()) => {
+            Some(InviteRow { canvas: canvas.as_str().to_owned(), invite: invite_id.as_str().to_owned(), recipient: who, expires: expiry, status })
+        }
+        _ => None,
+    })
+}
+
+fn preview_invite(db: &Connection, profile: OwnerId, code_or_token: &str, now: u64) -> Result<Response> {
+    let Some(row) = resolve_invite_row(db, code_or_token)? else {
+        return denied();
+    };
+    if row.recipient != profile.as_str() || row.status != 0 || row.expires <= now {
+        return denied();
+    }
+    let canvas = CanvasId::new(&row.canvas).map_err(|_| Error::Storage)?;
+    let invite = photocraft_scene::shared::OpId::new(&row.invite).map_err(|_| Error::Storage)?;
+    trash::require_live(db, canvas)?;
+
+    let (owner_str, name): (String, String) = db.query_row(
+        "SELECT CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),\
+                CAST(substr(CAST(name AS BLOB),1,97) AS TEXT) \
+         FROM worlds WHERE id=?1",
+        [canvas.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    photocraft_scene::validate_name(&name).map_err(|_| Error::Storage)?;
+    let owner_label = crate::identity::hosted::profile_label(db, &owner_str)?;
+    let member_count: u32 = db.query_row("SELECT count(*) FROM world_members WHERE canvas=?1 AND active=1", [canvas.as_str()], |r| r.get(0))?;
+
+    Ok(Response::InvitePreview { canvas, invite, name, owner_label, member_count, expires_at_ms: row.expires })
+}
+
+fn accept_invite_by_code(db: &Connection, profile: OwnerId, code_or_token: &str, now: u64, limits: Limits) -> Result<Response> {
+    let Some(row) = resolve_invite_row(db, code_or_token)? else {
+        return denied();
+    };
+    let canvas = CanvasId::new(&row.canvas).map_err(|_| Error::Storage)?;
+    let id = photocraft_scene::shared::OpId::new(&row.invite).map_err(|_| Error::Storage)?;
+    trash::require_live(db, canvas)?;
+    if row.recipient != profile.as_str() || row.expires <= now || !matches!(row.status, 0 | 1) {
+        return denied();
+    }
+    if row.status == 1 {
+        return Ok(Response::Canvas { info: summary(db, canvas, profile)? });
+    }
+    let count: u32 = db.query_row("SELECT count(*) FROM world_members WHERE canvas=?1 AND active=1", [canvas.as_str()], |r| r.get(0))?;
+    if count >= limits.members_per_canvas {
+        return Err(Domain::Limit("canvas members").into());
+    }
+    db.execute("INSERT INTO world_members VALUES(?1,?2,1,1) ON CONFLICT(canvas,profile) DO UPDATE SET active=1", params![canvas.as_str(), profile.as_str()])?;
+    db.execute("UPDATE world_invites SET status=1 WHERE canvas=?1 AND id=?2", params![canvas.as_str(), id.as_str()])?;
+    Ok(Response::Canvas { info: summary(db, canvas, profile)? })
 }

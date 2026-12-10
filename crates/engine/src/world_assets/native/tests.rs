@@ -221,6 +221,7 @@ fn selected_png_pins_review_cursor_offthread_and_preserves_latest_scene_for_arch
             initial_name: latest.name.clone(),
             revision: latest.revision,
             epoch: 1,
+            updated_ms: 0,
         },
         canonical: Arc::new(latest.clone()),
         display: Arc::new(latest.clone()),

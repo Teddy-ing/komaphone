@@ -294,7 +294,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let status_text = if app.ui.canvas.unsaved_stroke.is_some() {
                 "Unsaved stroke · retry to save it".into()
             } else if matches!(app.ui.canvas.gesture, Some(Gesture::Draw(_))) {
-                "Drawing · current stroke not saved".into()
+                "Drawing · stroke in progress".into()
             } else {
                 app.session.canvases.status_text()
             };

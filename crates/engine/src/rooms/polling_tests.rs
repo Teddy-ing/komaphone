@@ -66,21 +66,28 @@ fn explicit_retry_without_room_or_outbox_restores_world_access_and_new_pause_sti
             let mut buffer = [0; 1024];
             let body = loop {
                 let n = stream.read(&mut buffer).unwrap();
-                assert!(n > 0);
+                if n == 0 {
+                    break None;
+                }
                 request.extend_from_slice(&buffer[..n]);
                 assert!(request.len() <= 8192);
                 if let Some(split) = request.windows(4).position(|part| part == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&request[..split]);
+                    if headers.lines().next().is_some_and(|line| line.starts_with("GET /v1/ws")) {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        break None;
+                    }
                     let size = headers
                         .lines()
                         .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse::<usize>().ok()))
                         .unwrap();
                     if request.len() >= split + 4 + size {
                         assert!(headers.starts_with("POST /v1/canvas HTTP/1.1"), "no room RPC is needed to restore canvas access");
-                        break serde_json::from_slice::<photocraft_scene::world_protocol::Request>(&request[split + 4..]).unwrap();
+                        break Some(serde_json::from_slice::<photocraft_scene::world_protocol::Request>(&request[split + 4..]).unwrap());
                     }
                 }
             };
+            let Some(body) = body else { continue };
             assert!(matches!(body.action, photocraft_scene::world_protocol::Action::List { .. }));
             received_lists.fetch_add(1, Ordering::Release);
             let response = br#"{"kind":"canvases","items":[],"next":null}"#;

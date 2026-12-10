@@ -108,7 +108,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute("UPDATE worlds SET state=?1,hash=?2 WHERE id=?3", rusqlite::params![&legacy_bytes, &legacy_hash, c.as_str()]).unwrap();
     db.execute_batch(
-        "DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=4)); INSERT INTO world_schema VALUES(4); PRAGMA user_version=4;",
+        "DROP TABLE IF EXISTS profile_prefs; DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=4)); INSERT INTO world_schema VALUES(4); PRAGMA user_version=4;",
     )
     .unwrap();
     drop(db);
@@ -133,11 +133,13 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         .collect();
     assert_eq!(backups_v6.len(), 1);
 
-    // Old v2 and v3 protocol requests are explicitly rejected with DomainError::Version.
+    // Old v2, v3, and v4 protocol requests are explicitly rejected with DomainError::Version.
     let old_err = store.world_execute(&token(1), &Request { version: 2, action: Action::Identity {} }, 200).unwrap_err();
     assert!(matches!(old_err, Error::Domain(DomainError::Version(2))));
     let v3_err = store.world_execute(&token(1), &Request { version: 3, action: Action::Identity {} }, 200).unwrap_err();
     assert!(matches!(v3_err, Error::Domain(DomainError::Version(3))));
+    let v4_err = store.world_execute(&token(1), &Request { version: 4, action: Action::Identity {} }, 200).unwrap_err();
+    assert!(matches!(v4_err, Error::Domain(DomainError::Version(4))));
 
     // Append a v2 brush stroke and verify schema promotion + presence preview round-trip.
     let brush = StrokeBrush {
@@ -288,15 +290,17 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
     pair_http(service.address, 1).await;
     pair_http(service.address, 2).await;
 
-    // 1. Old v2 client hitting /v1/canvas gets explicit 426 Upgrade Required (no silent downgrade).
-    let old_resp = http
-        .post(format!("http://{}/v1/canvas", service.address))
-        .bearer_auth(token(1))
-        .json(&Request { version: 2, action: Action::Identity {} })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(old_resp.status(), StatusCode::UPGRADE_REQUIRED);
+    // 1. Old v2/v4 client hitting /v1/canvas gets explicit 426 Upgrade Required (no silent downgrade).
+    for old_ver in [2_u16, 4_u16] {
+        let old_resp = http
+            .post(format!("http://{}/v1/canvas", service.address))
+            .bearer_auth(token(1))
+            .json(&Request { version: old_ver, action: Action::Identity {} })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old_resp.status(), StatusCode::UPGRADE_REQUIRED);
+    }
 
     // 2. Client A creates a shared canvas, invites Client B, Client B accepts.
     let c = canvas(10);

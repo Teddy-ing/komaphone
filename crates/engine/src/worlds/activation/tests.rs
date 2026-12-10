@@ -37,6 +37,7 @@ fn info(access: &WorldAccess, number: u64) -> CanvasSummary {
         initial_name: format!("Private {number}"),
         revision: 0,
         epoch: 1,
+        updated_ms: 0,
     }
 }
 fn ack(sequence: u64, access: Option<&WorldAccess>) -> Event {

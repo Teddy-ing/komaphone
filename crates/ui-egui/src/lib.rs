@@ -952,3 +952,10 @@ mod komaphone_qol016_tests;
 
 #[cfg(test)]
 mod komaphone_qol007_tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod komaphone_wave1_tests;
+
+#[cfg(test)]
+mod komaphone_wave3_tests;

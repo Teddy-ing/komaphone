@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 pub(crate) mod fence;
 use fence::{AuthFence, Priority, Stamped};
 
+const ROOM_HTTP_POLL_FALLBACK: Duration = Duration::from_millis(250);
+const ROOM_HTTP_POLL_WS_SAFETY_NET: Duration = Duration::from_secs(30);
+
 /// Background requests have no Debug implementation because invitations are capabilities.
 pub enum ClientCommand {
     SignIn {
@@ -340,17 +343,26 @@ fn run(
     let mut last_poll = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut observed_ticket = auth_fence.ticket();
     let mut relocation_ticket = pending_relocation.as_ref().map(|_| observed_ticket);
+    let mut room_ws = RoomWsState::default();
+    let mut force_room_poll = false;
+    let mut room_http_polls = 0u32;
+    let mut observed_room: Option<RoomId> = None;
     loop {
         let ticket = auth_fence.ticket();
         if auth_fence.stopped() {
             // A process close fences old responses but preserves a resumable
             // session. A preceding explicit account action must remain paused.
+            room_ws.clear(true);
             finish_shutdown(&mut store, &options, &auth_fence, &signout_requested);
             break;
         }
         if ticket >> 1 != observed_ticket >> 1 {
             observed_ticket = ticket;
             events.ticket = ticket;
+            room_ws.clear(true);
+            force_room_poll = false;
+            room_http_polls = 0;
+            observed_room = None;
             gallery.cancel();
             downloads = crate::download::Downloads::default();
             pending_notes = None;
@@ -381,12 +393,17 @@ fn run(
         {
             pending_invitation = Some(invitation);
         }
-        match priority.take().or_else(|| completion.take()).map(Ok).unwrap_or_else(|| commands.recv_timeout(Duration::from_millis(50))) {
+        let cmd_wait = if room_ws.client.is_some() { Duration::from_millis(5) } else { Duration::from_millis(50) };
+        match priority.take().or_else(|| completion.take()).map(Ok).unwrap_or_else(|| commands.recv_timeout(cmd_wait)) {
             Ok(envelope) => {
                 if !auth_fence.current(envelope.ticket) {
                     continue;
                 }
                 if observed_ticket >> 1 != envelope.ticket >> 1 {
+                    room_ws.clear(true);
+                    force_room_poll = false;
+                    room_http_polls = 0;
+                    observed_room = None;
                     gallery.cancel();
                     downloads = crate::download::Downloads::default();
                     pending_notes = None;
@@ -489,6 +506,10 @@ fn run(
                             result.and_then(|()| activate_completed_relocation(&mut store, &options, &auth_fence, envelope.ticket))
                         }
                         ClientCommand::SignOut => {
+                            room_ws.clear(true);
+                            force_room_poll = false;
+                            room_http_polls = 0;
+                            observed_room = None;
                             let revocation = store.session_for_revocation().ok().flatten();
                             let result = store.sign_out_local();
                             publish(&store, &events, envelope.sequence);
@@ -506,6 +527,10 @@ fn run(
                             result
                         }
                         ClientCommand::SelectAccount { slot } => {
+                            room_ws.clear(true);
+                            force_room_poll = false;
+                            room_http_polls = 0;
+                            observed_room = None;
                             let previous_slot = store.status().account_slot;
                             let revocation = store.session_for_revocation().ok().flatten();
 
@@ -559,6 +584,9 @@ fn run(
                             Ok(())
                         }
                         ClientCommand::Connect { endpoint, display_name } => {
+                            room_ws.clear(true);
+                            room_http_polls = 0;
+                            observed_room = None;
                             let result = store.configure(&endpoint, &display_name);
                             if result.is_ok() && !auth_fence.resume(envelope.ticket) {
                                 let _ = store.stop_polling();
@@ -584,6 +612,7 @@ fn run(
                 publish(&store, &events, handled_sequence);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                room_ws.clear(true);
                 finish_shutdown(&mut store, &options, &auth_fence, &signout_requested);
                 break;
             }
@@ -593,8 +622,10 @@ fn run(
         // authenticated download or outbox request. An already in-flight request
         // may finish, but cannot authorize a subsequent old-account request.
         if auth_fence.paused() || !auth_fence.current(events.ticket) {
+            room_ws.clear(false);
             continue;
         }
+        let ws_room_healthy = room_ws.is_subscribed(&store, &auth_fence, events.ticket);
         let transport = transport.with_auth_fence(Arc::clone(&auth_fence), events.ticket);
         if let Some(event) = pending_notes.take()
             && let Err(mpsc::TrySendError::Full(event)) = events.try_send(event)
@@ -619,35 +650,47 @@ fn run(
                 break;
             }
         }
-        if Instant::now() < next_network {
-            continue;
+        let current_room = store.status().room.map(|r| r.id);
+        if current_room != observed_room {
+            observed_room = current_room;
+            room_http_polls = 0;
         }
-        match network_step(&mut store, &transport, &mut last_poll, &auth_fence) {
-            Ok(invitation) => {
-                failures = 0;
-                if let Some(invitation) = invitation {
-                    pending_invitation = Some(invitation);
+        let poll_interval = if ws_room_healthy { ROOM_HTTP_POLL_WS_SAFETY_NET } else { ROOM_HTTP_POLL_FALLBACK };
+        if Instant::now() >= next_network {
+            let mut polled = false;
+            match network_step_with_ws(&mut store, &transport, &mut last_poll, poll_interval, &mut force_room_poll, &mut polled, &auth_fence) {
+                Ok(invitation) => {
+                    if polled {
+                        room_http_polls = room_http_polls.saturating_add(1);
+                    }
+                    failures = 0;
+                    if let Some(invitation) = invitation {
+                        pending_invitation = Some(invitation);
+                    }
+                    let status = store.status();
+                    let delay = if status.pending > 0 && !status.blocked {
+                        10
+                    } else if ws_room_healthy {
+                        1000
+                    } else if status.room.is_some() {
+                        250
+                    } else {
+                        1000
+                    };
+                    next_network = Instant::now() + Duration::from_millis(delay);
                 }
-                let status = store.status();
-                let delay = if status.pending > 0 && !status.blocked {
-                    10
-                } else if status.room.is_some() {
-                    250
-                } else {
-                    1000
-                };
-                next_network = Instant::now() + Duration::from_millis(delay);
-            }
-            Err(error) => {
-                if auth_fence.stopped() {
-                    continue;
+                Err(error) => {
+                    if auth_fence.stopped() {
+                        continue;
+                    }
+                    failures = failures.saturating_add(1).min(5);
+                    let _ = store.mark_error(&error, None, false);
+                    next_network = Instant::now() + Duration::from_millis(250 * (1u64 << failures));
                 }
-                failures = failures.saturating_add(1).min(5);
-                let _ = store.mark_error(&error, None, false);
-                next_network = Instant::now() + Duration::from_millis(250 * (1u64 << failures));
             }
+            publish(&store, &events, handled_sequence);
         }
-        publish(&store, &events, handled_sequence);
+        let _ = room_ws.sync_and_poll(&store, &options, &auth_fence, events.ticket, room_http_polls, &last_poll, &mut force_room_poll, &mut next_network);
     }
 }
 
@@ -868,16 +911,162 @@ fn submit(store: &mut Outbox, submission: Submission, assets: Vec<Vec<u8>>, loca
     store.enqueue_batch(operations).map(|_| ())
 }
 
+#[derive(Default)]
+struct RoomWsState {
+    client: Option<crate::world_ws::WsClient>,
+    scope: Option<(u64, String)>,
+    stopped: bool,
+}
+
+impl RoomWsState {
+    fn clear(&mut self, reset_stopped: bool) {
+        self.client = None;
+        self.scope = None;
+        if reset_stopped {
+            self.stopped = false;
+        }
+    }
+
+    fn is_subscribed(&self, store: &Outbox, fence: &AuthFence, ticket: u64) -> bool {
+        if fence.paused() || !fence.allowed(ticket) || !store.active() {
+            return false;
+        }
+        let status = store.status();
+        if !status.paired {
+            return false;
+        }
+        let Some(room) = status.room.as_ref() else {
+            return false;
+        };
+        let Some(id) = photocraft_scene::world_protocol::RoomId::new(room.id.as_str()).ok() else {
+            return false;
+        };
+        self.client.as_ref().is_some_and(|client| client.is_room_subscribed(id, room.epoch))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_and_poll(
+        &mut self,
+        store: &Outbox,
+        options: &ClientOptions,
+        fence: &Arc<AuthFence>,
+        ticket: u64,
+        room_http_polls: u32,
+        last_poll: &Instant,
+        force_poll: &mut bool,
+        next_network: &mut Instant,
+    ) -> bool {
+        if fence.paused() || !fence.allowed(ticket) || !store.active() {
+            self.clear(false);
+            return false;
+        }
+        let status = store.status();
+        if !status.paired || status.room.is_none() {
+            self.clear(false);
+            return false;
+        }
+        let Some(endpoint) = status.endpoint.as_ref() else {
+            self.clear(false);
+            return false;
+        };
+        if self.scope.as_ref().is_some_and(|(t, ep)| *t != (ticket >> 1) || ep != endpoint) {
+            self.clear(true);
+        }
+        if self.client.is_none()
+            && !self.stopped
+            && status.pending == 0
+            && !status.blocked
+            && room_http_polls >= 2
+            && last_poll.elapsed() >= Duration::from_millis(200)
+            && let Ok(credential) = store.credential()
+        {
+            let cfg = crate::world_ws::WsConnectConfig {
+                endpoint: endpoint.clone(),
+                credential,
+                trusted_certificate_pem: options.trusted_certificate_pem.clone(),
+                auth: crate::world_ws::WsAuth { fence: Arc::clone(fence), ticket, parent: None },
+                on_wake: Arc::new(|| {}),
+                keepalive_interval: crate::world_ws::KEEPALIVE_INTERVAL,
+                read_idle_timeout: crate::world_ws::READ_IDLE_TIMEOUT,
+            };
+            match crate::world_ws::WsClient::start(cfg) {
+                Ok(client) => {
+                    self.client = Some(client);
+                    self.scope = Some((ticket >> 1, endpoint.clone()));
+                }
+                Err(_) => {
+                    self.stopped = true;
+                }
+            }
+        }
+        let desired = status.room.as_ref().and_then(|room| photocraft_scene::world_protocol::RoomId::new(room.id.as_str()).ok().map(|id| (id, room.epoch)));
+        let mut events = Vec::new();
+        if let Some(client) = &self.client {
+            client.set_room(desired);
+            while let Some(ev) = client.poll() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                crate::world_ws::WsEvent::SubscribedRoom { room, epoch, revision } | crate::world_ws::WsEvent::RoomRevision { room, revision, epoch }
+                    if status.room.as_ref().is_some_and(|r| r.id.as_str() == room.as_str() && (r.revision < revision || r.epoch != epoch)) =>
+                {
+                    *force_poll = true;
+                    *next_network = Instant::now();
+                }
+                crate::world_ws::WsEvent::SubscribedRoom { .. } | crate::world_ws::WsEvent::RoomRevision { .. } => {}
+                crate::world_ws::WsEvent::Kicked { room, .. } => {
+                    self.clear(false);
+                    self.stopped = true;
+                    if room.is_none() || status.room.as_ref().is_some_and(|r| room.is_some_and(|id| id.as_str() == r.id.as_str())) {
+                        *force_poll = true;
+                        *next_network = Instant::now();
+                    }
+                    return false;
+                }
+                crate::world_ws::WsEvent::Fatal { .. } => {
+                    self.clear(false);
+                    self.stopped = true;
+                    *next_network = Instant::now();
+                    return false;
+                }
+                crate::world_ws::WsEvent::Disconnected => {
+                    *next_network = Instant::now();
+                }
+                _ => {}
+            }
+        }
+        self.client.as_ref().is_some_and(|client| desired.is_some_and(|(id, epoch)| client.is_room_subscribed(id, epoch)))
+    }
+}
+
+#[cfg(test)]
 fn network_step(store: &mut Outbox, transport: &Transport, last_poll: &mut Instant, fence: &AuthFence) -> Result<Option<Invitation>> {
+    let mut force_poll = false;
+    let mut polled = false;
+    network_step_with_ws(store, transport, last_poll, ROOM_HTTP_POLL_FALLBACK, &mut force_poll, &mut polled, fence)
+}
+
+fn network_step_with_ws(
+    store: &mut Outbox,
+    transport: &Transport,
+    last_poll: &mut Instant,
+    poll_interval: Duration,
+    force_poll: &mut bool,
+    polled: &mut bool,
+    fence: &AuthFence,
+) -> Result<Option<Invitation>> {
     if !store.active() {
         return Ok(None);
     }
     let status = store.status();
     let Some(endpoint) = status.endpoint else { return Ok(None) };
     let credential = store.credential()?;
+    let should_poll = *force_poll || last_poll.elapsed() >= poll_interval;
     if store.active()
         && status.paired
-        && last_poll.elapsed() >= Duration::from_millis(250)
+        && should_poll
         && let Some(room) = status.room.as_ref()
     {
         let request = RpcRequest {
@@ -890,14 +1079,18 @@ fn network_step(store: &mut Outbox, transport: &Transport, last_poll: &mut Insta
                 let revision = view.revision;
                 store.update_poll(*view)?;
                 let _ = store.refresh_pending_leave(room.id, revision, false)?;
+                *polled = true;
             }
             Ok(_) => return Err(Error::Invalid("Service returned the wrong room view".into())),
             Err(Error::Rejected { code, .. }) if code == "unauthorized" && store.complete_already_left(room.id)? => {
+                *force_poll = false;
                 *last_poll = Instant::now();
+                *polled = true;
                 return Ok(None);
             }
             Err(error) => return Err(error),
         }
+        *force_poll = false;
         *last_poll = Instant::now();
     }
     store.ensure_transfer_freeze()?;

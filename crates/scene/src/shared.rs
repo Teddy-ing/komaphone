@@ -2,8 +2,10 @@
 //!
 //! This reducer verifies authorship and ordering, not service admission. The
 //! authority must authenticate the profile/device and check current membership
-//! and its epoch before accepting an operation. An eraser belongs to its device
-//! layer; rendering it over other devices' pixels would violate this contract.
+//! and its epoch before accepting an operation. Shared canvases composite strokes,
+//! media, and erasers in global chronological `created_revision` order on a single
+//! shared paper surface; an eraser hides earlier marks from any author
+//! non-destructively while `SetStrokeVisible` / `SetMediaVisible` stays author-local.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

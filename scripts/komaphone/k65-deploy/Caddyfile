@@ -12,7 +12,12 @@
 
 komaphone.tedsoftware.org {
 	# Never enable access/body/header logging for login or invitation requests.
-	encode gzip
+	@not_ws {
+		not header Connection *Upgrade*
+		not header Upgrade *websocket*
+		not path /v1/ws
+	}
+	encode @not_ws gzip
 	request_body {
 		max_size 2MB
 	}

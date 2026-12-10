@@ -358,6 +358,7 @@ fn main() -> eframe::Result {
     // panics when the stream is closed or a pipe (`photocraft --help | head -1`).
     let launch = launch_args::parse(launch_args::command(), std::env::args_os().skip(1)).unwrap_or_else(|e| e.exit());
     let launch_args::FileNames { openable: files, unreadable: unreadable_paths } = launch.file_names();
+    let (files, invalid_links) = komaphone_launch::sanitize_launch_inputs(files);
     let launch_args::LaunchArgs {
         files: _,
         safe_gpu,
@@ -721,6 +722,9 @@ fn main() -> eframe::Result {
                 let line = i18n::t("{path}: the path is not valid Unicode; rename the file and open it again.");
                 let lines = unreadable_paths.iter().map(|p| i18n::fmt(line, &[("path", p.as_str())])).collect();
                 photocraft_ui_egui::notices::post(&mut app, i18n::t("Could not open"), lines, true, None);
+            }
+            if !invalid_links.is_empty() {
+                photocraft_ui_egui::notices::post(&mut app, "Invalid Komaphone invite link", invalid_links, true, None);
             }
             // Portable marker found but its data folder isn't writable (#228): say where settings went.
             if let Some(w) = &app_dirs::current().warning {

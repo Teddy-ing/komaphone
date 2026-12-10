@@ -1,19 +1,19 @@
-//! Direct `260×260` (`TILE_PHYSICAL`) CPU tile compositor with exact W4 per-device
-//! isolation, straddling summary epoch ordering, and bounded multi-band dynamic
-//! composition (`DynamicSplitCache`) for overlapping local/peer strokes and multiple
-//! animated `SharedMedia` objects.
+//! Direct `260×260` (`TILE_PHYSICAL`) CPU tile compositor with global chronological
+//! shared-paper compositing, straddling summary epoch ordering, and bounded multi-band
+//! dynamic composition (`DynamicSplitCache`) for overlapping local/peer strokes and
+//! multiple animated `SharedMedia` objects.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::{DeviceId, MediaId, SharedMedia, SharedStroke};
-use photocraft_scene::spatial::{TILE_APRON, TILE_PHYSICAL, TileKey, WorldRect, pixel_ticks, stroke_world_rect, tile_span};
+use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, WorldRect, pixel_ticks, stroke_world_rect, tile_span};
 use photocraft_scene::{Stroke, StrokeId, coordinates};
 
-use super::index::{SceneObject, SummaryEpoch, SummaryKey, TileQuery, WorldSceneIndex};
+use super::index::{ChronologicalKey, SceneObject, SummaryEpoch, SummaryKey, TileQuery, WorldSceneIndex};
 use crate::world_brush::{
-    MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, composite_brush_onto_layer, composite_brush_onto_rgba8_tile, pack_world_tile_rgba8,
+    MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, WORLD_BRUSH_TILE, composite_brush_onto_layer, composite_brush_onto_rgba8_tile, pack_world_tile_rgba8,
     rasterize_world_stroke_in_tile,
 };
 use crate::{EngineError, Result};
@@ -130,34 +130,34 @@ fn tile_origin_ticks(tile: TileKey) -> (i128, i128, i128) {
 }
 
 #[derive(Clone)]
-enum DeviceItem {
+enum PlanItem {
     DirectStroke(StrokeId),
     DirectMedia(MediaId),
     Summary(SummaryKey, SummaryEpoch),
     PreviewStroke(usize),
 }
 
-struct DeviceWork {
-    items: Vec<(u64, u8, DeviceItem)>,
+struct TilePlan {
+    items: Vec<(ChronologicalKey, PlanItem)>,
     has_preview: bool,
     earliest_anim_rev: Option<u64>,
 }
 
-/// Bounded LRU cache of pre-composited premultiplied `[f32; 4]` static bands and
-/// per-dynamic-device static prefixes (`<= 80 MiB` desktop = 77 bands / `<= 48 MiB` conservative = 46 bands),
-/// preserving bit-exact equivalence with single-pass composition across all dynamic tiles.
+/// Bounded LRU cache of pre-composited premultiplied `[f32; 4]` transparent ink-layer
+/// static bands and animated-media accepted prefixes (`<= 80 MiB` desktop = 77 bands /
+/// `<= 48 MiB` conservative = 46 bands), keyed by content/revision `band_hash` without
+/// global `validated_seq` or `DeviceId` so unrelated tile edits stay warm.
 pub struct DynamicSplitCache {
     max_bytes: usize,
     used_bytes: usize,
     entries: BTreeMap<SplitBandKey, Arc<Vec<[f32; 4]>>>,
-    latest_anim: BTreeMap<(u64, u64, TileKey, DeviceId), SplitBandKey>,
+    latest_anim: BTreeMap<(u64, TileKey), ([u8; 32], SplitBandKey)>,
     order: VecDeque<SplitBandKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SplitBandKey {
     scope_gen: u64,
-    validated_seq: u64,
     tile: TileKey,
     band_hash: [u8; 32],
 }
@@ -186,8 +186,8 @@ impl DynamicSplitCache {
         self.entries.contains_key(key)
     }
 
-    fn has_latest_anim(&self, scope_gen: u64, validated_seq: u64, tile: TileKey, dev: DeviceId) -> bool {
-        self.latest_anim.get(&(scope_gen, validated_seq, tile, dev)).is_some_and(|k| self.entries.contains_key(k))
+    fn has_latest_anim(&self, scope_gen: u64, tile: TileKey, static_sig: [u8; 32]) -> bool {
+        self.latest_anim.get(&(scope_gen, tile)).is_some_and(|(sig, k)| *sig == static_sig && self.entries.contains_key(k))
     }
 
     fn get(&mut self, key: &SplitBandKey) -> Option<Arc<Vec<[f32; 4]>>> {
@@ -199,8 +199,8 @@ impl DynamicSplitCache {
         Some(hit)
     }
 
-    fn get_latest_anim(&mut self, scope_gen: u64, validated_seq: u64, tile: TileKey, dev: DeviceId) -> Option<Arc<Vec<[f32; 4]>>> {
-        let key = self.latest_anim.get(&(scope_gen, validated_seq, tile, dev))?.clone();
+    fn get_latest_anim(&mut self, scope_gen: u64, tile: TileKey, static_sig: [u8; 32]) -> Option<Arc<Vec<[f32; 4]>>> {
+        let key = self.latest_anim.get(&(scope_gen, tile)).filter(|(sig, _)| *sig == static_sig).map(|(_, k)| k.clone())?;
         self.get(&key)
     }
 
@@ -209,6 +209,10 @@ impl DynamicSplitCache {
             return;
         }
         if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
             return;
         }
         while self.used_bytes.saturating_add(BAND_BYTES) > self.max_bytes {
@@ -217,7 +221,7 @@ impl DynamicSplitCache {
             };
             if self.entries.remove(&oldest).is_some() {
                 self.used_bytes = self.used_bytes.saturating_sub(BAND_BYTES);
-                self.latest_anim.retain(|_, v| *v != oldest);
+                self.latest_anim.retain(|_, (_, k)| *k != oldest);
             }
         }
         if self.used_bytes.saturating_add(BAND_BYTES) <= self.max_bytes {
@@ -227,11 +231,11 @@ impl DynamicSplitCache {
         }
     }
 
-    fn insert_anim_accepted(&mut self, dev: DeviceId, key: SplitBandKey, buf: Arc<Vec<[f32; 4]>>) {
-        let lookup = (key.scope_gen, key.validated_seq, key.tile, dev);
+    fn insert_anim_accepted(&mut self, static_sig: [u8; 32], key: SplitBandKey, buf: Arc<Vec<[f32; 4]>>) {
+        let lookup = (key.scope_gen, key.tile);
         self.insert(key.clone(), buf);
         if self.entries.contains_key(&key) {
-            self.latest_anim.insert(lookup, key);
+            self.latest_anim.insert(lookup, (static_sig, key));
         }
     }
 }
@@ -249,10 +253,10 @@ impl SplitCacheRef<'_> {
         }
     }
 
-    fn get_latest_anim(&mut self, scope_gen: u64, validated_seq: u64, tile: TileKey, dev: DeviceId) -> Option<Arc<Vec<[f32; 4]>>> {
+    fn get_latest_anim(&mut self, scope_gen: u64, tile: TileKey, static_sig: [u8; 32]) -> Option<Arc<Vec<[f32; 4]>>> {
         match self {
-            SplitCacheRef::Direct(c) => c.get_latest_anim(scope_gen, validated_seq, tile, dev),
-            SplitCacheRef::Shared(m) => m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_latest_anim(scope_gen, validated_seq, tile, dev),
+            SplitCacheRef::Direct(c) => c.get_latest_anim(scope_gen, tile, static_sig),
+            SplitCacheRef::Shared(m) => m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_latest_anim(scope_gen, tile, static_sig),
         }
     }
 
@@ -263,10 +267,10 @@ impl SplitCacheRef<'_> {
         }
     }
 
-    fn insert_anim_accepted(&mut self, dev: DeviceId, key: SplitBandKey, buf: Arc<Vec<[f32; 4]>>) {
+    fn insert_anim_accepted(&mut self, static_sig: [u8; 32], key: SplitBandKey, buf: Arc<Vec<[f32; 4]>>) {
         match self {
-            SplitCacheRef::Direct(c) => c.insert_anim_accepted(dev, key, buf),
-            SplitCacheRef::Shared(m) => m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_anim_accepted(dev, key, buf),
+            SplitCacheRef::Direct(c) => c.insert_anim_accepted(static_sig, key, buf),
+            SplitCacheRef::Shared(m) => m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_anim_accepted(static_sig, key, buf),
         }
     }
 }
@@ -326,11 +330,13 @@ pub struct LiveColdBase<'a> {
 }
 
 /// UI-thread non-blocking live-brush composition:
-/// - Fast path A: associative `SrcOver` on topmost `local_dev` with no peer previews composites
-///   directly onto `base.rgba8` in `~0.1 ms` (exact W4 order when `is_exact_static`, or immediate
-///   non-white provisional preview while the static tile finishes off-thread; zero `DynamicSplitCache` churn).
+/// - Fast path A: associative `SrcOver` (`Normal`/`Dissolve`, non-`Behind`) or `erase: true`
+///   (`lerp(base, WHITE, e)`) with no other peer previews composites directly onto `base.rgba8`
+///   in `~0.1 ms` regardless of `DeviceId` (exact shared-paper order when `is_exact_static`, or
+///   immediate non-white provisional preview while the static tile finishes off-thread; zero
+///   `DynamicSplitCache` churn).
 /// - Fast path B: when all required `DynamicSplitCache` split bands are warm, runs bit-exact
-///   `[f32; 4]` W4 composition in `~0.5–1.5 ms`.
+///   `[f32; 4]` chronological shared-paper composition in `~0.5–1.5 ms`.
 /// - Cold path C: never rasterizes committed static bands on the UI thread; returns an immediate
 ///   non-blocking preview (`used_cold_split_fallback = true`) using the best non-white base while
 ///   `WarmSplitBands` populates the exact `[f32; 4]` bands off-thread.
@@ -343,15 +349,16 @@ pub(crate) fn compose_world_tile_nonblocking_live(
 ) -> Result<TileComposeResult> {
     let query = params.index.query_tile(params.tile);
     let tile_rect = params.tile.physical_rect();
-    let per_device = build_device_plan(params.index, &query, tile_rect, params.previews)?;
-    let any_committed = per_device.values().any(|w| w.items.iter().any(|&(_, kind, _)| kind != 3));
-    let base_is_exact_static = base.is_exact_static || !any_committed;
+    let plan = build_chronological_plan(params.index, &query, tile_rect, params.previews)?;
+    let device_layers = count_distinct_devices(&plan.items);
+    let any_committed = plan.items.iter().any(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));
+    let base_is_exact_static = base.is_exact_static || (!any_committed && base.rgba8.is_none());
     let Some(local_shared) = params.previews.iter().find(|p| p.visible && p.stroke.id == local_stroke_id) else {
         let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
         return Ok(TileComposeResult {
             rgba8,
             pending_assets: BTreeSet::new(),
-            device_layers: per_device.len(),
+            device_layers,
             rendered_objects: 0,
             cancelled: false,
             used_stale_anim_cache: !base.is_exact_anim,
@@ -359,47 +366,61 @@ pub(crate) fn compose_world_tile_nonblocking_live(
             used_stale_base: !base_is_exact_static,
         });
     };
-    let local_dev = local_shared.device;
-    let has_devices_after_local = per_device.keys().any(|&d| d > local_dev);
-    let has_peer_previews = per_device.iter().any(|(&d, w)| d != local_dev && w.has_preview);
-    let local_has_committed = per_device.get(&local_dev).is_some_and(|w| w.items.iter().any(|&(_, kind, _)| kind != 3));
-    let is_pure_src_over =
-        !local_shared.stroke.erase
-            && local_shared.stroke.brush.as_deref().is_none_or(|b| {
+    let has_other_previews = plan
+        .items
+        .iter()
+        .any(|(_, item)| matches!(item, PlanItem::PreviewStroke(pidx) if params.previews.get(*pidx).is_some_and(|p| p.stroke.id != local_stroke_id)));
+    let is_fast_path_a =
+        local_shared.stroke.erase
+            || local_shared.stroke.brush.as_deref().is_none_or(|b| {
                 !b.behind && matches!(b.mode, photocraft_scene::brush::BrushBlendMode::Normal | photocraft_scene::brush::BrushBlendMode::Dissolve)
             });
     let all_aliased = is_tile_all_aliased(params.index, &query, params.previews);
 
-    // Exact no-op W4 erase when `local_dev` has no committed content on this tile.
-    if local_shared.stroke.erase
-        && !local_has_committed
-        && !has_peer_previews
-        && let Some(base_bytes) = base.rgba8
-    {
-        return Ok(TileComposeResult {
-            rgba8: base_bytes.to_vec(),
-            pending_assets: BTreeSet::new(),
-            device_layers: per_device.len(),
-            rendered_objects: 0,
-            cancelled: false,
-            used_stale_anim_cache: !base.is_exact_anim,
-            used_cold_split_fallback: false,
-            used_stale_base: !base_is_exact_static,
-        });
+    // Exact no-op erase only when no committed, peer, or unmerged handoff/fallback content exists on this tile.
+    if local_shared.stroke.erase && !any_committed && !has_other_previews {
+        if base.is_exact_static
+            && let Some(base_bytes) = base.rgba8
+        {
+            return Ok(TileComposeResult {
+                rgba8: base_bytes.to_vec(),
+                pending_assets: BTreeSet::new(),
+                device_layers,
+                rendered_objects: 0,
+                cancelled: false,
+                used_stale_anim_cache: !base.is_exact_anim,
+                used_cold_split_fallback: false,
+                used_stale_base: !base_is_exact_static,
+            });
+        }
+        if base.rgba8.is_none() {
+            return Ok(TileComposeResult {
+                rgba8: vec![255u8; TILE_PIXELS * 4],
+                pending_assets: BTreeSet::new(),
+                device_layers,
+                rendered_objects: 0,
+                cancelled: false,
+                used_stale_anim_cache: !base.is_exact_anim,
+                used_cold_split_fallback: false,
+                used_stale_base: !base_is_exact_static,
+            });
+        }
     }
 
-    // Associative pure SrcOver on topmost device with no overlapping peer previews:
-    // `SrcOver(committed_tile, live_stroke)` is W4-exact and never touches `DynamicSplitCache`.
-    // Even if the static committed tile for `edit_seq` is still rendering off-thread, composite
-    // onto our non-white fallback base (`used_stale_base = true`) instead of falling into
-    // `WarmSplitBands` or painting onto blank white!
-    if is_pure_src_over && !has_devices_after_local && !has_peer_previews {
+    // Fast Path A: live stroke is chronologically newest with no overlapping peer previews, and
+    // is either pure SrcOver (Normal/Dissolve, !behind) or shared-paper Erase (`lerp(base, WHITE, e)`).
+    // Works universally regardless of DeviceId without touching `DynamicSplitCache`.
+    if is_fast_path_a && !has_other_previews {
         let base_bytes = base.rgba8.unwrap_or(&[]);
-        let rgba8 = composite_live_stroke_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?;
+        let rgba8 = if local_shared.stroke.erase {
+            composite_live_erase_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
+        } else {
+            composite_live_stroke_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
+        };
         return Ok(TileComposeResult {
             rgba8,
             pending_assets: BTreeSet::new(),
-            device_layers: per_device.len(),
+            device_layers,
             rendered_objects: 1,
             cancelled: false,
             used_stale_anim_cache: !base.is_exact_anim,
@@ -412,26 +433,26 @@ pub(crate) fn compose_world_tile_nonblocking_live(
     let (cache_disabled, bands_warm) = {
         let guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let disabled = guard.max_bytes() < BAND_BYTES;
-        let warm = !any_committed || all_required_split_bands_warm(params, &per_device, &guard);
+        let warm = !any_committed || all_required_split_bands_warm(params, &plan, &guard);
         (disabled, warm)
     };
     if cache_disabled || bands_warm {
         return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
     }
 
-    // Cold tile requiring W4 split-band isolation: NEVER rasterize committed strokes on UI thread!
-    // Show immediate non-blocking preview (or hold base untouched for Erase so peers are never
-    // falsely erased) while `WarmSplitBands` populates the exact `[f32; 4]` bands off-thread.
+    // Cold tile requiring split-band isolation (non-SrcOver / Behind / peer previews):
+    // NEVER rasterize committed strokes on UI thread! Show immediate non-blocking preview
+    // while `WarmSplitBands` populates the exact `[f32; 4]` bands off-thread.
     let base_bytes = base.rgba8.unwrap_or(&[]);
     let rgba8 = if local_shared.stroke.erase {
-        if base_bytes.len() == TILE_PIXELS * 4 { base_bytes.to_vec() } else { vec![255u8; TILE_PIXELS * 4] }
+        composite_live_erase_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
     } else {
         composite_live_stroke_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
     };
     Ok(TileComposeResult {
         rgba8,
         pending_assets: BTreeSet::new(),
-        device_layers: per_device.len(),
+        device_layers,
         rendered_objects: 1,
         cancelled: false,
         used_stale_anim_cache: !base.is_exact_anim,
@@ -440,11 +461,11 @@ pub(crate) fn compose_world_tile_nonblocking_live(
     })
 }
 
-/// Populate `DynamicSplitCache` static runs and accepted device prefix/anim layers off-thread
-/// for `(tile, split_devices, elapsed_ms)` so live drawing hits warm exact W4 bands with zero UI stall.
+/// Populate `DynamicSplitCache` transparent ink-layer static prefix and animated-media bands
+/// off-thread so live drawing with non-`SrcOver` / `Behind` / peer previews hits warm bands.
 pub(crate) fn warm_dynamic_split_bands(
     params: &TileComposeParams<'_>,
-    split_devices: &[DeviceId],
+    _split_devices: &[DeviceId],
     split_cache: &std::sync::Mutex<DynamicSplitCache>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
 ) -> Result<bool> {
@@ -453,12 +474,8 @@ pub(crate) fn warm_dynamic_split_bands(
     }
     let query = params.index.query_tile(params.tile);
     let tile_rect = params.tile.physical_rect();
-    let mut per_device = build_device_plan(params.index, &query, tile_rect, &[])?;
-    for &dev in split_devices {
-        let w = per_device.entry(dev).or_insert(DeviceWork { items: Vec::new(), has_preview: false, earliest_anim_rev: None });
-        w.has_preview = true;
-    }
-    if !per_device.values().any(|w| w.items.iter().any(|&(_, kind, _)| kind != 3)) {
+    let plan = build_chronological_plan(params.index, &query, tile_rect, &[])?;
+    if plan.items.is_empty() {
         return Ok(true);
     }
     let mut cache_ref = SplitCacheRef::Shared(split_cache);
@@ -468,7 +485,7 @@ pub(crate) fn warm_dynamic_split_bands(
     let mut brush_work = 0u64;
     let out = compose_with_dynamic_splits(
         params,
-        &per_device,
+        &plan,
         &mut cache_ref,
         false,
         &mut used_stale,
@@ -480,60 +497,133 @@ pub(crate) fn warm_dynamic_split_bands(
     Ok(!out.is_empty() && !params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
 }
 
-fn all_required_split_bands_warm(params: &TileComposeParams<'_>, per_device: &BTreeMap<DeviceId, DeviceWork>, cache: &DynamicSplitCache) -> bool {
-    let devices: Vec<(DeviceId, &DeviceWork)> = per_device.iter().map(|(&d, w)| (d, w)).collect();
-    let is_dyn = |w: &DeviceWork| w.has_preview || w.earliest_anim_rev.is_some();
-    let mut idx = 0usize;
-    let mut band_index = 0u32;
-    while idx < devices.len() {
-        if !is_dyn(devices[idx].1) {
-            let start = idx;
-            while idx < devices.len() && !is_dyn(devices[idx].1) {
-                idx += 1;
-            }
-            let run = devices.get(start..idx).unwrap_or_default();
-            let key = SplitBandKey {
-                scope_gen: params.scope_gen,
-                validated_seq: params.validated_seq,
-                tile: params.tile,
-                band_hash: hash_static_run(band_index, run),
-            };
-            if !cache.contains_key(&key) {
-                return false;
-            }
-            band_index += 1;
+fn all_required_split_bands_warm(params: &TileComposeParams<'_>, plan: &TilePlan, cache: &DynamicSplitCache) -> bool {
+    let accepted_end = plan.items.partition_point(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));
+    let accepted_items = plan.items.get(..accepted_end).unwrap_or_default();
+    if accepted_items.is_empty() {
+        return true;
+    }
+    if plan.earliest_anim_rev.is_some() {
+        let exact_key =
+            SplitBandKey { scope_gen: params.scope_gen, tile: params.tile, band_hash: hash_accepted_anim(params.index, accepted_items, params.elapsed_ms) };
+        let static_sig = hash_accepted_static_sig(params.index, accepted_items);
+        return cache.contains_key(&exact_key) || cache.has_latest_anim(params.scope_gen, params.tile, static_sig);
+    }
+    let key0 = SplitBandKey { scope_gen: params.scope_gen, tile: params.tile, band_hash: hash_static_run(params.index, 0, accepted_items) };
+    cache.contains_key(&key0)
+}
+
+#[inline]
+fn dither_noise(wx: i128, wy: i128, lod: u8) -> f32 {
+    const DITHER_SALT: u64 = 0x0000_6469_7468_6572;
+    let mut h = (wx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (wy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= ((wx >> 64) as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= ((wy >> 64) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= u64::from(lod).wrapping_mul(0x517C_C1B7_2722_0A95) ^ DITHER_SALT;
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    ((h >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
+fn composite_live_erase_onto_rgba8(
+    tile: TileKey,
+    stroke: &Stroke,
+    live_brush: Option<(StrokeId, &RasterizedBrushStroke)>,
+    base_rgba8: &[u8],
+    all_aliased: bool,
+) -> Result<Vec<u8>> {
+    let mut out = if base_rgba8.len() == TILE_PIXELS * 4 { base_rgba8.to_vec() } else { vec![255u8; TILE_PIXELS * 4] };
+    let base_wx = tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let base_wy = tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let erase_px = |px: usize, py: usize, e: f32, out: &mut [u8]| {
+        if px >= SIDE || py >= SIDE || e <= 0.0 {
+            return;
+        }
+        let e = e.clamp(0.0, 1.0);
+        let inv = 1.0 - e;
+        let off = (py * SIDE + px) * 4;
+        let Some(slot) = out.get_mut(off..off + 4) else { return };
+        let dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(slot[3]) / 255.0];
+        let d = if all_aliased {
+            0.0
         } else {
-            let (dev, work) = devices[idx];
-            idx += 1;
-            let accepted_end = work.items.partition_point(|&(_, kind, _)| kind != 3);
-            let accepted_items = work.items.get(..accepted_end).unwrap_or_default();
-            if !accepted_items.is_empty() {
-                if work.earliest_anim_rev.is_some() {
-                    let exact_key = SplitBandKey {
-                        scope_gen: params.scope_gen,
-                        validated_seq: params.validated_seq,
-                        tile: params.tile,
-                        band_hash: hash_device_accepted_anim(params.index, dev, accepted_items, params.elapsed_ms),
-                    };
-                    if !cache.contains_key(&exact_key) && !cache.has_latest_anim(params.scope_gen, params.validated_seq, params.tile, dev) {
-                        return false;
+            let wx = base_wx.wrapping_add(px as i128);
+            let wy = base_wy.wrapping_add(py as i128);
+            (dither_noise(wx, wy, tile.lod) - 0.5) / 255.0
+        };
+        let a = (((dst[3] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8;
+        slot[0] = ((((dst[0] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        slot[1] = ((((dst[1] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        slot[2] = ((((dst[2] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        slot[3] = a;
+    };
+
+    if stroke.brush.is_some() {
+        let owned;
+        let raster = if let Some((live_id, live_raster)) = live_brush
+            && live_id == stroke.id
+            && live_raster.phys_w == TILE_PHYSICAL
+            && live_raster.phys_h == TILE_PHYSICAL
+        {
+            live_raster
+        } else {
+            let mut work = 0u64;
+            let Some(r) = rasterize_world_stroke_in_tile(stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None)? else {
+                return Ok(out);
+            };
+            owned = r;
+            &owned
+        };
+        let stride = WORLD_BRUSH_TILE as usize;
+        let direct_premul = raster.is_direct_premul();
+        for bt in &raster.tiles {
+            if let Some((src, k)) = bt.uniform_pixel {
+                let e = if direct_premul { src[3] } else { k * src[3] };
+                if e <= 0.0 {
+                    continue;
+                }
+                for ly in 0..bt.height as usize {
+                    let py = bt.y0 as usize + ly;
+                    for lx in 0..bt.width as usize {
+                        erase_px(bt.x0 as usize + lx, py, e, &mut out);
                     }
-                } else {
-                    let prefix_key = SplitBandKey {
-                        scope_gen: params.scope_gen,
-                        validated_seq: params.validated_seq,
-                        tile: params.tile,
-                        band_hash: hash_device_prefix(dev, u64::MAX, accepted_items.len()),
+                }
+                continue;
+            }
+            for ly in 0..bt.height as usize {
+                let py = bt.y0 as usize + ly;
+                for lx in 0..bt.width as usize {
+                    let ti = ly * stride + lx;
+                    let e = if direct_premul {
+                        bt.pixels.get(ti).map_or(0.0, |s| s[3])
+                    } else {
+                        let k = bt.mask.get(ti).copied().unwrap_or(0.0);
+                        let sa = bt.pixels.get(ti).map_or(0.0, |s| s[3]);
+                        k * sa
                     };
-                    if !cache.contains_key(&prefix_key) {
-                        return false;
+                    if e > 0.0 {
+                        erase_px(bt.x0 as usize + lx, py, e, &mut out);
                     }
                 }
             }
-            band_index += 1;
+        }
+        return Ok(out);
+    }
+
+    if let Some(cov) = compute_legacy_stroke_coverage(stroke, tile)? {
+        for py in 0..SIDE {
+            let row = py * SIDE;
+            for px in 0..SIDE {
+                let c = cov.get(row + px).copied().unwrap_or(0.0);
+                if c > 0.0 {
+                    erase_px(px, py, c, &mut out);
+                }
+            }
         }
     }
-    true
+    Ok(out)
 }
 
 fn composite_live_stroke_onto_rgba8(
@@ -585,8 +675,8 @@ fn compose_world_tile_inner(
     }
     let query = params.index.query_tile(params.tile);
     let tile_rect = params.tile.physical_rect();
-    let per_device = build_device_plan(params.index, &query, tile_rect, params.previews)?;
-    if per_device.is_empty() {
+    let plan = build_chronological_plan(params.index, &query, tile_rect, params.previews)?;
+    if plan.items.is_empty() {
         return Ok(TileComposeResult {
             rgba8: vec![255u8; TILE_PIXELS * 4],
             pending_assets: BTreeSet::new(),
@@ -599,31 +689,24 @@ fn compose_world_tile_inner(
         });
     }
 
-    let any_dynamic = per_device.values().any(|w| w.has_preview || w.earliest_anim_rev.is_some());
+    let device_layers = count_distinct_devices(&plan.items);
+    let any_dynamic = plan.has_preview || plan.earliest_anim_rev.is_some();
     let mut pending_assets = BTreeSet::new();
     let mut rendered_objects = 0usize;
     let mut brush_work = 0u64;
     let mut used_stale_anim_cache = false;
 
-    let output = if !any_dynamic || split_cache.is_none() {
-        let mut out = vec![[1.0f32; 4]; TILE_PIXELS];
-        let mut scratch = vec![[0.0f32; 4]; TILE_PIXELS];
-        for work in per_device.values() {
-            if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Ok(cancelled_result());
-            }
-            scratch.fill([0.0f32; 4]);
-            let ok = run_device_items(params, &work.items, &mut scratch, &mut pending_assets, &mut rendered_objects, &mut brush_work, resolve_media)?;
-            if !ok {
-                return Ok(cancelled_result());
-            }
-            src_over_layer(&mut out, &scratch);
+    let layer = if !any_dynamic || split_cache.is_none() {
+        let mut layer = vec![[0.0f32; 4]; TILE_PIXELS];
+        let ok = run_plan_items(params, &plan.items, &mut layer, &mut pending_assets, &mut rendered_objects, &mut brush_work, resolve_media)?;
+        if !ok {
+            return Ok(cancelled_result());
         }
-        out
+        layer
     } else if let Some(cache) = split_cache.as_mut() {
         compose_with_dynamic_splits(
             params,
-            &per_device,
+            &plan,
             cache,
             prefer_cached_anim,
             &mut used_stale_anim_cache,
@@ -633,18 +716,20 @@ fn compose_world_tile_inner(
             resolve_media,
         )?
     } else {
-        vec![[1.0f32; 4]; TILE_PIXELS]
+        vec![[0.0f32; 4]; TILE_PIXELS]
     };
 
     if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(cancelled_result());
     }
+    let mut output = vec![[1.0f32; 4]; TILE_PIXELS];
+    src_over_layer(&mut output, &layer);
     let all_aliased = is_tile_all_aliased(params.index, &query, params.previews);
     let rgba8 = pack_world_tile_rgba8(params.tile, &output, all_aliased);
     Ok(TileComposeResult {
         rgba8,
         pending_assets,
-        device_layers: per_device.len(),
+        device_layers,
         rendered_objects,
         cancelled: false,
         used_stale_anim_cache,
@@ -690,53 +775,69 @@ fn is_tile_all_aliased(index: &WorldSceneIndex, query: &TileQuery, previews: &[S
     has_any_brush
 }
 
-fn build_device_plan(index: &WorldSceneIndex, query: &TileQuery, tile_rect: WorldRect, previews: &[SharedStroke]) -> Result<BTreeMap<DeviceId, DeviceWork>> {
-    let mut per_device: BTreeMap<DeviceId, DeviceWork> = BTreeMap::new();
-    let mut direct_revs: BTreeMap<DeviceId, Vec<(u64, WorldRect)>> = BTreeMap::new();
+fn count_distinct_devices(items: &[(ChronologicalKey, PlanItem)]) -> usize {
+    let mut devs = BTreeSet::new();
+    let mut has_summary = false;
+    for (ckey, _) in items {
+        if let Some(d) = ckey.device {
+            devs.insert(d);
+        } else {
+            has_summary = true;
+        }
+    }
+    devs.len().max(usize::from(has_summary))
+}
+
+fn build_chronological_plan(index: &WorldSceneIndex, query: &TileQuery, tile_rect: WorldRect, previews: &[SharedStroke]) -> Result<TilePlan> {
+    let mut items: Vec<(ChronologicalKey, PlanItem)> = Vec::with_capacity(query.direct.len() + query.summaries.len() + previews.len());
+    let mut direct_revs: Vec<(u64, WorldRect)> = Vec::with_capacity(query.direct.len());
+    let mut earliest_anim_rev: Option<u64> = None;
 
     for &obj in &query.direct {
         let Some(entry) = index.entry(obj) else { continue };
-        let w = per_device.entry(entry.device).or_insert(DeviceWork { items: Vec::new(), has_preview: false, earliest_anim_rev: None });
         match obj {
             SceneObject::Stroke(id) => {
-                w.items.push((entry.created_rev, 0, DeviceItem::DirectStroke(id)));
-                direct_revs.entry(entry.device).or_default().push((entry.created_rev, entry.rect));
+                items.push((ChronologicalKey::stroke(entry.created_rev, entry.device, id), PlanItem::DirectStroke(id)));
+                direct_revs.push((entry.created_rev, entry.rect));
             }
             SceneObject::Media(id) => {
                 if let Some(m) = index.world().media.get(&id)
                     && m.media.frames.len() > 1
                 {
-                    w.earliest_anim_rev = Some(w.earliest_anim_rev.map_or(entry.created_rev, |prev| prev.min(entry.created_rev)));
+                    earliest_anim_rev = Some(earliest_anim_rev.map_or(entry.created_rev, |prev| prev.min(entry.created_rev)));
                 }
-                w.items.push((entry.created_rev, 1, DeviceItem::DirectMedia(id)));
-                direct_revs.entry(entry.device).or_default().push((entry.created_rev, entry.rect));
+                items.push((ChronologicalKey::media(entry.created_rev, entry.device, id), PlanItem::DirectMedia(id)));
+                direct_revs.push((entry.created_rev, entry.rect));
             }
         }
     }
 
-    for (skey, dev, epoch) in &query.summaries {
-        let w = per_device.entry(*dev).or_insert(DeviceWork { items: Vec::new(), has_preview: false, earliest_anim_rev: None });
+    for (skey, epoch) in &query.summaries {
         let srect = skey.world_rect();
         let mut splits = Vec::new();
-        if let Some(revs) = direct_revs.get(dev) {
-            for &(rev, drect) in revs {
-                if rev > epoch.min_rev && rev < epoch.max_rev && drect.intersects(&srect) {
-                    splits.push(rev);
-                }
+        for &(rev, drect) in &direct_revs {
+            if rev > epoch.min_rev && rev < epoch.max_rev && drect.intersects(&srect) {
+                splits.push(rev);
             }
         }
         if splits.is_empty() {
-            w.items.push((epoch.min_rev, 2, DeviceItem::Summary(*skey, epoch.clone())));
+            items.push((ChronologicalKey::summary(epoch.min_rev, *skey), PlanItem::Summary(*skey, epoch.clone())));
         } else {
             splits.sort_unstable();
             splits.dedup();
-            for sub_epoch in index.split_summary_epochs(*skey, *dev, &splits) {
-                w.items.push((sub_epoch.min_rev, 2, DeviceItem::Summary(*skey, sub_epoch)));
+            for sub_epoch in index.split_summary_epochs(*skey, &splits) {
+                items.push((ChronologicalKey::summary(sub_epoch.min_rev, *skey), PlanItem::Summary(*skey, sub_epoch)));
             }
         }
     }
 
-    let preview_rev = index.world().revision.saturating_add(1);
+    let preview_base_rev = index
+        .world()
+        .revision
+        .max(index.world().strokes.values().map(|s| s.created_revision).max().unwrap_or(0))
+        .max(index.world().media.values().map(|m| m.created_revision).max().unwrap_or(0))
+        .saturating_add(1);
+    let mut has_preview = false;
     for (pidx, shared) in previews.iter().enumerate() {
         if !shared.visible || index.world().strokes.contains_key(&shared.stroke.id) {
             continue;
@@ -745,21 +846,19 @@ fn build_device_plan(index: &WorldSceneIndex, query: &TileQuery, tile_rect: Worl
         if !rect.intersects(&tile_rect) {
             continue;
         }
-        let w = per_device.entry(shared.device).or_insert(DeviceWork { items: Vec::new(), has_preview: false, earliest_anim_rev: None });
-        w.has_preview = true;
-        w.items.push((preview_rev.saturating_add(pidx as u64), 3, DeviceItem::PreviewStroke(pidx)));
+        has_preview = true;
+        let rev = preview_base_rev.max(shared.created_revision);
+        items.push((ChronologicalKey::preview(rev, shared.device, shared.stroke.id), PlanItem::PreviewStroke(pidx)));
     }
 
-    for work in per_device.values_mut() {
-        work.items.sort_by_key(|&(rev, kind, _)| (rev, kind));
-    }
-    Ok(per_device)
+    items.sort_by_key(|(k, _)| *k);
+    Ok(TilePlan { items, has_preview, earliest_anim_rev })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compose_with_dynamic_splits(
     params: &TileComposeParams<'_>,
-    per_device: &BTreeMap<DeviceId, DeviceWork>,
+    plan: &TilePlan,
     cache: &mut SplitCacheRef<'_>,
     prefer_cached_anim: bool,
     used_stale_anim_cache: &mut bool,
@@ -768,111 +867,18 @@ fn compose_with_dynamic_splits(
     brush_work: &mut u64,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
 ) -> Result<Vec<[f32; 4]>> {
-    let devices: Vec<(DeviceId, &DeviceWork)> = per_device.iter().map(|(&d, w)| (d, w)).collect();
-    let mut output = vec![[1.0f32; 4]; TILE_PIXELS];
-    let mut scratch = vec![[0.0f32; 4]; TILE_PIXELS];
-    let mut idx = 0usize;
-    let mut band_index = 0u32;
-
-    while idx < devices.len() {
-        if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Ok(Vec::new());
-        }
-        let is_dyn = |w: &DeviceWork| w.has_preview || w.earliest_anim_rev.is_some();
-        if !is_dyn(devices[idx].1) {
-            let start = idx;
-            while idx < devices.len() && !is_dyn(devices[idx].1) {
-                idx += 1;
-            }
-            let run = devices.get(start..idx).unwrap_or_default();
-            let key = SplitBandKey {
-                scope_gen: params.scope_gen,
-                validated_seq: params.validated_seq,
-                tile: params.tile,
-                band_hash: hash_static_run(band_index, run),
-            };
-            let band = if let Some(hit) = cache.get(&key) {
-                hit
-            } else {
-                let mut band_buf = vec![if band_index == 0 { [1.0f32; 4] } else { [0.0f32; 4] }; TILE_PIXELS];
-                let mut run_pending = BTreeSet::new();
-                for &(_, work) in run {
-                    scratch.fill([0.0f32; 4]);
-                    let ok = run_device_items(params, &work.items, &mut scratch, &mut run_pending, rendered_objects, brush_work, resolve_media)?;
-                    if !ok {
-                        return Ok(Vec::new());
-                    }
-                    src_over_layer(&mut band_buf, &scratch);
-                }
-                let arc = Arc::new(band_buf);
-                if run_pending.is_empty() {
-                    cache.insert(key, Arc::clone(&arc));
-                } else {
-                    pending_assets.extend(run_pending);
-                }
-                arc
-            };
-            if band_index == 0 {
-                output.copy_from_slice(&band);
-            } else {
-                src_over_layer(&mut output, &band);
-            }
-            band_index += 1;
-        } else {
-            let (dev, work) = devices[idx];
-            idx += 1;
-            let ok = compose_dynamic_device(
-                params,
-                dev,
-                work,
-                &mut scratch,
-                cache,
-                prefer_cached_anim,
-                used_stale_anim_cache,
-                pending_assets,
-                rendered_objects,
-                brush_work,
-                resolve_media,
-            )?;
-            if !ok {
-                return Ok(Vec::new());
-            }
-            src_over_layer(&mut output, &scratch);
-            band_index += 1;
-        }
+    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(Vec::new());
     }
-    Ok(output)
-}
+    let accepted_end = plan.items.partition_point(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));
+    let accepted_items = plan.items.get(..accepted_end).unwrap_or_default();
+    let preview_items = plan.items.get(accepted_end..).unwrap_or_default();
 
-#[allow(clippy::too_many_arguments)]
-fn compose_dynamic_device(
-    params: &TileComposeParams<'_>,
-    dev: DeviceId,
-    work: &DeviceWork,
-    scratch: &mut [[f32; 4]],
-    cache: &mut SplitCacheRef<'_>,
-    prefer_cached_anim: bool,
-    used_stale_anim_cache: &mut bool,
-    pending_assets: &mut BTreeSet<AssetHash>,
-    rendered_objects: &mut usize,
-    brush_work: &mut u64,
-    resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
-) -> Result<bool> {
-    let accepted_end = work.items.partition_point(|&(_, kind, _)| kind != 3);
-    let accepted_items = work.items.get(..accepted_end).unwrap_or_default();
-    let preview_items = work.items.get(accepted_end..).unwrap_or_default();
-
-    // When a dynamic device contains animated media, cache its entire accepted layer keyed by
-    // the exact active frame indices of its animated media so live brush strokes and peer
-    // updates hitting the same tile never re-rasterize accepted Multiply/Erase/Behind strokes
-    // between animation ticks.
-    let anim_accepted_key = if work.earliest_anim_rev.is_some() && !accepted_items.is_empty() {
-        Some(SplitBandKey {
-            scope_gen: params.scope_gen,
-            validated_seq: params.validated_seq,
-            tile: params.tile,
-            band_hash: hash_device_accepted_anim(params.index, dev, accepted_items, params.elapsed_ms),
-        })
+    let mut layer = vec![[0.0f32; 4]; TILE_PIXELS];
+    let static_sig =
+        if plan.earliest_anim_rev.is_some() && !accepted_items.is_empty() { Some(hash_accepted_static_sig(params.index, accepted_items)) } else { None };
+    let anim_accepted_key = if plan.earliest_anim_rev.is_some() && !accepted_items.is_empty() {
+        Some(SplitBandKey { scope_gen: params.scope_gen, tile: params.tile, band_hash: hash_accepted_anim(params.index, accepted_items, params.elapsed_ms) })
     } else {
         None
     };
@@ -880,65 +886,55 @@ fn compose_dynamic_device(
     if let Some(ref key) = anim_accepted_key
         && let Some(hit) = cache.get(key)
     {
-        scratch.copy_from_slice(&hit);
+        layer.copy_from_slice(&hit);
     } else if prefer_cached_anim
-        && anim_accepted_key.is_some()
-        && let Some(stale_hit) = cache.get_latest_anim(params.scope_gen, params.validated_seq, params.tile, dev)
+        && let Some(sig) = static_sig
+        && let Some(stale_hit) = cache.get_latest_anim(params.scope_gen, params.tile, sig)
     {
         // Keep the last valid cached animation frame on the UI thread while live-drawing so
         // animated-media recomposition stays strictly off the UI thread; the caller schedules
         // a background dynamic tile job to warm the new animation frame into DynamicSplitCache.
-        scratch.copy_from_slice(&stale_hit);
+        layer.copy_from_slice(&stale_hit);
         *used_stale_anim_cache = true;
-    } else {
-        let split_rev = work.earliest_anim_rev.unwrap_or(u64::MAX);
-        let split_pos = accepted_items.partition_point(|&(rev, _, _)| rev < split_rev);
-        let prefix_items = accepted_items.get(..split_pos).unwrap_or_default();
-        let suffix_accepted = accepted_items.get(split_pos..).unwrap_or_default();
+    } else if !accepted_items.is_empty() {
+        let first_dyn = accepted_items.iter().position(|(_, item)| is_dynamic_accepted(params.index, item)).unwrap_or(accepted_items.len());
+        let prefix_items = accepted_items.get(..first_dyn).unwrap_or_default();
+        let suffix_items = accepted_items.get(first_dyn..).unwrap_or_default();
         let mut accepted_pending = BTreeSet::new();
 
-        if prefix_items.is_empty() {
-            scratch.fill([0.0f32; 4]);
-        } else {
-            let key = SplitBandKey {
-                scope_gen: params.scope_gen,
-                validated_seq: params.validated_seq,
-                tile: params.tile,
-                band_hash: hash_device_prefix(dev, split_rev, prefix_items.len()),
-            };
-            if let Some(hit) = cache.get(&key) {
-                scratch.copy_from_slice(&hit);
+        // Band 0: initialized to transparent `[0.0; 4]`, safe for all static item types
+        // (including Erase, Behind, and non-Normal blend modes) because nothing precedes it.
+        if !prefix_items.is_empty() {
+            let key0 = SplitBandKey { scope_gen: params.scope_gen, tile: params.tile, band_hash: hash_static_run(params.index, 0, prefix_items) };
+            if let Some(hit) = cache.get(&key0) {
+                layer.copy_from_slice(&hit);
             } else {
-                scratch.fill([0.0f32; 4]);
                 let mut pref_pending = BTreeSet::new();
-                let ok = run_device_items(params, prefix_items, scratch, &mut pref_pending, rendered_objects, brush_work, resolve_media)?;
+                let ok = run_plan_items(params, prefix_items, &mut layer, &mut pref_pending, rendered_objects, brush_work, resolve_media)?;
                 if !ok {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 }
                 if pref_pending.is_empty() {
-                    cache.insert(key, Arc::new(scratch.to_vec()));
+                    cache.insert(key0, Arc::new(layer.clone()));
                 } else {
                     accepted_pending.extend(pref_pending);
                 }
             }
         }
-        let ok = run_suffix_with_associative_cache(
-            params,
-            dev,
-            suffix_accepted,
-            scratch,
-            cache,
-            &mut accepted_pending,
-            rendered_objects,
-            brush_work,
-            resolve_media,
-        )?;
-        if !ok {
-            return Ok(false);
+
+        // Band k >= 1: ONLY cache associative `is_static_src_over` runs; never cache
+        // `erase: true`, `behind: true`, non-`Normal` blend modes, or animated media in Band k >= 1.
+        if !suffix_items.is_empty() {
+            let ok =
+                run_suffix_with_associative_cache(params, suffix_items, &mut layer, cache, &mut accepted_pending, rendered_objects, brush_work, resolve_media)?;
+            if !ok {
+                return Ok(Vec::new());
+            }
         }
-        if let Some(key) = anim_accepted_key {
+
+        if let (Some(key), Some(sig)) = (anim_accepted_key, static_sig) {
             if accepted_pending.is_empty() {
-                cache.insert_anim_accepted(dev, key, Arc::new(scratch.to_vec()));
+                cache.insert_anim_accepted(sig, key, Arc::new(layer.clone()));
             } else {
                 pending_assets.extend(accepted_pending);
             }
@@ -948,21 +944,31 @@ fn compose_dynamic_device(
     }
 
     if !preview_items.is_empty() {
-        let ok = run_device_items(params, preview_items, scratch, pending_assets, rendered_objects, brush_work, resolve_media)?;
+        let ok = run_plan_items(params, preview_items, &mut layer, pending_assets, rendered_objects, brush_work, resolve_media)?;
         if !ok {
-            return Ok(false);
+            return Ok(Vec::new());
         }
     }
-    Ok(true)
+    Ok(layer)
 }
 
-fn hash_device_accepted_anim(index: &WorldSceneIndex, dev: DeviceId, accepted_items: &[(u64, u8, DeviceItem)], elapsed_ms: u64) -> [u8; 32] {
+fn is_dynamic_accepted(index: &WorldSceneIndex, item: &PlanItem) -> bool {
+    matches!(item, PlanItem::DirectMedia(id) if index.world().media.get(id).is_some_and(|m| m.media.frames.len() > 1))
+}
+
+fn hash_accepted_static_sig(index: &WorldSceneIndex, accepted_items: &[(ChronologicalKey, PlanItem)]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"dyn-accepted-anim:");
-    h.update(dev.as_str().as_bytes());
-    h.update(&(accepted_items.len() as u64).to_le_bytes());
-    for (_, _, item) in accepted_items {
-        if let DeviceItem::DirectMedia(id) = item
+    h.update(b"dyn-accepted-static-v2:");
+    hash_items_metadata(&mut h, index, accepted_items);
+    *h.finalize().as_bytes()
+}
+
+fn hash_accepted_anim(index: &WorldSceneIndex, accepted_items: &[(ChronologicalKey, PlanItem)], elapsed_ms: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"dyn-accepted-anim-v2:");
+    hash_items_metadata(&mut h, index, accepted_items);
+    for (_, item) in accepted_items {
+        if let PlanItem::DirectMedia(id) = item
             && let Some(shared) = index.world().media.get(id)
             && shared.media.frames.len() > 1
         {
@@ -974,22 +980,21 @@ fn hash_device_accepted_anim(index: &WorldSceneIndex, dev: DeviceId, accepted_it
     *h.finalize().as_bytes()
 }
 
-fn is_static_src_over(index: &WorldSceneIndex, item: &DeviceItem) -> bool {
+fn is_static_src_over(index: &WorldSceneIndex, item: &PlanItem) -> bool {
     match item {
-        DeviceItem::DirectStroke(id) => index.world().strokes.get(id).is_some_and(|s| {
+        PlanItem::DirectStroke(id) => index.world().strokes.get(id).is_some_and(|s| {
             !s.stroke.erase && s.stroke.brush.as_deref().is_none_or(|b| !b.behind && matches!(b.mode, photocraft_scene::brush::BrushBlendMode::Normal))
         }),
-        DeviceItem::DirectMedia(id) => index.world().media.get(id).is_some_and(|m| m.media.frames.len() <= 1),
-        DeviceItem::Summary(..) => true,
-        DeviceItem::PreviewStroke(_) => false,
+        PlanItem::DirectMedia(id) => index.world().media.get(id).is_some_and(|m| m.media.frames.len() <= 1),
+        PlanItem::Summary(..) => true,
+        PlanItem::PreviewStroke(_) => false,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_suffix_with_associative_cache(
     params: &TileComposeParams<'_>,
-    dev: DeviceId,
-    suffix_items: &[(u64, u8, DeviceItem)],
+    suffix_items: &[(ChronologicalKey, PlanItem)],
     layer: &mut [[f32; 4]],
     cache: &mut SplitCacheRef<'_>,
     pending_assets: &mut BTreeSet<AssetHash>,
@@ -999,29 +1004,22 @@ fn run_suffix_with_associative_cache(
 ) -> Result<bool> {
     const MIN_CACHEABLE_RUN: usize = 8;
     let mut pos = 0usize;
-    let mut run_idx = 0u32;
+    let mut band_idx = 1u32;
     while pos < suffix_items.len() {
-        if is_static_src_over(params.index, &suffix_items[pos].2) {
+        if is_static_src_over(params.index, &suffix_items[pos].1) {
             let start = pos;
-            while pos < suffix_items.len() && is_static_src_over(params.index, &suffix_items[pos].2) {
+            while pos < suffix_items.len() && is_static_src_over(params.index, &suffix_items[pos].1) {
                 pos += 1;
             }
             let slice = suffix_items.get(start..pos).unwrap_or_default();
             if slice.len() >= MIN_CACHEABLE_RUN {
-                let first_rev = slice.first().map_or(0, |x| x.0);
-                let last_rev = slice.last().map_or(0, |x| x.0);
-                let key = SplitBandKey {
-                    scope_gen: params.scope_gen,
-                    validated_seq: params.validated_seq,
-                    tile: params.tile,
-                    band_hash: hash_suffix_run(dev, run_idx, first_rev, last_rev, slice.len()),
-                };
+                let key = SplitBandKey { scope_gen: params.scope_gen, tile: params.tile, band_hash: hash_static_run(params.index, band_idx, slice) };
                 if let Some(hit) = cache.get(&key) {
                     src_over_layer(layer, &hit);
                 } else {
                     let mut band = vec![[0.0f32; 4]; TILE_PIXELS];
                     let mut run_pending = BTreeSet::new();
-                    let ok = run_device_items(params, slice, &mut band, &mut run_pending, rendered_objects, brush_work, resolve_media)?;
+                    let ok = run_plan_items(params, slice, &mut band, &mut run_pending, rendered_objects, brush_work, resolve_media)?;
                     if !ok {
                         return Ok(false);
                     }
@@ -1032,16 +1030,16 @@ fn run_suffix_with_associative_cache(
                         pending_assets.extend(run_pending);
                     }
                 }
-                run_idx = run_idx.saturating_add(1);
+                band_idx = band_idx.saturating_add(1);
                 continue;
             }
-            let ok = run_device_items(params, slice, layer, pending_assets, rendered_objects, brush_work, resolve_media)?;
+            let ok = run_plan_items(params, slice, layer, pending_assets, rendered_objects, brush_work, resolve_media)?;
             if !ok {
                 return Ok(false);
             }
         } else {
             let slice = suffix_items.get(pos..pos + 1).unwrap_or_default();
-            let ok = run_device_items(params, slice, layer, pending_assets, rendered_objects, brush_work, resolve_media)?;
+            let ok = run_plan_items(params, slice, layer, pending_assets, rendered_objects, brush_work, resolve_media)?;
             if !ok {
                 return Ok(false);
             }
@@ -1051,52 +1049,75 @@ fn run_suffix_with_associative_cache(
     Ok(true)
 }
 
-fn hash_suffix_run(dev: DeviceId, run_idx: u32, first_rev: u64, last_rev: u64, count: usize) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"dyn-suffix-run:");
-    h.update(dev.as_str().as_bytes());
-    h.update(&run_idx.to_le_bytes());
-    h.update(&first_rev.to_le_bytes());
-    h.update(&last_rev.to_le_bytes());
-    h.update(&(count as u64).to_le_bytes());
-    *h.finalize().as_bytes()
-}
-
-fn hash_static_run(band_index: u32, run: &[(DeviceId, &DeviceWork)]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"static-run:");
-    h.update(&band_index.to_le_bytes());
-    for (dev, w) in run {
-        h.update(dev.as_str().as_bytes());
-        h.update(&(w.items.len() as u64).to_le_bytes());
+fn hash_items_metadata(h: &mut blake3::Hasher, index: &WorldSceneIndex, run: &[(ChronologicalKey, PlanItem)]) {
+    h.update(&(run.len() as u64).to_le_bytes());
+    for (ckey, item) in run {
+        h.update(&ckey.created_rev.to_le_bytes());
+        h.update(&[ckey.kind_rank]);
+        if let Some(dev) = ckey.device {
+            h.update(&[1u8]);
+            h.update(dev.as_str().as_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
+        h.update(&ckey.object_id);
+        match item {
+            PlanItem::DirectStroke(id) => {
+                h.update(&[1u8]);
+                h.update(id.as_str().as_bytes());
+                let changed_rev = index.entry(SceneObject::Stroke(*id)).map_or(0, |e| e.changed_rev);
+                h.update(&changed_rev.to_le_bytes());
+            }
+            PlanItem::DirectMedia(id) => {
+                h.update(&[2u8]);
+                h.update(id.as_str().as_bytes());
+                let changed_rev = index.entry(SceneObject::Media(*id)).map_or(0, |e| e.changed_rev);
+                h.update(&changed_rev.to_le_bytes());
+            }
+            PlanItem::Summary(skey, epoch) => {
+                h.update(&[3u8, skey.level]);
+                h.update(&skey.cx.to_le_bytes());
+                h.update(&skey.cy.to_le_bytes());
+                h.update(&epoch.min_rev.to_le_bytes());
+                h.update(&epoch.max_rev.to_le_bytes());
+                h.update(&epoch.object_count.to_le_bytes());
+                for &(idx, px) in &epoch.cells {
+                    h.update(&[idx]);
+                    for ch in px {
+                        h.update(&ch.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            PlanItem::PreviewStroke(_) => {
+                h.update(&[4u8]);
+            }
+        }
     }
-    *h.finalize().as_bytes()
 }
 
-fn hash_device_prefix(dev: DeviceId, split_rev: u64, count: usize) -> [u8; 32] {
+fn hash_static_run(index: &WorldSceneIndex, band_index: u32, run: &[(ChronologicalKey, PlanItem)]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"dyn-prefix:");
-    h.update(dev.as_str().as_bytes());
-    h.update(&split_rev.to_le_bytes());
-    h.update(&(count as u64).to_le_bytes());
+    h.update(b"static-run-v2:");
+    h.update(&band_index.to_le_bytes());
+    hash_items_metadata(&mut h, index, run);
     *h.finalize().as_bytes()
 }
 
-fn run_device_items(
+fn run_plan_items(
     params: &TileComposeParams<'_>,
-    items: &[(u64, u8, DeviceItem)],
+    items: &[(ChronologicalKey, PlanItem)],
     layer: &mut [[f32; 4]],
     pending_assets: &mut BTreeSet<AssetHash>,
     rendered_objects: &mut usize,
     brush_work: &mut u64,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
 ) -> Result<bool> {
-    for (step, (_, _, item)) in items.iter().enumerate() {
+    for (step, (_, item)) in items.iter().enumerate() {
         if (step % CANCEL_STROKE_STRIDE) == 0 && params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(false);
         }
         match item {
-            DeviceItem::DirectStroke(id) => {
+            PlanItem::DirectStroke(id) => {
                 if let Some(shared) = params.index.world().strokes.get(id) {
                     composite_stroke_in_tile(
                         &shared.stroke,
@@ -1110,7 +1131,7 @@ fn run_device_items(
                     )?;
                 }
             }
-            DeviceItem::PreviewStroke(pidx) => {
+            PlanItem::PreviewStroke(pidx) => {
                 if let Some(shared) = params.previews.get(*pidx) {
                     composite_stroke_in_tile(
                         &shared.stroke,
@@ -1124,12 +1145,12 @@ fn run_device_items(
                     )?;
                 }
             }
-            DeviceItem::DirectMedia(id) => {
+            PlanItem::DirectMedia(id) => {
                 if let Some(shared) = params.index.world().media.get(id) {
                     composite_media_in_tile(shared, params.tile, params.elapsed_ms, pending_assets, resolve_media, layer, rendered_objects)?;
                 }
             }
-            DeviceItem::Summary(skey, epoch) => {
+            PlanItem::Summary(skey, epoch) => {
                 composite_summary_in_tile(*skey, epoch, params.tile, layer);
                 *rendered_objects = rendered_objects.saturating_add(1);
             }
@@ -1175,20 +1196,20 @@ fn composite_stroke_in_tile(
 
 /// Exact tile-space antialiased round-capsule rasterizer for legacy (`brush: None`) strokes.
 /// Handles both normal scale and `10^24×` deep-zoom ancestor strokes cleanly in `106`-bit `Double`.
-fn rasterize_legacy_stroke_in_tile(stroke: &Stroke, tile: TileKey, layer: &mut [[f32; 4]]) -> Result<bool> {
+fn compute_legacy_stroke_coverage(stroke: &Stroke, tile: TileKey) -> Result<Option<Vec<f32>>> {
     if stroke.points.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let (ox, oy, pt) = tile_origin_ticks(tile);
     let anchor_unit = coordinates::local_unit(stroke.anchor.depth).map_err(|e| err(e.to_string()))?;
     let pt_d = Double::integer(pt);
     let scale = Double::integer(anchor_unit).div(pt_d).value();
     if !scale.is_finite() || scale <= 0.0 {
-        return Ok(false);
+        return Ok(None);
     }
     let width = stroke.width * scale;
     if !width.is_finite() || width <= 0.0 {
-        return Ok(false);
+        return Ok(None);
     }
 
     let worlds: Vec<photocraft_scene::Point> =
@@ -1229,9 +1250,13 @@ fn rasterize_legacy_stroke_in_tile(stroke: &Stroke, tile: TileKey, layer: &mut [
         }
     }
 
-    if !touched {
+    Ok(touched.then_some(cov))
+}
+
+fn rasterize_legacy_stroke_in_tile(stroke: &Stroke, tile: TileKey, layer: &mut [[f32; 4]]) -> Result<bool> {
+    let Some(cov) = compute_legacy_stroke_coverage(stroke, tile)? else {
         return Ok(false);
-    }
+    };
     let color = stroke.color.rgba;
     for (dst, &c) in layer.iter_mut().zip(&cov) {
         if c <= 0.0 {
@@ -1493,5 +1518,252 @@ fn src_over_layer(dst: &mut [[f32; 4]], src: &[[f32; 4]]) {
         d[1] = (s[1] + d[1] * inv).clamp(0.0, 1.0);
         d[2] = (s[2] + d[2] * inv).clamp(0.0, 1.0);
         d[3] = (a + d[3] * inv).clamp(0.0, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photocraft_color::BlendMode;
+    use photocraft_paint::presets;
+    use photocraft_scene::shared::{AcceptedOp, Edit, OpId, WorldOp, WorldState};
+    use photocraft_scene::spatial::select_target_lod;
+    use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Viewport};
+
+    use crate::world_brush::to_stroke_brush;
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+    fn cid() -> CanvasId {
+        CanvasId::new(&hex(1)).unwrap()
+    }
+    fn owner(n: u128) -> OwnerId {
+        OwnerId::new(&hex(10 + n)).unwrap()
+    }
+    fn dev(n: u128) -> DeviceId {
+        DeviceId::new(&hex(100 + n)).unwrap()
+    }
+    fn append(world: &mut WorldState, writer: u128, action: Edit) {
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(dev(writer)).unwrap();
+        world
+            .apply(&AcceptedOp {
+                revision: rev,
+                op: WorldOp {
+                    id: OpId::new(&hex(20_000 + u128::from(rev))).unwrap(),
+                    canvas: world.canvas,
+                    author: owner(writer),
+                    device: dev(writer),
+                    sequence: seq,
+                    authority_epoch: 1,
+                    action,
+                },
+            })
+            .unwrap();
+    }
+    fn brush_stroke(id: u128, writer: u128, color: [f32; 4], erase: bool, mode: BlendMode, pts: Vec<[f64; 2]>, width: f32) -> Stroke {
+        let all = presets::builtin();
+        let mut b = presets::find(&all, "Hard Round").unwrap().brush.clone();
+        b.size = width;
+        b.color = [color[0], color[1], color[2], 1.0];
+        b.opacity = color[3];
+        b.erase = erase;
+        b.mode = mode;
+        let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+        Stroke {
+            id: StrokeId::new(&hex(id)).unwrap(),
+            canvas: cid(),
+            owner: owner(writer),
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: pts,
+            width: f64::from(b.size),
+            color: Srgba { rgba: b.color },
+            erase: b.erase,
+            brush: Some(Box::new(sb)),
+            samples: None,
+        }
+    }
+    fn tile_px(rgba8: &[u8], lx: usize, ly: usize) -> [u8; 4] {
+        let px = lx + TILE_APRON as usize;
+        let py = ly + TILE_APRON as usize;
+        let off = (py * SIDE + px) * 4;
+        [rgba8[off], rgba8[off + 1], rgba8[off + 2], rgba8[off + 3]]
+    }
+
+    #[test]
+    fn multi_author_chronological_order_and_shared_eraser_undo_restore() {
+        for (first_dev, second_dev) in [(1u128, 9u128), (9u128, 1u128)] {
+            let mut world = WorldState::new(cid(), owner(0), "Shared Paper".into()).unwrap();
+            let s1 = brush_stroke(1, first_dev, [1.0, 0.0, 0.0, 0.5], false, BlendMode::Normal, vec![[30.0, 40.0], [70.0, 40.0]], 20.0);
+            let s2 = brush_stroke(2, second_dev, [0.0, 0.0, 1.0, 0.5], false, BlendMode::Normal, vec![[50.0, 20.0], [50.0, 60.0]], 20.0);
+            let s3 = brush_stroke(3, first_dev, [0.0, 1.0, 0.0, 0.5], false, BlendMode::Normal, vec![[40.0, 30.0], [60.0, 50.0]], 20.0);
+            append(&mut world, first_dev, Edit::AddStroke { stroke: s1 });
+            append(&mut world, second_dev, Edit::AddStroke { stroke: s2 });
+            append(&mut world, first_dev, Edit::AddStroke { stroke: s3 });
+
+            let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+            let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+            let tile = TileKey::new(lod, 0, 0).unwrap();
+
+            let before_erase_idx = WorldSceneIndex::new(&world).unwrap();
+            let before_erase = compose_world_tile(
+                &TileComposeParams {
+                    index: &before_erase_idx,
+                    tile,
+                    scope_gen: 1,
+                    validated_seq: 1,
+                    elapsed_ms: 0,
+                    previews: &[],
+                    live_brush: None,
+                    allow_parallel_brush: false,
+                    cancel: None,
+                },
+                None,
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+            // Low-opacity interleaving: green (rev 3) is newest, blue (rev 2) is middle, red (rev 1) is bottom.
+            // At intersection (50, 40), green dominates blue which dominates red regardless of DeviceId ordering!
+            let center_before = tile_px(&before_erase.rgba8, 50, 40);
+            assert!(center_before[1] > center_before[2] && center_before[2] > center_before[0], "unexpected overlap order: {center_before:?}");
+
+            // Author `second_dev` erases across BOTH authors' strokes at (50, 40).
+            let erase_id = StrokeId::new(&hex(4)).unwrap();
+            let erase = brush_stroke(4, second_dev, [0.0, 0.0, 0.0, 1.0], true, BlendMode::Normal, vec![[50.0, 40.0]], 20.0);
+            append(&mut world, second_dev, Edit::AddStroke { stroke: erase });
+
+            let erased_idx = WorldSceneIndex::new(&world).unwrap();
+            let erased = compose_world_tile(
+                &TileComposeParams {
+                    index: &erased_idx,
+                    tile,
+                    scope_gen: 1,
+                    validated_seq: 2,
+                    elapsed_ms: 0,
+                    previews: &[],
+                    live_brush: None,
+                    allow_parallel_brush: false,
+                    cancel: None,
+                },
+                None,
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+            assert_eq!(tile_px(&erased.rgba8, 50, 40), [255, 255, 255, 255], "shared eraser must reveal white paper under ALL authors");
+
+            // Author `second_dev` runs Undo mine (`SetStrokeVisible { visible: false }`) -> restores all underlying marks!
+            append(&mut world, second_dev, Edit::SetStrokeVisible { stroke: erase_id, visible: false });
+            let undone_idx = WorldSceneIndex::new(&world).unwrap();
+            let undone = compose_world_tile(
+                &TileComposeParams {
+                    index: &undone_idx,
+                    tile,
+                    scope_gen: 1,
+                    validated_seq: 3,
+                    elapsed_ms: 0,
+                    previews: &[],
+                    live_brush: None,
+                    allow_parallel_brush: false,
+                    cancel: None,
+                },
+                None,
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+            assert_eq!(undone.rgba8, before_erase.rgba8, "undoing shared eraser must restore all authors' underlying strokes identically");
+        }
+    }
+
+    #[test]
+    fn dynamic_split_cache_ignores_unrelated_validated_seq_and_preserves_band_rules() {
+        let mut world = WorldState::new(cid(), owner(0), "Split Cache".into()).unwrap();
+        // Band 0: stroke + shared eraser (allowed in Band 0 because Band 0 starts at [0.0; 4]).
+        append(
+            &mut world,
+            1,
+            Edit::AddStroke { stroke: brush_stroke(1, 1, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[20.0, 50.0], [100.0, 50.0]], 20.0) },
+        );
+        append(&mut world, 2, Edit::AddStroke { stroke: brush_stroke(2, 2, [0.0, 0.0, 0.0, 1.0], true, BlendMode::Normal, vec![[40.0, 50.0]], 14.0) });
+
+        let f1_hash = AssetHash::new(&"a".repeat(64)).unwrap();
+        let f2_hash = AssetHash::new(&"b".repeat(64)).unwrap();
+        let red_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: [200, 30, 30, 255].repeat(4) });
+        let blue_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: [30, 30, 220, 255].repeat(4) });
+        let media = photocraft_scene::shared::MediaPlacement {
+            id: MediaId::new(&hex(900)).unwrap(),
+            canvas: cid(),
+            owner: owner(1),
+            anchor: RegionKey::default(),
+            offset: [55.0, 35.0],
+            width: 30.0,
+            height: 30.0,
+            looping: true,
+            frames: vec![
+                MediaFrame { hash: f1_hash, byte_len: 16, width: 2, height: 2, duration_ms: 100 },
+                MediaFrame { hash: f2_hash, byte_len: 16, width: 2, height: 2, duration_ms: 100 },
+            ],
+            provenance: photocraft_scene::shared::media::Provenance {
+                source: photocraft_scene::shared::media::MediaSource::Canvas { canvas: cid(), media: MediaId::new(&hex(900)).unwrap() },
+                source_revision: 1,
+                artifact_hash: f1_hash,
+                authors: vec![photocraft_scene::shared::media::Credit { profile: owner(1), label: "A1".into() }],
+            },
+        };
+        append(&mut world, 1, Edit::PlaceMedia { media: Box::new(media) });
+
+        // Band 1+: >= 8 static Normal strokes + a Multiply stroke + an Erase stroke in suffix.
+        for k in 0..9u128 {
+            let y = 30.0 + (k as f64) * 4.0;
+            append(
+                &mut world,
+                2,
+                Edit::AddStroke { stroke: brush_stroke(100 + k, 2, [0.1, 0.7, 0.2, 0.8], false, BlendMode::Normal, vec![[60.0, y], [90.0, y]], 8.0) },
+            );
+        }
+        append(
+            &mut world,
+            1,
+            Edit::AddStroke { stroke: brush_stroke(200, 1, [0.3, 0.3, 0.9, 1.0], false, BlendMode::Multiply, vec![[65.0, 40.0], [85.0, 60.0]], 16.0) },
+        );
+        append(&mut world, 2, Edit::AddStroke { stroke: brush_stroke(201, 2, [0.0, 0.0, 0.0, 0.6], true, BlendMode::Normal, vec![[75.0, 50.0]], 12.0) });
+
+        let index = WorldSceneIndex::new(&world).unwrap();
+        let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+        let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+        let tile = TileKey::new(lod, 0, 0).unwrap();
+
+        let mut cache = DynamicSplitCache::new(4 * BAND_BYTES);
+        let mut resolve = |mf: &MediaFrame| -> Result<Option<Arc<RgbaFrame>>> {
+            if mf.hash == f1_hash { Ok(Some(Arc::clone(&red_frame))) } else { Ok(Some(Arc::clone(&blue_frame))) }
+        };
+        let p_seq1 = TileComposeParams {
+            index: &index,
+            tile,
+            scope_gen: 1,
+            validated_seq: 1,
+            elapsed_ms: 0,
+            previews: &[],
+            live_brush: None,
+            allow_parallel_brush: false,
+            cancel: None,
+        };
+        let direct = compose_world_tile(&p_seq1, None, &mut resolve).unwrap();
+        let cached = compose_world_tile(&p_seq1, Some(&mut cache), &mut resolve).unwrap();
+        assert_eq!(direct.rgba8, cached.rgba8, "split cache with Band 0 erase + anim + Band 1 + suffix Multiply/Erase must match uncached");
+        let used_after_first = cache.used_bytes();
+        assert!(used_after_first > 0 && used_after_first <= 4 * BAND_BYTES);
+
+        // Unrelated tile edit bumps `validated_seq = 99`; `SplitBandKey` must STILL hit!
+        let query = index.query_tile(tile);
+        let plan = build_chronological_plan(&index, &query, tile.physical_rect(), &[]).unwrap();
+        let p_seq99 = TileComposeParams { validated_seq: 99, ..p_seq1 };
+        assert!(all_required_split_bands_warm(&p_seq99, &plan, &cache), "validated_seq bump on unrelated tile must not bust warm split bands");
+
+        // Eviction bound check: inserting beyond max_bytes evicts LRU without exceeding max_bytes.
+        let mut tiny_cache = DynamicSplitCache::new(BAND_BYTES);
+        let _ = compose_world_tile(&p_seq1, Some(&mut tiny_cache), &mut resolve).unwrap();
+        assert!(tiny_cache.used_bytes() <= BAND_BYTES);
     }
 }

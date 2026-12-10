@@ -35,6 +35,24 @@ fn opened(s: &Session) -> std::result::Result<(), String> {
     }
     Ok(())
 }
+fn can_history(s: &Session, redo: bool) -> std::result::Result<(), String> {
+    opened(s)?;
+    let active = s.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas first".to_owned())?;
+    if active.viewer.review.as_ref().is_some_and(|r| r.interval.is_some()) {
+        return Err("Exit catch-up playback before editing the current canvas".into());
+    }
+    let account = s.worlds.account.as_ref().ok_or_else(|| "Connect your profile first".to_owned())?;
+    if history_target(&active.display, account.profile, account.device, redo).is_none() {
+        return Err(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }.into());
+    }
+    Ok(())
+}
+fn can_undo(s: &Session) -> std::result::Result<(), String> {
+    can_history(s, false)
+}
+fn can_redo(s: &Session) -> std::result::Result<(), String> {
+    can_history(s, true)
+}
 fn active(s: &Session) -> Result<&crate::worlds::Canvas> {
     s.worlds.active.as_ref().ok_or_else(|| error("Open a shared canvas first"))
 }
@@ -156,10 +174,28 @@ struct Invite {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Accept {
+struct AcceptFull {
     canvas: CanvasId,
     id: OpId,
     secret: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteCode {
+    code_or_token: String,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Accept {
+    Full(AcceptFull),
+    Code(InviteCode),
+}
+fn validate_code_or_token(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.len() > wire::MAX_INVITE_CODE_OR_TOKEN_BYTES || raw.chars().any(char::is_control) {
+        return Err(error("Invalid invitation code or token"));
+    }
+    Ok(trimmed.to_owned())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -216,9 +252,6 @@ fn history_target(world: &WorldState, profile: OwnerId, device: DeviceId, redo: 
 }
 fn undo_redo(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {
     empty(p)?;
-    if s.worlds.busy() {
-        return Err(error("Wait for the previous local save"));
-    }
     let (profile, device) = identity(s)?;
     let target = history_target(&active(s)?.display, profile, device, redo)
         .ok_or_else(|| error(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }))?;
@@ -242,7 +275,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "tours":a.display.tours.values().map(|tour|json!({"id":tour.id,"name":tour.name,"revision":tour.revision,"stops":tour.stops.len()})).collect::<Vec<_>>(),"viewer":a.viewer,"notice":a.notice})
             });
             Ok(json!({"available":s.worlds.available(),"connected":s.worlds.connected(),"busy":s.worlds.busy(),"account":s.worlds.account,
-                "requests_pending":s.worlds.requests_pending(),"presence_requests_pending":s.worlds.presence_requests_pending(),"flight":s.worlds.flight.as_ref().map(|flight|json!({"from":flight.from,"to":flight.to,"elapsed":flight.elapsed,"duration":flight.duration,"paused":flight.paused})),"invitation_id":s.worlds.invitation.as_ref().and_then(|value|value.get("id")),
+                "requests_pending":s.worlds.requests_pending(),"presence_requests_pending":s.worlds.presence_requests_pending(),"flight":s.worlds.flight.as_ref().map(|flight|json!({"from":flight.from,"to":flight.to,"elapsed":flight.elapsed,"duration":flight.duration,"paused":flight.paused})),"invitation_id":s.worlds.invitation.as_ref().and_then(|value|value.get("id")),"invitation_short_code":s.worlds.invitation.as_ref().and_then(|value|value.get("short_code")),"invite_preview":s.worlds.invite_preview,
                 "active":canvas,"items":s.worlds.items,"trash":s.worlds.trash,"people":s.worlds.people,"members":s.worlds.members,"peers":s.worlds.peers,"dropped_previews":s.worlds.dropped_previews,
                 "error":s.worlds.error,"notice":s.worlds.notice,"state":s.worlds.status(),"export":s.worlds.assets.export,"media_error":s.worlds.assets.error,
                 "recovery":s.worlds.recovery.iter().map(|item|json!({"id":item.operation.id,"canvas":item.operation.canvas,"reason":item.reason})).collect::<Vec<_>>(),"recovery_next":s.worlds.recovery_next,
@@ -304,11 +337,32 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"pending":true,"accepted":false,"request":sequence}))
             },
         ),
-        spec("komaphone.world.accept", "Accept canvas invitation", r#"{"canvas":id,"id":invitation_id,"secret":capability}"#, available, |s, p| {
-            let p: Accept = parse(p)?;
-            photocraft_party::protocol::validate_secret(&p.secret).map_err(error)?;
-            pending(s, wire::Action::Accept { canvas: p.canvas, id: p.id, secret: p.secret })
+        spec("komaphone.world.previewInvite", "Preview canvas invitation", r#"{"code_or_token":string}"#, available, |s, p| {
+            let p: InviteCode = parse(p)?;
+            let code_or_token = validate_code_or_token(&p.code_or_token)?;
+            pending(s, wire::Action::PreviewInvite { code_or_token })
         }),
+        spec("komaphone.world.previewInvite.cancel", "Clear canvas invitation preview", "{}", always, |s, p| {
+            empty(p)?;
+            s.worlds.clear_invite_preview();
+            Ok(json!({"cleared": true}))
+        }),
+        spec(
+            "komaphone.world.accept",
+            "Accept canvas invitation",
+            r#"{"canvas":id,"id":invitation_id,"secret":capability}|{"code_or_token":string}"#,
+            available,
+            |s, p| match parse::<Accept>(p)? {
+                Accept::Full(p) => {
+                    photocraft_party::protocol::validate_secret(&p.secret).map_err(error)?;
+                    pending(s, wire::Action::Accept { canvas: p.canvas, id: p.id, secret: p.secret })
+                }
+                Accept::Code(p) => {
+                    let code_or_token = validate_code_or_token(&p.code_or_token)?;
+                    pending(s, wire::Action::AcceptCode { code_or_token })
+                }
+            },
+        ),
         spec("komaphone.world.remove", "Remove canvas member", r#"{"member":profile_id}"#, opened, |s, p| {
             let p: Member = parse(p)?;
             owner(s)?;
@@ -360,8 +414,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 edit(s, Edit::AddStroke { stroke })
             },
         ),
-        spec("komaphone.world.undo", "Undo my device's last edit", "{}", opened, |s, p| undo_redo(s, p, false)),
-        spec("komaphone.world.redo", "Redo my device's last edit", "{}", opened, |s, p| undo_redo(s, p, true)),
+        spec("komaphone.world.undo", "Undo my device's last edit", "{}", can_undo, |s, p| undo_redo(s, p, false)),
+        spec("komaphone.world.redo", "Redo my device's last edit", "{}", can_redo, |s, p| undo_redo(s, p, true)),
         spec("komaphone.world.peers", "Shared canvas presence", "{}", opened, |s, p| {
             empty(p)?;
             pending(s, wire::Action::Peers { canvas: active(s)?.info.canvas })

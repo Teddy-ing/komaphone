@@ -2,8 +2,8 @@
 //!
 //! Eliminates the legacy `MAX_VISIBLE_STROKES = 4,096` depth-0 overview ceiling and
 //! supports O(1) incremental event apply/undo (powering live edits and catch-up
-//! playback) while preserving exact `(DeviceId, created_revision)` ordering between
-//! direct objects and sub-pixel deep summaries.
+//! playback) while preserving exact global chronological shared-paper ordering
+//! between direct objects and sub-pixel deep summaries.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, MediaId, SharedMedia, SharedStroke, WorldState};
@@ -17,7 +17,7 @@ pub const MAX_SUMMARY_LEVEL: u8 = 32;
 /// Hard bound on summary nodes visited per tile during cold overview rendering.
 pub const MAX_SUMMARY_NODES_PER_TILE: usize = 512;
 /// Maximum interleaved sub-pixel objects expanded when a coarse direct stroke
-/// straddles a summary epoch on the same device.
+/// from any device straddles a summary epoch.
 pub const MAX_INTERLEAVED_EXPAND: usize = 256;
 
 fn err(msg: impl Into<String>) -> EngineError {
@@ -44,7 +44,75 @@ pub struct IndexedEntry {
     pub visible: bool,
 }
 
-/// Sparse `8×8` premultiplied RGBA `[f32; 4]` micro-summary for one device over a
+/// Deterministic global chronological ordering key across all visible items on a shared paper:
+/// `(created_rev, kind_rank, device, object_id)`.
+/// `kind_rank`: `0 = Summary`, `1 = Media`, `2 = Stroke`, `3 = LivePreview`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChronologicalKey {
+    pub created_rev: u64,
+    pub kind_rank: u8,
+    pub device: Option<DeviceId>,
+    pub object_id: [u8; 16],
+}
+
+fn hex16(s: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let b = s.as_bytes();
+    let nibble = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0,
+        }
+    };
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = b.get(i * 2).copied().map_or(0, nibble);
+        let lo = b.get(i * 2 + 1).copied().map_or(0, nibble);
+        *slot = (hi << 4) | lo;
+    }
+    out
+}
+
+fn summary_id(key: SummaryKey) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[key.level]);
+    h.update(&key.cx.to_le_bytes());
+    h.update(&key.cy.to_le_bytes());
+    let bytes = h.finalize();
+    let mut out = [0u8; 16];
+    if let Some(src) = bytes.as_bytes().get(..16) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+impl ChronologicalKey {
+    pub fn summary(min_rev: u64, key: SummaryKey) -> Self {
+        Self { created_rev: min_rev, kind_rank: 0, device: None, object_id: summary_id(key) }
+    }
+
+    pub fn media(created_rev: u64, device: DeviceId, id: MediaId) -> Self {
+        Self { created_rev, kind_rank: 1, device: Some(device), object_id: hex16(id.as_str()) }
+    }
+
+    pub fn stroke(created_rev: u64, device: DeviceId, id: StrokeId) -> Self {
+        Self { created_rev, kind_rank: 2, device: Some(device), object_id: hex16(id.as_str()) }
+    }
+
+    pub fn preview(created_rev: u64, device: DeviceId, id: StrokeId) -> Self {
+        Self { created_rev, kind_rank: 3, device: Some(device), object_id: hex16(id.as_str()) }
+    }
+
+    pub fn entry(entry: &IndexedEntry) -> Self {
+        match entry.object {
+            SceneObject::Media(id) => Self::media(entry.created_rev, entry.device, id),
+            SceneObject::Stroke(id) => Self::stroke(entry.created_rev, entry.device, id),
+        }
+    }
+}
+
+/// Sparse `8×8` premultiplied RGBA `[f32; 4]` micro-summary for shared-paper objects over a
 /// contiguous revision interval `[min_rev, max_rev]`.
 #[derive(Clone, Debug)]
 pub struct SummaryEpoch {
@@ -129,19 +197,19 @@ struct SummaryNode {
     leaves: BTreeSet<SceneObject>,
     /// Bit `sy * 8 + sx` is set iff child `(level - 1, cx*8+sx, cy*8+sy)` exists and is non-empty.
     child_mask: u64,
-    /// Cached `8×8` summary of ONLY the strictly deeper subtree (`level - 1` children,
+    /// Cached `8×8` shared-paper summary of ONLY the strictly deeper subtree (`level - 1` children,
     /// i.e., objects with `leaf_level < self.level`). Disjoint from `leaves` by construction.
-    children_summary: BTreeMap<DeviceId, SummaryEpoch>,
-    /// Cached 1-pixel total average of `children_summary` + `leaves` per device,
+    children_summary: Option<SummaryEpoch>,
+    /// Cached 1-pixel total average of `children_summary` + `leaves` across all authors,
     /// fed upward into `parent.children_summary`.
-    total_pixel: BTreeMap<DeviceId, (u64, u64, u32, [f32; 4])>,
+    total_pixel: Option<(u64, u64, u32, [f32; 4])>,
     dirty: bool,
 }
 
 /// Resolved direct objects and sub-pixel summary items intersecting one world tile.
 pub struct TileQuery {
     pub direct: Vec<SceneObject>,
-    pub summaries: Vec<(SummaryKey, DeviceId, SummaryEpoch)>,
+    pub summaries: Vec<(SummaryKey, SummaryEpoch)>,
     pub summary_nodes_visited: usize,
 }
 
@@ -188,8 +256,6 @@ pub struct WorldSceneIndex {
     dirty_summary: BTreeSet<SummaryKey>,
     total_references: usize,
 }
-
-type DevSummaryAccum = (u64, u64, u32, Vec<(u8, [f32; 4])>);
 
 impl WorldSceneIndex {
     pub fn new(world: &WorldState) -> Result<Self> {
@@ -494,7 +560,11 @@ impl WorldSceneIndex {
         let leaves: Vec<SceneObject> = existing.leaves.iter().copied().collect();
         let old_mask = existing.child_mask;
         let mut new_mask = 0u64;
-        let mut children_by_dev: BTreeMap<DeviceId, DevSummaryAccum> = BTreeMap::new();
+        let mut child_min_rev = u64::MAX;
+        let mut child_max_rev = 0u64;
+        let mut child_count = 0u32;
+        let mut child_cells: Vec<(u8, [f32; 4])> = Vec::new();
+        let mut child_ordered: Vec<(u64, u8, [f32; 4])> = Vec::new();
 
         if key.level > 0 {
             let mut m = old_mask;
@@ -503,62 +573,71 @@ impl WorldSceneIndex {
                 m &= m - 1;
                 let Some(ckey) = key.child(sub) else { continue };
                 let Some(cnode) = self.summary_nodes.get(&ckey) else { continue };
-                if cnode.total_pixel.is_empty() {
+                let Some((min_r, max_r, count, px)) = cnode.total_pixel else {
                     continue;
-                }
+                };
                 new_mask |= 1_u64 << sub;
-                for (&dev, &(min_r, max_r, count, px)) in &cnode.total_pixel {
-                    let acc = children_by_dev.entry(dev).or_insert((u64::MAX, 0, 0, Vec::new()));
-                    acc.0 = acc.0.min(min_r);
-                    acc.1 = acc.1.max(max_r);
-                    acc.2 = acc.2.saturating_add(count);
-                    acc.3.push((sub, px));
+                child_min_rev = child_min_rev.min(min_r);
+                child_max_rev = child_max_rev.max(max_r);
+                child_count = child_count.saturating_add(count);
+                if px[3] > 0.0 {
+                    child_cells.push((sub, px));
+                    child_ordered.push((max_r, sub, px));
                 }
             }
         }
 
-        let mut children_summary: BTreeMap<DeviceId, SummaryEpoch> = BTreeMap::new();
-        for (dev, (min_rev, max_rev, object_count, cells)) in children_by_dev {
-            children_summary.insert(dev, SummaryEpoch { min_rev, max_rev, object_count, cells });
-        }
+        let children_summary =
+            (child_count > 0).then_some(SummaryEpoch { min_rev: child_min_rev, max_rev: child_max_rev, object_count: child_count, cells: child_cells });
 
-        // Compute total 1-pixel summary per device (combining `children_summary` + `leaves` in revision order).
-        let mut total_pixel: BTreeMap<DeviceId, (u64, u64, u32, [f32; 4])> = BTreeMap::new();
-        let mut devices: BTreeSet<DeviceId> = children_summary.keys().copied().collect();
-        let mut leaf_items: Vec<(DeviceId, u64, SceneObject)> = Vec::with_capacity(leaves.len());
+        // Compute total 1-pixel shared-paper summary combining `children_summary` + `leaves` in chronological order.
+        let mut leaf_items: Vec<(ChronologicalKey, SceneObject)> = Vec::with_capacity(leaves.len());
         for obj in &leaves {
             if let Some(e) = self.entries.get(obj)
                 && e.visible
             {
-                devices.insert(e.device);
-                leaf_items.push((e.device, e.created_rev, *obj));
+                leaf_items.push((ChronologicalKey::entry(e), *obj));
             }
         }
-        leaf_items.sort_unstable();
+        leaf_items.sort_unstable_by_key(|(k, _)| *k);
 
-        for dev in devices {
+        let mut total_pixel: Option<(u64, u64, u32, [f32; 4])> = None;
+        if child_count > 0 || !leaf_items.is_empty() {
             let mut grid = [[0.0f32; 4]; 64];
-            let mut min_rev = u64::MAX;
-            let mut max_rev = 0u64;
-            let mut count = 0u32;
-            if let Some(ch) = children_summary.get(&dev) {
-                for &(sub, px) in &ch.cells {
-                    if let Some(slot) = grid.get_mut(usize::from(sub)) {
-                        *slot = px;
-                    }
-                }
-                min_rev = min_rev.min(ch.min_rev);
-                max_rev = max_rev.max(ch.max_rev);
-                count = count.saturating_add(ch.object_count);
+            let mut min_rev = child_min_rev;
+            let mut max_rev = child_max_rev;
+            let count = child_count.saturating_add(leaf_items.len() as u32);
+            for &(ckey, _) in &leaf_items {
+                min_rev = min_rev.min(ckey.created_rev);
+                max_rev = max_rev.max(ckey.created_rev);
             }
-            for &(d, rev, obj) in &leaf_items {
-                if d != dev {
-                    continue;
+            // Merge child sub-quadrants and node leaves chronologically so an older leaf
+            // underneath a newer child sub-quadrant or a newer eraser above an older child
+            // aggregates accurately.
+            child_ordered.sort_unstable_by_key(|&(rev, sub, _)| (rev, sub));
+            let mut c_idx = 0usize;
+            let mut l_idx = 0usize;
+            while c_idx < child_ordered.len() || l_idx < leaf_items.len() {
+                let take_child = match (child_ordered.get(c_idx), leaf_items.get(l_idx)) {
+                    (Some(&(c_rev, _, _)), Some(&(l_key, _))) => c_rev <= l_key.created_rev,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if take_child {
+                    let (_, sub, px) = child_ordered[c_idx];
+                    c_idx += 1;
+                    if let Some(dst) = grid.get_mut(usize::from(sub)) {
+                        let inv = 1.0 - px[3];
+                        dst[0] = (px[0] + dst[0] * inv).clamp(0.0, 1.0);
+                        dst[1] = (px[1] + dst[1] * inv).clamp(0.0, 1.0);
+                        dst[2] = (px[2] + dst[2] * inv).clamp(0.0, 1.0);
+                        dst[3] = (px[3] + dst[3] * inv).clamp(0.0, 1.0);
+                    }
+                } else {
+                    let (_, obj) = leaf_items[l_idx];
+                    l_idx += 1;
+                    self.splat_object_into_grid(obj, key, &mut grid);
                 }
-                min_rev = min_rev.min(rev);
-                max_rev = max_rev.max(rev);
-                count = count.saturating_add(1);
-                self.splat_object_into_grid(obj, key, &mut grid);
             }
             let mut sum = [0.0f32; 4];
             for px in &grid {
@@ -568,7 +647,7 @@ impl WorldSceneIndex {
             }
             let avg = [sum[0] / 64.0, sum[1] / 64.0, sum[2] / 64.0, sum[3] / 64.0];
             if avg[3] > 0.0 || count > 0 {
-                total_pixel.insert(dev, (min_rev, max_rev, count, avg));
+                total_pixel = Some((min_rev, max_rev, count, avg));
             }
         }
 
@@ -719,8 +798,10 @@ impl WorldSceneIndex {
                 summary_nodes_visited += 1;
                 if key.level == cut_level || summary_nodes_visited + frontier.len() >= MAX_SUMMARY_NODES_PER_TILE {
                     if key.level == cut_level {
-                        for (&dev, epoch) in &node.children_summary {
-                            summaries.push((key, dev, epoch.clone()));
+                        if let Some(epoch) = &node.children_summary
+                            && !epoch.cells.is_empty()
+                        {
+                            summaries.push((key, epoch.clone()));
                         }
                     } else {
                         self.collect_capped_subpixel_summary(key, cut_level, &mut summaries);
@@ -744,7 +825,7 @@ impl WorldSceneIndex {
         TileQuery { direct, summaries, summary_nodes_visited }
     }
 
-    fn collect_capped_subpixel_summary(&self, key: SummaryKey, cut_level: u8, out: &mut Vec<(SummaryKey, DeviceId, SummaryEpoch)>) {
+    fn collect_capped_subpixel_summary(&self, key: SummaryKey, cut_level: u8, out: &mut Vec<(SummaryKey, SummaryEpoch)>) {
         // When the tile has > 512 populated cells at `cut_level`, emit `key`'s cached
         // `children_summary` only if `key.level == cut_level` or aggregate down safely without
         // including objects at `leaf_level >= cut_level`.
@@ -752,48 +833,52 @@ impl WorldSceneIndex {
             return;
         };
         if key.level <= cut_level {
-            for (&dev, epoch) in &node.children_summary {
-                out.push((key, dev, epoch.clone()));
+            if let Some(epoch) = &node.children_summary
+                && !epoch.cells.is_empty()
+            {
+                out.push((key, epoch.clone()));
             }
             return;
         }
         // Build an 8×8 summary over `key` using only children whose subtree contains `< cut_level` objects.
-        let mut by_dev: BTreeMap<DeviceId, DevSummaryAccum> = BTreeMap::new();
+        let mut min_rev = u64::MAX;
+        let mut max_rev = 0u64;
+        let mut object_count = 0u32;
+        let mut cells = Vec::new();
         let mut m = node.child_mask;
         while m != 0 {
             let sub = m.trailing_zeros() as u8;
             m &= m - 1;
             let Some(child) = key.child(sub) else { continue };
             let Some(cnode) = self.summary_nodes.get(&child) else { continue };
-            for (&dev, epoch) in &cnode.children_summary {
+            if let Some(epoch) = &cnode.children_summary {
                 let px = epoch.average_pixel();
                 if px[3] > 0.0 {
-                    let acc = by_dev.entry(dev).or_insert((u64::MAX, 0, 0, Vec::new()));
-                    acc.0 = acc.0.min(epoch.min_rev);
-                    acc.1 = acc.1.max(epoch.max_rev);
-                    acc.2 = acc.2.saturating_add(epoch.object_count);
-                    acc.3.push((sub, px));
+                    min_rev = min_rev.min(epoch.min_rev);
+                    max_rev = max_rev.max(epoch.max_rev);
+                    object_count = object_count.saturating_add(epoch.object_count);
+                    cells.push((sub, px));
                 }
             }
         }
-        for (dev, (min_rev, max_rev, object_count, cells)) in by_dev {
-            out.push((key, dev, SummaryEpoch { min_rev, max_rev, object_count, cells }));
+        if !cells.is_empty() {
+            out.push((key, SummaryEpoch { min_rev, max_rev, object_count, cells }));
         }
     }
 
-    /// Split a summary cell's sub-pixel objects on `device` around `split_revs` when one
-    /// or more direct strokes on the same device straddle `(epoch.min_rev, epoch.max_rev)`
-    /// (preserving exact W4 chronological order for interleaved coarse/fine strokes & erases).
-    pub fn split_summary_epochs(&self, key: SummaryKey, device: DeviceId, split_revs: &[u64]) -> Vec<SummaryEpoch> {
+    /// Split a summary cell's sub-pixel objects across ALL devices around `split_revs` when one
+    /// or more direct objects from any device straddle `(epoch.min_rev, epoch.max_rev)`
+    /// (preserving exact global chronological shared-paper order for interleaved strokes & erases).
+    pub fn split_summary_epochs(&self, key: SummaryKey, split_revs: &[u64]) -> Vec<SummaryEpoch> {
         let mut objs = Vec::new();
-        self.collect_subtree_objects(key, device, &mut objs, MAX_INTERLEAVED_EXPAND);
-        objs.sort_unstable_by_key(|&(rev, obj)| (rev, obj));
+        self.collect_subtree_objects(key, &mut objs, MAX_INTERLEAVED_EXPAND);
+        objs.sort_unstable_by_key(|&(k, _)| k);
         let num_buckets = split_revs.len() + 1;
-        let mut buckets: Vec<Vec<(u64, SceneObject)>> = vec![Vec::new(); num_buckets];
-        for (rev, obj) in objs {
-            let b = split_revs.partition_point(|&s| s <= rev);
+        let mut buckets: Vec<Vec<(ChronologicalKey, SceneObject)>> = vec![Vec::new(); num_buckets];
+        for (ckey, obj) in objs {
+            let b = split_revs.partition_point(|&s| s <= ckey.created_rev);
             if let Some(slot) = buckets.get_mut(b) {
-                slot.push((rev, obj));
+                slot.push((ckey, obj));
             }
         }
         let mut out = Vec::new();
@@ -801,8 +886,8 @@ impl WorldSceneIndex {
             if bucket.is_empty() {
                 continue;
             }
-            let min_rev = bucket.first().map_or(0, |x| x.0);
-            let max_rev = bucket.last().map_or(0, |x| x.0);
+            let min_rev = bucket.first().map_or(0, |x| x.0.created_rev);
+            let max_rev = bucket.last().map_or(0, |x| x.0.created_rev);
             let mut grid = [[0.0f32; 4]; 64];
             for &(_, obj) in &bucket {
                 self.splat_object_into_grid(obj, key, &mut grid);
@@ -815,7 +900,7 @@ impl WorldSceneIndex {
         out
     }
 
-    fn collect_subtree_objects(&self, root: SummaryKey, device: DeviceId, out: &mut Vec<(u64, SceneObject)>, limit: usize) {
+    fn collect_subtree_objects(&self, root: SummaryKey, out: &mut Vec<(ChronologicalKey, SceneObject)>, limit: usize) {
         let mut stack = Vec::new();
         if let Some(node) = self.summary_nodes.get(&root) {
             let mut m = node.child_mask;
@@ -835,9 +920,8 @@ impl WorldSceneIndex {
             for &obj in &node.leaves {
                 if let Some(e) = self.entries.get(&obj)
                     && e.visible
-                    && e.device == device
                 {
-                    out.push((e.created_rev, obj));
+                    out.push((ChronologicalKey::entry(e), obj));
                     if out.len() >= limit {
                         return;
                     }
@@ -871,7 +955,7 @@ impl WorldSceneIndex {
     /// Compute a stable content fingerprint for one world tile (used to key the optional local disk tile cache).
     pub fn tile_content_hash(&self, tile: TileKey, query: &TileQuery) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"komaphone-world-tile-v1:");
+        h.update(b"komaphone-world-tile-v2:");
         h.update(self.world.canvas.as_str().as_bytes());
         h.update(&[tile.lod]);
         h.update(&tile.tx.to_le_bytes());
@@ -892,11 +976,10 @@ impl WorldSceneIndex {
                 h.update(&e.changed_rev.to_le_bytes());
             }
         }
-        for (skey, dev, epoch) in &query.summaries {
+        for (skey, epoch) in &query.summaries {
             h.update(&[3u8, skey.level]);
             h.update(&skey.cx.to_le_bytes());
             h.update(&skey.cy.to_le_bytes());
-            h.update(dev.as_str().as_bytes());
             h.update(&epoch.min_rev.to_le_bytes());
             h.update(&epoch.max_rev.to_le_bytes());
             h.update(&epoch.object_count.to_le_bytes());
@@ -908,5 +991,127 @@ impl WorldSceneIndex {
             }
         }
         *h.finalize().as_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photocraft_scene::shared::{OpId, WorldOp};
+    use photocraft_scene::spatial::select_target_lod;
+    use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, Viewport};
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+    fn cid() -> CanvasId {
+        CanvasId::new(&hex(1)).unwrap()
+    }
+    fn owner(n: u128) -> OwnerId {
+        OwnerId::new(&hex(10 + n)).unwrap()
+    }
+    fn dev(n: u128) -> DeviceId {
+        DeviceId::new(&hex(100 + n)).unwrap()
+    }
+    fn append_stroke(world: &mut WorldState, writer: u128, stroke: Stroke) {
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(dev(writer)).unwrap();
+        world
+            .apply(&AcceptedOp {
+                revision: rev,
+                op: WorldOp {
+                    id: OpId::new(&hex(10_000 + u128::from(rev))).unwrap(),
+                    canvas: world.canvas,
+                    author: owner(writer),
+                    device: dev(writer),
+                    sequence: seq,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke { stroke },
+                },
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn chronological_key_total_order_and_cross_device_summary_split() {
+        let mut world = WorldState::new(cid(), owner(0), "Split Index".into()).unwrap();
+        // Rev 1 (dev 2): tiny depth-1 red mark at (32, 32).
+        append_stroke(
+            &mut world,
+            2,
+            Stroke {
+                id: StrokeId::new(&hex(1)).unwrap(),
+                canvas: cid(),
+                owner: owner(2),
+                revision: 0,
+                anchor: RegionKey { depth: 1, ..Default::default() },
+                points: vec![[3200.0, 3200.0], [3204.0, 3200.0]],
+                width: 4.0,
+                color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+            },
+        );
+        // Rev 2 (dev 1 < dev 2): coarse depth-0 eraser over (32, 32), straddling dev 2's tiny marks!
+        append_stroke(
+            &mut world,
+            1,
+            Stroke {
+                id: StrokeId::new(&hex(2)).unwrap(),
+                canvas: cid(),
+                owner: owner(1),
+                revision: 0,
+                anchor: RegionKey { depth: 0, ..Default::default() },
+                points: vec![[32.0, 32.0]],
+                width: 48.0,
+                color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                erase: true,
+                brush: None,
+                samples: None,
+            },
+        );
+        // Rev 3 (dev 2): tiny depth-1 blue mark at (32, 32).
+        append_stroke(
+            &mut world,
+            2,
+            Stroke {
+                id: StrokeId::new(&hex(3)).unwrap(),
+                canvas: cid(),
+                owner: owner(2),
+                revision: 0,
+                anchor: RegionKey { depth: 1, ..Default::default() },
+                points: vec![[3200.0, 3200.0], [3204.0, 3200.0]],
+                width: 4.0,
+                color: Srgba { rgba: [0.0, 0.0, 1.0, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+            },
+        );
+
+        let index = WorldSceneIndex::new(&world).unwrap();
+        let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+        let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+        let q = index.query_tile(TileKey::new(lod, 0, 0).unwrap());
+        assert_eq!(q.summaries.len(), 1, "single shared-paper summary node");
+        let (skey, epoch) = &q.summaries[0];
+        assert_eq!((epoch.min_rev, epoch.max_rev), (1, 3));
+        // Splitting around dev 1's rev-2 direct eraser yields two sub-epochs: [rev 1..1] and [rev 3..3].
+        let sub = index.split_summary_epochs(*skey, &[2]);
+        assert_eq!(sub.len(), 2);
+        assert_eq!((sub[0].min_rev, sub[0].max_rev), (1, 1));
+        assert_eq!((sub[1].min_rev, sub[1].max_rev), (3, 3));
+
+        // ChronologicalKey orders strictly by created_rev, then kind_rank, then device, then object_id.
+        let k_sum0 = ChronologicalKey::summary(1, *skey);
+        let k_erase = ChronologicalKey::stroke(2, dev(1), StrokeId::new(&hex(2)).unwrap());
+        let k_sum1 = ChronologicalKey::summary(3, *skey);
+        let k_prev_lo = ChronologicalKey::preview(4, dev(1), StrokeId::new(&hex(10)).unwrap());
+        let k_prev_hi = ChronologicalKey::preview(4, dev(2), StrokeId::new(&hex(9)).unwrap());
+        assert!(k_sum0 < k_erase);
+        assert!(k_erase < k_sum1);
+        assert!(k_sum1 < k_prev_lo);
+        assert!(k_prev_lo < k_prev_hi);
     }
 }

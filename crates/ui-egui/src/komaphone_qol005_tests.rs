@@ -561,6 +561,7 @@ fn qol005_shared_world_and_local_canvas_isolate_finite_layer_ui_and_permissions(
         initial_name: "Shared Murals".into(),
         revision: 1,
         epoch: 1,
+        updated_ms: 0,
         import_origin: None,
     };
     s.worlds.items = vec![summary.clone()];

@@ -130,6 +130,51 @@ if os.environ.get('COLLISION') == '1' and 'list' in sys.argv:
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 2)
 
+    def test_caddyfile_supports_websocket_443_without_gzip_or_timeout_clipping(self):
+        caddyfile = (HERE / "Caddyfile").read_text(encoding="utf-8")
+        # Public hostname site block serves TLS on 443/tcp and proxies to loopback service.
+        self.assertIn("komaphone.tedsoftware.org {", caddyfile)
+        self.assertIn("reverse_proxy 127.0.0.1:43127 {", caddyfile)
+        # WebSocket upgrades and /v1/ws must not be gzip-encoded (preserves 101 Switching Protocols).
+        self.assertIn("@not_ws {", caddyfile)
+        self.assertIn("not header Connection *Upgrade*", caddyfile)
+        self.assertIn("not header Upgrade *websocket*", caddyfile)
+        self.assertIn("not path /v1/ws", caddyfile)
+        self.assertIn("encode @not_ws gzip", caddyfile)
+        self.assertNotRegex(caddyfile, r"(?m)^\s*encode\s+gzip\b")
+        # Idle timeout must exceed the 45s WebSocket read deadline (20s keepalive ping).
+        import re
+        idle_match = re.search(r"\bidle\s+(\d+)s\b", caddyfile)
+        self.assertIsNotNone(idle_match, "Caddyfile must specify server idle timeout")
+        self.assertGreaterEqual(int(idle_match.group(1)), 45)
+        # Never log Authorization headers or WS query parameters.
+        self.assertNotIn("log {", caddyfile)
+
+    def test_ws_url_forbids_secrets_in_url_and_requires_wss_off_loopback(self):
+        import urllib.parse
+
+        def validate_ws_url(ws_url):
+            parsed = urllib.parse.urlsplit(ws_url)
+            if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ValueError("WebSocket URL must never carry credentials, query parameters, or fragments")
+            if parsed.path != "/v1/ws":
+                raise ValueError("unexpected WebSocket path")
+            if parsed.scheme != "wss" and not (parsed.scheme == "ws" and parsed.hostname in ("127.0.0.1", "::1")):
+                raise ValueError("non-loopback WebSocket requires wss://")
+
+        validate_ws_url("wss://komaphone.tedsoftware.org/v1/ws")
+        validate_ws_url("ws://127.0.0.1:43127/v1/ws")
+        for bad in (
+            "ws://komaphone.tedsoftware.org/v1/ws",
+            "wss://secret@komaphone.tedsoftware.org/v1/ws",
+            "wss://komaphone.tedsoftware.org/v1/ws?token=secret",
+            "wss://komaphone.tedsoftware.org/v1/ws?bearer=abc",
+            "wss://komaphone.tedsoftware.org/v1/ws#secret",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_ws_url(bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

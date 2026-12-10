@@ -219,3 +219,160 @@ mod account_fence_tests {
         assert!(matches!(transport.call_world(&endpoint,&"a".repeat(64),&request),Err(Error::Rejected {code,..}) if code=="account_changed"));
     }
 }
+
+#[cfg(test)]
+mod gzip_and_fault_tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn serve_once(status_line: &str, headers: &[(&str, &str)], body: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let status_line = status_line.to_owned();
+        let extra_headers: Vec<(String, String)> = headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (body_start, content_len, req_headers) = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "request ended before headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap().to_owned();
+                    let len = hdr
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (pos + 4, len, hdr);
+                }
+            };
+            while buf.len() < body_start + content_len {
+                let n = stream.read(&mut chunk).unwrap();
+                assert_ne!(n, 0);
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let mut head = format!("HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+            for (k, v) in extra_headers {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            req_headers
+        });
+        (endpoint, handle)
+    }
+
+    #[test]
+    fn gzip_valid_response_succeeds_and_shrinks_wire_bytes() {
+        use photocraft_scene::world_protocol as world;
+        let transport = Transport::new(None).unwrap();
+        let credential = "a".repeat(64);
+
+        // World response compressed with gzip (< 2 MiB decompressed).
+        let people: Vec<world::Person> = (1..=120u128)
+            .map(|n| world::Person { profile: photocraft_scene::OwnerId::new(&format!("{n:032x}")).unwrap(), display_name: format!("Artist {n:03}") })
+            .collect();
+        let raw_world = serde_json::to_vec(&world::Response::People { items: people.clone(), next: None }).unwrap();
+        assert!(raw_world.len() < world::MAX_RESPONSE_BYTES);
+        let gz_world = gzip_bytes(&raw_world);
+        assert!(gz_world.len() * 2 < raw_world.len(), "expected >=50% gzip shrinkage: {} vs {}", gz_world.len(), raw_world.len());
+
+        let (endpoint, server) = serve_once("200 OK", &[("Content-Encoding", "gzip")], gz_world);
+        let req_world = world::Request { version: world::VERSION, action: world::Action::People { after: None, limit: 128 } };
+        let resp = transport.call_world(&endpoint, &credential, &req_world).unwrap();
+        let req_headers = server.join().unwrap();
+        assert!(req_headers.to_ascii_lowercase().contains("accept-encoding:") && req_headers.to_ascii_lowercase().contains("gzip"));
+        assert!(matches!(resp, world::Response::People { items, .. } if items == people));
+
+        // Party RPC response compressed with gzip.
+        let chunk = vec![0x5Au8; photocraft_party::protocol::CHUNK_BYTES];
+        let raw_party = serde_json::to_vec(&RpcResponse::AssetChunk { bytes: chunk.clone(), total: chunk.len() as u64 }).unwrap();
+        let gz_party = gzip_bytes(&raw_party);
+        assert!(gz_party.len() < raw_party.len());
+
+        let (endpoint, server) = serve_once("200 OK", &[("Content-Encoding", "gzip")], gz_party);
+        let req_party = RpcRequest {
+            protocol_version: photocraft_party::protocol::PROTOCOL_VERSION,
+            request_id: photocraft_party::RequestId::new(&"1".repeat(32)).unwrap(),
+            operation: Operation::Fetch {
+                room: photocraft_party::RoomId::new(&"2".repeat(32)).unwrap(),
+                hash: photocraft_party::AssetHash::new(&"3".repeat(64)).unwrap(),
+                offset: 0,
+            },
+        };
+        let resp = transport.call(&endpoint, &credential, &req_party).unwrap();
+        let req_headers = server.join().unwrap();
+        assert!(req_headers.to_ascii_lowercase().contains("gzip"));
+        assert!(matches!(resp, RpcResponse::AssetChunk { bytes, total } if bytes == chunk && total == chunk.len() as u64));
+    }
+
+    #[test]
+    fn gzip_zip_bomb_exceeding_max_response_bytes_is_rejected_without_oom() {
+        use photocraft_scene::world_protocol as world;
+        let transport = Transport::new(None).unwrap();
+        let credential = "a".repeat(64);
+
+        // Small compressed payload that expands well past world::MAX_RESPONSE_BYTES (2 MiB).
+        let world_bomb_raw = vec![b' '; world::MAX_RESPONSE_BYTES + 4096];
+        let world_bomb_gz = gzip_bytes(&world_bomb_raw);
+        assert!(world_bomb_gz.len() < 32 * 1024);
+        let (endpoint, server) = serve_once("200 OK", &[("Content-Encoding", "gzip")], world_bomb_gz);
+        let req_world = world::Request { version: world::VERSION, action: world::Action::Identity {} };
+        let err = transport.call_world(&endpoint, &credential, &req_world).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, Error::Invalid(ref msg) if msg.contains("byte limit")), "unexpected error: {err:?}");
+
+        // Small compressed payload that expands well past party MAX_RESPONSE_BYTES (~4.25 MiB).
+        let party_bomb_raw = vec![b' '; MAX_RESPONSE_BYTES + 4096];
+        let party_bomb_gz = gzip_bytes(&party_bomb_raw);
+        assert!(party_bomb_gz.len() < 64 * 1024);
+        let (endpoint, server) = serve_once("200 OK", &[("Content-Encoding", "gzip")], party_bomb_gz);
+        let req_party = RpcRequest {
+            protocol_version: photocraft_party::protocol::PROTOCOL_VERSION,
+            request_id: photocraft_party::RequestId::new(&"1".repeat(32)).unwrap(),
+            operation: Operation::Poll { room: photocraft_party::RoomId::new(&"2".repeat(32)).unwrap(), after_revision: 0 },
+        };
+        let err = transport.call(&endpoint, &credential, &req_party).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, Error::Invalid(ref msg) if msg.contains("byte limit")), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn http_426_upgrade_required_surfaces_version_fault_even_when_gzipped() {
+        use photocraft_scene::world_protocol as world;
+        let transport = Transport::new(None).unwrap();
+        let credential = "a".repeat(64);
+        let fault_body = serde_json::to_vec(&Fault { code: "version".into(), message: "upgrade required".into() }).unwrap();
+
+        let (endpoint, server) = serve_once("426 Upgrade Required", &[], fault_body.clone());
+        let req_world = world::Request { version: world::VERSION, action: world::Action::Identity {} };
+        let err = transport.call_world(&endpoint, &credential, &req_world).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, Error::Rejected { ref code, .. } if code == "version"), "unexpected error: {err:?}");
+
+        let (endpoint, server) = serve_once("426 Upgrade Required", &[("Content-Encoding", "gzip")], gzip_bytes(&fault_body));
+        let req_party = RpcRequest {
+            protocol_version: photocraft_party::protocol::PROTOCOL_VERSION,
+            request_id: photocraft_party::RequestId::new(&"1".repeat(32)).unwrap(),
+            operation: Operation::Poll { room: photocraft_party::RoomId::new(&"2".repeat(32)).unwrap(), after_revision: 0 },
+        };
+        let err = transport.call(&endpoint, &credential, &req_party).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, Error::Rejected { ref code, .. } if code == "version"), "unexpected error: {err:?}");
+    }
+}

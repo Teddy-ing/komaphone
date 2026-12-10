@@ -147,6 +147,14 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     && rect.intersect(ui.clip_rect()).contains(pos)
                     && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
             {
+                if button == egui::PointerButton::Primary
+                    && !reviewing
+                    && !space
+                    && let Some(hit) = super::offscreen_peer_indicators(app, ui.ctx(), rect, view).into_iter().find(|ind| ind.pill_rect.contains(pos))
+                {
+                    super::fly_to_peer_camera(app, &hit.camera);
+                    continue;
+                }
                 if app.ui.world.tools.pan || space || button == egui::PointerButton::Middle {
                     app.ui.world.pan = Some(Pan { camera: camera.clone(), start: screen(pos), button });
                 } else if !reviewing && let Some(account) = app.session.worlds.account.clone() {
@@ -154,6 +162,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     match begin_world_draft(app, account, &current, screen(pos), now, pen) {
                         Ok(draft) => {
                             app.ui.world.draft = Some(Box::new(draft));
+                            app.ui.world.message = None;
                             moved_draft = true;
                         }
                         Err(error) => app.ui.world.message = Some(error),

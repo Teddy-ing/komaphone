@@ -1,7 +1,7 @@
 use super::{PhotocraftApp, Rect, Tokens, Viewport, scene};
 use photocraft_engine::{
     scene::{
-        shared::{SharedStroke, media::MediaFrame},
+        shared::{Edit, SharedStroke, WorldState, media::MediaFrame},
         spatial::{WorldRect, select_target_lod, visible_tiles},
     },
     world_brush::LiveTileBrush,
@@ -12,7 +12,7 @@ use std::sync::Arc;
 mod output;
 mod preparation;
 use output::OutputCache;
-use preparation::{Key, Revision, Scope, Worker};
+use preparation::{Key, Revision, Scope, Worker, accumulate_dirty_rects, merge_dirty_rects};
 
 #[derive(Default)]
 pub struct Presentation {
@@ -30,6 +30,7 @@ pub struct Presentation {
     texture: Option<egui::TextureId>,
     live_tile: Option<Box<(scene::StrokeId, LiveTileBrush)>>,
     smoothing_string: Option<([f64; 2], [f64; 2])>,
+    pending_dirty_rects: Option<Option<Vec<WorldRect>>>,
     pub render_ms: f64,
     pub preparing: bool,
     preparing_since: Option<web_time::Instant>,
@@ -68,12 +69,62 @@ impl Presentation {
         self.gpu.as_deref().map_or(0, crate::komaphone_world_gpu::WorldGpu::held_review_frames)
     }
 
+    fn accumulate_pending_dirty(&mut self, dirty_rects: Option<Vec<WorldRect>>) {
+        accumulate_dirty_rects(&mut self.pending_dirty_rects, dirty_rects);
+    }
+
+    fn take_merged_pending_dirty(&mut self, dirty_rects: Option<Vec<WorldRect>>) -> Option<Vec<WorldRect>> {
+        match self.pending_dirty_rects.take() {
+            None => dirty_rects,
+            Some(existing) => merge_dirty_rects(existing, dirty_rects),
+        }
+    }
+
+    fn poll_worker(&mut self, wanted: &Key) {
+        while let Some(completed) = self.worker.as_ref().and_then(Worker::take) {
+            if completed.key.scope != wanted.scope {
+                continue;
+            }
+            if completed.key == *wanted || completed.key.may_show_before(wanted) {
+                self.preparing = completed.key != *wanted;
+                if !self.preparing {
+                    self.preparing_since = None;
+                }
+                match completed.result {
+                    Ok(renderer) => {
+                        self.install_with_dirty(renderer, completed.key, completed.dirty_rects);
+                    }
+                    Err(error) => {
+                        self.prepare_error = Some(error);
+                    }
+                }
+            } else if completed.result.is_ok() {
+                // Preserve valid dirty-rect metadata on non-`may_show_before` results in the
+                // same scope so the next installed frame invalidates every touched tile.
+                self.accumulate_pending_dirty(completed.dirty_rects);
+            }
+        }
+    }
+
+    fn request_if_needed(&mut self, wanted: &Key, source: impl FnOnce() -> Arc<WorldState>) -> Result<(), String> {
+        if self.key.as_ref() != Some(wanted) {
+            self.worker.as_ref().ok_or_else(|| "Canvas preparation worker unavailable".to_owned())?.request(wanted.clone(), source())?;
+            self.key = Some(wanted.clone());
+            self.prepare_error = None;
+            self.preparing = true;
+            if self.preparing_since.is_none() {
+                self.preparing_since = Some(web_time::Instant::now());
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn install(&mut self, renderer: WorldRenderer, key: Key) {
         self.install_with_dirty(renderer, key, None);
     }
 
-    fn install_with_dirty(&mut self, renderer: WorldRenderer, key: Key, dirty_rects: Option<&[WorldRect]>) {
+    fn install_with_dirty(&mut self, renderer: WorldRenderer, key: Key, dirty_rects: Option<Vec<WorldRect>>) {
         // Equal revision numbers can still represent different optimistic
         // sources. Replacing a source always invalidates its completed output cache.
         self.output.clear();
@@ -90,23 +141,76 @@ impl Presentation {
             key.scope.canvas,
             review_end,
         );
-        if let Some(mgr) = self.tile_manager.as_mut() {
-            let same_scope = self.ready.as_ref().is_some_and(|prev| {
-                let prev_end = match prev.revision {
-                    Revision::Live { .. } => None,
-                    Revision::Review { end, .. } => Some(end),
-                };
-                prev.scope == key.scope && prev_end == review_end
-            });
+        let same_scope = self.ready.as_ref().is_some_and(|prev| {
+            let prev_end = match prev.revision {
+                Revision::Live { .. } => None,
+                Revision::Review { end, .. } => Some(end),
+            };
+            prev.scope == key.scope && prev_end == review_end
+        });
+        let trigger_undo_barrier =
+            same_scope && review_end.is_none() && self.renderer.as_ref().is_some_and(|old_r| is_live_undo_or_hide(old_r.world(), renderer.world()));
+        if self.tile_manager.is_some() {
             if same_scope {
-                mgr.update_scene(Arc::clone(renderer.index()), dirty_rects);
+                let effective_dirty = self.take_merged_pending_dirty(dirty_rects);
+                let edit_seq = if let Some(mgr) = self.tile_manager.as_mut() {
+                    mgr.update_scene(Arc::clone(renderer.index()), effective_dirty.as_deref());
+                    mgr.edit_seq()
+                } else {
+                    0
+                };
+                if trigger_undo_barrier
+                    && edit_seq != 0
+                    && let Some(gpu) = self.gpu.as_mut()
+                {
+                    gpu.begin_undo_barrier(edit_seq);
+                }
             } else {
-                mgr.set_scope(scope_key, Arc::clone(renderer.index()));
+                self.pending_dirty_rects = None;
+                if let Some(mgr) = self.tile_manager.as_mut() {
+                    mgr.set_scope(scope_key, Arc::clone(renderer.index()));
+                }
             }
+        } else if same_scope {
+            self.accumulate_pending_dirty(dirty_rects);
+        } else {
+            self.pending_dirty_rects = None;
         }
         self.renderer = Some(renderer);
         self.ready = Some(key);
     }
+}
+
+fn is_live_undo_or_hide(old: &WorldState, new: &WorldState) -> bool {
+    if old.canvas != new.canvas {
+        return false;
+    }
+    if new.revision < old.revision {
+        return true;
+    }
+    let delta = new.revision.saturating_sub(old.revision);
+    if new.base_revision() == old.base_revision()
+        && delta > 0
+        && delta <= 64
+        && let Ok(events) = new.events_after(old.revision, delta as usize)
+    {
+        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. }));
+    }
+    for (id, old_s) in &old.strokes {
+        match new.strokes.get(id) {
+            Some(new_s) if new_s.visible != old_s.visible => return true,
+            None if old_s.visible => return true,
+            _ => {}
+        }
+    }
+    for (id, old_m) in &old.media {
+        match new.media.get(id) {
+            Some(new_m) if new_m.visible != old_m.visible => return true,
+            None if old_m.visible => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(super) fn prune(app: &mut PhotocraftApp) {
@@ -186,7 +290,14 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
                 if app.ui.world.show_peer_labels {
                     let label = super::panels::display_name(app, peer.profile);
                     let label = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), tokens.text);
-                    let at = position + egui::vec2(8.0, -8.0 - label.size().y);
+                    let pad = 4.0;
+                    let mut at = position + egui::vec2(8.0, -8.0 - label.size().y);
+                    let min_x = rect.left() + pad + 3.0;
+                    let max_x = (rect.right() - pad - 3.0 - label.size().x).max(min_x);
+                    let min_y = rect.top() + pad + 3.0;
+                    let max_y = (rect.bottom() - pad - 3.0 - label.size().y).max(min_y);
+                    at.x = at.x.clamp(min_x, max_x);
+                    at.y = at.y.clamp(min_y, max_y);
                     let backing = Rect::from_min_size(at, label.size()).expand(3.0);
                     app.world_probe.obscured(backing);
                     painter.rect_filled(backing, 3.0, tokens.card);
@@ -195,6 +306,22 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
                 }
             }
         }
+    }
+    for ind in super::offscreen_peer_indicators(app, ui.ctx(), rect, view) {
+        let radius = ind.pill_rect.height() * 0.5;
+        painter.rect_filled(ind.pill_rect, radius, tokens.card);
+        painter.rect_stroke(ind.pill_rect, radius, egui::Stroke::new(1.0, tokens.accent), egui::StrokeKind::Inside);
+        let dot_pos = egui::pos2(ind.pill_rect.left() + 9.0, ind.pill_rect.center().y);
+        painter.circle_filled(dot_pos, 3.5, tokens.accent);
+        let text_pos = egui::pos2(ind.pill_rect.left() + 16.0, ind.pill_rect.center().y);
+        painter.text(text_pos, egui::Align2::LEFT_CENTER, &ind.name, egui::FontId::proportional(11.5), tokens.text);
+        let arrow_center = egui::pos2(ind.pill_rect.right() - 10.0, ind.pill_rect.center().y);
+        let perp = egui::vec2(-ind.dir.y, ind.dir.x);
+        let tip = arrow_center + ind.dir * 4.5;
+        let base = arrow_center - ind.dir * 3.0;
+        painter.add(egui::Shape::convex_polygon(vec![tip, base + perp * 3.5, base - perp * 3.5], tokens.accent, egui::Stroke::NONE));
+        crate::komaphone_workspace::remember_rect(ui.ctx(), rect, &format!("world.peer.indicator.{}", ind.device.as_str()), ind.pill_rect);
+        app.world_probe.obscured(ind.pill_rect);
     }
     if let Some(([bx, by], [px, py])) = presentation.smoothing_string {
         let a = rect.min + egui::vec2(bx as f32, by as f32);
@@ -248,35 +375,16 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         p.rendered_revision = None;
         p.preparing_since = None;
         p.can_render_current = false;
+        p.pending_dirty_rects = None;
         p.stats = Default::default();
     }
     if p.worker.is_none() {
         p.worker = Some(Worker::start()?);
     }
-    if p.key.as_ref() != Some(&key) {
-        let source = if cursor.is_some() { Arc::clone(&active.canonical) } else { Arc::clone(&active.display) };
-        p.worker.as_ref().ok_or_else(|| "Canvas preparation worker unavailable".to_owned())?.request(key.clone(), source)?;
-        p.key = Some(key.clone());
-        p.prepare_error = None;
-        p.preparing = true;
-        if p.preparing_since.is_none() {
-            p.preparing_since = Some(web_time::Instant::now());
-        }
-    }
-    if let Some(completed) = p.worker.as_ref().and_then(Worker::take)
-        && (completed.key == key || completed.key.may_show_before(&key))
-    {
-        p.preparing = completed.key != key;
-        if !p.preparing {
-            p.preparing_since = None;
-        }
-        match completed.result {
-            Ok(renderer) => {
-                p.install_with_dirty(renderer, completed.key, completed.dirty_rects.as_deref());
-            }
-            Err(error) => p.prepare_error = Some(error),
-        }
-    }
+    // Always drain completed worker results BEFORE computing/issuing the next request so
+    // unconsumed dirty rects are merged and absorbed in order.
+    p.poll_worker(&key);
+    p.request_if_needed(&key, || if cursor.is_some() { Arc::clone(&active.canonical) } else { Arc::clone(&active.display) })?;
     if let Some(error) = &p.prepare_error {
         return Err(error.clone());
     }
@@ -325,6 +433,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             );
             mgr.set_scope(sk, Arc::clone(renderer.index()));
         }
+        p.pending_dirty_rects = None;
         p.tile_manager = Some(mgr);
     }
 
@@ -365,6 +474,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         }
         if let Some((_, live)) = p.live_tile.as_deref()
             && drawing
+            && draft_stroke.brush.as_deref().and_then(|b| b.smoothing.as_ref()).is_some_and(|sm| sm.pulled_string)
         {
             p.smoothing_string = live.smoothing_string(view);
         }
@@ -434,12 +544,25 @@ fn collect_previews(app: &PhotocraftApp, view: &Viewport, in_review: bool) -> (V
     if in_review {
         return (previews, local_brush_draft);
     }
+    let active = app.session.worlds.active.as_ref().filter(|a| a.info.canvas == view.camera.canvas);
+    let is_committed = |id: &scene::StrokeId| active.is_some_and(|a| a.display.strokes.contains_key(id) || a.canonical.strokes.contains_key(id));
+    let local_draft_id = app
+        .ui
+        .world
+        .draft
+        .as_ref()
+        .filter(|d| app.session.worlds.account.as_ref() == Some(&d.account) && d.stroke.viewport.camera.canvas == view.camera.canvas)
+        .map(|d| d.id);
+    let mut seen_ids = std::collections::BTreeSet::new();
     for peer in &app.session.worlds.peers {
         if peer.camera.canvas != view.camera.canvas || app.session.worlds.account.as_ref().is_some_and(|a| a.device == peer.device) {
             continue;
         }
         if let Some(style) = &peer.stroke
             && !peer.preview.is_empty()
+            && local_draft_id != Some(style.id)
+            && !is_committed(&style.id)
+            && seen_ids.insert(style.id)
         {
             previews.push(SharedStroke {
                 stroke: scene::Stroke {
@@ -463,6 +586,19 @@ fn collect_previews(app: &PhotocraftApp, view: &Viewport, in_review: bool) -> (V
             });
         }
     }
+    let now = web_time::Instant::now();
+    for ((canvas, device, stroke_id), retained) in &app.session.worlds.retained_peer_previews {
+        if *canvas != view.camera.canvas
+            || app.session.worlds.account.as_ref().is_some_and(|a| a.device == *device)
+            || now.saturating_duration_since(retained.last_seen) >= std::time::Duration::from_secs(5)
+            || local_draft_id == Some(*stroke_id)
+            || is_committed(stroke_id)
+            || !seen_ids.insert(*stroke_id)
+        {
+            continue;
+        }
+        previews.push(retained.stroke.clone());
+    }
     if let Some(draft) = &app.ui.world.draft
         && app.session.worlds.account.as_ref() == Some(&draft.account)
         && draft.stroke.viewport.camera.canvas == view.camera.canvas
@@ -484,14 +620,16 @@ fn collect_previews(app: &PhotocraftApp, view: &Viewport, in_review: bool) -> (V
         if draft_stroke.brush.is_some() {
             local_brush_draft = Some((draft.id, draft.drawing, draft_stroke.clone()));
         }
-        previews.push(SharedStroke {
-            stroke: draft_stroke,
-            device: draft.account.device,
-            provenance: None,
-            visible: true,
-            created_revision: 0,
-            changed_revision: 0,
-        });
+        if seen_ids.insert(draft.id) {
+            previews.push(SharedStroke {
+                stroke: draft_stroke,
+                device: draft.account.device,
+                provenance: None,
+                visible: true,
+                created_revision: 0,
+                changed_revision: 0,
+            });
+        }
     }
     (previews, local_brush_draft)
 }

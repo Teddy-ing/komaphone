@@ -14,6 +14,25 @@ fn page<T: Copy + Ord>(ids: impl Iterator<Item = T>, after: Option<T>, next: Opt
     }
     Ok(())
 }
+fn canvas_page(items: &[wire::CanvasSummary], after: Option<photocraft_scene::CanvasId>, next: Option<photocraft_scene::CanvasId>, limit: u32) -> Result<()> {
+    if items.len() > limit.min(wire::MAX_PAGE) as usize || next.is_some_and(|n| items.last().is_none_or(|last| n != last.canvas)) {
+        return Err(error("Service returned an invalid directory cursor"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut prev_sort_key: Option<(std::cmp::Reverse<u64>, String, photocraft_scene::CanvasId)> = None;
+    for item in items {
+        info(item)?;
+        if after.is_some_and(|a| item.canvas == a) || !seen.insert(item.canvas) {
+            return Err(error("Service returned an unordered directory page"));
+        }
+        let sort_key = (std::cmp::Reverse(item.updated_ms), item.name.to_ascii_lowercase(), item.canvas);
+        if prev_sort_key.as_ref().is_some_and(|prev| sort_key <= *prev) {
+            return Err(error("Service returned an unordered directory page"));
+        }
+        prev_sort_key = Some(sort_key);
+    }
+    Ok(())
+}
 fn info(info: &wire::CanvasSummary) -> Result<()> {
     photocraft_scene::validate_name(&info.name).map_err(error)?;
     photocraft_scene::validate_name(&info.initial_name).map_err(error)?;
@@ -23,8 +42,46 @@ fn info(info: &wire::CanvasSummary) -> Result<()> {
             return Err(error("Canvas summary omits the committed archive prefix"));
         }
     }
-    if info.epoch == 0 || info.epoch > i64::MAX as u64 || info.revision > i64::MAX as u64 {
+    if info.epoch == 0 || info.epoch > i64::MAX as u64 || info.revision > i64::MAX as u64 || info.updated_ms > i64::MAX as u64 {
         return Err(error("Invalid service canvas revision or grant"));
+    }
+    Ok(())
+}
+fn peers(canvas: Option<photocraft_scene::CanvasId>, peers: &[wire::Peer]) -> Result<()> {
+    if peers.len() > 4096 {
+        return Err(error("Presence page exceeds the local limit"));
+    }
+    let expected_canvas = canvas.or_else(|| peers.first().map(|peer| peer.camera.canvas));
+    let mut devices = BTreeSet::new();
+    for peer in peers {
+        if expected_canvas.is_some_and(|c| peer.camera.canvas != c) || !devices.insert(peer.device) || peer.preview.len() > wire::MAX_PREVIEW_POINTS {
+            return Err(error("Invalid shared presence"));
+        }
+        photocraft_scene::coordinates::validate_camera(&peer.camera).map_err(error)?;
+        if let Some(cursor) = peer.cursor {
+            photocraft_scene::coordinates::validate_point(cursor).map_err(error)?;
+        }
+        if let Some(style) = &peer.stroke {
+            if !peer.preview.is_empty() {
+                photocraft_scene::Stroke {
+                    id: style.id,
+                    canvas: peer.camera.canvas,
+                    owner: peer.profile,
+                    revision: 0,
+                    anchor: style.anchor,
+                    points: peer.preview.clone(),
+                    width: style.width,
+                    color: style.color,
+                    erase: style.erase,
+                    brush: style.brush.clone(),
+                    samples: style.samples.clone(),
+                }
+                .validate_preview()
+                .map_err(error)?;
+            }
+        } else if !peer.preview.is_empty() {
+            return Err(error("A preview is missing its stroke style"));
+        }
     }
     Ok(())
 }
@@ -45,10 +102,7 @@ pub(super) fn response(response: &wire::Response, request: Option<&wire::Action>
                 && *total <= photocraft_scene::shared::archive_import::MAX_TOTAL_BYTES => {}
         (Some(A::ImportCancel { .. }), R::Done) => {}
         (Some(A::List { after, limit }), R::Canvases { items, next }) => {
-            page(items.iter().map(|v| v.canvas), *after, *next, *limit)?;
-            for item in items {
-                info(item)?;
-            }
+            canvas_page(items, *after, *next, *limit)?;
         }
         (Some(A::Trash { after, limit }), R::Trash { items, next }) => {
             page(items.iter().map(|v| v.canvas), *after, *next, *limit)?;
@@ -60,10 +114,7 @@ pub(super) fn response(response: &wire::Response, request: Option<&wire::Action>
             }
         }
         (None, R::Canvases { items, next }) if sequence == 0 => {
-            page(items.iter().map(|v| v.canvas), None, *next, wire::MAX_PAGE)?;
-            for item in items {
-                info(item)?;
-            }
+            canvas_page(items, None, *next, wire::MAX_PAGE)?;
         }
         (Some(A::People { after, limit }), R::People { items, next }) => {
             page(items.iter().map(|v| v.profile), *after, *next, *limit)?;
@@ -77,40 +128,29 @@ pub(super) fn response(response: &wire::Response, request: Option<&wire::Action>
         {
             info(value)?
         }
-        (Some(A::Peers { canvas } | A::Presence { canvas, .. }), R::Peers { peers }) => {
-            if peers.len() > 4096 {
-                return Err(error("Presence page exceeds the local limit"));
-            }
-            let mut devices = BTreeSet::new();
-            for peer in peers {
-                if peer.camera.canvas != *canvas || !devices.insert(peer.device) || peer.preview.len() > wire::MAX_PREVIEW_POINTS {
-                    return Err(error("Invalid shared presence"));
-                }
-                photocraft_scene::coordinates::validate_camera(&peer.camera).map_err(error)?;
-                if let Some(style) = &peer.stroke {
-                    if !peer.preview.is_empty() {
-                        photocraft_scene::Stroke {
-                            id: style.id,
-                            canvas: *canvas,
-                            owner: peer.profile,
-                            revision: 0,
-                            anchor: style.anchor,
-                            points: peer.preview.clone(),
-                            width: style.width,
-                            color: style.color,
-                            erase: style.erase,
-                            brush: style.brush.clone(),
-                            samples: style.samples.clone(),
-                        }
-                        .validate_preview()
-                        .map_err(error)?;
-                    }
-                } else if !peer.preview.is_empty() {
-                    return Err(error("A preview is missing its stroke style"));
-                }
+        (Some(A::AcceptCode { .. }), R::Canvas { info: value }) => info(value)?,
+        (Some(A::PreviewInvite { .. }), R::InvitePreview { name, owner_label, expires_at_ms, .. }) => {
+            photocraft_scene::validate_name(name).map_err(error)?;
+            photocraft_party::validate_label(owner_label, photocraft_party::MAX_NAME_BYTES, false).map_err(error)?;
+            if *expires_at_ms > i64::MAX as u64 {
+                return Err(error("Invalid invitation expiry"));
             }
         }
-        (Some(A::Invite { id: expected, .. }), R::Invited { id, .. }) if expected == id => {}
+        (Some(A::GetPrefs { canvas } | A::PutPrefs { canvas, .. }), R::Prefs { canvas: got, reviewed_revision, bookmarks, bookmarks_updated_ms })
+            if *canvas == *got =>
+        {
+            if *reviewed_revision > i64::MAX as u64 || *bookmarks_updated_ms > i64::MAX as u64 {
+                return Err(error("Invalid canvas preferences bounds"));
+            }
+            wire::validate_pref_bookmarks(*got, bookmarks).map_err(error)?;
+        }
+        (Some(A::Peers { canvas } | A::Presence { canvas, .. }), R::Peers { peers: items }) => peers(Some(*canvas), items)?,
+        (None, R::Peers { peers: items }) if sequence == 0 => peers(None, items)?,
+        (Some(A::Invite { id: expected, .. }), R::Invited { id, short_code, .. }) if expected == id => {
+            if let Some(code) = short_code {
+                wire::normalize_short_invite_code(code).map_err(error)?;
+            }
+        }
         (Some(A::Remove { .. } | A::Leave { .. } | A::CancelInvite { .. } | A::Delete { .. }), R::Done) => {}
         (Some(A::PrepareGameMedia { .. }), R::MediaPrepared { .. }) | (Some(A::FetchMedia { .. }), R::MediaChunk { .. }) => {}
         _ => return Err(error("Service response does not match its canvas request")),
@@ -173,7 +213,16 @@ mod tests {
         let mut session = Session::new();
         session.worlds.selected = Some(canvas);
         session.worlds.active = Some(Canvas {
-            info: wire::CanvasSummary { canvas, owner, name: world.name.clone(), import_origin: None, initial_name: world.name.clone(), revision: 0, epoch: 1 },
+            info: wire::CanvasSummary {
+                canvas,
+                owner,
+                name: world.name.clone(),
+                import_origin: None,
+                initial_name: world.name.clone(),
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+            },
             canonical: world.clone(),
             display: world.clone(),
             pending: 0,

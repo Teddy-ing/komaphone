@@ -8,7 +8,7 @@ use photocraft_room_client::world_worker::{Command, Event, WorldAccess};
 pub(super) struct Request {
     sequence: u64,
     access: Option<WorldAccess>,
-    awaiting: bool,
+    pub(super) awaiting: bool,
     failed: bool,
 }
 impl Session {
@@ -29,6 +29,15 @@ impl Session {
             self.canvas_link_access(access.as_ref());
             return Ok(());
         }
+        if access.is_some()
+            && self.worlds.worker_stopped
+            && let Some((path, cert)) = self.worlds.worker_config.clone()
+        {
+            let worker = photocraft_room_client::world_worker::WorldWorker::start(path, cert).map_err(error)?;
+            self.worlds.worker = Some(worker);
+            self.worlds.worker_stopped = false;
+            self.worlds.access_request = None;
+        }
         if self.worlds.access_request.as_ref().is_some_and(|request| !request.failed && request.access == access) {
             return Ok(());
         }
@@ -48,12 +57,11 @@ impl Session {
         self.worlds.access_request = Some(Request { sequence, access, awaiting: true, failed: false });
     }
     pub(super) fn world_event_current(&mut self, event: &Event) -> bool {
-        if let Event::Stopped { message } = event {
+        if let Event::Stopped { .. } = event {
             if let Some(request) = self.worlds.access_request.as_mut() {
                 request.failed = true;
             }
-            self.worlds.error = Some(format!("Shared canvas storage worker stopped: {message}. Resolve the storage error and restart Komaphone."));
-            return false;
+            return true;
         }
         if let Event::Activated { sequence, scope } = event {
             let Some(request) = self.worlds.access_request.as_mut() else { return false };
@@ -64,6 +72,9 @@ impl Session {
                 request.awaiting = false;
                 request.failed = false;
                 self.worlds.account = scope.as_ref().map(|scope| Account { endpoint: scope.endpoint.clone(), profile: scope.profile, device: scope.device });
+                if self.worlds.account.is_some() {
+                    self.worlds.error = None;
+                }
             }
             return false;
         }

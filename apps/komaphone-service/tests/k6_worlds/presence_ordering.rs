@@ -147,11 +147,17 @@ fn legacy_writes_cannot_replace_active_streams_and_connection_cap_counts_the_uni
 }
 
 #[test]
-fn commits_close_inflight_preview_ids_and_tombstone_exhaustion_rotates_without_losing_art() {
+fn commits_retain_preview_until_overwrite_and_rotate_fifo_without_dropping_stream() {
     let (_root, mut store) = fixture();
     let stream = open(&mut store, 1, 800, 1, 100);
     at(&mut store, 1, sample(stream, 1, Some(301)), 200).unwrap();
     call(&mut store, 1, Action::Append { operation: op(1, 100, 1, 301) });
+    // Presence::committed must NOT wipe peer.stroke/preview before durable Events reach peers.
+    let retained = snapshot(read(&mut store, 1, stream, 250).unwrap());
+    assert_eq!(retained.1[0].stroke.as_ref().map(|s| s.id), Some(StrokeId::new(&hex(301)).unwrap()));
+    assert!(!retained.1[0].preview.is_empty());
+
+    // Replaying the committed stroke ID on a newer serial still deduplicates via completed FIFO.
     let delayed = snapshot(at(&mut store, 1, sample(stream, 3, Some(301)), 300).unwrap());
     assert!(delayed.1[0].stroke.is_none());
     assert!(delayed.1[0].preview.is_empty());
@@ -162,8 +168,10 @@ fn commits_close_inflight_preview_ids_and_tombstone_exhaustion_rotates_without_l
         call(&mut store, 1, Action::Append { operation: op(1, 100, sequence, 300 + sequence as u32) });
     }
     read(&mut store, 1, stream, 302).unwrap();
+    // Committing > MAX_COMPLETED (128) rotates the completed FIFO without dropping the connection.
     call(&mut store, 1, Action::Append { operation: op(1, 100, 129, 429) });
-    stream_error(at(&mut store, 1, sample(stream, u64::MAX, Some(301)), 303));
+    let continued = snapshot(at(&mut store, 1, sample(stream, 5, Some(430)), 303).unwrap());
+    assert_eq!(continued.1[0].stroke.as_ref().map(|s| s.id), Some(StrokeId::new(&hex(430)).unwrap()));
     let Response::Canvas { info } = call(&mut store, 1, Action::Info { canvas: canvas(100) }) else { panic!() };
     assert_eq!(info.revision, 129);
     let fresh = open(&mut store, 1, 801, 1, 304);

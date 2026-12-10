@@ -13,10 +13,14 @@ pub struct ViewerState {
     pub camera: Camera,
     pub bookmarks: Vec<Bookmark>,
     pub review: Option<ReviewState>,
+    #[serde(default)]
+    pub bookmarks_updated_ms: u64,
+    #[serde(default)]
+    pub prefs_dirty: bool,
 }
 impl ViewerState {
     pub(super) fn validate(&self, canvas: CanvasId, viewer: OwnerId, available: u64) -> Result<()> {
-        if self.camera.canvas != canvas || self.bookmarks.len() > photocraft_scene::MAX_BOOKMARKS {
+        if self.camera.canvas != canvas || self.bookmarks.len() > photocraft_scene::MAX_BOOKMARKS || self.bookmarks_updated_ms > i64::MAX as u64 {
             return Err(invalid("Canvas viewer identity or bookmark limit"));
         }
         coordinates::center(&self.camera).map_err(|e| invalid(&e.to_string()))?;
@@ -34,6 +38,45 @@ impl ViewerState {
             review.validate(available).map_err(|e| invalid(&e.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Merge remote `profile_prefs` monotonically (`reviewed_revision = local.max(remote)` clamped to
+    /// `available_revision`, and `bookmarks` LWW by `bookmarks_updated_ms`). Returns `true` when
+    /// local state is ahead of remote and should be pushed via `Action::PutPrefs`.
+    pub fn merge_remote_prefs(
+        &mut self,
+        canvas: CanvasId,
+        viewer: OwnerId,
+        available_revision: u64,
+        remote_reviewed_revision: u64,
+        remote_bookmarks: &[Bookmark],
+        remote_bookmarks_updated_ms: u64,
+    ) -> Result<bool> {
+        if self.camera.canvas != canvas || remote_reviewed_revision > i64::MAX as u64 || remote_bookmarks_updated_ms > i64::MAX as u64 {
+            return Err(invalid("Invalid remote canvas preferences"));
+        }
+        photocraft_scene::world_protocol::validate_pref_bookmarks(canvas, remote_bookmarks).map_err(|e| invalid(&e.to_string()))?;
+
+        let mut local_reviewed = 0_u64;
+        if let Some(review) = &mut self.review {
+            if review.canvas != canvas || review.viewer != viewer {
+                return Err(invalid("Review belongs to another canvas or account"));
+            }
+            let target = review.reviewed_revision.max(remote_reviewed_revision).min(available_revision);
+            if target > review.reviewed_revision && review.interval.is_none() {
+                review.reviewed_revision = target;
+            }
+            local_reviewed = review.reviewed_revision;
+        }
+
+        if remote_bookmarks_updated_ms > self.bookmarks_updated_ms {
+            self.bookmarks = remote_bookmarks.to_vec();
+            self.bookmarks_updated_ms = remote_bookmarks_updated_ms;
+        }
+
+        let local_ahead = local_reviewed > remote_reviewed_revision || self.bookmarks_updated_ms > remote_bookmarks_updated_ms;
+        self.prefs_dirty = local_ahead;
+        Ok(local_ahead)
     }
 }
 impl WorldOutbox {
@@ -79,5 +122,64 @@ impl WorldOutbox {
             .map_err(sql)?;
         viewer.validate(canvas, lease.scope.profile, revision.unwrap_or(0))?;
         Ok(Some(viewer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+
+    #[test]
+    fn legacy_v4_viewer_json_deserializes_with_default_sync_metadata() {
+        let canvas = CanvasId::new(&hex(1)).unwrap();
+        let viewer_id = OwnerId::new(&hex(2)).unwrap();
+        let legacy_json = serde_json::json!({
+            "camera": coordinates::home(canvas),
+            "bookmarks": [],
+            "review": ReviewState::first_visit(canvas, viewer_id, 5).unwrap(),
+        });
+        let bytes = serde_json::to_vec(&legacy_json).unwrap();
+        let decoded: ViewerState = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.bookmarks_updated_ms, 0);
+        assert!(!decoded.prefs_dirty);
+        assert!(decoded.validate(canvas, viewer_id, 5).is_ok());
+    }
+
+    #[test]
+    fn merge_remote_prefs_is_monotonic_on_review_and_lww_on_bookmarks() {
+        let canvas = CanvasId::new(&hex(10)).unwrap();
+        let viewer_id = OwnerId::new(&hex(20)).unwrap();
+        let mut state = ViewerState {
+            camera: coordinates::home(canvas),
+            bookmarks: vec![Bookmark { name: "Local".into(), camera: coordinates::home(canvas) }],
+            review: Some(ReviewState::first_visit(canvas, viewer_id, 3).unwrap()),
+            bookmarks_updated_ms: 500,
+            prefs_dirty: true,
+        };
+        let remote_bm = vec![Bookmark { name: "Remote".into(), camera: coordinates::home(canvas) }];
+
+        // Stale remote bookmarks (200 < 500) do not overwrite, and local reviewed (3) < remote (8) advances monotonically.
+        let push = state.merge_remote_prefs(canvas, viewer_id, 10, 8, &remote_bm, 200).unwrap();
+        assert!(push, "local bookmarks are newer so PutPrefs should be pushed");
+        assert_eq!(state.review.as_ref().unwrap().reviewed_revision, 8);
+        assert_eq!(state.bookmarks[0].name, "Local");
+        assert_eq!(state.bookmarks_updated_ms, 500);
+        assert!(state.prefs_dirty);
+
+        // Newer remote bookmarks (900 > 500) overwrite, and remote reviewed (8) >= local (8) clears dirty.
+        let push2 = state.merge_remote_prefs(canvas, viewer_id, 10, 8, &remote_bm, 900).unwrap();
+        assert!(!push2);
+        assert_eq!(state.bookmarks[0].name, "Remote");
+        assert_eq!(state.bookmarks_updated_ms, 900);
+        assert!(!state.prefs_dirty);
+
+        // Older remote reviewed (2 < 8) never regresses.
+        let push3 = state.merge_remote_prefs(canvas, viewer_id, 10, 2, &remote_bm, 900).unwrap();
+        assert!(push3);
+        assert_eq!(state.review.as_ref().unwrap().reviewed_revision, 8);
     }
 }

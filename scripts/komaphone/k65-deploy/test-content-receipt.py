@@ -231,6 +231,67 @@ class ContentReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "event history"):
             receipt.inspect(s6_db, expected_s6, True)
 
+    def test_schema7_profile_prefs_short_code_and_updated_ms_receipt_and_tamper_rejection(self):
+        s7_db = self.database.with_name("schema7.sqlite3")
+        ev1 = b'{"revision":1,"kind":"raw"}'
+        chain = receipt.chain_hash_init(CANVAS, AUTHOR, PRIVATE)
+        chain = receipt.chain_hash_step(chain, 1, receipt.sha(ev1))
+        image = b"synthetic accepted image bytes"
+        asset = {"hash": receipt.sha(image), "bytes": len(image)}
+        value = {"assignment": {"game": GAME, "round": 0, "chain": 0}, "author": AUTHOR,
+                 "assets": [asset], "image": asset, "note": PRIVATE}
+        state = {"id": ROOM, "game": GAME, "revision": 8, "phase": "reveal",
+                 "entries": [{"kind": "submitted", "value": value}], "private_label": PRIVATE,
+                 "members": [{"connected": True, "private_label": PRIVATE}], "waiting": [], "last_now_ms": 100}
+        with contextlib.closing(sqlite3.connect(s7_db)) as db:
+            with db:
+                db.executescript('''CREATE TABLE world_schema(version INTEGER NOT NULL);
+                    CREATE TABLE rooms(id TEXT PRIMARY KEY,snapshot BLOB);
+                    CREATE TABLE archives(room TEXT,revision INTEGER,snapshot BLOB,PRIMARY KEY(room,revision));
+                    CREATE TABLE objects(id INTEGER PRIMARY KEY,room TEXT,actor TEXT,hash TEXT,total INTEGER,received INTEGER,complete INTEGER,data BLOB);
+                    CREATE TABLE worlds(id TEXT PRIMARY KEY,owner TEXT,name TEXT,initial_name TEXT,revision INTEGER,state BLOB,hash TEXT);
+                    CREATE TABLE world_events(canvas TEXT,revision INTEGER,body BLOB,hash TEXT,PRIMARY KEY(canvas,revision));
+                    CREATE TABLE world_members(canvas TEXT,profile TEXT,epoch INTEGER,active INTEGER,PRIMARY KEY(canvas,profile));
+                    CREATE TABLE world_invites(canvas TEXT,id TEXT,recipient TEXT,verifier TEXT,expires INTEGER,status INTEGER,short_code_verifier TEXT,PRIMARY KEY(canvas,id));
+                    CREATE TABLE world_media_sources(source_key TEXT PRIMARY KEY,body BLOB,hash TEXT);
+                    CREATE TABLE world_blobs(canvas TEXT,hash TEXT,total INTEGER,data BLOB,PRIMARY KEY(canvas,hash));
+                    CREATE TABLE world_trash(canvas TEXT PRIMARY KEY,deleted_at_ms INTEGER,owner_epoch INTEGER);
+                    CREATE TABLE receipts(actor TEXT,id TEXT,hash TEXT,response BLOB,PRIMARY KEY(actor,id));
+                    CREATE TABLE world_meta(canvas TEXT PRIMARY KEY,schema_ver INTEGER,metadata_revision INTEGER,chain_hash TEXT,limits_json BLOB,stroke_count INTEGER,point_count INTEGER,media_count INTEGER,media_frame_count INTEGER,tour_count INTEGER,updated_ms INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE world_devices(canvas TEXT,device TEXT,author TEXT,last_sequence INTEGER,PRIMARY KEY(canvas,device));
+                    CREATE TABLE world_strokes_idx(canvas TEXT,stroke TEXT,owner TEXT,device TEXT,points INTEGER,visible INTEGER,created_revision INTEGER,changed_revision INTEGER,PRIMARY KEY(canvas,stroke));
+                    CREATE TABLE world_media_idx(canvas TEXT,media TEXT,owner TEXT,device TEXT,frame_count INTEGER,visible INTEGER,created_revision INTEGER,changed_revision INTEGER,PRIMARY KEY(canvas,media));
+                    CREATE TABLE world_tours_idx(canvas TEXT,tour TEXT,revision INTEGER,present INTEGER,PRIMARY KEY(canvas,tour));
+                    CREATE TABLE world_checkpoints(canvas TEXT,revision INTEGER,schema_ver INTEGER,chain_hash TEXT,state_hash TEXT,compressed_sha256 TEXT,compressed_bytes INTEGER,uncompressed_bytes INTEGER,body_zlib BLOB,PRIMARY KEY(canvas,revision));
+                    CREATE TABLE profile_prefs(profile TEXT NOT NULL,canvas TEXT NOT NULL,reviewed_revision INTEGER NOT NULL DEFAULT 0,bookmarks_json TEXT NOT NULL DEFAULT '[]',bookmarks_updated_ms INTEGER NOT NULL DEFAULT 0,updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile,canvas)) STRICT;''')
+                db.execute("INSERT INTO world_schema VALUES(7)")
+                db.execute("INSERT INTO rooms VALUES(?,?)", (ROOM, receipt.encoded(state)))
+                db.execute("INSERT INTO archives VALUES(?,?,?)", (ROOM, 8, receipt.encoded(state)))
+                db.execute("INSERT INTO objects VALUES(1,?,?,?,?,?,?,?)", (ROOM, AUTHOR, asset["hash"], len(image), len(image), 1, image))
+                db.execute("INSERT INTO worlds VALUES(?,?,?,?,?,?,?)", (CANVAS, AUTHOR, PRIVATE, PRIVATE, 1, b"", chain))
+                db.execute("INSERT INTO world_events VALUES(?,?,?,?)", (CANVAS, 1, ev1, receipt.sha(ev1)))
+                db.execute("INSERT INTO world_members VALUES(?,?,1,1)", (CANVAS, AUTHOR))
+                db.execute("INSERT INTO world_invites VALUES(?,?,?,?,?,?,?)",
+                           (CANVAS, ROOM, AUTHOR, receipt.sha(b"secret"), 999999, 0, receipt.sha(b"23456789")))
+                db.execute("INSERT INTO world_meta VALUES(?,2,0,?,X'7b7d',1,2,0,0,0,12345)", (CANVAS, chain))
+                db.execute("INSERT INTO world_strokes_idx VALUES(?,?,?,?,'2',1,1,1)", (CANVAS, "s1", AUTHOR, "d1"))
+                db.execute("INSERT INTO profile_prefs VALUES(?,?,?,?,?,?)",
+                           (AUTHOR, CANVAS, 1, json.dumps([{"name": PRIVATE, "camera": {}}]), 100, 12345))
+        expected_s7 = copy.deepcopy(self.expected)
+        expected_s7["canvases"][0]["revision"] = 1
+        expected_s7["canvases"][0]["state_sha256"] = chain
+        observed = receipt.inspect(s7_db, expected_s7, True)
+        self.assertEqual(len(observed["tables"]), 17)
+        self.assertEqual(observed["matched_canvases"], [CANVAS])
+        self.assertNotIn(PRIVATE, json.dumps(observed))
+        self.assertNotIn(AUTHOR, json.dumps(observed))
+
+        with contextlib.closing(sqlite3.connect(s7_db)) as db:
+            with db:
+                db.execute("UPDATE world_invites SET short_code_verifier='invalid'")
+        with self.assertRaisesRegex(ValueError, "short_code_verifier"):
+            receipt.inspect(s7_db, expected_s7, True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

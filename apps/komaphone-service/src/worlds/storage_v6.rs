@@ -359,8 +359,14 @@ fn store_checkpoint(db: &Connection, canvas: CanvasId, ckpt: &WorldCheckpoint, c
     Ok(())
 }
 
-/// Insert a newly created, restored, or imported full-history `WorldState` into v6 tables.
-/// Caller is responsible for `archive_import::store_origin` and `world_blobs` if applicable.
+/// Update `world_meta.updated_ms` monotonically to reflect recent canvas activity.
+pub(super) fn touch_updated_ms(db: &Connection, canvas: CanvasId, now_ms: u64) -> Result<()> {
+    db.execute("UPDATE world_meta SET updated_ms=max(updated_ms,?2) WHERE canvas=?1", params![canvas.as_str(), sql_int(now_ms)?])?;
+    Ok(())
+}
+
+/// Insert a newly created, restored, or imported full-history `WorldState` into v6/v7 tables.
+/// Caller is responsible for `archive_import::store_origin`, `world_blobs`, and `touch_updated_ms` if applicable.
 pub(super) fn insert_world(db: &Connection, world: &WorldState) -> Result<()> {
     let initial_name = world.initial_name();
     photocraft_scene::validate_name(initial_name).map_err(scene_error)?;
@@ -404,9 +410,9 @@ pub(super) fn insert_world(db: &Connection, world: &WorldState) -> Result<()> {
     Ok(())
 }
 
-/// O(1) indexed authorized append on `world_schema = 6`.
+/// O(1) indexed authorized append on `world_schema >= 6`.
 /// Preserves exact authorization, device-sequence, limit, and metadata CAS rules of `WorldState::apply`.
-pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp) -> Result<Response> {
+pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms: u64) -> Result<Response> {
     let import_origin = archive_import::origin(db, operation.canvas)?;
     if import_origin.as_ref().is_some_and(|origin| origin.imported_device(operation.device)) {
         return Err(Domain::Unauthorized.into());
@@ -635,7 +641,7 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp) -> Resu
         params![operation.canvas.as_str(), sql_int(next_rev)?, operation.id.as_str(), stored_body, ev_hash],
     )?;
     db.execute(
-        "UPDATE world_meta SET schema_ver=?2,metadata_revision=?3,chain_hash=?4,stroke_count=?5,point_count=?6,media_count=?7,media_frame_count=?8,tour_count=?9 WHERE canvas=?1",
+        "UPDATE world_meta SET schema_ver=?2,metadata_revision=?3,chain_hash=?4,stroke_count=?5,point_count=?6,media_count=?7,media_frame_count=?8,tour_count=?9,updated_ms=max(updated_ms,?10) WHERE canvas=?1",
         params![
             operation.canvas.as_str(),
             meta.schema_ver,
@@ -646,6 +652,7 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp) -> Resu
             sql_int(meta.media_count)?,
             sql_int(meta.media_frame_count)?,
             sql_int(meta.tour_count)?,
+            sql_int(now_ms)?,
         ],
     )?;
     db.execute(

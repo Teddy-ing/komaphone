@@ -199,7 +199,8 @@ fn party_vs_world_pixel_parity_across_opacity_overlap_presets_and_modes() {
     let cross = world_img2.pixels[(60 * w + 80) as usize];
     assert!((cross[0] - 0.25).abs() < 0.02, "expected 75% compound overlap (r=0.25), got {cross:?}");
 
-    // 3. Partial-opacity soft eraser removes half of author 1's paint while leaving author 2 untouched.
+    // 3. Shared-paper partial-opacity soft eraser attenuates both author 1 and author 2's earlier paint,
+    //    and author-local `SetStrokeVisible { visible: false }` restores both authors' ink!
     let mut author2_brush = by_name("Hard Round");
     author2_brush.size = 24.0;
     author2_brush.opacity = 1.0;
@@ -214,9 +215,38 @@ fn party_vs_world_pixel_parity_across_opacity_overlap_presets_and_modes() {
     // At (50, 60): only author 1 was there (50% blue); 50% erase reduces blue alpha to ~25% -> r ≈ 0.75.
     let own_erased = after_erase.pixels[(60 * w + 50) as usize];
     assert!(own_erased[0] > 0.70 && own_erased[0] < 0.82, "expected partial own erase (r~0.75), got {own_erased:?}");
-    // At (110, 60): author 2 painted opaque red over author 1; author 1's eraser MUST NOT touch author 2!
-    let other_author = after_erase.pixels[(60 * w + 110) as usize];
-    assert!(other_author[0] > 0.99 && other_author[1] < 0.01 && other_author[2] < 0.01, "author 1 eraser touched author 2: {other_author:?}");
+    // At (110, 60): author 2 painted opaque red over author 1; on shared paper, author 1's 50% eraser
+    // attenuates author 2's red by ~50% toward white paper (~[1.0, 0.5, 0.5, 1.0]).
+    let other_erased = after_erase.pixels[(60 * w + 110) as usize];
+    assert!(
+        other_erased[0] > 0.98 && other_erased[1] > 0.40 && other_erased[1] < 0.62 && other_erased[2] > 0.40 && other_erased[2] < 0.62,
+        "expected shared-paper 50% erase of author 2 red, got {other_erased:?}"
+    );
+    // Author 1 undoes their eraser (`SetStrokeVisible { visible: false }`): restores author 2's opaque red and author 1's 50% blue!
+    let undo_rev = world.revision + 1;
+    let undo_seq = world.next_sequence(device(1)).unwrap();
+    world
+        .apply(&AcceptedOp {
+            revision: undo_rev,
+            op: WorldOp {
+                id: OpId::new(&hex(10_000 + u128::from(undo_rev))).unwrap(),
+                canvas: world.canvas,
+                author: owner(1),
+                device: device(1),
+                sequence: undo_seq,
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: StrokeId::new(&hex(4)).unwrap(), visible: false },
+            },
+        })
+        .unwrap();
+    let after_undo = render_view(&world, &view, 0, &mut no_assets).unwrap();
+    let restored_other = after_undo.pixels[(60 * w + 110) as usize];
+    assert!(
+        restored_other[0] > 0.99 && restored_other[1] < 0.01 && restored_other[2] < 0.01,
+        "undoing shared eraser must restore author 2 red: {restored_other:?}"
+    );
+    let restored_own = after_undo.pixels[(60 * w + 50) as usize];
+    assert!((restored_own[0] - 0.5).abs() < 0.03 && restored_own[2] > 0.98, "undoing shared eraser must restore author 1 50% blue: {restored_own:?}");
 
     // 4. Representative preset suite: Soft Round, Hard Pencil, Calligraphy Flat, Airbrush Soft (stationary hold),
     //    Chalk, Charcoal, Watercolor Wet Edges, Ink Pen, Oil Bristle, Spatter, Dual Grain.

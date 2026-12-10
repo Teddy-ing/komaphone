@@ -460,6 +460,39 @@ impl WorldOutbox {
     pub fn pending(&self, lease: &Activation, limit: usize) -> Result<Vec<QueuedOperation>> {
         Ok(self.pending_page(lease, None, limit)?.items)
     }
+    pub(crate) fn wrap_queued(&self, lease: &Activation, operation: WorldOp) -> QueuedOperation {
+        QueuedOperation { activation: lease.clone(), operation }
+    }
+    pub(crate) fn pending_for_canvas(&self, lease: &Activation, canvas: CanvasId) -> Result<Vec<WorldOp>> {
+        active(&self.db, lease)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT id,sequence,substr(body,1,?3),hash FROM operations WHERE scope=?1 AND recovery IS NULL AND canvas=?2 ORDER BY sequence")
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![lease.key, canvas.as_str(), (wire::MAX_REQUEST_BYTES + 1) as i64], |r| {
+                Ok((r.get::<_, String>(0)?, read_u64(r, 1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?))
+            })
+            .map_err(sql)?;
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        for row in rows {
+            let (id, sequence, raw, hash) = row.map_err(sql)?;
+            if raw.len() > wire::MAX_REQUEST_BYTES {
+                return Err(invalid("Canvas queue operation exceeds the service message limit"));
+            }
+            let operation = decode(lease, canvas, &raw, &hash)?;
+            if operation.id.as_str() != id || operation.sequence != sequence {
+                return Err(invalid("Canvas queue order or identity differs from the saved operation"));
+            }
+            bytes = bytes.saturating_add(raw.len());
+            if bytes > 32 * 1024 * 1024 || items.len() >= 8192 {
+                return Err(invalid("Saved offline canvas edits exceed the preview memory limit; synchronize or recover the retained queue"));
+            }
+            items.push(operation);
+        }
+        Ok(items)
+    }
     /// Cursor pages preserve per-canvas writer order, including while offline
     /// when acknowledgment cannot drain the first page. No pending row is lost.
     pub fn pending_page(&self, lease: &Activation, after: Option<PendingCursor>, limit: usize) -> Result<PendingPage> {

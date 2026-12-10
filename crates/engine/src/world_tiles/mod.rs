@@ -6,7 +6,9 @@ pub mod index;
 pub mod manager;
 
 pub use compose::{DynamicSplitCache, RgbaFrame, TileComposeParams, TileComposeResult, compose_world_tile};
-pub use index::{MAX_INTERLEAVED_EXPAND, MAX_SUMMARY_LEVEL, MAX_SUMMARY_NODES_PER_TILE, SceneObject, SummaryEpoch, SummaryKey, TileQuery, WorldSceneIndex};
+pub use index::{
+    ChronologicalKey, MAX_INTERLEAVED_EXPAND, MAX_SUMMARY_LEVEL, MAX_SUMMARY_NODES_PER_TILE, SceneObject, SummaryEpoch, SummaryKey, TileQuery, WorldSceneIndex,
+};
 pub use manager::{CachedCpuTile, CachedDynamicTile, DirtyLog, ScopeKey, SplitWarmJob, TileBudget, TileManagerStats, WorldTileManager};
 
 #[cfg(test)]
@@ -276,24 +278,31 @@ mod tests {
         };
         let res = compose_world_tile(&params, None, &mut |_| Ok(None)).unwrap();
         let side = TILE_PHYSICAL as usize;
-        // Sample around logical (32, 32) -> physical (34, 34). Yellow underneath (dev 0) + blue surviving on top (dev 1).
-        let mut saw_blue_over_yellow = false;
-        let mut saw_yellow_intact = false;
+        // Sample around logical (32, 32) -> physical (34, 34): rev 10 coarse eraser erased dev 0 yellow
+        // & dev 1 red at (32, 32), while dev 1 rev 11..18 sub-pixel blue marks survive on top!
+        // Meanwhile dev 0 yellow outside the eraser radius (around logical x=64, y=32 -> physical x=66) remains intact.
+        let mut saw_blue_at_erased_center = false;
+        let mut saw_yellow_outside_eraser = false;
         for py in 30..=38 {
             for px in 30..=38 {
                 let off = (py * side + px) * 4;
                 let p = &res.rgba8[off..off + 4];
-                // Yellow = [255, 255, 0]. Blue over yellow raises B > 0 and drops R/G equally (whereas red over yellow keeps B == 0!).
-                if p[2] > 5 {
-                    saw_blue_over_yellow = true;
-                }
-                if p[0] > 240 && p[1] > 240 && p[2] < 10 {
-                    saw_yellow_intact = true;
+                if p[2] > p[0].saturating_add(5) {
+                    saw_blue_at_erased_center = true;
                 }
             }
         }
-        assert!(saw_yellow_intact, "dev 0 yellow background must not be erased by dev 1 eraser");
-        assert!(saw_blue_over_yellow, "post-erase sub-pixel blue marks must survive on dev 1");
+        for py in 30..=38 {
+            for px in 62..=68 {
+                let off = (py * side + px) * 4;
+                let p = &res.rgba8[off..off + 4];
+                if p[0] > 240 && p[1] > 240 && p[2] < 10 {
+                    saw_yellow_outside_eraser = true;
+                }
+            }
+        }
+        assert!(saw_yellow_outside_eraser, "dev 0 yellow outside the shared-paper eraser radius must remain intact");
+        assert!(saw_blue_at_erased_center, "post-erase sub-pixel blue marks must survive on shared paper");
     }
 
     #[test]
@@ -728,6 +737,8 @@ mod tests {
         assert_eq!(mgr.stats().dynamic_split_bytes, 0, "DynamicSplitCache must start cold");
 
         // Case 1: Live green Normal stroke on Device 1 (< Device 5).
+        // Under Truly Shared Paper, there is NO lower-DeviceId fast-path penalty:
+        // Fast Path A applies directly without cold split fallback!
         let live_green = make_brush_stroke(500, 1, 0, "Hard Round", vec![[20.0, 20.0], [100.0, 80.0]], |b| {
             b.size = 26.0;
             b.color = [0.10, 0.85, 0.20, 1.0];
@@ -738,7 +749,7 @@ mod tests {
         lb.prepare_tiles(&[tile]).unwrap();
         let (_, green_raster) = lb.get_prepared_tile(tile).unwrap();
 
-        let cold_res = mgr
+        let fast_res = mgr
             .render_live_tiles_nonblocking(
                 &[(tile, 0, false, Some((live_green.id, green_raster)))],
                 live_green.id,
@@ -747,35 +758,8 @@ mod tests {
                 &mut |_| Ok(None),
             )
             .unwrap();
-        assert!(cold_res[0].1.used_cold_split_fallback, "cold tile with devices > local_dev must NOT rasterize static bands on UI thread");
-        assert_eq!(mgr.stats().dynamic_split_bytes, 0, "UI-thread non-blocking path must leave cold split cache untouched");
-
-        // Schedule off-thread WarmSplitBands and wait for completion.
-        let before_gen = mgr.split_warm_gen();
-        let d1_arc: Arc<[DeviceId]> = Arc::from([dev(1)]);
-        mgr.schedule_split_warm_tiles(std::collections::BTreeSet::from([tile]), &[(tile, 777, 0, Arc::clone(&d1_arc))], &[]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            let _ = mgr.poll_completed();
-            if mgr.split_warm_gen() > before_gen {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(mgr.split_warm_gen() > before_gen, "WarmSplitBands worker must complete");
-        assert!(mgr.stats().dynamic_split_bytes > 0, "DynamicSplitCache must now be warm");
-
-        // Warm call must NOT use fallback and must match exact single-pass W4 composition bit-identically!
-        let warm_res = mgr
-            .render_live_tiles_nonblocking(
-                &[(tile, 0, false, Some((live_green.id, green_raster)))],
-                live_green.id,
-                0,
-                std::slice::from_ref(&green_preview),
-                &mut |_| Ok(None),
-            )
-            .unwrap();
-        assert!(!warm_res[0].1.used_cold_split_fallback, "warm DynamicSplitCache must produce exact W4 result immediately");
+        assert!(!fast_res[0].1.used_cold_split_fallback, "Normal SrcOver on Device 1 < Device 5 must use Fast Path A without cold fallback");
+        assert_eq!(mgr.stats().dynamic_split_bytes, 0, "Fast Path A must leave cold split cache untouched");
         let expected_green = compose_world_tile(
             &TileComposeParams {
                 index: &index,
@@ -792,12 +776,12 @@ mod tests {
             &mut |_| Ok(None),
         )
         .unwrap();
-        assert_eq!(warm_res[0].1.rgba8, expected_green.rgba8, "warm non-blocking live tile must match exact W4 order bit-identically");
+        for (a, b) in fast_res[0].1.rgba8.iter().zip(&expected_green.rgba8) {
+            assert!(a.abs_diff(*b) <= 1, "Fast Path A Normal stroke must match exact chronological order within 1/255 base quantization: {a} vs {b}");
+        }
 
-        // Case 2: Live Erase on Device 1 (MUST erase Device 1 red while leaving Device 5 blue 100% intact,
-        // and on a cold tile must NEVER falsely erase Device 5 during temporary fallback!).
-        mgr.update_scene(Arc::clone(&index), Some(&[tile.physical_rect()]));
-        let static_again = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+        // Case 2: Live Erase on Device 1 (< Device 5) also uses Fast Path A (`lerp(base, WHITE, e)`),
+        // erasing BOTH Device 1 red and Device 5 blue on the shared paper!
         let live_erase = make_brush_stroke(501, 1, 0, "Hard Round", vec![[10.0, 40.0], [110.0, 40.0]], |b| {
             b.size = 34.0;
             b.erase = true;
@@ -808,7 +792,7 @@ mod tests {
         lb_e.prepare_tiles(&[tile]).unwrap();
         let (_, erase_raster) = lb_e.get_prepared_tile(tile).unwrap();
 
-        let cold_erase = mgr
+        let fast_erase = mgr
             .render_live_tiles_nonblocking(
                 &[(tile, 0, false, Some((live_erase.id, erase_raster)))],
                 live_erase.id,
@@ -817,30 +801,7 @@ mod tests {
                 &mut |_| Ok(None),
             )
             .unwrap();
-        assert!(cold_erase[0].1.used_cold_split_fallback, "cold erase tile must defer split prep off-thread");
-        assert_eq!(cold_erase[0].1.rgba8, *static_again.rgba8, "cold erase fallback must hold base tile untouched rather than falsely erasing peers");
-
-        let before_gen2 = mgr.split_warm_gen();
-        mgr.schedule_split_warm_tiles(std::collections::BTreeSet::from([tile]), &[(tile, 888, 0, d1_arc)], &[]);
-        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline2 {
-            let _ = mgr.poll_completed();
-            if mgr.split_warm_gen() > before_gen2 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(mgr.split_warm_gen() > before_gen2);
-        let warm_erase = mgr
-            .render_live_tiles_nonblocking(
-                &[(tile, 0, false, Some((live_erase.id, erase_raster)))],
-                live_erase.id,
-                0,
-                std::slice::from_ref(&erase_preview),
-                &mut |_| Ok(None),
-            )
-            .unwrap();
-        assert!(!warm_erase[0].1.used_cold_split_fallback);
+        assert!(!fast_erase[0].1.used_cold_split_fallback, "Shared-paper live erase must use Fast Path A without cold fallback");
         let expected_erase = compose_world_tile(
             &TileComposeParams {
                 index: &index,
@@ -857,6 +818,75 @@ mod tests {
             &mut |_| Ok(None),
         )
         .unwrap();
-        assert_eq!(warm_erase[0].1.rgba8, expected_erase.rgba8, "warm live erase must match exact W4 author-isolated erase bit-identically");
+        for (a, b) in fast_erase[0].1.rgba8.iter().zip(&expected_erase.rgba8) {
+            assert!(a.abs_diff(*b) <= 1, "Fast Path A shared-paper erase must match full transparent-layer compose within 1/255: {a} vs {b}");
+        }
+
+        // Case 3: Non-SrcOver (`Multiply`) live stroke on a cold tile triggers `used_cold_split_fallback`,
+        // warms Band 0 off-thread via `WarmSplitBands`, and then hits Fast Path B bit-identically!
+        let live_mul = make_brush_stroke(502, 1, 0, "Hard Round", vec![[25.0, 30.0], [95.0, 70.0]], |b| {
+            b.size = 24.0;
+            b.mode = BlendMode::Multiply;
+            b.color = [0.2, 0.8, 0.9, 1.0];
+        });
+        let mul_preview =
+            SharedStroke { stroke: live_mul.clone(), device: dev(1), provenance: None, visible: true, created_revision: 1001, changed_revision: 1001 };
+        let mut lb_m = LiveTileBrush::new(&live_mul, tile.lod).unwrap();
+        lb_m.prepare_tiles(&[tile]).unwrap();
+        let (_, mul_raster) = lb_m.get_prepared_tile(tile).unwrap();
+
+        let cold_mul = mgr
+            .render_live_tiles_nonblocking(
+                &[(tile, 0, false, Some((live_mul.id, mul_raster)))],
+                live_mul.id,
+                0,
+                std::slice::from_ref(&mul_preview),
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+        assert!(cold_mul[0].1.used_cold_split_fallback, "cold tile with Multiply live stroke must defer Band 0 prep off-thread");
+        assert_eq!(mgr.stats().dynamic_split_bytes, 0, "UI-thread non-blocking path must leave cold split cache untouched");
+
+        let before_gen = mgr.split_warm_gen();
+        let d1_arc: Arc<[DeviceId]> = Arc::from([dev(1)]);
+        mgr.schedule_split_warm_tiles(std::collections::BTreeSet::from([tile]), &[(tile, 888, 0, d1_arc)], &[]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let _ = mgr.poll_completed();
+            if mgr.split_warm_gen() > before_gen {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(mgr.split_warm_gen() > before_gen, "WarmSplitBands worker must complete");
+        assert!(mgr.stats().dynamic_split_bytes > 0, "DynamicSplitCache must now be warm");
+
+        let warm_mul = mgr
+            .render_live_tiles_nonblocking(
+                &[(tile, 0, false, Some((live_mul.id, mul_raster)))],
+                live_mul.id,
+                0,
+                std::slice::from_ref(&mul_preview),
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+        assert!(!warm_mul[0].1.used_cold_split_fallback, "warm DynamicSplitCache must produce exact shared-paper Multiply result immediately");
+        let expected_mul = compose_world_tile(
+            &TileComposeParams {
+                index: &index,
+                tile,
+                scope_gen: mgr.scope_gen(),
+                validated_seq: mgr.edit_seq(),
+                elapsed_ms: 0,
+                previews: std::slice::from_ref(&mul_preview),
+                live_brush: Some((live_mul.id, mul_raster)),
+                allow_parallel_brush: false,
+                cancel: None,
+            },
+            None,
+            &mut |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(warm_mul[0].1.rgba8, expected_mul.rgba8, "warm non-blocking Multiply must match exact shared-paper compose bit-identically");
     }
 }

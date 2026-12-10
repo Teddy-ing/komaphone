@@ -2786,8 +2786,9 @@ fn composite_single_brush_pixel(raster: &RasterizedBrushStroke, direct_premul: b
 
 /// Fast UI-thread live-stroke compositing onto an already-rendered premultiplied `260×260` RGBA8
 /// world tile (`~0.1 ms` vs rasterizing committed strokes). Exact (within 8-bit base quantization)
-/// for associative `SrcOver` strokes on topmost devices, and provides immediate non-blocking visual
-/// feedback while background `WarmSplitBands` prepares exact multi-band W4 caches on cold tiles.
+/// for associative `SrcOver` and shared-paper `Erase` (`lerp(base, WHITE, e)`) strokes regardless
+/// of author `DeviceId`, and provides immediate non-blocking visual feedback while background
+/// `WarmSplitBands` prepares exact multi-band transparent-layer caches on cold non-`SrcOver` tiles.
 pub fn composite_brush_onto_rgba8_tile(
     tile_key: photocraft_scene::spatial::TileKey,
     raster: &RasterizedBrushStroke,
@@ -2798,7 +2799,7 @@ pub fn composite_brush_onto_rgba8_tile(
     let side = TILE_PHYSICAL as usize;
     let byte_len = side * side * 4;
     let mut out = if base_rgba8.len() == byte_len { base_rgba8.to_vec() } else { vec![255u8; byte_len] };
-    if raster.erase || raster.tiles.is_empty() {
+    if raster.tiles.is_empty() {
         return out;
     }
     let stride = WORLD_BRUSH_TILE as usize;
@@ -2814,7 +2815,16 @@ pub fn composite_brush_onto_rgba8_tile(
             return;
         };
         let mut dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(slot[3]) / 255.0];
-        if direct_premul {
+        if raster.erase {
+            let e = (if direct_premul { src[3] } else { k * src[3] }).clamp(0.0, 1.0);
+            if e <= 0.0 {
+                return;
+            }
+            let inv = 1.0 - e;
+            for ch in &mut dst {
+                *ch = (*ch * inv + e).clamp(0.0, 1.0);
+            }
+        } else if direct_premul {
             let keep = (1.0 - src[3]).clamp(0.0, 1.0);
             for ch in 0..4 {
                 dst[ch] = (src[ch] + dst[ch] * keep).clamp(0.0, 1.0);
@@ -3858,5 +3868,87 @@ mod cp2_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition() {
+        use photocraft_scene::spatial::{TILE_PHYSICAL, TileKey, select_target_lod};
+        let (canvas, owner, id) = test_ids();
+        let view = make_view(canvas, 1.0, 0, [80.0, 60.0]);
+        let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+        let tile = TileKey::new(lod, 0, 0).unwrap();
+
+        // Prepare a partial-opacity paint stroke on a transparent layer, plus a white-paper RGBA8 base.
+        let mut paint_b = BrushSettings { size: 32.0, hardness: 0.7, spacing: 0.1, opacity: 0.8, color: [0.1, 0.3, 0.9, 1.0], ..Default::default() };
+        paint_b.smoothing.enabled = false;
+        let paint_sb = to_stroke_brush(&paint_b, 1.0, false).unwrap();
+        let paint_stroke = Stroke {
+            id,
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[30.0, 60.0], [130.0, 60.0]],
+            width: 32.0,
+            color: Srgba { rgba: paint_b.color },
+            erase: false,
+            brush: Some(Box::new(paint_sb)),
+            samples: None,
+        };
+        let mut work = 0u64;
+        let paint_raster = rasterize_world_stroke_in_tile(&paint_stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap().unwrap();
+        let side = TILE_PHYSICAL as usize;
+        let mut layer = vec![[0.0f32; 4]; side * side];
+        composite_brush_onto_layer(&paint_raster, &mut layer, TILE_PHYSICAL, |_| {});
+        let mut paper = vec![[1.0f32; 4]; side * side];
+        for (dst, src) in paper.iter_mut().zip(&layer) {
+            let inv = 1.0 - src[3];
+            for ch in 0..4 {
+                dst[ch] = (src[ch] + dst[ch] * inv).clamp(0.0, 1.0);
+            }
+        }
+        let base_rgba8 = pack_world_tile_rgba8(tile, &paper, false);
+
+        // Now build a LiveTileBrush for a 50% shared-paper eraser crossing the stroke.
+        let mut erase_b = BrushSettings { size: 28.0, hardness: 0.6, spacing: 0.1, opacity: 0.5, erase: true, ..Default::default() };
+        erase_b.smoothing.enabled = false;
+        let erase_sb = to_stroke_brush(&erase_b, 1.0, false).unwrap();
+        let erase_id = StrokeId::new("44444444444444444444444444444444").unwrap();
+        let erase_stroke = Stroke {
+            id: erase_id,
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[80.0, 20.0], [80.0, 100.0]],
+            width: 28.0,
+            color: Srgba { rgba: [0.0; 4] },
+            erase: true,
+            brush: Some(Box::new(erase_sb)),
+            samples: None,
+        };
+        let mut live_tile_brush = LiveTileBrush::new(&erase_stroke, tile.lod).unwrap();
+        live_tile_brush.prepare_tiles(&[tile]).unwrap();
+        let (_, erase_raster) = live_tile_brush.get_prepared_tile(tile).unwrap();
+
+        let fast_rgba8 = composite_brush_onto_rgba8_tile(tile, erase_raster, &base_rgba8, false);
+
+        // Reference: erase transparent `layer` and composite once over white paper `[1.0; 4]`.
+        composite_brush_onto_layer(erase_raster, &mut layer, TILE_PHYSICAL, |_| {});
+        let mut ref_paper = vec![[1.0f32; 4]; side * side];
+        for (dst, src) in ref_paper.iter_mut().zip(&layer) {
+            let inv = 1.0 - src[3];
+            for ch in 0..4 {
+                dst[ch] = (src[ch] + dst[ch] * inv).clamp(0.0, 1.0);
+            }
+        }
+        let ref_rgba8 = pack_world_tile_rgba8(tile, &ref_paper, false);
+
+        for (a, b) in fast_rgba8.iter().zip(&ref_rgba8) {
+            assert!(a.abs_diff(*b) <= 1, "shared-paper live eraser diverged from transparent layer: {a} vs {b}");
+        }
+        // Center intersection (physical ~82, 62) must be lighter than original blue stroke.
+        let center_off = (62 * side + 82) * 4;
+        assert!(fast_rgba8[center_off] > base_rgba8[center_off], "eraser must lighten stroke toward white paper");
     }
 }

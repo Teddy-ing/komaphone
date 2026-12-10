@@ -1,7 +1,7 @@
 //! Untrusted wire decoding and high-entropy credential shape, independently exercised.
 use photocraft_party::{
     Error, MAX_MESSAGE_BYTES, RequestId,
-    protocol::{CHUNK_BYTES, Operation, PROTOCOL_VERSION, RpcRequest, validate_secret},
+    protocol::{CHUNK_BYTES, MIN_STORED_PROTOCOL_VERSION, Operation, PROTOCOL_VERSION, RpcRequest, RpcResponse, validate_secret},
 };
 use serde_json::json;
 
@@ -15,15 +15,17 @@ fn wire() -> serde_json::Value {
 
 #[test]
 fn protocol_requires_exact_known_version_and_fields() {
+    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(MIN_STORED_PROTOCOL_VERSION, 1);
     let mut value = wire();
     assert!(RpcRequest::decode(&serde_json::to_vec(&value).unwrap()).is_ok());
-    // Legacy v1 clients and future unknown protocol versions receive explicit Version errors.
-    for incompatible in [0u16, 1, PROTOCOL_VERSION + 1] {
+    // Legacy v1/v2 clients and future unknown protocol versions receive explicit Version errors.
+    for incompatible in [0u16, 1, 2, PROTOCOL_VERSION + 1] {
         value["protocol_version"] = json!(incompatible);
         assert!(matches!(RpcRequest::decode(&serde_json::to_vec(&value).unwrap()), Err(Error::Version(v)) if v == incompatible));
     }
-    // Stored client outbox entries written under v1 remain decodable locally while 0/future versions fail.
-    for stored in [1u16, PROTOCOL_VERSION] {
+    // Stored client outbox entries written under v1/v2 remain decodable locally while 0/future versions fail.
+    for stored in [1u16, 2, PROTOCOL_VERSION] {
         value["protocol_version"] = json!(stored);
         let decoded = RpcRequest::decode_stored(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(decoded.protocol_version, stored);
@@ -76,8 +78,95 @@ fn maximum_binary_chunk_fits_json_envelope_and_round_trips_exactly() {
         },
     };
     let bytes = serde_json::to_vec(&request).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(!text.contains("[255,255"), "Upload must serialize as base64, not JSON integer array");
+    // 32 KiB raw -> ~44 KB base64 JSON, well under 50% of the ~131 KB legacy JSON array size.
+    assert!(bytes.len() < 48 * 1024, "unexpectedly large upload JSON: {} bytes", bytes.len());
     assert!(bytes.len() <= MAX_MESSAGE_BYTES);
     assert!(RpcRequest::decode(&bytes).unwrap() == request);
+
+    let chunk_resp = RpcResponse::AssetChunk { bytes: vec![200; CHUNK_BYTES], total: CHUNK_BYTES as u64 };
+    let resp_bytes = serde_json::to_vec(&chunk_resp).unwrap();
+    assert!(!std::str::from_utf8(&resp_bytes).unwrap().contains("[200,200"));
+    assert_eq!(serde_json::from_slice::<RpcResponse>(&resp_bytes).unwrap(), chunk_resp);
+
+    // Oversized base64 Upload / AssetChunk payloads are rejected cleanly.
+    let over_req = RpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: RequestId::new("11111111111111111111111111111111").unwrap(),
+        operation: Operation::Upload {
+            room: photocraft_party::RoomId::new("22222222222222222222222222222222").unwrap(),
+            hash: photocraft_party::AssetHash::new(&"3".repeat(64)).unwrap(),
+            total: CHUNK_BYTES as u64 + 1,
+            offset: 0,
+            bytes: vec![255; CHUNK_BYTES + 1],
+            finish: true,
+        },
+    };
+    assert!(RpcRequest::decode(&serde_json::to_vec(&over_req).unwrap()).is_err());
+    let over_resp = serde_json::to_vec(&RpcResponse::AssetChunk { bytes: vec![1; CHUNK_BYTES + 1], total: 1 }).unwrap();
+    assert!(serde_json::from_slice::<RpcResponse>(&over_resp).is_err());
+}
+
+#[test]
+fn decode_stored_reads_legacy_v1_v2_upload_arrays_while_wire_v3_requires_base64() {
+    let png_header = vec![137_u8, 80, 78, 71, 13, 10, 26, 10];
+    for legacy_version in [1u16, 2] {
+        let legacy_json = json!({
+            "protocol_version": legacy_version,
+            "request_id": "11111111111111111111111111111111",
+            "operation": {
+                "kind": "upload",
+                "room": "22222222222222222222222222222222",
+                "hash": "3".repeat(64),
+                "total": png_header.len(),
+                "offset": 0,
+                "bytes": png_header,
+                "finish": true
+            }
+        });
+        let raw = serde_json::to_vec(&legacy_json).unwrap();
+        // Wire decoder must reject legacy versions AND raw integer arrays.
+        assert!(RpcRequest::decode(&raw).is_err());
+        // Outbox storage decoder must recover legacy v1/v2 Upload rows seamlessly.
+        let decoded = RpcRequest::decode_stored(&raw).unwrap();
+        assert_eq!(decoded.protocol_version, legacy_version);
+        assert!(matches!(decoded.operation, Operation::Upload { ref bytes, .. } if bytes == &png_header));
+    }
+
+    // Wire v3 MUST NOT accept a raw integer array on either decode() or decode_stored().
+    let v3_array_json = json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "request_id": "11111111111111111111111111111111",
+        "operation": {
+            "kind": "upload",
+            "room": "22222222222222222222222222222222",
+            "hash": "3".repeat(64),
+            "total": 4,
+            "offset": 0,
+            "bytes": [137, 80, 78, 71],
+            "finish": true
+        }
+    });
+    let v3_array_raw = serde_json::to_vec(&v3_array_json).unwrap();
+    assert!(RpcRequest::decode(&v3_array_raw).is_err());
+    assert!(RpcRequest::decode_stored(&v3_array_raw).is_err());
+
+    // Legacy v1/v2 Upload row exceeding CHUNK_BYTES is rejected.
+    let oversized_legacy = json!({
+        "protocol_version": 2,
+        "request_id": "11111111111111111111111111111111",
+        "operation": {
+            "kind": "upload",
+            "room": "22222222222222222222222222222222",
+            "hash": "3".repeat(64),
+            "total": CHUNK_BYTES + 1,
+            "offset": 0,
+            "bytes": vec![1u8; CHUNK_BYTES + 1],
+            "finish": true
+        }
+    });
+    assert!(RpcRequest::decode_stored(&serde_json::to_vec(&oversized_legacy).unwrap()).is_err());
 }
 
 #[test]

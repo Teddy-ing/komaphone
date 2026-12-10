@@ -40,10 +40,15 @@ pub(super) struct Lane {
     failures: u32,
     paused: bool,
     info_refresh: Option<CanvasId>,
-    completed: BTreeSet<StrokeId>,
-    commit_wait: u64,
+    completed: VecDeque<StrokeId>,
+    ws_cached_peers: Option<(CanvasId, u64, Vec<wire::Peer>)>,
+    ws_presence_seq: Option<u64>,
+    ws_peers_seq: Option<u64>,
 }
 impl Coordinator {
+    pub(super) fn presence_active(&self) -> bool {
+        !self.presence.pending.is_empty() || self.presence.slots.iter().any(Option::is_some)
+    }
     pub(super) fn invalidate_presence(&mut self) -> Result<()> {
         self.presence.scope = self.presence.scope.checked_add(1).ok_or(Error::Busy)?;
         for (sequence, _) in self.presence.pending.drain(..) {
@@ -56,9 +61,47 @@ impl Coordinator {
         self.presence.info_refresh = None;
         self.presence.success_dispatch = 0;
         self.presence.completed.clear();
-        self.presence.commit_wait = 0;
+        self.presence.ws_cached_peers = None;
+        if let Some(seq) = self.presence.ws_peers_seq.take() {
+            self.outbound.push_back(Event::PresenceDropped { sequence: seq });
+        }
+        self.presence.ws_presence_seq = None;
         // Physical slots and the shared deadline survive all scope changes.
         Ok(())
+    }
+    pub(super) fn ws_presence_disconnected(&mut self) {
+        self.presence.ws_cached_peers = None;
+        if let Some(seq) = self.presence.ws_peers_seq.take()
+            && let Some(canvas) = self.selected
+        {
+            self.presence_enqueue(seq, Action::Peers { canvas });
+        }
+    }
+    pub(super) fn ws_presence_received(&mut self, canvas: CanvasId, mut peers: Vec<wire::Peer>) {
+        if !self.auth_fence.allowed(self.auth_ticket) || self.selected != Some(canvas) {
+            return;
+        }
+        let Some(replica) = self.replicas.get(&canvas) else {
+            return;
+        };
+        let epoch = replica.info().epoch;
+        if !self.ws.as_ref().is_some_and(|ws| ws.is_canvas_subscribed(canvas, epoch)) {
+            return;
+        }
+        if validate_peers(canvas, &peers).is_err() {
+            return;
+        }
+        for peer in &mut peers {
+            if peer.stroke.as_ref().is_some_and(|style| replica.accepted().strokes.contains_key(&style.id)) {
+                peer.stroke = None;
+                peer.preview.clear();
+            }
+        }
+        self.presence.ws_cached_peers = Some((canvas, epoch, peers.clone()));
+        self.presence.retry_after = None;
+        self.presence.failures = 0;
+        let sequence = self.presence.ws_peers_seq.take().or_else(|| self.presence.ws_presence_seq.take()).unwrap_or(0);
+        self.outbound.push_back(Event::Response { sequence, response: Response::Peers { peers } });
     }
     pub(super) fn presence_enqueue(&mut self, sequence: u64, action: Action) {
         let canvas = match &action {
@@ -91,7 +134,39 @@ impl Coordinator {
         let Some(canvas) = self.selected else { return Ok(()) };
         let Some(replica) = self.replicas.get(&canvas) else { return Ok(()) };
         let epoch = replica.info().epoch;
-        if replica.accepted().revision < self.presence.commit_wait {
+        if self.ws.as_ref().is_some_and(|ws| ws.is_canvas_subscribed(canvas, epoch)) {
+            while let Some((sequence, original)) = self.presence.pending.pop_front() {
+                match original {
+                    Action::Presence { canvas: c, epoch: sampled_epoch, camera, preview, cursor, stroke } if c == canvas && sampled_epoch == epoch => {
+                        if let Some(ws) = &self.ws {
+                            ws.send_presence(wire::WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke });
+                            self.presence.ws_presence_seq = Some(sequence);
+                            self.presence.retry_after = None;
+                            self.presence.failures = 0;
+                        }
+                    }
+                    Action::Peers { canvas: c } if c == canvas => {
+                        if let Some((cc, ce, cached)) = &self.presence.ws_cached_peers
+                            && *cc == canvas
+                            && *ce == epoch
+                        {
+                            let mut peers = cached.clone();
+                            for peer in &mut peers {
+                                if peer.stroke.as_ref().is_some_and(|style| replica.accepted().strokes.contains_key(&style.id)) {
+                                    peer.stroke = None;
+                                    peer.preview.clear();
+                                }
+                            }
+                            self.outbound.push_back(Event::Response { sequence, response: Response::Peers { peers } });
+                        } else if let Some(old_seq) = self.presence.ws_peers_seq.replace(sequence) {
+                            self.outbound.push_back(Event::PresenceDropped { sequence: old_seq });
+                        }
+                    }
+                    _ => {
+                        self.outbound.push_back(Event::PresenceDropped { sequence });
+                    }
+                }
+            }
             return Ok(());
         }
         let Some(slot) = self.presence.slots.iter().position(Option::is_none) else { return Ok(()) };
@@ -105,8 +180,7 @@ impl Coordinator {
             return Ok(());
         }
         let (sequence, original, action, stream) = if let Some(stream) = &self.presence.stream {
-            let Some((sequence, mut original)) = self.presence.pending.pop_front() else { return Ok(()) };
-            self.strip_committed_preview(&mut original);
+            let Some((sequence, original)) = self.presence.pending.pop_front() else { return Ok(()) };
             let action = match &original {
                 Action::Presence { canvas, epoch: sampled_epoch, camera, preview, cursor, stroke } if *sampled_epoch == epoch => {
                     let Some(serial) = stream.serial.checked_add(1) else {
@@ -181,18 +255,7 @@ impl Coordinator {
         }
         Ok(())
     }
-    fn strip_committed_preview(&self, action: &mut Action) {
-        if let Action::Presence { canvas, stroke, preview, .. } = action
-            && stroke.as_ref().is_some_and(|style| {
-                self.presence.completed.contains(&style.id)
-                    || self.replicas.get(canvas).is_some_and(|replica| replica.accepted().strokes.contains_key(&style.id))
-            })
-        {
-            *stroke = None;
-            preview.clear();
-        }
-    }
-    pub(super) fn presence_committed(&mut self, operation: &super::WorldOp, revision: u64) {
+    pub(super) fn presence_committed(&mut self, operation: &super::WorldOp, _revision: u64) {
         if self.selected != Some(operation.canvas) {
             return;
         }
@@ -200,19 +263,11 @@ impl Coordinator {
             super::Edit::AddStroke { stroke } | super::Edit::CopyStroke { stroke, .. } => stroke.id,
             _ => return,
         };
-        if self.presence.completed.len() >= COMPLETED_LIMIT && !self.presence.completed.contains(&id) {
-            // Do not forget a noncontiguous commit and accidentally republish it.
-            self.presence.commit_wait = self.presence.commit_wait.max(revision);
-        } else {
-            self.presence.completed.insert(id);
-        }
-        for (_, action) in &mut self.presence.pending {
-            if let Action::Presence { stroke, preview, .. } = action
-                && stroke.as_ref().is_some_and(|style| style.id == id)
-            {
-                *stroke = None;
-                preview.clear();
+        if !self.presence.completed.contains(&id) {
+            if self.presence.completed.len() >= COMPLETED_LIMIT {
+                self.presence.completed.pop_front();
             }
+            self.presence.completed.push_back(id);
         }
     }
     pub(super) fn presence_verified(&mut self, canvas: CanvasId) {
@@ -226,9 +281,6 @@ impl Coordinator {
             && let Some(replica) = self.replicas.get(&canvas)
         {
             self.presence.completed.retain(|id| !replica.accepted().strokes.contains_key(id));
-            if replica.accepted().revision >= self.presence.commit_wait {
-                self.presence.commit_wait = 0;
-            }
         }
     }
     pub(super) fn presence_reply(&mut self, slot: usize, reply: Reply, now: Instant) {

@@ -5,11 +5,46 @@
 //! the same scope so edits and catch-up playback update in O(1) and return exact
 //! `dirty_rects` (preserving unaffected tiles across the pyramid).
 use photocraft_engine::{
-    scene::{CanvasId, shared::WorldState, spatial::WorldRect},
+    scene::{
+        CanvasId, coordinates,
+        shared::{AcceptedOp, Edit, MAX_EVENT_PAGE, MediaPlacement, WorldState},
+        spatial::{WorldRect, media_world_rect, stroke_world_rect},
+    },
     world_media::WorldRenderer,
     worlds::Account,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+pub(super) const MAX_MERGED_DIRTY_RECTS: usize = 256;
+const MAX_DIVERGED_EVENT_WALK: u64 = 1024;
+
+/// Merge two optional dirty-rect sets:
+/// - `None` (full invalidation) absorbs `Some(...)`.
+/// - `Some(a)` + `Some(b)` unions unique rects, coalescing to `None` above `MAX_MERGED_DIRTY_RECTS`.
+pub(super) fn merge_dirty_rects(a: Option<Vec<WorldRect>>, b: Option<Vec<WorldRect>>) -> Option<Vec<WorldRect>> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(mut dst), Some(src)) => {
+            for rect in src {
+                if !dst.contains(&rect) {
+                    if dst.len() >= MAX_MERGED_DIRTY_RECTS {
+                        return None;
+                    }
+                    dst.push(rect);
+                }
+            }
+            Some(dst)
+        }
+    }
+}
+
+pub(super) fn accumulate_dirty_rects(slot: &mut Option<Option<Vec<WorldRect>>>, incoming: Option<Vec<WorldRect>>) {
+    let next = match slot.take() {
+        None => incoming,
+        Some(existing) => merge_dirty_rects(existing, incoming),
+    };
+    *slot = Some(next);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -56,6 +91,7 @@ struct Mailbox {
     serial: u64,
     request: Option<Request>,
     result: Option<Completed>,
+    pending_dirty: Option<(Scope, Option<Vec<WorldRect>>)>,
     closed: bool,
 }
 #[derive(Default)]
@@ -90,6 +126,7 @@ impl Worker {
         let mut mailbox = lock(&self.shared);
         mailbox.serial = mailbox.serial.saturating_add(1);
         mailbox.request = None;
+        mailbox.pending_dirty = None;
     }
     pub fn take(&self) -> Option<Completed> {
         lock(&self.shared).result.take()
@@ -118,15 +155,42 @@ fn run(shared: Arc<Shared>, mut before: impl FnMut(&Key)) {
             (mailbox.serial, request)
         };
         before(&request.key);
-        let (result, dirty_rects) = prepare_incremental(&request, &mut cached);
+        let (result, mut dirty_rects) = prepare_incremental(&request, &mut cached);
         let mut mailbox = lock(&shared);
         if mailbox.closed {
             return;
         }
-        if mailbox.serial == serial || (result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| request.key.may_show_before(&latest.key))) {
-            let previous = mailbox.result.replace(Completed { key: request.key, result, dirty_rects });
-            drop(mailbox);
-            drop(previous);
+        let store = mailbox.serial == serial || (result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| request.key.may_show_before(&latest.key)));
+        if store {
+            if result.is_ok() {
+                if let Some((p_scope, p_dirty)) = mailbox.pending_dirty.take()
+                    && p_scope == request.key.scope
+                {
+                    dirty_rects = merge_dirty_rects(p_dirty, dirty_rects);
+                }
+                if let Some(prev) = mailbox.result.take()
+                    && prev.key.scope == request.key.scope
+                    && prev.result.is_ok()
+                {
+                    dirty_rects = merge_dirty_rects(prev.dirty_rects, dirty_rects);
+                }
+            } else if let Some(prev) = mailbox.result.take()
+                && prev.key.scope == request.key.scope
+                && prev.result.is_ok()
+            {
+                let merged = match mailbox.pending_dirty.take() {
+                    Some((s, existing)) if s == request.key.scope => merge_dirty_rects(existing, prev.dirty_rects),
+                    _ => prev.dirty_rects,
+                };
+                mailbox.pending_dirty = Some((request.key.scope.clone(), merged));
+            }
+            mailbox.result = Some(Completed { key: request.key, result, dirty_rects });
+        } else if result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| latest.key.scope == request.key.scope) {
+            let merged = match mailbox.pending_dirty.take() {
+                Some((s, existing)) if s == request.key.scope => merge_dirty_rects(existing, dirty_rects),
+                _ => dirty_rects,
+            };
+            mailbox.pending_dirty = Some((request.key.scope, merged));
         }
     }
 }
@@ -137,6 +201,7 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
         return (Err("Shared view source belongs to another canvas".into()), None);
     }
     // Check if we can incrementally advance/step an existing cached renderer in the exact same scope.
+    let mut diverged_dirty: Option<Option<Vec<WorldRect>>> = None;
     if let Some((prev_key, prev_renderer)) = cached.as_mut()
         && prev_key.scope == request.key.scope
     {
@@ -174,6 +239,11 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
                     }
                 }
             }
+            (Revision::Live { display: old_disp, .. }, Revision::Live { display: new_disp, .. })
+                if request.source.revision == *new_disp && prev_renderer.world().revision == *old_disp =>
+            {
+                diverged_dirty = Some(compute_diverged_dirty_rects(prev_renderer.world(), &request.source));
+            }
             (Revision::Review { end: old_end, .. }, Revision::Review { end: new_end, position: new_pos })
                 if old_end == new_end && *new_pos <= *new_end && *new_end <= request.source.revision =>
             {
@@ -189,13 +259,124 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
     match result {
         Ok(renderer) => {
             *cached = Some((request.key.clone(), renderer.clone()));
-            (Ok(renderer), None)
+            let dirty = diverged_dirty.flatten();
+            (Ok(renderer), dirty)
         }
         Err(e) => {
             *cached = None;
             (Err(e), None)
         }
     }
+}
+
+fn inflated_media_rect(media: &MediaPlacement) -> photocraft_engine::scene::Result<WorldRect> {
+    let rect = media_world_rect(media)?;
+    let unit = coordinates::local_unit(media.anchor.depth)?;
+    Ok(rect.expand(unit))
+}
+
+fn event_dirty_rect(ev: &AcceptedOp, old: &WorldState, new: &WorldState) -> Result<Option<WorldRect>, ()> {
+    match &ev.op.action {
+        Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => stroke_world_rect(stroke).map(Some).map_err(|_| ()),
+        Edit::PlaceMedia { media } => inflated_media_rect(media).map(Some).map_err(|_| ()),
+        Edit::SetStrokeVisible { stroke, .. } => {
+            let shared = old.strokes.get(stroke).or_else(|| new.strokes.get(stroke)).ok_or(())?;
+            stroke_world_rect(&shared.stroke).map(Some).map_err(|_| ())
+        }
+        Edit::SetMediaVisible { media, .. } => {
+            let shared = old.media.get(media).or_else(|| new.media.get(media)).ok_or(())?;
+            inflated_media_rect(&shared.media).map(Some).map_err(|_| ())
+        }
+        Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => Ok(None),
+    }
+}
+
+/// Compute exact affected `WorldRect` dirty bounding boxes when `same_history_prefix` is false
+/// (or a large jump occurred), walking events from `first_diverged_rev` across both `old` and
+/// `new`. Coalesces to `None` if >256 items changed or history cannot be walked boundedly.
+pub(super) fn compute_diverged_dirty_rects(old: &WorldState, new: &WorldState) -> Option<Vec<WorldRect>> {
+    if old.canvas != new.canvas || old.owner != new.owner || old.base_revision() != new.base_revision() {
+        return None;
+    }
+    let base = old.base_revision();
+    if old.revision < base || new.revision < base {
+        return None;
+    }
+    let common_end = old.revision.min(new.revision);
+    let mut first_diverged = common_end.saturating_add(1);
+    let mut cursor = base;
+    while cursor < common_end {
+        let step = (common_end - cursor).min(MAX_EVENT_PAGE as u64) as usize;
+        let old_page = old.events_after(cursor, step).ok()?;
+        let new_page = new.events_after(cursor, step).ok()?;
+        if old_page.len() != step || new_page.len() != step {
+            return None;
+        }
+        let mut found = false;
+        for (idx, (a, b)) in old_page.iter().zip(new_page.iter()).enumerate() {
+            if a.revision != b.revision || a.op.id != b.op.id {
+                first_diverged = cursor.saturating_add(idx as u64 + 1);
+                found = true;
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+        cursor = cursor.saturating_add(step as u64);
+    }
+
+    if first_diverged > old.revision && first_diverged > new.revision {
+        if base == 0
+            || (old.schema == new.schema
+                && old.name == new.name
+                && old.strokes.len() == new.strokes.len()
+                && old.media.len() == new.media.len()
+                && old.tours.len() == new.tours.len()
+                && old.point_count() == new.point_count())
+        {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+
+    let start_after = first_diverged.saturating_sub(1);
+    let old_rem = old.revision.saturating_sub(start_after);
+    let new_rem = new.revision.saturating_sub(start_after);
+    if old_rem.saturating_add(new_rem) > MAX_DIVERGED_EVENT_WALK {
+        return None;
+    }
+
+    let mut dirty = Vec::new();
+    let mut collect_tail = |state: &WorldState| -> Option<()> {
+        let mut pos = start_after;
+        while pos < state.revision {
+            let step = (state.revision - pos).min(MAX_EVENT_PAGE as u64) as usize;
+            let page = state.events_after(pos, step).ok()?;
+            if page.is_empty() {
+                return None;
+            }
+            for ev in page {
+                match event_dirty_rect(ev, old, new) {
+                    Ok(Some(rect)) => {
+                        if !dirty.contains(&rect) {
+                            if dirty.len() >= MAX_MERGED_DIRTY_RECTS {
+                                return None;
+                            }
+                            dirty.push(rect);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => return None,
+                }
+            }
+            pos = pos.saturating_add(page.len() as u64);
+        }
+        Some(())
+    };
+    collect_tail(old)?;
+    collect_tail(new)?;
+    Some(dirty)
 }
 
 /// Verify that `old` (at revision `rev`, with `old_pending` optimistic ops) and `new` share the

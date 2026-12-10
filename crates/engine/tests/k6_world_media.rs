@@ -71,19 +71,26 @@ fn draw(world: &WorldState, view: &Viewport) -> WorldImage {
 }
 
 #[test]
-fn upper_author_eraser_reveals_other_author_instead_of_erasing_the_world() {
+fn shared_paper_eraser_erases_all_earlier_authors_and_undo_restores_them() {
     let mut world = world();
     append(&mut world, 0, Edit::AddStroke { stroke: stroke(1, 0, vec![[-24., 0.], [24., 0.]], [1., 0., 0., 1.], 16., false, 0) });
     append(&mut world, 1, Edit::AddStroke { stroke: stroke(2, 1, vec![[0., -24.], [0., 24.]], [0., 0., 1., 1.], 16., false, 0) });
     append(&mut world, 1, Edit::AddStroke { stroke: stroke(3, 1, vec![[0., 0.]], [1.; 4], 8., true, 0) });
     let image = draw(&world, &view(0));
-    assert_eq!(pixel(&image, 32, 32), [1., 0., 0., 1.]);
+    // Shared paper: eraser removes both authors' earlier ink at (32, 32), exposing white paper.
+    assert_eq!(pixel(&image, 32, 32), [1., 1., 1., 1.]);
     assert_eq!(pixel(&image, 32, 20), [0., 0., 1., 1.]);
     assert_eq!(pixel(&image, 20, 32), [1., 0., 0., 1.]);
-    append(&mut world, 0, Edit::SetStrokeVisible { stroke: StrokeId::new(&hex(1)).unwrap(), visible: false });
-    let undone = draw(&world, &view(0));
-    assert_eq!(pixel(&undone, 32, 32), [1.; 4]);
-    assert_eq!(pixel(&undone, 32, 20), [0., 0., 1., 1.]);
+    // Author 1 undoes their own eraser: restores author 1's blue over author 0's red.
+    append(&mut world, 1, Edit::SetStrokeVisible { stroke: StrokeId::new(&hex(3)).unwrap(), visible: false });
+    let undone_eraser = draw(&world, &view(0));
+    assert_eq!(pixel(&undone_eraser, 32, 32), [0., 0., 1., 1.]);
+    assert_eq!(pixel(&undone_eraser, 20, 32), [1., 0., 0., 1.]);
+    // Author 1 undoes their blue stroke: reveals author 0's underlying red stroke.
+    append(&mut world, 1, Edit::SetStrokeVisible { stroke: StrokeId::new(&hex(2)).unwrap(), visible: false });
+    let undone_blue = draw(&world, &view(0));
+    assert_eq!(pixel(&undone_blue, 32, 32), [1., 0., 0., 1.]);
+    assert_eq!(pixel(&undone_blue, 32, 20), [1., 1., 1., 1.]);
 }
 
 #[test]

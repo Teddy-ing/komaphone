@@ -1027,6 +1027,7 @@ fn bench_w8_combined_reopen(
             initial_name: w6_world.initial_name().to_owned(),
             revision: w6_world.revision,
             epoch: 1,
+            updated_ms: 0,
             import_origin: None,
         };
         let mut after = 10_240_u64;

@@ -22,6 +22,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
         initial_name: world.name.clone(),
         revision: 0,
         epoch: 1,
+        updated_ms: 0,
     };
     let mut replicas = BTreeMap::new();
     replicas.insert(canvas, WorldReplica::open(info, Some(world)).unwrap());
@@ -36,6 +37,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
             lease: Some(lease),
             generation: 1,
             replicas,
+            pending_cache: HashMap::new(),
             checkpoint_transfers: BTreeMap::new(),
             verifying_checkpoints: BTreeMap::new(),
             ckpt_jobs_out: VecDeque::new(),
@@ -50,6 +52,8 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
             directory_start: None,
             directory_scan: None,
             presence: presence::Lane::default(),
+            ws: None,
+            ws_stopped: false,
         },
         canvas,
     )
@@ -226,7 +230,19 @@ fn duplicate_access_ack_preserves_saved_view_and_operation_receipts() {
     let (_root, mut state, canvas) = fixture();
     state.command(10, Command::Edit { canvas, action: Edit::Rename { name: "Saved locally".into(), expected_revision: 0 } }).unwrap();
     state
-        .command(11, Command::SaveView { canvas, state: ViewerState { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None } })
+        .command(
+            11,
+            Command::SaveView {
+                canvas,
+                state: ViewerState {
+                    camera: photocraft_scene::coordinates::home(canvas),
+                    bookmarks: vec![],
+                    review: None,
+                    bookmarks_updated_ms: 0,
+                    prefs_dirty: false,
+                },
+            },
+        )
         .unwrap();
     let generation = state.generation;
     let access = state.access.as_ref().unwrap().copy_for_worker();
@@ -264,6 +280,7 @@ fn directory_item(state: &Coordinator, number: u64) -> wire::CanvasSummary {
         initial_name: format!("Canvas {number}"),
         epoch: 1,
         revision: 0,
+        updated_ms: 0,
     }
 }
 fn directory_reply(state: &Coordinator, sequence: u64, after: Option<CanvasId>, items: Vec<wire::CanvasSummary>, next: Option<CanvasId>) -> Reply {
@@ -389,10 +406,12 @@ fn account_pause_bypasses_full_queue_and_preserves_durable_receipts() {
         _join: std::thread::spawn(|| {}),
         auth_fence: Arc::new(AuthFence::default()),
         priority: Arc::new(Priority::default()),
+        presence_slot: Arc::new(Mutex::new(None)),
+        wakeup: Arc::new(Wakeup::default()),
     };
     worker.send(Command::Retry).unwrap();
     let old = worker.auth_fence.ticket();
-    assert!(worker.send(Command::Retry).is_err());
+    assert!(matches!(worker.send(Command::Retry), Err(Error::Busy)));
     let sequence = worker.send(Command::Access(None)).unwrap();
     assert!(worker.auth_fence.paused());
     assert!(!worker.auth_fence.allowed(old));
@@ -431,4 +450,298 @@ fn switching_accounts_retains_saved_local_operation_acknowledgments() {
     state.access(11, None).unwrap();
     assert!(state.outbound.iter().any(|event| matches!(event, Event::Saved { sequence: 10, .. })));
     assert!(!state.outbound.iter().any(|event| matches!(event, Event::State { .. })));
+}
+
+fn test_stroke(canvas: CanvasId, owner: OwnerId, n: u128) -> photocraft_scene::Stroke {
+    photocraft_scene::Stroke {
+        id: photocraft_scene::StrokeId::new(&format!("{n:032x}")).unwrap(),
+        canvas,
+        owner,
+        revision: 0,
+        anchor: Default::default(),
+        points: vec![[1.0, 2.0], [3.0, 4.0]],
+        width: 3.0,
+        color: photocraft_scene::Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+    }
+}
+
+#[test]
+fn edit_succeeds_while_catchup_is_incomplete_and_still_guards_partial_import_or_missing_grant() {
+    let (_root, mut state, canvas) = fixture();
+    let owner = state.lease().unwrap().scope().profile;
+    // Simulate server advancing ahead of cached snapshot so !replica.complete().
+    let mut ahead = state.replicas[&canvas].info().clone();
+    ahead.revision = 5;
+    state.replicas.get_mut(&canvas).unwrap().update_info(ahead).unwrap();
+    assert!(!state.replicas[&canvas].complete());
+
+    // Local Edit must succeed while catch-up is incomplete!
+    state.command(10, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 501) } }).unwrap();
+    assert!(state.outbound.iter().any(|e| matches!(e, Event::Saved { sequence: 10, .. })));
+    assert!(state.outbound.iter().any(|e| matches!(e, Event::State { pending: 1, display, .. } if display.strokes.len() == 1)));
+
+    // Missing cached grant must still block Edit cleanly.
+    let no_grant = CanvasId::new(&format!("{:032x}", 888)).unwrap();
+    let world_no_grant = WorldState::new(no_grant, owner, "NoGrant".into()).unwrap();
+    let info_no_grant = wire::CanvasSummary {
+        canvas: no_grant,
+        owner,
+        name: "NoGrant".into(),
+        initial_name: "NoGrant".into(),
+        revision: 0,
+        epoch: 1,
+        import_origin: None,
+        updated_ms: 0,
+    };
+    state.replicas.insert(no_grant, WorldReplica::open(info_no_grant, Some(world_no_grant)).unwrap());
+    state.selected = Some(no_grant);
+    assert!(state.command(11, Command::Edit { canvas: no_grant, action: Edit::AddStroke { stroke: test_stroke(no_grant, owner, 502) } }).is_err());
+
+    // Incomplete import_origin must still block Edit cleanly.
+    let lease = state.lease().unwrap().clone();
+    let mut src = state.queue.load_snapshot(&lease, canvas).unwrap().unwrap();
+    src.apply(&AcceptedOp {
+        revision: 1,
+        op: WorldOp {
+            id: OpId::new(&format!("{:032x}", 700)).unwrap(),
+            canvas,
+            author: owner,
+            device: lease.scope().device,
+            sequence: 1,
+            authority_epoch: 1,
+            action: Edit::Rename { name: "Imported".into(), expected_revision: 0 },
+        },
+    })
+    .unwrap();
+    let target = CanvasId::new(&format!("{:032x}", 701)).unwrap();
+    let imported = src.import_to(target, owner).unwrap();
+    let partial = imported.replay_to(0).unwrap();
+    state.queue.grant(&lease, target, 1, 1).unwrap();
+    let target_info = wire::CanvasSummary {
+        canvas: target,
+        owner,
+        name: partial.name.clone(),
+        initial_name: partial.initial_name().to_owned(),
+        revision: 1,
+        epoch: 1,
+        import_origin: partial.import_origin.clone(),
+        updated_ms: 0,
+    };
+    state.replicas.insert(target, WorldReplica::open(target_info, Some(partial)).unwrap());
+    state.selected = Some(target);
+    assert!(state.command(12, Command::Edit { canvas: target, action: Edit::AddStroke { stroke: test_stroke(target, owner, 503) } }).is_err());
+}
+
+#[test]
+fn rapid_presence_calls_coalesce_without_blocking_edit_and_disconnected_maps_to_unavailable() {
+    let (tx, commands) = mpsc::sync_channel(1);
+    let (_events, rx) = mpsc::sync_channel(4);
+    let worker = WorldWorker {
+        alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        tx,
+        rx,
+        sequence: AtomicU64::new(1),
+        _join: std::thread::spawn(|| {}),
+        auth_fence: Arc::new(AuthFence::default()),
+        priority: Arc::new(Priority::default()),
+        presence_slot: Arc::new(Mutex::new(None)),
+        wakeup: Arc::new(Wakeup::default()),
+    };
+    let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+    let owner = OwnerId::new(&"2".repeat(32)).unwrap();
+    for i in 0..1000_u32 {
+        let action = Action::Presence {
+            canvas,
+            epoch: 1,
+            camera: photocraft_scene::coordinates::home(canvas),
+            preview: vec![[f64::from(i), 1.0]],
+            cursor: Some(Default::default()),
+            stroke: None,
+        };
+        worker.presence(action).unwrap();
+    }
+    // 1000 presence calls leave the durable command channel completely free for Command::Edit!
+    worker.send(Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 1) } }).unwrap();
+    assert!(matches!(commands.try_recv().unwrap().command, Command::Edit { .. }));
+    // Only the latest presence sample was retained in the 1-slot coalescing lane.
+    let latest = take_presence(&worker.presence_slot).unwrap();
+    assert!(matches!(latest.action, Action::Presence { preview, .. } if preview == vec![[999.0, 1.0]]));
+
+    // Dropping the command receiver causes WorldWorker::send to return Error::Unavailable (not Busy).
+    drop(commands);
+    assert!(matches!(worker.send(Command::Retry), Err(Error::Unavailable)));
+}
+
+#[test]
+fn contiguous_ack_skips_extra_info_rtt_while_noncontiguous_still_requests_info() {
+    let (_root, mut state, canvas) = fixture();
+    let owner = state.lease().unwrap().scope().profile;
+    // 1. Contiguous ACK: rev 0 -> 1 must NOT enqueue Action::Info.
+    state.command(10, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 1) } }).unwrap();
+    let lease = state.lease().unwrap().clone();
+    let op1 = state.pending_cache[&canvas][0].clone();
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: Action::Append { operation: op1.clone() },
+            result: Ok(Response::Accepted { event: Box::new(AcceptedOp { revision: 1, op: op1 }) }),
+        })
+        .unwrap();
+    assert!(!state.requests.iter().any(|(_, a)| matches!(a, Action::Info { .. })));
+    assert!(state.pending_cache[&canvas].is_empty());
+
+    // 2. Non-contiguous ACK: rev 1 -> 3 (peer event at rev 2) MUST enqueue Action::Info.
+    state.command(11, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 2) } }).unwrap();
+    let op2 = state.pending_cache[&canvas][0].clone();
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: Action::Append { operation: op2.clone() },
+            result: Ok(Response::Accepted { event: Box::new(AcceptedOp { revision: 3, op: op2 }) }),
+        })
+        .unwrap();
+    assert!(state.requests.iter().any(|(_, a)| matches!(a, Action::Info { canvas: c } if *c == canvas)));
+    let _ = lease;
+}
+
+#[test]
+fn pending_cache_stays_consistent_across_enqueue_ack_and_restart() {
+    let (root, mut state, canvas) = fixture();
+    let lease = state.lease().unwrap().clone();
+    let scope = lease.scope().clone();
+    let owner = scope.profile;
+    for i in 1..=5_u128 {
+        state.command(i as u64, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, i) } }).unwrap();
+    }
+    assert_eq!(state.pending_cache[&canvas].len(), 5);
+    let op1 = state.pending_cache[&canvas][0].clone();
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: Action::Append { operation: op1.clone() },
+            result: Ok(Response::Accepted { event: Box::new(AcceptedOp { revision: 1, op: op1 }) }),
+        })
+        .unwrap();
+    assert_eq!(state.pending_cache[&canvas].len(), 4);
+    assert!(matches!(state.outbound.back(), Some(Event::State { pending: 4, .. })));
+    drop(state);
+
+    // Reopen queue and seed fresh Coordinator via Command::Open(canvas).
+    let mut queue = WorldOutbox::open(root.path().join("queue.db")).unwrap();
+    let lease = queue.activate(scope.clone()).unwrap();
+    let mut reopened = Coordinator {
+        auth_fence: Arc::new(AuthFence::default()),
+        auth_ticket: 0,
+        queue,
+        access: Some(WorldAccess { auth: None, scope, credential: "test-only-secret".into() }),
+        lease: Some(lease),
+        generation: 1,
+        replicas: BTreeMap::new(),
+        pending_cache: HashMap::new(),
+        checkpoint_transfers: BTreeMap::new(),
+        verifying_checkpoints: BTreeMap::new(),
+        ckpt_jobs_out: VecDeque::new(),
+        selected: None,
+        requests: VecDeque::new(),
+        recovery_resume: BTreeMap::new(),
+        outbound: VecDeque::new(),
+        inflight: false,
+        next_poll: Instant::now(),
+        network_after: Instant::now(),
+        cached_directory: None,
+        directory_start: None,
+        directory_scan: None,
+        presence: presence::Lane::default(),
+        ws: None,
+        ws_stopped: false,
+    };
+    reopened.command(100, Command::Open(canvas)).unwrap();
+    assert_eq!(reopened.pending_cache[&canvas].len(), 4);
+    assert!(matches!(
+        reopened.outbound.iter().find(|e| matches!(e, Event::State { .. })),
+        Some(Event::State { pending: 4, display, .. }) if display.strokes.len() == 5
+    ));
+}
+
+#[test]
+fn directory_pagination_allows_updated_ms_desc_and_name_order_even_when_canvas_id_decreases() {
+    let (_root, mut state, canvas) = fixture();
+    let owner = state.lease().unwrap().scope().profile;
+    let item_hi = wire::CanvasSummary {
+        canvas: CanvasId::new(&format!("{:032x}", 50)).unwrap(),
+        owner,
+        name: "Recent Alpha".into(),
+        import_origin: None,
+        initial_name: "Recent Alpha".into(),
+        revision: 0,
+        epoch: 1,
+        updated_ms: 900,
+    };
+    let item_lo = wire::CanvasSummary {
+        canvas: CanvasId::new(&format!("{:032x}", 10)).unwrap(),
+        owner,
+        name: "Older Beta".into(),
+        import_origin: None,
+        initial_name: "Older Beta".into(),
+        revision: 0,
+        epoch: 1,
+        updated_ms: 500,
+    };
+    let item_fixture = wire::CanvasSummary {
+        canvas,
+        owner,
+        name: "Original".into(),
+        import_origin: None,
+        initial_name: "Original".into(),
+        revision: 0,
+        epoch: 1,
+        updated_ms: 100,
+    };
+    state.command(1, Command::Request(Action::List { after: None, limit: 1 })).unwrap();
+    state.reply(directory_reply(&state, 1, None, vec![item_hi.clone()], Some(item_hi.canvas))).unwrap();
+    state.command(2, Command::Request(Action::List { after: Some(item_hi.canvas), limit: 2 })).unwrap();
+    // item_lo.canvas < item_hi.canvas, which v5 rejected, must succeed under v6 updated_ms DESC order!
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 2,
+            action: Action::List { after: Some(item_hi.canvas), limit: 2 },
+            result: Ok(Response::Canvases { items: vec![item_lo, item_fixture], next: None }),
+        })
+        .unwrap();
+    assert!(!state.outbound.iter().any(|e| matches!(e, Event::Revoked { .. })));
+    assert!(state.replicas.contains_key(&canvas));
+}
+
+#[test]
+fn accept_code_installs_replica_and_grant() {
+    let (_root, mut state, _) = fixture();
+    let invited_canvas = CanvasId::new(&format!("{:032x}", 777)).unwrap();
+    let owner = OwnerId::new(&format!("{:032x}", 888)).unwrap();
+    let info = wire::CanvasSummary {
+        canvas: invited_canvas,
+        owner,
+        name: "Short Invite Canvas".into(),
+        import_origin: None,
+        initial_name: "Short Invite Canvas".into(),
+        revision: 0,
+        epoch: 1,
+        updated_ms: 1234,
+    };
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 55,
+            action: Action::AcceptCode { code_or_token: "ABCD-EFGH".into() },
+            result: Ok(Response::Canvas { info }),
+        })
+        .unwrap();
+    assert!(state.replicas.contains_key(&invited_canvas));
+    assert_eq!(state.queue.cached_grant(state.lease().unwrap(), invited_canvas).unwrap(), Some((1, 1)));
 }
