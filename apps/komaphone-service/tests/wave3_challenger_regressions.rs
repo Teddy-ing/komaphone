@@ -447,8 +447,9 @@ async fn probe_1_schema6_to_7_migration_backup_receipt_rollback_and_http_426() {
     // Run `scripts/komaphone/k65-deploy/content-receipt.py` on both the migrated Schema 7 DB and Schema 6 backup!
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let script = repo_root.join("scripts/komaphone/k65-deploy/content-receipt.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
     for target_db in [&db_path, &backups[0]] {
-        let out = Command::new("python").arg(&script).arg("--database").arg(target_db).output().unwrap();
+        let out = Command::new(python).arg(&script).arg("--database").arg(target_db).output().unwrap();
         assert!(
             out.status.success(),
             "content-receipt.py failed on {}: stdout={}, stderr={}",

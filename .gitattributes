@@ -1,0 +1,7 @@
+# Preserve exact LF bytes for SHA256-pinned launcher lockfiles and Linux deploy scripts on Windows checkouts.
+scripts/komaphone/k65-launcher/Cargo.lock text eol=lf
+scripts/komaphone/k4-launcher/Cargo.lock text eol=lf
+scripts/komaphone/k65-deploy/*.sh text eol=lf
+scripts/komaphone/k65-deploy/Caddyfile text eol=lf
+scripts/komaphone/k6-deploy/*.sh text eol=lf
+scripts/komaphone/k6-deploy/Caddyfile text eol=lf
