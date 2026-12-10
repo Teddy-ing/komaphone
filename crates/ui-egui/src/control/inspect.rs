@@ -47,6 +47,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "home.canvases",
         "workspace.canvases",
         "home.worlds",
+        "home.updates",
         "workspace.worlds",
         "world.local",
         "world.return",

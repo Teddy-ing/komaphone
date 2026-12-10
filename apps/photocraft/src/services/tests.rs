@@ -217,13 +217,18 @@ fn open_filters_keep_literal_extensions_on_windows_and_macos() {
 }
 
 #[test]
-fn native_komaphone_services_do_not_expose_the_upstream_update_route() {
+fn native_komaphone_services_use_only_the_komaphone_update_channel() {
+    assert_eq!(photocraft_ui_egui::UPDATE_APP.repo, "Teddy-ing/komaphone");
+    assert_eq!(photocraft_ui_egui::UPDATE_APP.name, "Komaphone");
+    assert!(!photocraft_ui_egui::UPDATE_APP.developer.contains("ArtCraft"));
+    assert_eq!(photocraft_engine::updates_cmds::RELEASES, "https://github.com/Teddy-ing/komaphone/releases");
+
     let services = native(None);
-    assert!(services.check_updates.is_none());
+    assert!(services.check_updates.is_some(), "native Komaphone exposes its GitHub Releases update check");
     let mut app = PhotocraftApp::new(Session::new(), services);
     let status = app.run("updates.status", json!({})).unwrap();
-    assert_eq!(status["supported"], false, "the installed app must not advertise an upstream release channel");
-    assert!(app.run("help.checkForUpdates", json!({})).is_err(), "manual update checks must remain unavailable too");
+    assert_eq!(status["supported"], true, "updates.status must advertise Komaphone release checks");
+    assert_eq!(status["result"]["status"], "idle", "querying status must not start a network request");
 }
 
 #[test]

@@ -72,11 +72,12 @@ fn update_changes_only_versioned_program_directory_and_preserves_data() {
 fn process_environment_removes_legacy_trust_and_keeps_local_storage() {
     let fixture = Fixture::new(b"v1");
     let destination = temp_root();
-    let command = app_command(&fixture.root.join("candidate/photocraft.exe"), &destination, true).unwrap();
+    let command = app_command(&fixture.root.join("candidate/photocraft.exe"), &destination, true, None, false).unwrap();
     let environment = command.get_envs().collect::<BTreeMap<_, _>>();
-    for name in ["KOMAPHONE_TRUSTED_CERT", "KOMAPHONE_SERVICE_ENDPOINT", "PHOTOCRAFT_CONTROL_TOKEN"] {
+    for name in ["KOMAPHONE_TRUSTED_CERT", "KOMAPHONE_SERVICE_ENDPOINT", "PHOTOCRAFT_CONTROL_TOKEN", "KOMAPHONE_FORWARD_ONLY"] {
         assert_eq!(environment.get(std::ffi::OsStr::new(name)), Some(&None));
     }
+    assert_eq!(environment.get(std::ffi::OsStr::new("KOMAPHONE_SINGLE_INSTANCE")), Some(&Some(std::ffi::OsStr::new("1"))));
     assert_eq!(command.get_current_dir(), Some(destination.join("exports").as_path()));
     assert_eq!(environment.get(std::ffi::OsStr::new("KOMAPHONE_EXPORTS_DIR")), Some(&Some(destination.join("exports").as_os_str())));
     let config_path = fixture.root.join("candidate").join("google-desktop-client.json");
@@ -137,7 +138,7 @@ fn relative_export_survives_restart_outside_verified_programs() {
     let fixture = Fixture::new(b"v1");
     let destination = temp_root();
     prepare(&fixture.root, &destination, fixture.package()).unwrap();
-    let output = app_command(&std::env::current_exe().unwrap(), &destination, false)
+    let output = app_command(&std::env::current_exe().unwrap(), &destination, false, None, false)
         .unwrap()
         .args(["--exact", "tests::relative_export_survives_restart_outside_verified_programs"])
         .env(CHILD, "1")
@@ -183,10 +184,98 @@ fn export_junction_and_ancestor_are_rejected_without_touching_target() {
     let exports = root.join("exports");
     let result = Command::new("cmd.exe").args(["/D", "/C", "mklink", "/J"]).arg(&exports).arg(&outside).output().unwrap();
     assert!(result.status.success());
-    assert!(app_command(Path::new("unused.exe"), &root, false).is_err());
-    assert!(app_command(Path::new("unused.exe"), &exports.join("nested"), false).is_err());
+    assert!(app_command(Path::new("unused.exe"), &root, false, None, false).is_err());
+    assert!(app_command(Path::new("unused.exe"), &exports.join("nested"), false, None, false).is_err());
     assert_eq!(fs::read(outside.join("keep")).unwrap(), b"preserved");
     fs::remove_dir(exports).unwrap();
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
+fn launch_arg_accepts_only_validated_komaphone_join_uris() {
+    assert_eq!(parse_launch_arg(["Start-Komaphone.exe"]).unwrap(), None);
+    assert_eq!(parse_launch_arg(["Start-Komaphone.exe", "komaphone://join/ABCD-EFGH"]).unwrap().as_deref(), Some("komaphone://join/ABCD-EFGH"));
+    assert_eq!(
+        parse_launch_arg(["Start-Komaphone.exe", "KOMAPHONE://join/ABCD-EFGH?endpoint=https%3A%2F%2Fkomaphone.tedsoftware.org"]).unwrap().as_deref(),
+        Some("KOMAPHONE://join/ABCD-EFGH?endpoint=https%3A%2F%2Fkomaphone.tedsoftware.org")
+    );
+    let oversized = format!("komaphone://join/{}", "A".repeat(MAX_DEEP_LINK_BYTES));
+    for bad in [
+        "",
+        "--safe-gpu",
+        "C:\\art\\drawing.pcraft",
+        "https://komaphone.tedsoftware.org",
+        "komaphone://open/ABCD-EFGH",
+        "komaphone://join/",
+        "komaphone://join/ABCD-EFGH/extra",
+        "komaphone://join/../secret",
+        "komaphone://join/ABCD EFGH",
+        "komaphone://join/ABCD\"EFGH",
+        "komaphone://user@join/ABCD-EFGH",
+        "komaphone://join/ABCD-EFGH#frag",
+        "komaphone://join/ABCD-EFGH?other=1",
+        "komaphone://join/ABCD-EFGH?endpoint=https://a.test&extra=2",
+        &oversized,
+    ] {
+        assert!(parse_launch_arg(["Start-Komaphone.exe", bad]).is_err(), "must reject {bad:?}");
+    }
+    assert!(parse_launch_arg(["Start-Komaphone.exe", "komaphone://join/ABCD-EFGH", "komaphone://join/WXYZ-2345"]).is_err());
+}
+
+#[test]
+fn uri_registration_commands_quote_launcher_path_and_reject_unsafe_paths() {
+    let exe = PathBuf::from(if cfg!(windows) { r"C:\Users\Friend\Komaphone v0.21\Start-Komaphone.exe" } else { "/opt/komaphone/Start-Komaphone.exe" });
+    let cmds = uri_registration_commands(&exe).unwrap();
+    assert_eq!(cmds.len(), 4);
+    assert_eq!(cmds[0][1], r"HKCU\Software\Classes\komaphone");
+    assert_eq!(cmds[1][3], "URL Protocol");
+    assert_eq!(cmds[1][7], "");
+    assert_eq!(cmds[3][1], r"HKCU\Software\Classes\komaphone\shell\open\command");
+    assert_eq!(cmds[3][6], format!("\"{}\" \"%1\"", exe.display()));
+
+    assert!(uri_registration_commands(Path::new("relative\\Start-Komaphone.exe")).is_err());
+    assert!(
+        uri_registration_commands(Path::new(if cfg!(windows) { r#"C:\bad"quote\Start-Komaphone.exe"# } else { "/bad\"quote/Start-Komaphone.exe" })).is_err()
+    );
+    assert!(uri_registration_commands(Path::new(if cfg!(windows) { r"C:\Users\Friend\Start-Komaphone.bat" } else { "/opt/Start-Komaphone.sh" })).is_err());
+}
+
+#[test]
+fn app_command_forwards_deep_link_and_sets_forward_only_mode() {
+    let fixture = Fixture::new(b"v1");
+    let destination = temp_root();
+    let uri = "komaphone://join/ABCD-EFGH";
+    let cold = app_command(&fixture.root.join("candidate/photocraft.exe"), &destination, false, Some(uri), false).unwrap();
+    assert_eq!(cold.get_args().collect::<Vec<_>>(), [std::ffi::OsStr::new(uri)]);
+    let cold_env = cold.get_envs().collect::<BTreeMap<_, _>>();
+    assert_eq!(cold_env.get(std::ffi::OsStr::new("KOMAPHONE_SINGLE_INSTANCE")), Some(&Some(std::ffi::OsStr::new("1"))));
+    assert_eq!(cold_env.get(std::ffi::OsStr::new("KOMAPHONE_FORWARD_ONLY")), Some(&None));
+
+    let warm = app_command(&fixture.root.join("candidate/photocraft.exe"), &destination, true, Some(uri), true).unwrap();
+    // Forward-only handoff omits --safe-gpu and passes only the validated URI plus KOMAPHONE_FORWARD_ONLY=1.
+    assert_eq!(warm.get_args().collect::<Vec<_>>(), [std::ffi::OsStr::new(uri)]);
+    let warm_env = warm.get_envs().collect::<BTreeMap<_, _>>();
+    assert_eq!(warm_env.get(std::ffi::OsStr::new("KOMAPHONE_SINGLE_INSTANCE")), Some(&Some(std::ffi::OsStr::new("1"))));
+    assert_eq!(warm_env.get(std::ffi::OsStr::new("KOMAPHONE_FORWARD_ONLY")), Some(&Some(std::ffi::OsStr::new("1"))));
+    fs::remove_dir_all(destination).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn warm_start_when_profile_locked_returns_none_and_never_logs_raw_invite_code() {
+    let fixture = Fixture::new(b"v1");
+    let destination = temp_root();
+    let _held = try_lock_profile(&destination).unwrap().unwrap();
+    assert!(try_lock_profile(&destination).unwrap().is_none(), "second lock attempt must detect running launcher");
+    // Without a deep link, a locked profile still refuses to launch a second window.
+    assert!(launch(&fixture.root, &destination, false, fixture.package(), None, None).is_err());
+    // With a deep link but no installed verified program yet, launch fails safely without mutating the locked profile.
+    let secret = "komaphone://join/SECRET-CODE-9999";
+    assert!(launch(&fixture.root, &destination, false, fixture.package(), Some(secret), None).is_err());
+    if let Ok(log) = fs::read_to_string(destination.join("launcher-log.txt")) {
+        assert!(!log.contains("SECRET-CODE-9999"), "launcher log must never store raw invite secrets");
+    }
+    drop(_held);
+    fs::remove_dir_all(destination).unwrap();
 }

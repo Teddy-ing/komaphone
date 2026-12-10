@@ -204,7 +204,8 @@ fn append_event(destination: &Path, value: serde_json::Value) -> Result<()> {
 
 /// Keep one launcher/app pair per profile. The OS releases this exclusive handle
 /// on a crash; an existing empty file is not a stale PID lock and can be reused.
-fn lock_profile(destination: &Path) -> Result<File> {
+/// Returns `Ok(None)` on Windows when another Komaphone launcher already holds the lock.
+fn try_lock_profile(destination: &Path) -> Result<Option<File>> {
     ensure_directory(destination)?;
     let path = destination.join("launcher.lock");
     check_ancestors(&path)?;
@@ -218,6 +219,17 @@ fn lock_profile(destination: &Path) -> Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0);
     }
-    options.open(&path).map_err(|e| format!("Cannot exclusively open this profile; close its existing Komaphone window before relaunching: {e}"))
+    match options.open(&path) {
+        Ok(file) => Ok(Some(file)),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+        Err(e) => Err(format!("Cannot exclusively open this profile; close its existing Komaphone window before relaunching: {e}")),
+    }
+}
+
+#[cfg(test)]
+fn lock_profile(destination: &Path) -> Result<File> {
+    try_lock_profile(destination)?
+        .ok_or_else(|| "Cannot exclusively open this profile; close its existing Komaphone window before relaunching".into())
 }
 

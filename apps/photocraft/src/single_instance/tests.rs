@@ -381,3 +381,34 @@ fn komaphone_deep_link_uris_are_not_absolutized_and_forward_verbatim() {
     drop(primary);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn komaphone_forward_only_delivers_links_and_never_starts_duplicate_primary() {
+    let uri = "komaphone://join/WXYZ-2345";
+    let dir = temp_dir("komaphone-forward-only");
+
+    // Without a running primary, forward_only fails cleanly and leaves no lock or instance.json.
+    assert!(forward_only(&dir, &[uri.to_string()], Timing { handoff: Duration::from_millis(250), ..FAST }).is_err());
+    assert!(!dir.join(INFO_FILE).exists());
+
+    // With a running primary, forward_only delivers the URI verbatim and succeeds.
+    let primary = primary(&dir);
+    let mut ui = primary.connect(&egui::Context::default());
+    let dir_clone = dir.clone();
+    let sender = std::thread::spawn(move || forward_only(&dir_clone, &[uri.to_string()], TIMING));
+    assert_eq!(drain(&mut ui, 1), vec![OsEvent::Open(vec![uri.to_string()])]);
+    assert_eq!(sender.join().unwrap(), Ok(()));
+    drop(primary);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launcher_single_instance_opt_in_requires_override_dir_and_explicit_flag() {
+    assert!(launcher_profile_opt_in(true, Some("1")));
+    assert!(launcher_profile_opt_in(true, Some(" true ")));
+    assert!(!launcher_profile_opt_in(false, Some("1")));
+    assert!(!launcher_profile_opt_in(true, None));
+    assert!(!launcher_profile_opt_in(true, Some("")));
+    assert!(!launcher_profile_opt_in(true, Some("0")));
+    assert!(!launcher_profile_opt_in(true, Some("false")));
+}

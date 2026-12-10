@@ -133,6 +133,16 @@ pub fn home(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         if response.clicked() {
             crate::komaphone_world::open(app);
         }
+        if menus::is_enabled(app, "help.checkForUpdates") {
+            ui.add_space(6.0);
+            let response = ui.button("Check for updates");
+            remember(ui, "home.updates", &response);
+            if response.clicked()
+                && let Err(error) = menus::invoke(app, ui.ctx(), "help.checkForUpdates", json!({}))
+            {
+                app.ui.status = error;
+            }
+        }
         ui.add_space(12.0);
         ui.label(RichText::new("Your local drawings stay saved when the service is unavailable.").color(tokens.text_dim));
         ui.add_space(24.0);

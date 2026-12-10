@@ -1,39 +1,72 @@
 //! One background check at startup and a non-modal window for release information.
 
-use photocraft_engine::updates_cmds::Status;
+use photocraft_engine::party::room::Phase;
+use photocraft_engine::updates_cmds::{Release, Status};
 use serde_json::Value;
 
 use crate::PhotocraftApp;
 
+#[derive(Default)]
 pub(crate) struct Runtime {
     startup_checked: bool,
     notified_version: Option<String>,
-    /// The startup prompt and the self-update behind it (desktop).
+    manual_check: bool,
+    deferred_release: Option<Release>,
+    /// Browser-download release prompt for desktop builds (never in-place self-replacement).
     #[cfg(not(target_arch = "wasm32"))]
-    updater: craft_update::updater::Updater,
+    prompt: Option<craft_update::StartupPrompt>,
 }
 
-impl Default for Runtime {
-    fn default() -> Self {
-        Self {
-            startup_checked: false,
-            notified_version: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            updater: craft_update::updater::Updater::new(&crate::UPDATE_APP, photocraft_engine::build_info::VERSION),
-        }
+impl Runtime {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prompt_open(&self) -> bool {
+        self.prompt.is_some()
     }
 }
 
 /// The release the engine found, as `craft-update` knows it.
 #[cfg(not(target_arch = "wasm32"))]
-fn release_of(found: &photocraft_engine::updates_cmds::Release) -> craft_update::Release {
+fn release_of(found: &Release) -> craft_update::Release {
     craft_update::Release {
         tag: format!("v{}", found.version),
         version: craft_update::parse_version(&found.version),
-        name: format!("PhotoCraft {}", found.version),
+        name: format!("Komaphone {}", found.version),
         html_url: found.url.clone(),
         ..Default::default()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_prompt(app: &mut PhotocraftApp, release: &Release) {
+    let mut prompt = craft_update::StartupPrompt::new(&crate::UPDATE_APP, release_of(release), photocraft_engine::build_info::VERSION);
+    // Komaphone distributes verified launcher ZIPs via GitHub Releases; open the verified
+    // release page rather than attempting in-place self-replacement of hash-pinned binaries.
+    prompt.is_self_updating = false;
+    app.updates_rt.prompt = Some(prompt);
+}
+
+/// Avoid interrupting active drawing, stranded-draft recovery, playback, live party rounds,
+/// or blocking file/close prompts with an automatic update dialog.
+fn should_defer_prompt(app: &PhotocraftApp) -> bool {
+    app.ui.world.unfinished()
+        || app.ui.canvas.has_uncommitted_drawing()
+        || crate::komaphone_workspace::editing_in_progress(app)
+        || app.session.worlds.tour_playback.is_some()
+        || app.session.worlds.active.as_ref().is_some_and(|a| a.viewer.review.as_ref().and_then(|r| r.interval.as_ref()).is_some_and(|i| i.playing))
+        || app.session.rooms.status.room.as_ref().is_some_and(|room| matches!(room.phase, Phase::Drawing | Phase::Transfer))
+        || app.discard.is_some()
+        || app.ui.world.close_prompt
+        || app.ui.canvas.close_prompt
+        || app.file_dialog_open()
+}
+
+fn present_release(app: &mut PhotocraftApp, release: &Release) {
+    app.updates_rt.notified_version = Some(release.version.clone());
+    app.updates_rt.manual_check = false;
+    app.updates_rt.deferred_release = None;
+    app.ui.updates_open = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    open_prompt(app, release);
 }
 
 pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, params: Value) -> Result<Value, String> {
@@ -49,8 +82,10 @@ pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, params: Value
     if result.is_ok() || failed_to_start {
         app.ui.updates_open = true;
         app.updates_rt.startup_checked = true;
-        // A release the user dismissed is offered again by a manual check.
+        app.updates_rt.manual_check = true;
+        // A release the user dismissed or deferred is offered again by a manual check.
         app.updates_rt.notified_version = None;
+        app.updates_rt.deferred_release = None;
     }
     result
 }
@@ -58,13 +93,26 @@ pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, params: Value
 pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     // `updates.status` also polls (automation may consume the result before this frame).
     app.session.updates.poll();
-    if let Status::Available { release } = &app.session.updates.status
+    let available = match &app.session.updates.status {
+        Status::Available { release } if app.updates_rt.notified_version.as_ref() != Some(&release.version) => Some(release.clone()),
+        Status::Checking => None,
+        _ => {
+            app.updates_rt.manual_check = false;
+            None
+        }
+    };
+    if let Some(release) = available {
+        if !app.updates_rt.manual_check && should_defer_prompt(app) {
+            app.updates_rt.deferred_release = Some(release);
+        } else {
+            present_release(app, &release);
+        }
+    } else if app.updates_rt.deferred_release.is_some()
+        && !should_defer_prompt(app)
+        && let Some(release) = app.updates_rt.deferred_release.take()
         && app.updates_rt.notified_version.as_ref() != Some(&release.version)
     {
-        app.updates_rt.notified_version = Some(release.version.clone());
-        app.ui.updates_open = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        app.updates_rt.updater.offer(release_of(release));
+        present_release(app, &release);
     }
     if app.session.updates.check.is_none() {
         return;
@@ -86,26 +134,29 @@ pub(crate) fn show(_app: &mut PhotocraftApp, _ctx: &egui::Context) {}
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let mut download: Option<String> = None;
-    {
-        let was_open = app.updates_rt.updater.prompt_open();
-        app.updates_rt.updater.tick(ctx);
-        // The restart helper is scheduled before the app closes, so no update starts over unsaved work.
-        let clean = !app.has_unsaved_work();
-        match app.updates_rt.updater.show_if(ctx, clean) {
-            craft_update::updater::Action::None => {}
-            craft_update::updater::Action::OpenUrl(url) => download = Some(url),
-            // The guarded close path asks about unsaved work and waits for saves; the restart helper
-            // relaunches once the process exits.
-            craft_update::updater::Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+    let mut dismiss = false;
+    if let Some(prompt) = app.updates_rt.prompt.as_mut() {
+        match prompt.show(ctx) {
+            craft_update::StartupPromptResponse::Pending => {}
+            // Defense in depth: Komaphone never self-replaces hash-pinned launcher binaries;
+            // both Download and any fallback action open the verified GitHub Release page.
+            craft_update::StartupPromptResponse::Download | craft_update::StartupPromptResponse::UpdateAndRestart => {
+                download = Some(prompt.release.html_url.clone());
+                dismiss = true;
+            }
+            craft_update::StartupPromptResponse::Later => {
+                dismiss = true;
+            }
         }
-        if was_open && !app.updates_rt.updater.prompt_open() {
-            app.ui.updates_open = false;
-        }
+    }
+    if dismiss {
+        app.updates_rt.prompt = None;
+        app.ui.updates_open = false;
     }
     if let Some(url) = download {
         crate::links::open(app, ctx, &url);
     }
-    if app.updates_rt.updater.prompt_open() {
+    if app.updates_rt.prompt_open() {
         return;
     }
     if app.ui.updates_open {
@@ -137,7 +188,7 @@ fn check_status(status: &Status) -> craft_update::updater::Status {
 mod tests {
     use super::*;
     use crate::{Services, menus};
-    use photocraft_engine::{Session, updates_cmds::Release};
+    use photocraft_engine::Session;
     use std::sync::{Arc, Mutex, mpsc};
 
     type Sender = Arc<Mutex<Option<mpsc::Sender<photocraft_engine::updates_cmds::CheckResult>>>>;
@@ -236,7 +287,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .send(Ok(Some(Release { version: "99.0.0".into(), url: "https://github.com/storytold/photocraft/releases/tag/v99.0.0".into() })))
+            .send(Ok(Some(Release { version: "99.0.0".into(), url: "https://github.com/Teddy-ing/komaphone/releases/tag/v99.0.0".into() })))
             .unwrap();
         app.run("updates.status", serde_json::json!({})).unwrap();
         at(&mut app, &ctx, 1.0);
@@ -248,7 +299,7 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn startup_update_prompt_appears_and_can_be_dismissed() {
+    fn startup_update_prompt_uses_komaphone_branding_and_browser_download_only() {
         let (mut app, _, sender) = app();
         let ctx = egui::Context::default();
         at(&mut app, &ctx, 0.0);
@@ -257,17 +308,68 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .send(Ok(Some(Release { version: "99.0.0".into(), url: "https://github.com/storytold/photocraft/releases/tag/v99.0.0".into() })))
+            .send(Ok(Some(Release { version: "99.0.0".into(), url: "https://github.com/Teddy-ing/komaphone/releases/tag/v99.0.0".into() })))
             .unwrap();
         at(&mut app, &ctx, 1.0);
-        assert!(app.updates_rt.updater.prompt_open(), "startup prompt initialized on available release");
+        let prompt = app.updates_rt.prompt.as_ref().expect("startup prompt initialized on available release");
+        assert!(!prompt.is_self_updating, "Komaphone must open GitHub Releases instead of in-place self-updating");
+        assert_eq!(prompt.app.name, "Komaphone");
+        assert_eq!(prompt.app.repo, "Teddy-ing/komaphone");
+        assert!(!prompt.app.developer.contains("ArtCraft"));
+        assert_eq!(prompt.release.name, "Komaphone 99.0.0");
+        assert_eq!(prompt.release.html_url, "https://github.com/Teddy-ing/komaphone/releases/tag/v99.0.0");
 
-        // Rendering show() renders the prompt modal
+        // Rendering show() renders the prompt modal cleanly without self-update triggers.
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             show(&mut app, ui.ctx());
         });
         output.textures_delta.clear();
-        assert!(app.updates_rt.updater.prompt_open());
+        assert!(app.updates_rt.prompt_open());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn automatic_update_prompt_defers_while_active_prompt_or_session_busy_and_opens_when_idle() {
+        let (mut app, _, sender) = app();
+        let ctx = egui::Context::default();
+        // Simulate an active blocking Shared Canvas close prompt while the startup check completes.
+        app.ui.world.close_prompt = true;
+        at(&mut app, &ctx, 0.0);
+        sender
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(Ok(Some(Release { version: "99.0.0".into(), url: "https://github.com/Teddy-ing/komaphone/releases/tag/v99.0.0".into() })))
+            .unwrap();
+        at(&mut app, &ctx, 1.0);
+        assert!(!app.updates_rt.prompt_open(), "automatic prompt must wait while active session work/prompt is open");
+        assert!(!app.ui.updates_open);
+
+        // Once the active prompt finishes, the deferred release prompt appears once.
+        app.ui.world.close_prompt = false;
+        at(&mut app, &ctx, 2.0);
+        assert!(app.updates_rt.prompt_open(), "deferred prompt must open once idle");
+        assert!(app.ui.updates_open);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn manual_check_for_updates_opens_prompt_without_deferral() {
+        let (mut app, _, sender) = app();
+        let ctx = egui::Context::default();
+        app.session.edit_prefs(|p| p.general.automatically_check_updates = false);
+        app.ui.world.close_prompt = true;
+        menus::invoke(&mut app, &ctx, "help.checkForUpdates", serde_json::json!({})).unwrap();
+        sender
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(Ok(Some(Release { version: "99.0.0".into(), url: "https://github.com/Teddy-ing/komaphone/releases/tag/v99.0.0".into() })))
+            .unwrap();
+        at(&mut app, &ctx, 1.0);
+        assert!(app.updates_rt.prompt_open(), "explicit user check must display immediately");
     }
 
     #[test]

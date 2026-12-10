@@ -181,6 +181,14 @@ fn env_launch_options_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> 
     ENV_LAUNCH_OPTIONS.iter().filter(|(name, _, is_on)| get(name).is_some_and(|v| is_on(&v.to_string_lossy()))).map(|(_, option, _)| *option).collect()
 }
 
+/// Whether a `PHOTOCRAFT_CONFIG_DIR` override explicitly opts into single-instance IPC.
+/// Used by `Start-Komaphone.exe` for its per-user isolated profile (`%LOCALAPPDATA%\Komaphone\<profile>\config`)
+/// so `komaphone://` deep links hand off cleanly to an already-running Komaphone window while
+/// keeping portable copies and arbitrary config overrides isolated.
+pub fn launcher_profile_opt_in(is_override_dir: bool, env_value: Option<&str>) -> bool {
+    is_override_dir && env_value.is_some_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
 /// Why this launch runs as its own instance, or `None` to take part in single-instance.
 pub fn skip_reason(c: &LaunchContext) -> Option<String> {
     if !c.per_user_settings {
@@ -313,6 +321,25 @@ impl Shared {
 /// Become the running instance under `dir` or hand `paths` (absolute) to the one that is.
 pub fn claim(dir: &Path, paths: &[String]) -> Launch {
     claim_with(dir, paths, TIMING)
+}
+
+/// Forward `paths` to an already-running primary under `dir` without ever acquiring the
+/// primary lock or opening a second window over a launcher-locked profile.
+pub fn forward_only(dir: &Path, paths: &[String], timing: Timing) -> Result<(), String> {
+    let deadline = Instant::now() + timing.handoff;
+    let mut last = "no running Komaphone instance found".to_string();
+    loop {
+        if let Some((endpoint, token)) = read_info(dir) {
+            match send(&endpoint, &token, paths, deadline) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the running Komaphone didn't take the link ({last})"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// [`claim`] with explicit timeouts, over the transport this process would use ([`transport`]).

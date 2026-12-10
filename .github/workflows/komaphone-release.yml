@@ -1,0 +1,248 @@
+name: Komaphone Windows Release
+
+# Builds the verified Windows x64 Komaphone candidate ZIP via scripts/komaphone/package-k65-candidate.ps1
+# and creates or updates a Draft GitHub Release on Teddy-ing/komaphone. Existing Komaphone clients ignore
+# draft releases until the owner reviews the server state and publishes the release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v0.21.0; empty uses v<Cargo.toml version>)"
+        type: string
+        default: ""
+      milestone:
+        description: "Candidate presentation milestone"
+        type: choice
+        default: "K7"
+        options:
+          - "K7"
+          - "K6.5"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: komaphone-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+  PHOTOCRAFT_NO_PRINT: "1"
+
+jobs:
+  windows-release:
+    name: Build & Draft Windows Candidate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag and workspace version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MILESTONE: ${{ inputs.milestone }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not read [workspace.package] version from Cargo.toml.'
+          }
+          $crateVersion = $Matches[1]
+          $expectedTag = "v$crateVersion"
+
+          $tag = if ($env:EVENT_NAME -eq 'push') {
+            $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $env:INPUT_TAG.Trim()
+          } else {
+            $expectedTag
+          }
+
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+            throw "Release tag '$tag' must be a valid semantic version tag (for example v0.21.0)."
+          }
+          if ($tag -cne $expectedTag) {
+            throw "Release tag '$tag' does not match [workspace.package] version '$crateVersion' (expected '$expectedTag'). Bump Cargo.toml before tagging so clients do not loop on updates."
+          }
+
+          $milestone = if ([string]::IsNullOrWhiteSpace($env:INPUT_MILESTONE)) { 'K7' } else { $env:INPUT_MILESTONE }
+          if ($milestone -notin @('K7', 'K6.5')) {
+            throw "Unsupported milestone '$milestone'."
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$crateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "milestone=$milestone" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Preparing Komaphone release $tag (workspace version $crateVersion, milestone $milestone)."
+
+      - name: Check required Google Desktop client configuration secret
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.KOMAPHONE_GOOGLE_DESKTOP_CLIENT_JSON }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GOOGLE_CLIENT_JSON)) {
+            throw 'Repository secret KOMAPHONE_GOOGLE_DESKTOP_CLIENT_JSON is not set. Add the pinned Google Desktop installed-client JSON as an Actions secret before running this workflow.'
+          }
+          Write-Host 'KOMAPHONE_GOOGLE_DESKTOP_CLIENT_JSON secret is present.'
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-komaphone-release
+          shared-key: windows-x64-release
+
+      - name: Run pre-release gates and fetch launcher dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo xtask layers
+          cargo test -p photocraft --bins --tests --locked
+          cargo fetch --manifest-path scripts/komaphone/k65-launcher/Cargo.toml --locked
+          & scripts/komaphone/test-candidate-presentation.ps1
+          & scripts/komaphone/k65-launcher/test-google-config.ps1
+          & scripts/komaphone/k65-launcher/test-build-environment.ps1
+
+      - name: Build Windows x64 Komaphone binary
+        id: build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item -LiteralPath 'Env:CRAFT_FONTS_DIR' -ErrorAction SilentlyContinue
+          cargo build --release --locked -p photocraft --bin photocraft
+          $exe = [IO.Path]::GetFullPath('target/release/photocraft.exe')
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Expected release binary missing: $exe"
+          }
+          $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToUpperInvariant()
+          "exe=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Built photocraft.exe (SHA256: $sha)."
+
+      - name: Package verified Windows candidate ZIP
+        id: package
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.KOMAPHONE_GOOGLE_DESKTOP_CLIENT_JSON }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          MILESTONE: ${{ steps.meta.outputs.milestone }}
+          APP_EXE: ${{ steps.build.outputs.exe }}
+          APP_SHA256: ${{ steps.build.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          Remove-Item -LiteralPath 'Env:CRAFT_FONTS_DIR' -ErrorAction SilentlyContinue
+
+          $outRoot = Join-Path $env:RUNNER_TEMP ('komaphone-release-' + [Guid]::NewGuid().ToString('N'))
+          [IO.Directory]::CreateDirectory($outRoot) | Out-Null
+          $destBase = Join-Path $outRoot "komaphone-$($env:RELEASE_TAG)-windows-x64"
+          $tempSecret = Join-Path $env:RUNNER_TEMP ('.komaphone-google-client-' + [Guid]::NewGuid().ToString('N') + '.json')
+
+          try {
+            $utf8NoBom = [Text.UTF8Encoding]::new($false)
+            [IO.File]::WriteAllText($tempSecret, $env:GOOGLE_CLIENT_JSON, $utf8NoBom)
+
+            $result = & scripts/komaphone/package-k65-candidate.ps1 `
+              -AppExe $env:APP_EXE `
+              -AppSha256 $env:APP_SHA256 `
+              -Destination $destBase `
+              -GoogleClientJson $tempSecret `
+              -Milestone $env:MILESTONE `
+              -ProfileName 'k65-hosted'
+          } finally {
+            if (Test-Path -LiteralPath $tempSecret) {
+              Remove-Item -LiteralPath $tempSecret -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $zipPath = $result.zip
+          $zipName = [IO.Path]::GetFileName($zipPath)
+          $zipSha = $result.zipSha256.ToUpperInvariant()
+          $shaSumsPath = Join-Path $outRoot 'SHA256SUMS.txt'
+          $transferShaPath = Join-Path $result.destination 'TRANSFER-SHA256SUMS'
+          $utf8NoBom = [Text.UTF8Encoding]::new($false)
+          [IO.File]::WriteAllText($shaSumsPath, "$zipSha  $zipName`n", $utf8NoBom)
+
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "shasums_path=$shaSumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "transfer_shasums_path=$transferShaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Packaged $zipName (SHA256: $zipSha, $($result.files) verified files)."
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MILESTONE: ${{ steps.meta.outputs.milestone }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.package.outputs.zip_sha256 }}
+          SHASUMS_PATH: ${{ steps.package.outputs.shasums_path }}
+          TRANSFER_SHASUMS_PATH: ${{ steps.package.outputs.transfer_shasums_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes = @"
+          ## Komaphone $($env:RELEASE_TAG) (Windows x64)
+
+          - **Package:** ``$($env:ZIP_NAME)``
+          - **ZIP SHA256:** ``$($env:ZIP_SHA256)``
+          - **Hosted service:** https://komaphone.tedsoftware.org
+          - **Milestone:** $($env:MILESTONE)
+
+          ### Install or Upgrade
+          1. Download and extract the full ZIP archive.
+          2. Double-click ``Start-Komaphone.exe`` (use ``Start-Komaphone-Safe-GPU.exe`` only if you hit a graphics driver issue).
+          3. Your existing drawings, profile, and settings in ``%LOCALAPPDATA%\Komaphone\k65-hosted`` are preserved automatically.
+          4. First launch registers ``komaphone://`` invite links for your Windows user account so clicking shared canvas invite links opens directly in Komaphone.
+
+          ### Publishing Note
+          This release starts as a **Draft** so existing clients do not prompt to update until the owner confirms the hosted server is ready and clicks **Publish release**.
+          "@
+          $utf8NoBom = [Text.UTF8Encoding]::new($false)
+          [IO.File]::WriteAllText($notesPath, $notes, $utf8NoBom)
+
+          $existingJson = $null
+          try {
+            $existingJson = & gh release view $env:RELEASE_TAG --repo $env:REPO --json isDraft 2>$null
+          } catch {
+            $existingJson = $null
+          }
+
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingJson)) {
+            $parsed = $existingJson | ConvertFrom-Json
+            if (-not $parsed.isDraft) {
+              throw "Release $($env:RELEASE_TAG) is already published. Create a new version tag instead of overwriting a published release."
+            }
+            & gh release upload $env:RELEASE_TAG $env:ZIP_PATH $env:SHASUMS_PATH $env:TRANSFER_SHASUMS_PATH --repo $env:REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to upload assets to existing draft release.' }
+            & gh release edit $env:RELEASE_TAG --repo $env:REPO --title "Komaphone $($env:RELEASE_TAG)" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to update existing draft release notes.' }
+          } else {
+            & gh release create $env:RELEASE_TAG $env:ZIP_PATH $env:SHASUMS_PATH $env:TRANSFER_SHASUMS_PATH `
+              --repo $env:REPO `
+              --draft `
+              --title "Komaphone $($env:RELEASE_TAG)" `
+              --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to create draft GitHub Release.' }
+          }

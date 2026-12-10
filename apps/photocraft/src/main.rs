@@ -208,9 +208,12 @@ fn attach_log_file(logger: Option<&'static logging::AppLogger>) {
     }
 }
 
-/// One PhotoCraft per user (#3708). Only with the per-user settings folder (a portable copy's may
-/// be shared between users), and not for automation, `--new-instance` or per-process options.
-/// `Break` when the files were handed to the running PhotoCraft and this launch is done.
+/// One PhotoCraft per user (#3708). Only with the per-user settings folder (or an explicit
+/// Komaphone launcher profile opt-in via `KOMAPHONE_SINGLE_INSTANCE=1`), and not for automation,
+/// `--new-instance` or per-process options.
+/// `Break(Ok(()))` when the files/links were handed to the running window and this launch is done;
+/// `Break(Err(_))` when `KOMAPHONE_FORWARD_ONLY=1` could not reach the running window so a
+/// duplicate process never touches a launcher-locked profile.
 #[cfg(not(target_os = "macos"))]
 fn claim_single_instance(
     files: &[String],
@@ -218,21 +221,43 @@ fn claim_single_instance(
     control: bool,
     unreadable_paths: bool,
     mut launch_options: Vec<launch_args::PerProcess>,
-) -> std::ops::ControlFlow<(), Option<single_instance::Primary>> {
+) -> std::ops::ControlFlow<Result<(), String>, Option<single_instance::Primary>> {
     use std::ops::ControlFlow::{Break, Continue};
     let new_instance_env = std::env::var("PHOTOCRAFT_NEW_INSTANCE").ok();
+    let launcher_env = std::env::var("KOMAPHONE_SINGLE_INSTANCE").ok();
+    let launcher_opt_in = single_instance::launcher_profile_opt_in(app_dirs::current().mode == app_dirs::Mode::Override, launcher_env.as_deref());
+    let forward_only = std::env::var("KOMAPHONE_FORWARD_ONLY").ok().is_some_and(|v| matches!(v.trim(), "1" | "true"));
     // A variable documented as the equivalent of a per-launch flag counts as that flag: a
     // launch that sets only `PHOTOCRAFT_PRESENT_MODE` (say) has per-process options too, so it
     // keeps its own process instead of handing its files over and being ignored.
     launch_options.extend_from_slice(&single_instance::env_launch_options());
     let context = single_instance::LaunchContext {
-        per_user_settings: app_dirs::current().mode == app_dirs::Mode::Platform,
+        per_user_settings: app_dirs::current().mode == app_dirs::Mode::Platform || launcher_opt_in,
         new_instance_flag: new_instance,
         new_instance_env: new_instance_env.as_deref(),
         control,
         unreadable_paths,
         launch_options: &launch_options,
     };
+    if forward_only {
+        if let Some(reason) = single_instance::skip_reason(&context) {
+            return Break(Err(format!("cannot forward link to running Komaphone: {reason}")));
+        }
+        let Some(dir) = services::config_dir() else {
+            return Break(Err("cannot forward link to running Komaphone: no config directory".into()));
+        };
+        let paths: Vec<String> = files.iter().map(|f| single_instance::absolute(f)).collect();
+        return match single_instance::forward_only(&dir, &paths, single_instance::TIMING) {
+            Ok(()) => {
+                log::info!("handed {} item(s) to the running Komaphone", paths.len());
+                Break(Ok(()))
+            }
+            Err(reason) => {
+                log::warn!("could not forward link to running Komaphone: {reason}");
+                Break(Err(reason))
+            }
+        };
+    }
     match (single_instance::skip_reason(&context), services::config_dir()) {
         (Some(reason), _) => {
             log::info!("running as a separate PhotoCraft: {reason}");
@@ -244,7 +269,7 @@ fn claim_single_instance(
             match single_instance::claim(&dir, &paths) {
                 single_instance::Launch::Forwarded => {
                     log::info!("handed {} file(s) to the running PhotoCraft", paths.len());
-                    Break(())
+                    Break(Ok(()))
                 }
                 single_instance::Launch::Primary(primary) => Continue(Some(primary)),
                 single_instance::Launch::Standalone(reason) => {
@@ -385,7 +410,11 @@ fn main() -> eframe::Result {
     // launch become the primary.
     #[cfg(not(target_os = "macos"))]
     let single_instance = match claim_single_instance(&files, new_instance, control_port.is_some(), !unreadable_paths.is_empty(), launch_options) {
-        std::ops::ControlFlow::Break(()) => return Ok(()),
+        std::ops::ControlFlow::Break(Ok(())) => return Ok(()),
+        std::ops::ControlFlow::Break(Err(reason)) => {
+            eprintln!("komaphone: {reason}");
+            std::process::exit(3);
+        }
         std::ops::ControlFlow::Continue(primary) => primary,
     };
     #[cfg(not(target_os = "macos"))]

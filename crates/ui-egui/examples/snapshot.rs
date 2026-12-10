@@ -108,10 +108,15 @@ fn main() {
                 app.ui.komaphone.enabled = true;
             }
             if update_notice {
+                app.session.updates.check = Some(Box::new(|| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let _ = tx.send(Ok(None));
+                    Ok(rx)
+                }));
                 app.session.updates.status = photocraft_engine::updates_cmds::Status::Available {
                     release: photocraft_engine::updates_cmds::Release {
-                        version: "99.0.0".into(),
-                        url: "https://github.com/storytold/photocraft/releases/tag/v99.0.0".into(),
+                        version: "0.21.0".into(),
+                        url: format!("{}/tag/v0.21.0", photocraft_engine::updates_cmds::RELEASES),
                     },
                 };
             }
