@@ -965,3 +965,6 @@ mod komaphone_wave1_tests;
 
 #[cfg(test)]
 mod komaphone_wave3_tests;
+
+#[cfg(test)]
+mod komaphone_creative_tests;

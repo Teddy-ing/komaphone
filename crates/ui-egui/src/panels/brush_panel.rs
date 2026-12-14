@@ -170,7 +170,13 @@ fn send(app: &mut PhotocraftApp, before: &BrushSettings, after: &BrushSettings, 
     if before == after {
         return false;
     }
-    let patch = brush_patch(before, after);
+    let mut patch = brush_patch(before, after);
+    if before.smudge.is_some()
+        && after.smudge.is_none()
+        && let Some(obj) = patch.as_object_mut()
+    {
+        obj.insert("smudge".into(), Value::Null);
+    }
     if patch.as_object().is_some_and(Map::is_empty) {
         return false;
     }
@@ -272,7 +278,7 @@ fn section_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSetting
                 ui.add_space(10.0);
             }
             let sel = !toggle_only && app.ui.brush_section == i;
-            let (r, resp) = ui.allocate_exact_size(vec2(150.0, 23.0), Sense::focusable_noninteractive());
+            let (r, resp) = ui.allocate_exact_size(vec2(150.0, 20.0), Sense::focusable_noninteractive());
             // Named for accessibility and for tests and agents that look sections up by name.
             if toggle_only {
                 let checked = section_flag(b, i).is_some_and(|flag| *flag);
@@ -361,13 +367,13 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let section = app.ui.brush_section;
     ui.horizontal_top(|ui| {
         section_list(app, ui, &mut b);
-        widgets::vline(ui, 482.0);
+        widgets::vline(ui, 300.0);
         ui.vertical(|ui| {
             ui.set_width(WIDTH - 190.0);
             // No title above the options (#3477): the selected row in the list names them, as
             // in Photoshop, and the line is better spent on the options.
             let on = section_flag(&mut b, section).is_none_or(|f| *f);
-            egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(450.0).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(290.0).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(WIDTH - 204.0);
                 // A section that's off shows its options greyed out (Photoshop). A tip picked in
                 // the grid copies the tip fields only — the dynamics sections stay (Photoshop).
@@ -382,9 +388,13 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             });
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     widgets::hairline(ui);
-    ui.add_space(6.0);
+    ui.add_space(3.0);
+    color_smudge_section(ui, &mut b);
+    ui.add_space(4.0);
+    widgets::hairline(ui);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(STRIP.0 as f32, STRIP.1 as f32), Sense::hover());
         ui.painter().rect_filled(r, t.radius_sm, t.field);
@@ -410,6 +420,79 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
     });
     commit_gesture(app, ui.ctx(), &before, &b);
+}
+
+fn color_smudge_section(ui: &mut egui::Ui, b: &mut BrushSettings) {
+    let t = Tokens::get(ui.ctx());
+    let mut enabled = b.smudge.is_some();
+    let mut toggled = false;
+    ui.horizontal(|ui| {
+        let cb = ui.checkbox(&mut enabled, egui::RichText::new("Color Smudge / Blender").strong());
+        crate::komaphone_workspace::remember(ui, "brushSettings.colorSmudge.enable", &cb);
+        if cb.changed() {
+            toggled = true;
+            if enabled {
+                b.smudge = Some(paint::SmudgeSettings::default());
+            } else {
+                b.smudge = None;
+            }
+        }
+        if let Some(s) = b.smudge.as_ref() {
+            let mode_label = match s.mode {
+                paint::SmudgeMode::Blur => "Blur",
+                paint::SmudgeMode::Dulling => "Dulling",
+                paint::SmudgeMode::Smearing => "Smearing",
+            };
+            ui.label(egui::RichText::new(format!("· {mode_label}")).color(t.text_dim).size(11.5));
+        }
+    });
+    if let Some(current) = b.smudge {
+        let mut s = current;
+        let mut changed = toggled;
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Mode").color(t.text_dim));
+            for (mode, label, id) in [
+                (paint::SmudgeMode::Blur, "Blur", "brushSettings.colorSmudge.mode.blur"),
+                (paint::SmudgeMode::Dulling, "Dulling", "brushSettings.colorSmudge.mode.dulling"),
+                (paint::SmudgeMode::Smearing, "Smearing", "brushSettings.colorSmudge.mode.smearing"),
+            ] {
+                let resp = ui.add(egui::Button::new(label).selected(s.mode == mode));
+                crate::komaphone_workspace::remember(ui, id, &resp);
+                if resp.clicked() && s.mode != mode {
+                    s.mode = mode;
+                    changed = true;
+                }
+            }
+            ui.add_space(8.0);
+            let all_resp = ui.checkbox(&mut s.sample_all_layers, "Sample All Layers");
+            crate::komaphone_workspace::remember(ui, "brushSettings.colorSmudge.allLayers", &all_resp);
+            changed |= all_resp.changed();
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 62.0;
+            for (label, field, id) in [
+                ("Smudge Length", &mut s.smudge_length, "brushSettings.colorSmudge.length"),
+                ("Smudge Radius", &mut s.smudge_radius, "brushSettings.colorSmudge.radius"),
+                ("Color Rate", &mut s.color_rate, "brushSettings.colorSmudge.colorRate"),
+            ] {
+                ui.label(egui::RichText::new(label).color(t.text_dim).size(11.5));
+                let mut pct = (*field * 100.0).round();
+                let sl = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
+                let dv = ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).speed(1.0).max_decimals(0).suffix("%"));
+                let field_changed = sl.changed() || dv.changed();
+                crate::komaphone_workspace::remember(ui, id, &sl.union(dv));
+                if field_changed {
+                    *field = (pct / 100.0).clamp(0.0, 1.0);
+                    changed = true;
+                }
+            }
+        });
+        if changed && s != current {
+            b.smudge = Some(s);
+        }
+    }
 }
 
 /// Clear brush controls: turns off every section except Smoothing and resets their options
@@ -516,7 +599,7 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .title_bar(false)
         .resizable(false)
         .frame(frame)
-        .default_pos(egui::pos2((canvas.right() - WIDTH - 30.0).max(canvas.left() + 8.0), canvas.top() + 24.0))
+        .default_pos(egui::pos2((canvas.right() - WIDTH - 30.0).max(canvas.left() + 8.0), canvas.top() + 8.0))
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
             ui.horizontal(|ui| {

@@ -73,6 +73,7 @@ fn build_stroke(canvas: CanvasId, owner: OwnerId, rev: u64, depth: u8, pts_xy: &
         erase,
         brush: Some(Box::new(sb)),
         samples: Some(samples),
+        layer: 0,
     }
 }
 
@@ -133,6 +134,7 @@ fn build_dense_multi_author_canvas(include_media: bool) -> DenseFixture {
             height: 90.0,
             frames: vec![MediaFrame { hash: SceneAssetHash::new(&"a".repeat(64)).unwrap(), byte_len: 32, width: 32, height: 32, duration_ms: 100 }],
             looping: false,
+            layer: 0,
             provenance: Provenance {
                 source: MediaSource::Gallery { entry: SourceId::new(&hex(0xE801)).unwrap(), room: None, game: None, chain: 0, frame: None },
                 source_revision: 1,
@@ -192,7 +194,7 @@ fn spawn_eframe_harness(fx: &DenseFixture, review: Option<ReviewState>, view: &V
                 canonical: Arc::clone(&world),
                 display: Arc::clone(&world),
                 pending: 0,
-                viewer: Viewer { camera: camera.clone(), bookmarks: vec![], review: review.clone() },
+                viewer: Viewer { camera: camera.clone(), bookmarks: vec![], review: review.clone(), active_layer: 0, hidden_layers: 0 },
                 notice: None,
             });
             let mut app = PhotocraftApp::new(session, crate::Services::default());

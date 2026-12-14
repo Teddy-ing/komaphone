@@ -30,7 +30,7 @@ fn fixture() -> (PhotocraftApp, egui::Context, Viewport) {
         canonical: world.clone(),
         display: world,
         pending: 0,
-        viewer: Viewer { camera: camera.clone(), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: camera.clone(), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
         notice: None,
     });
     (app, egui::Context::default(), Viewport { camera, width: 800, height: 600 })
@@ -178,6 +178,7 @@ fn same_stroke_identity_on_another_canvas_never_consumes_the_retained_original_d
                             erase: draft.stroke.erase,
                             brush: draft.brush.clone(),
                             samples: None,
+                            layer: 0,
                         },
                     },
                 },
@@ -202,7 +203,7 @@ fn same_stroke_identity_on_another_canvas_never_consumes_the_retained_original_d
             canonical: Arc::clone(&world),
             display: world,
             pending: 0,
-            viewer: Viewer { camera: coordinates::home(canvas), bookmarks: vec![], review: None },
+            viewer: Viewer { camera: coordinates::home(canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
             notice: None,
         }
     }

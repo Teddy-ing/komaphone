@@ -43,7 +43,7 @@ pub fn sync_tool_brush(app: &mut PhotocraftApp) {
         // The Art History Brush also starts at full opacity (#10263): its Opacity is its own.
         None => {
             let opacity = if tool == Tool::ArtHistoryBrush { BrushSettings::default().opacity } else { current.opacity };
-            BrushSettings { smoothing: first_smoothing(), mode: photocraft_color::BlendMode::Normal, opacity, ..current }
+            BrushSettings { smoothing: first_smoothing(), mode: photocraft_color::BlendMode::Normal, opacity, smudge: None, ..current }
         }
     };
     // The picked preset was the outgoing tool's brush: forget it, so Update Brush can't overwrite
@@ -279,12 +279,18 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
             app.ui.brush_picker_size = Some([new.x, new.y]);
         }
         let brush_edited = before != b || !picks.is_empty();
+        let preset_picked =
+            picks.iter().any(|p| matches!(p, crate::brush_picker::Pick::List(crate::brushes_tab::Action::Select(_) | crate::brushes_tab::Action::Choose(_))));
         crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &b);
         let closes = picks.iter().any(crate::brush_picker::Pick::closes);
         crate::brush_picker::apply(app, ui.ctx(), picks);
         if app.ui.world.open && brush_edited {
             app.ui.world.message = None;
-            crate::komaphone_world::refresh_locked_width_from_brush(app);
+            if preset_picked {
+                crate::komaphone_world::on_world_preset_picked(app, &before);
+            } else {
+                crate::komaphone_world::refresh_locked_width_from_brush(app);
+            }
         }
         closes
     });

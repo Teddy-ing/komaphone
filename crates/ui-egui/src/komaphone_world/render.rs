@@ -1,14 +1,71 @@
 use super::{PhotocraftApp, Rect, Tokens, Viewport, scene};
 use photocraft_engine::{
     scene::{
-        shared::{Edit, SharedStroke, WorldState, media::MediaFrame},
+        shared::{
+            Edit, PatchAssetRole, RasterPatch, SharedStroke, WorldState,
+            media::{AssetHash, MediaFrame},
+        },
         spatial::{WorldRect, select_target_lod, visible_tiles},
     },
+    world_blender::WorldBlenderSession,
     world_brush::LiveTileBrush,
     world_media::{WorldRenderer, decode_frame},
     world_tiles::{RgbaFrame, ScopeKey, TileBudget, WorldTileManager},
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_LIVE_BLEND_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ActiveBlender {
+    pub(super) id: u64,
+    pub(super) account: photocraft_engine::worlds::Account,
+    pub(super) canvas: scene::CanvasId,
+    pub(super) session: WorldBlenderSession,
+    pub(super) start_time: f64,
+    pub(super) rev: u64,
+    pub(super) total_dirty: Option<WorldRect>,
+    pub(super) dirty_stamps: Vec<(WorldRect, u64)>,
+}
+
+impl ActiveBlender {
+    pub(super) fn new(account: photocraft_engine::worlds::Account, canvas: scene::CanvasId, session: WorldBlenderSession, start_time: f64) -> Self {
+        let id = NEXT_LIVE_BLEND_ID.fetch_add(1, Ordering::Relaxed);
+        Self { id, account, canvas, session, start_time, rev: 0, total_dirty: None, dirty_stamps: Vec::new() }
+    }
+
+    pub(super) fn push_screen_point(&mut self, pt: photocraft_paint::StrokePoint) -> bool {
+        let Some(dirty) = self.session.push_screen_points(&[pt]) else {
+            return false;
+        };
+        self.rev = self.rev.saturating_add(1);
+        self.total_dirty = match self.total_dirty {
+            Some(existing) => Some(existing.union(&dirty)),
+            None => Some(dirty),
+        };
+        if self.dirty_stamps.len() >= 128 {
+            if let Some(total) = self.total_dirty {
+                self.dirty_stamps.clear();
+                self.dirty_stamps.push((total, self.rev));
+            }
+        } else {
+            self.dirty_stamps.push((dirty, self.rev));
+        }
+        true
+    }
+
+    pub(super) fn live_blend_input(&self) -> Option<crate::komaphone_world_gpu::LiveBlendInput<'_>> {
+        let total_dirty = self.total_dirty?;
+        Some(crate::komaphone_world_gpu::LiveBlendInput {
+            blend_id: self.id,
+            preview: self.session.live_preview(),
+            total_dirty,
+            dirty_stamps: &self.dirty_stamps,
+        })
+    }
+}
 mod output;
 mod preparation;
 use output::OutputCache;
@@ -29,6 +86,7 @@ pub struct Presentation {
     output: OutputCache,
     texture: Option<egui::TextureId>,
     live_tile: Option<Box<(scene::StrokeId, LiveTileBrush)>>,
+    pub(super) live_blender: Option<Box<ActiveBlender>>,
     smoothing_string: Option<([f64; 2], [f64; 2])>,
     pending_dirty_rects: Option<Option<Vec<WorldRect>>>,
     pub render_ms: f64,
@@ -40,6 +98,27 @@ pub struct Presentation {
 }
 
 impl Presentation {
+    pub(crate) fn clear_live_blender(&mut self) {
+        self.live_blender = None;
+    }
+
+    pub(super) fn register_patch_blobs(&mut self, patch: &RasterPatch, blobs: &[(AssetHash, Vec<u8>)]) {
+        let Some(mgr) = self.tile_manager.as_mut() else {
+            return;
+        };
+        for (hash, _, role) in patch.typed_assets() {
+            if let Some((_, bytes)) = blobs.iter().find(|(h, _)| *h == hash) {
+                let _ = mgr.register_patch_png(hash, patch.pixel_w, patch.pixel_h, role, bytes);
+            }
+        }
+    }
+
+    pub(super) fn register_patch_asset_png(&mut self, hash: AssetHash, pixel_w: u32, pixel_h: u32, role: PatchAssetRole, png_bytes: &[u8]) {
+        if let Some(mgr) = self.tile_manager.as_mut() {
+            let _ = mgr.register_patch_png(hash, pixel_w, pixel_h, role, png_bytes);
+        }
+    }
+
     fn can_render(&self, wanted: &Key) -> bool {
         self.renderer.is_some() && self.ready.as_ref().is_some_and(|ready| ready == wanted || ready.may_show_before(wanted))
     }
@@ -194,7 +273,7 @@ fn is_live_undo_or_hide(old: &WorldState, new: &WorldState) -> bool {
         && delta <= 64
         && let Ok(events) = new.events_after(old.revision, delta as usize)
     {
-        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. }));
+        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. }));
     }
     for (id, old_s) in &old.strokes {
         match new.strokes.get(id) {
@@ -210,6 +289,13 @@ fn is_live_undo_or_hide(old: &WorldState, new: &WorldState) -> bool {
             _ => {}
         }
     }
+    for (id, old_p) in &old.patches {
+        match new.patches.get(id) {
+            Some(new_p) if new_p.visible != old_p.visible => return true,
+            None if old_p.visible => return true,
+            _ => {}
+        }
+    }
     false
 }
 
@@ -222,8 +308,95 @@ pub(super) fn prune(app: &mut PhotocraftApp) {
         if let Some(mgr) = app.world_render.tile_manager.as_mut() {
             mgr.purge_scope();
         }
+        app.ui.world.blender_active = false;
         app.world_render = Presentation { activation: app.session.worlds.activation, worker, ..Default::default() };
     }
+}
+
+pub(super) type BlenderCapture = ([i32; 2], u32, u32, Vec<[f32; 4]>);
+
+/// Capture a bounded premultiplied RGBA32F viewport buffer (with up to 64 px margin, capped `<= 2048×2048`)
+/// for starting an interactive `WorldBlenderSession`.
+pub(super) fn capture_for_blender(app: &mut PhotocraftApp, view: &Viewport, layer: u8, sample_all_layers: bool) -> Result<BlenderCapture, String> {
+    let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas first".to_owned())?;
+    let canvas = active.info.canvas;
+    let display = Arc::clone(&active.display);
+    let hidden_layers = active.viewer.hidden_layers;
+    let mx = ((2048u32.saturating_sub(view.width)) / 2).min(64);
+    let my = ((2048u32.saturating_sub(view.height)) / 2).min(64);
+    let (pixel_w, origin_x) = if view.width <= 2048 {
+        (view.width + 2 * mx, -(mx as i32))
+    } else {
+        let pw = if view.width.is_multiple_of(2) { 2048 } else { 2047 };
+        (pw, ((view.width - pw) / 2) as i32)
+    };
+    let (pixel_h, origin_y) = if view.height <= 2048 {
+        (view.height + 2 * my, -(my as i32))
+    } else {
+        let ph = if view.height.is_multiple_of(2) { 2048 } else { 2047 };
+        (ph, ((view.height - ph) / 2) as i32)
+    };
+    let capture_view = Viewport { camera: view.camera.clone(), width: pixel_w, height: pixel_h };
+    let (layer_mask, opaque_paper, apply_layer_opacity) = if sample_all_layers { (!hidden_layers, true, true) } else { (1u8 << layer, false, false) };
+
+    let mut resolve = |frame: &MediaFrame| -> photocraft_engine::Result<Vec<u8>> {
+        if let Some(bytes) = app.session.worlds.assets.bytes(frame)? {
+            return Ok((*bytes).clone());
+        }
+        if let Some(bytes) = app.session.world_cached_patch_blob(canvas, frame.hash) {
+            return Ok((*bytes).clone());
+        }
+        Err(photocraft_engine::EngineError::Other("Wait for visible canvas media and patches to finish loading before blending".into()))
+    };
+
+    let reuse =
+        app.world_render.renderer.as_ref().is_some_and(|r| {
+            r.world().canvas == display.canvas && r.world().revision == display.revision && r.world().layers_revision == display.layers_revision
+        });
+    let premul = if reuse && let Some(renderer) = app.world_render.renderer.as_mut() {
+        renderer.render_capture_premul(&capture_view, 0, layer_mask, opaque_paper, apply_layer_opacity, &mut resolve).map_err(|e| e.to_string())?
+    } else {
+        let mut renderer = WorldRenderer::new(&display).map_err(|e| e.to_string())?;
+        renderer.render_capture_premul(&capture_view, 0, layer_mask, opaque_paper, apply_layer_opacity, &mut resolve).map_err(|e| e.to_string())?
+    };
+    Ok(([origin_x, origin_y], pixel_w, pixel_h, premul))
+}
+
+/// Sample the composited visible canvas pixel at `screen` (respecting `hidden_layers` over white paper).
+/// Client-only: emits zero network traffic.
+pub(super) fn sample_visible_pixel(app: &mut PhotocraftApp, view: &Viewport, screen: [f64; 2], elapsed_ms: u64) -> Result<[f32; 4], String> {
+    let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas first".to_owned())?;
+    let canvas = active.info.canvas;
+    let display = Arc::clone(&active.display);
+    let hidden_layers = active.viewer.hidden_layers;
+    let world_pt = scene::coordinates::screen_to_point(view, screen).map_err(|e| e.to_string())?;
+    let sample_cam = scene::coordinates::target(canvas, world_pt, view.camera.region.depth, view.camera.zoom).map_err(|e| e.to_string())?;
+    let sample_view = Viewport { camera: sample_cam, width: 1, height: 1 };
+
+    let mut resolve = |frame: &MediaFrame| -> photocraft_engine::Result<Vec<u8>> {
+        if let Some(bytes) = app.session.worlds.assets.bytes(frame)? {
+            return Ok((*bytes).clone());
+        }
+        if let Some(bytes) = app.session.world_cached_patch_blob(canvas, frame.hash) {
+            return Ok((*bytes).clone());
+        }
+        Err(photocraft_engine::EngineError::Other("Media asset not yet loaded".into()))
+    };
+
+    let reuse =
+        app.world_render.renderer.as_ref().is_some_and(|r| {
+            r.world().canvas == display.canvas && r.world().revision == display.revision && r.world().layers_revision == display.layers_revision
+        });
+    let rgba = if reuse && let Some(renderer) = app.world_render.renderer.as_mut() {
+        renderer.render_capture_rgba(&sample_view, elapsed_ms, !hidden_layers, true, true, &mut resolve).map_err(|e| e.to_string())?
+    } else {
+        let mut renderer = WorldRenderer::new(&display).map_err(|e| e.to_string())?;
+        renderer.render_capture_rgba(&sample_view, elapsed_ms, !hidden_layers, true, true, &mut resolve).map_err(|e| e.to_string())?
+    };
+    let r = f32::from(rgba.first().copied().unwrap_or(255)) / 255.0;
+    let g = f32::from(rgba.get(1).copied().unwrap_or(255)) / 255.0;
+    let b = f32::from(rgba.get(2).copied().unwrap_or(255)) / 255.0;
+    Ok([r, g, b, 1.0])
 }
 
 pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport) {
@@ -345,6 +518,8 @@ fn tile_cache_dir_from_env() -> Option<std::path::PathBuf> {
 
 fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport, p: &mut Presentation) -> Result<Option<egui::TextureId>, String> {
     let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas".to_owned())?;
+    let active_canvas_id = active.info.canvas;
+    let active_hidden_layers = active.viewer.hidden_layers;
     let account = app.session.worlds.account.clone().ok_or_else(|| "Connect to this canvas's account".to_owned())?;
     let interval = active.viewer.review.as_ref().and_then(|r| r.interval.as_ref());
     let cursor = interval.map(|interval| interval.position);
@@ -353,7 +528,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         || Revision::Live { canonical: active.canonical.revision, display: active.display.revision, pending: active.pending },
         |interval| Revision::Review { end: interval.end_inclusive, position: interval.position },
     );
-    let key = Key { scope: Scope { activation: app.session.worlds.activation, account, canvas: active.info.canvas }, revision };
+    let key = Key { scope: Scope { activation: app.session.worlds.activation, account, canvas: active_canvas_id }, revision };
 
     if p.key.as_ref().is_some_and(|previous| previous.scope != key.scope) {
         if let Some(worker) = &p.worker {
@@ -370,6 +545,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         p.output.clear();
         p.texture = None;
         p.live_tile = None;
+        p.live_blender = None;
+        app.ui.world.blender_active = false;
         p.smoothing_string = None;
         p.ready = None;
         p.rendered_revision = None;
@@ -486,7 +663,31 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     let lookahead_view = tour_lookahead_viewport(app, view);
 
     let mgr = p.tile_manager.as_mut().ok_or_else(|| "Canvas tile manager unavailable".to_owned())?;
+    let effective_hidden_layers = if cursor.is_some() { 0 } else { active_hidden_layers };
+    mgr.set_hidden_layers(effective_hidden_layers);
+
+    // Hydrate cached patch blobs and request missing remote patch blobs in the visible viewport.
+    if let Ok(vrect) = scene::spatial::viewport_world_rect(view) {
+        let missing_patches = mgr.missing_patch_assets_in_rect(vrect);
+        for (hash, _byte_len, pw, ph, role) in missing_patches {
+            if let Some(bytes) = app.session.world_cached_patch_blob(active_canvas_id, hash) {
+                let _ = mgr.register_patch_png(hash, pw, ph, role, &bytes);
+            } else {
+                let _ = app.session.world_request_patch_blob(active_canvas_id, hash);
+            }
+        }
+    }
+
     let retain_stale_for_review = review_end.is_some();
+    let live_blend_input = if cursor.is_none()
+        && let Some(blender) = p.live_blender.as_deref()
+        && app.session.worlds.account.as_ref() == Some(&blender.account)
+        && blender.canvas == view.camera.canvas
+    {
+        blender.live_blend_input()
+    } else {
+        None
+    };
 
     let mut resolve_media = |frame: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> {
         let Some(bytes) = app.session.worlds.assets.bytes(frame)? else {
@@ -498,7 +699,17 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
 
     let texture = if let Some(gpu) = p.gpu.as_mut() {
         let live_arg = p.live_tile.as_deref_mut().map(|(_, lb)| lb);
-        let tex = gpu.present_interactive(mgr, view, density, elapsed_ms, &previews, live_arg, &mut resolve_media, retain_stale_for_review)?;
+        let tex = gpu.present_interactive_with_blend(
+            mgr,
+            view,
+            density,
+            elapsed_ms,
+            &previews,
+            live_arg,
+            live_blend_input,
+            &mut resolve_media,
+            retain_stale_for_review,
+        )?;
         p.stats = gpu.stats.clone();
         tex
     } else {
@@ -511,6 +722,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             elapsed_ms,
             &previews,
             p.live_tile.as_deref_mut().map(|(_, lb)| lb),
+            live_blend_input,
             &mut resolve_media,
             retain_stale_for_review,
             &mut p.stats,
@@ -532,7 +744,9 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     }
     if p.stats.is_refining || p.stats.anim_pending_tiles > 0 {
         ui.ctx().request_repaint();
-    } else if animated || !previews.is_empty() {
+    } else if p.stats.pending_assets > 0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    } else if animated || !previews.is_empty() || p.live_blender.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
     Ok(Some(texture))
@@ -577,6 +791,7 @@ fn collect_previews(app: &PhotocraftApp, view: &Viewport, in_review: bool) -> (V
                     erase: style.erase,
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
+                    layer: style.layer,
                 },
                 device: peer.device,
                 provenance: None,
@@ -616,6 +831,7 @@ fn collect_previews(app: &PhotocraftApp, view: &Viewport, in_review: bool) -> (V
             erase: s.erase,
             brush: draft.brush.clone(),
             samples: (draft.samples.len() == s.points.len()).then(|| draft.samples.clone()),
+            layer: draft.layer,
         };
         if draft_stroke.brush.is_some() {
             local_brush_draft = Some((draft.id, draft.drawing, draft_stroke.clone()));
@@ -652,6 +868,7 @@ fn present_cpu_fallback(
     elapsed_ms: u64,
     previews: &[SharedStroke],
     mut live_tile_brush: Option<&mut LiveTileBrush>,
+    live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
     retain_stale_for_review: bool,
     stats: &mut crate::komaphone_world_gpu::Stats,
@@ -695,10 +912,17 @@ fn present_cpu_fallback(
     let mut urgent_warm: Vec<photocraft_engine::world_tiles::SplitWarmJob> = Vec::new();
     let mut pending = 0usize;
     let mut anim_pending = 0usize;
+    let mut pending_assets = 0usize;
     let mut missing = Vec::new();
     let mut has_any_local_brush = false;
+    let mut live_blend_tiles = Vec::new();
     for &tile in &visible {
         let phys = tile.physical_rect();
+        if live_blend.is_some_and(|lb| lb.total_dirty.intersects(&phys)) {
+            has_any_local_brush = true;
+            live_blend_tiles.push(tile);
+            continue;
+        }
         let has_local_brush = live_id.is_some_and(|lsid| dynamic_items.previews.iter().any(|(r, (sid, _))| *sid == lsid && r.intersects(&phys)));
         if has_local_brush && let Some(lsid) = live_id {
             has_any_local_brush = true;
@@ -770,6 +994,7 @@ fn present_cpu_fallback(
         }
         static_visible.push(tile);
         if let Some(hit) = mgr.get_valid_cpu_tile(tile) {
+            pending_assets = pending_assets.saturating_add(hit.pending_assets);
             owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], hit.rgba8));
         } else {
             pending += 1;
@@ -783,10 +1008,20 @@ fn present_cpu_fallback(
             }
         }
     }
+    if let Some(lb) = live_blend
+        && !live_blend_tiles.is_empty()
+    {
+        let composed_batch = mgr.render_live_blend_tiles(&live_blend_tiles, elapsed_ms, previews, lb.preview, resolve_media).map_err(|e| e.to_string())?;
+        for (tile, res) in composed_batch {
+            pending_assets = pending_assets.saturating_add(res.pending_assets.len());
+            owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], Arc::new(res.rgba8)));
+        }
+    }
     if let Some(lsid) = live_id {
         let peer_only: Vec<SharedStroke> = previews.iter().filter(|p| p.stroke.id != lsid).cloned().collect();
+        let local_layer = previews.iter().find(|p| p.visible && p.stroke.id == lsid).map_or(0, |p| p.stroke.layer);
         mgr.schedule_dynamic_tiles(active_async, &async_jobs, &peer_only);
-        mgr.schedule_split_warm_tiles(active_warm, &urgent_warm, &[]);
+        mgr.schedule_split_warm_tiles_for_layer(active_warm, &urgent_warm, &[], local_layer);
     } else {
         mgr.schedule_dynamic_tiles(active_async, &async_jobs, previews);
         mgr.schedule_split_warm_tiles(std::collections::BTreeSet::new(), &[], &[]);
@@ -799,6 +1034,7 @@ fn present_cpu_fallback(
         visible_tiles: visible.len(),
         pending_tiles: pending,
         anim_pending_tiles: anim_pending,
+        pending_assets,
         target_lod,
         is_refining: pending > 0 || (retain_stale_for_review && incomplete),
         ..Default::default()

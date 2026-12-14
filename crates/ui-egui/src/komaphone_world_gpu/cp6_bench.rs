@@ -89,6 +89,7 @@ fn make_brush_stroke(c: CanvasId, seq: u128, author: u128, pts: &[StrokePoint], 
         erase: b.erase,
         brush: Some(Box::new(sb)),
         samples: need_samples.then_some(samples),
+        layer: 0,
     }
 }
 
@@ -699,6 +700,7 @@ fn place_media_op(
         height: size[1],
         frames,
         looping: animated_frames > 1,
+        layer: 0,
         provenance: Provenance {
             source: MediaSource::Canvas { canvas: canvas(999), media: MediaId::new(&hex(8900 + m_idx)).unwrap() },
             source_revision: 1,
@@ -859,6 +861,7 @@ fn build_extra_w5_stress_4500_media(c: CanvasId) -> (WorldState, MediaBank) {
             erase,
             brush: Some(Box::new(brush)),
             samples: None,
+            layer: 0,
         };
         let sid = s.id;
         append_stroke(&mut world, author, s);

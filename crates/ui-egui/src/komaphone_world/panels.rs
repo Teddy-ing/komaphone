@@ -5,7 +5,7 @@ pub(super) fn list_rows(ui: &mut egui::Ui, id: &'static str, lines: usize, count
     if count == 0 {
         return;
     }
-    let line = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+    let line = (ui.text_style_height(&egui::TextStyle::Body) + 5.0).max(18.0);
     let height = line * lines as f32 + ui.spacing().item_spacing.y * lines.saturating_sub(1) as f32;
     egui::ScrollArea::vertical().id_salt(id).max_height(240.0).auto_shrink([false, true]).show_rows(ui, height, count, |ui, range| {
         let row_width = (ui.available_width() - 8.0).max(1.0);
@@ -37,7 +37,7 @@ pub(super) fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             });
         return;
     }
-    egui::Panel::left("world-sidebar").exact_size(260.0).frame(egui::Frame::NONE.fill(tokens.card).inner_margin(10)).show(ui, |ui| {
+    egui::Panel::left("world-sidebar").exact_size(260.0).frame(egui::Frame::NONE.fill(tokens.card).inner_margin(8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let resp = crate::icons::button_with_icon_size(ui, "chevron-left", 24.0, 14.0, false, "Collapse sidebar");
@@ -50,8 +50,9 @@ pub(super) fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 });
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         egui::ScrollArea::vertical().id_salt("world-sidebar-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
             let idle = !app.ui.world.has_stranded_draft();
             if !app.session.worlds.connected() {
                 if ui.button("Open Private room").clicked() {
@@ -60,21 +61,31 @@ pub(super) fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
                 return;
             }
-            let label = ui.add(egui::Label::new("New canvas name").selectable(false));
-            let response = ui.add(egui::TextEdit::singleline(&mut app.ui.world.name).hint_text("Enter canvas name")).labelled_by(label.id);
-            remember(ui, "world.name", &response);
-            let create = ui.add_enabled(idle, egui::Button::new("Create canvas"));
-            remember(ui, "komaphone.world.create", &create);
-            if create.clicked() {
-                app.ui.world.message = None;
-                match app.run("komaphone.world.create", json!({"name":app.ui.world.name})) {
-                    Ok(out) => {
-                        app.ui.world.pending_create_canvas = out.get("canvas").and_then(|v| v.as_str()).and_then(|s| scene::CanvasId::new(s).ok());
-                    }
-                    Err(e) => app.ui.world.message = Some(e.to_string()),
-                }
+            if app.session.worlds.active.is_some() {
+                super::layers_panel::show(app, ui, idle);
+                ui.separator();
             }
-            button(app, ui, "Refresh", "komaphone.world.list", json!({}), idle);
+            ui.horizontal(|ui| {
+                let label = ui.add(egui::Label::new(egui::RichText::new("New").size(12.0)).selectable(false));
+                let response = ui
+                    .add(egui::TextEdit::singleline(&mut app.ui.world.name).desired_width(ui.available_width().max(120.0)).hint_text("New canvas name"))
+                    .labelled_by(label.id);
+                remember(ui, "world.name", &response);
+            });
+            ui.horizontal(|ui| {
+                let create = ui.add_enabled(idle, egui::Button::new("Create canvas"));
+                remember(ui, "komaphone.world.create", &create);
+                if create.clicked() {
+                    app.ui.world.message = None;
+                    match app.run("komaphone.world.create", json!({"name":app.ui.world.name})) {
+                        Ok(out) => {
+                            app.ui.world.pending_create_canvas = out.get("canvas").and_then(|v| v.as_str()).and_then(|s| scene::CanvasId::new(s).ok());
+                        }
+                        Err(e) => app.ui.world.message = Some(e.to_string()),
+                    }
+                }
+                button(app, ui, "Refresh", "komaphone.world.list", json!({}), idle);
+            });
             let section = ui.collapsing("Restore an archive", |ui| restore_archive(app, ui, idle));
             remember(ui, "world.section.restore", &section.header_response);
             list_rows(ui, "world-canvas-list", 2, app.session.worlds.items.len(), |ui, index| {
@@ -732,7 +743,7 @@ mod tests {
             canonical: Arc::clone(&world),
             display: world,
             pending: 0,
-            viewer: Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+            viewer: Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
             notice: None,
         });
         assert_eq!(credit_name(&app, alias), "Archive author 11111111");

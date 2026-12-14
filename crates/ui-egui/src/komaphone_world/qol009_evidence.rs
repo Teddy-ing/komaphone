@@ -91,6 +91,7 @@ fn make_world_stroke(id: u128, writer: u128, _w: u32, _h: u32, pts: &[StrokePoin
         erase: b.erase,
         brush: Some(Box::new(sb)),
         samples: need_samples.then_some(samples),
+        layer: 0,
     }
 }
 
@@ -635,6 +636,7 @@ fn qol009_visual_parity_matrix_and_measurements() {
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     let mut payload_bytes = serde_json::Map::new();
     payload_bytes.insert("legacy_opaque_20pts".into(), json!(serde_json::to_vec(&legacy_stroke).unwrap().len()));
@@ -827,6 +829,7 @@ fn qol009_ui_screenshots_and_controls() {
             erase: false,
             brush: Some(Box::new(peer_sb)),
             samples: None,
+            layer: 0,
         }),
         expires_at_ms: 100_000,
     };
@@ -856,7 +859,7 @@ fn qol009_ui_screenshots_and_controls() {
                 canonical: Arc::clone(&world),
                 display: Arc::clone(&world),
                 pending: 0,
-                viewer: Viewer { camera: ui_camera, bookmarks: vec![], review: None },
+                viewer: Viewer { camera: ui_camera, bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
                 notice: None,
             });
             session.worlds.peers = vec![peer_preview];

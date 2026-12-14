@@ -399,6 +399,58 @@ fn brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     if response.clicked() {
                         crate::brush_picker::open(&mut app.ui, ui.ctx(), [response.rect.left(), response.rect.bottom()]);
                     }
+                    let settings_btn = ui.add(egui::Button::new("Settings").selected(app.ui.panels.brush_settings)).on_hover_text("Open Brush Settings (F5)");
+                    remember(ui, "brush.settings", &settings_btn);
+                    if settings_btn.clicked() {
+                        app.ui.panels.brush_settings = !app.ui.panels.brush_settings;
+                    }
+                    if app.ui.tool == Tool::Brush {
+                        let blender_active = brush.smudge.is_some();
+                        let blenders_btn =
+                            ui.add(egui::Button::new("Blenders").selected(blender_active)).on_hover_text("Pick a Krita-style Color Smudge / Blender preset");
+                        remember(ui, "brush.blenders", &blenders_btn);
+                        let mut select_blender: Option<&str> = None;
+                        let mut disable_blender = false;
+                        egui::Popup::from_toggle_button_response(&blenders_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                            ui.set_min_width(170.0);
+                            let current = app.session.tools.current_preset.as_deref();
+                            for name in ["Blender Blur", "Blender Basic", "Blender Knife Edge", "Blender Textured Soft", "Blender Rake"] {
+                                let is_cur = current.is_some_and(|c| c.eq_ignore_ascii_case(name));
+                                if ui.add(egui::Button::selectable(is_cur, name)).clicked() {
+                                    select_blender = Some(name);
+                                    ui.close();
+                                }
+                            }
+                            if blender_active {
+                                ui.separator();
+                                if ui.button("Turn off blender").clicked() {
+                                    disable_blender = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(name) = select_blender {
+                            let _ = app.run("tools.setBrush", json!({ "preset": name }));
+                            return;
+                        }
+                        if disable_blender {
+                            brush.smudge = None;
+                        }
+                        if let Some(mut smudge) = brush.smudge {
+                            let mut smudge_changed = false;
+                            ui.separator();
+                            ui.label("Strength");
+                            smudge_changed |= percent(ui, &mut smudge.smudge_length);
+                            ui.label("Radius");
+                            smudge_changed |= percent(ui, &mut smudge.smudge_radius);
+                            ui.label("Color");
+                            smudge_changed |= percent(ui, &mut smudge.color_rate);
+                            smudge_changed |= ui.checkbox(&mut smudge.sample_all_layers, "All layers").changed();
+                            if smudge_changed {
+                                brush.smudge = Some(smudge);
+                            }
+                        }
+                    }
                     crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
                 });
             });

@@ -186,7 +186,13 @@ mod tests {
             canonical: world.clone(),
             display: world,
             pending: 0,
-            viewer: photocraft_engine::worlds::Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+            viewer: photocraft_engine::worlds::Viewer {
+                camera: scene::coordinates::home(canvas),
+                bookmarks: vec![],
+                review: None,
+                active_layer: 0,
+                hidden_layers: 0,
+            },
             notice: None,
         });
         // The configured queue has not acknowledged this save. Do not poll it.

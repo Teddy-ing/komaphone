@@ -7,8 +7,8 @@
 use photocraft_engine::{
     scene::{
         CanvasId, coordinates,
-        shared::{AcceptedOp, Edit, MAX_EVENT_PAGE, MediaPlacement, WorldState},
-        spatial::{WorldRect, media_world_rect, stroke_world_rect},
+        shared::{AcceptedOp, Edit, MAX_EVENT_PAGE, MediaPlacement, RasterPatch, WorldState},
+        spatial::{WorldRect, media_world_rect, patch_world_rect, stroke_world_rect},
     },
     world_media::WorldRenderer,
     worlds::Account,
@@ -275,10 +275,17 @@ fn inflated_media_rect(media: &MediaPlacement) -> photocraft_engine::scene::Resu
     Ok(rect.expand(unit))
 }
 
+fn inflated_patch_rect(patch: &RasterPatch) -> photocraft_engine::scene::Result<WorldRect> {
+    let rect = patch_world_rect(patch)?;
+    let unit = coordinates::local_unit(patch.anchor.depth)?;
+    Ok(rect.expand(unit))
+}
+
 fn event_dirty_rect(ev: &AcceptedOp, old: &WorldState, new: &WorldState) -> Result<Option<WorldRect>, ()> {
     match &ev.op.action {
         Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => stroke_world_rect(stroke).map(Some).map_err(|_| ()),
         Edit::PlaceMedia { media } => inflated_media_rect(media).map(Some).map_err(|_| ()),
+        Edit::AddPatch { patch } => inflated_patch_rect(patch).map(Some).map_err(|_| ()),
         Edit::SetStrokeVisible { stroke, .. } => {
             let shared = old.strokes.get(stroke).or_else(|| new.strokes.get(stroke)).ok_or(())?;
             stroke_world_rect(&shared.stroke).map(Some).map_err(|_| ())
@@ -287,6 +294,11 @@ fn event_dirty_rect(ev: &AcceptedOp, old: &WorldState, new: &WorldState) -> Resu
             let shared = old.media.get(media).or_else(|| new.media.get(media)).ok_or(())?;
             inflated_media_rect(&shared.media).map(Some).map_err(|_| ())
         }
+        Edit::SetPatchVisible { patch, .. } => {
+            let shared = old.patches.get(patch).or_else(|| new.patches.get(patch)).ok_or(())?;
+            inflated_patch_rect(&shared.patch).map(Some).map_err(|_| ())
+        }
+        Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => Err(()),
         Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => Ok(None),
     }
 }
@@ -332,7 +344,11 @@ pub(super) fn compute_diverged_dirty_rects(old: &WorldState, new: &WorldState) -
                 && old.name == new.name
                 && old.strokes.len() == new.strokes.len()
                 && old.media.len() == new.media.len()
+                && old.patches.len() == new.patches.len()
                 && old.tours.len() == new.tours.len()
+                && old.layers_revision == new.layers_revision
+                && old.layer_order == new.layer_order
+                && old.layers == new.layers
                 && old.point_count() == new.point_count())
         {
             return Some(Vec::new());
@@ -393,7 +409,11 @@ fn same_history_prefix(old: &WorldState, new: &WorldState, rev: u64, old_pending
             && old.name == new.name
             && old.strokes.len() == new.strokes.len()
             && old.media.len() == new.media.len()
+            && old.patches.len() == new.patches.len()
             && old.tours.len() == new.tours.len()
+            && old.layers_revision == new.layers_revision
+            && old.layer_order == new.layer_order
+            && old.layers == new.layers
             && old.point_count() == new.point_count();
     }
     // Conservatively rebuild if more than one bounded event page of pending ops existed.

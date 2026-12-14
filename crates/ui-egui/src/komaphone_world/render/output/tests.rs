@@ -43,6 +43,7 @@ fn world() -> WorldState {
                             erase: false,
                             brush: None,
                             samples: None,
+                            layer: 0,
                         },
                     },
                 },

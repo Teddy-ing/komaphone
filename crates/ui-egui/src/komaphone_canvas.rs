@@ -590,6 +590,7 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             erase: draft.erase,
             brush: None,
             samples: None,
+            layer: 0,
         };
         if let Err(error) = paint_stroke(&painter, rect.min, &stroke, &viewport, &mut counts) {
             render_error.get_or_insert(error);
@@ -1291,6 +1292,7 @@ mod tests {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         };
         app.session.canvases.view = Some(scene::SceneView { viewport: view, revision: 1, strokes: vec![stroke.clone()], stats: Default::default() });
         let ctx = egui::Context::default();
@@ -1423,6 +1425,7 @@ mod tests {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         };
         let ctx = egui::Context::default();
         let mut counts = (1, scene::round::MAX_MESH_VERTICES - 1);
@@ -1463,6 +1466,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             })
             .collect();
         let source_counts: Vec<_> = strokes.iter().map(|stroke| stroke.points.len()).collect();

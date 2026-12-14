@@ -171,6 +171,107 @@ pub(super) fn draw_clone_preview(app: &mut PhotocraftApp, painter: &egui::Painte
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Incremental live preview for Krita-style Color Smudge / Blender strokes in Workroom & Advanced.
+pub(super) struct LiveColorSmudge {
+    pub(super) doc: std::sync::Arc<photocraft_doc::Document>,
+    layer: photocraft_doc::LayerId,
+    brush: photocraft_paint::BrushSettings,
+    smudge: photocraft_paint::SmudgeSettings,
+    fg_color: [f32; 4],
+    composite: Option<photocraft_raster::Surface>,
+    last_point: Option<photocraft_paint::StrokePoint>,
+    bounds: DRect,
+    pub(super) seed: u64,
+}
+
+impl LiveColorSmudge {
+    fn begin(app: &PhotocraftApp, d: &Drag) -> Option<Self> {
+        let st = app.session.active()?;
+        let layer_id = st.active_layer?;
+        let layer = st.doc.layer(layer_id)?;
+        if !matches!(layer.content, photocraft_doc::LayerContent::Raster(_)) || layer.locks.all || layer.locks.pixels {
+            return None;
+        }
+        if paint_target(app) != json!("pixels") {
+            return None;
+        }
+        let smudge = app.session.tools.brush.smudge?;
+        let mut brush = app.session.tools.brush.clone();
+        let _ = app.session.load_brush_tips(&mut brush);
+        brush.erase = false;
+        let seed = crate::retouch_ui::stroke_seed(&d.points);
+        brush.seed = seed;
+        let fg_color = app.session.tools.foreground;
+        let composite = if smudge.sample_all_layers {
+            let w = st.doc.size.width as i32;
+            let h = st.doc.size.height as i32;
+            if w > 0 && h > 0 && (u64::from(st.doc.size.width) * u64::from(st.doc.size.height)) <= 2048 * 2048 {
+                let rect = DRect::new(0, 0, w, h);
+                let buf = photocraft_compose::render(&st.doc, rect);
+                let mut surf = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA32F);
+                let mut flat = Vec::with_capacity(buf.px.len().saturating_mul(4));
+                for px in &buf.px {
+                    flat.extend_from_slice(px);
+                }
+                surf.write_region(rect, &flat);
+                Some(surf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut live =
+            Self { doc: std::sync::Arc::clone(&st.doc), layer: layer_id, brush, smudge, fg_color, composite, last_point: None, bounds: DRect::EMPTY, seed };
+        let initial: Vec<_> = d.points.iter().map(|p| photocraft_paint::StrokePoint::new(p[0], p[1], p[2] as f32)).collect();
+        let _ = live.push(&initial);
+        Some(live)
+    }
+
+    fn bounds(&self) -> DRect {
+        self.bounds
+    }
+
+    fn push(&mut self, pts: &[photocraft_paint::StrokePoint]) -> photocraft_engine::Result<DRect> {
+        if pts.is_empty() {
+            return Ok(DRect::EMPTY);
+        }
+        let mut seg = Vec::with_capacity(pts.len() + usize::from(self.last_point.is_some()));
+        if let Some(prev) = self.last_point {
+            seg.push(prev);
+        }
+        seg.extend_from_slice(pts);
+        self.last_point = pts.last().copied();
+        let stroke = photocraft_paint::Stroke { brush: self.brush.clone(), points: seg };
+        let doc = std::sync::Arc::make_mut(&mut self.doc);
+        let sel = doc.selection.clone();
+        let Some(layer) = doc.layer_mut(self.layer) else {
+            return Ok(DRect::EMPTY);
+        };
+        let lock_transparency = layer.locks.transparency;
+        let Some(surf) = layer.surface_mut() else {
+            return Ok(DRect::EMPTY);
+        };
+        let dmg = photocraft_paint::smudge::apply_smudge_stroke_masked(
+            surf,
+            self.composite.as_ref(),
+            &stroke,
+            &self.smudge,
+            self.fg_color,
+            sel.as_ref(),
+            lock_transparency,
+        );
+        self.bounds = self.bounds.union(&dmg);
+        Ok(dmg)
+    }
+}
+
+/// True when the active painting drag should route to `retouch.colorSmudge` (Krita Color Smudge /
+/// Blender engine) instead of standard `paint.stroke` or Photoshop `paint.smudge`.
+pub(super) fn is_color_smudge_stroke(app: &PhotocraftApp, tool: Tool, erase: bool, clear: bool) -> bool {
+    !erase && !clear && matches!(tool, Tool::Brush | Tool::Smudge) && app.session.tools.brush.smudge.is_some()
+}
+
 /// The engine's live stroke of a tool: the Brush, Pencil and Eraser paint dabs; the Clone Stamp,
 /// Healing Brush and History Brush composite their source.
 pub(super) enum EngineStroke {
@@ -178,6 +279,7 @@ pub(super) enum EngineStroke {
     Retouch(Box<photocraft_engine::retouch_cmds::LiveRetouch>),
     Dab(Box<photocraft_engine::retouch_cmds::LiveDab>),
     Mixer(Box<photocraft_engine::brush_cmds::mixer_live::LiveMixer>),
+    ColorSmudge(Box<LiveColorSmudge>),
 }
 
 impl EngineStroke {
@@ -187,7 +289,7 @@ impl EngineStroke {
         match self {
             EngineStroke::Brush(l) => l.wants_time(),
             EngineStroke::Mixer(l) => l.wants_time(),
-            EngineStroke::Retouch(_) | EngineStroke::Dab(_) => false,
+            EngineStroke::Retouch(_) | EngineStroke::Dab(_) | EngineStroke::ColorSmudge(_) => false,
         }
     }
 
@@ -197,6 +299,7 @@ impl EngineStroke {
             Self::Retouch(s) => &s.doc,
             Self::Dab(s) => &s.doc,
             Self::Mixer(s) => &s.doc,
+            Self::ColorSmudge(s) => &s.doc,
         }
     }
     fn bounds(&self) -> DRect {
@@ -205,6 +308,7 @@ impl EngineStroke {
             Self::Retouch(s) => s.bounds(),
             Self::Dab(s) => s.bounds(),
             Self::Mixer(s) => s.bounds(),
+            Self::ColorSmudge(s) => s.bounds(),
         }
     }
     fn push(&mut self, pts: &[photocraft_engine::paint::StrokePoint]) -> photocraft_engine::Result<DRect> {
@@ -213,6 +317,7 @@ impl EngineStroke {
             Self::Retouch(s) => s.push(pts),
             Self::Dab(s) => s.push(pts),
             Self::Mixer(s) => s.push(pts),
+            Self::ColorSmudge(s) => s.push(pts),
         }
     }
     /// The jitter seed the commit must reuse (the Clone Stamp's comes from the session brush).
@@ -220,6 +325,7 @@ impl EngineStroke {
         match self {
             Self::Brush(s) => Some(s.seed),
             Self::Mixer(s) => Some(s.seed),
+            Self::ColorSmudge(s) => Some(s.seed),
             Self::Retouch(_) => None,
             Self::Dab(_) => None,
         }
@@ -356,7 +462,9 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
     static STROKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let st = app.session.active()?;
     let d = app.drag.as_ref()?;
-    let stroke = if d.tool == Tool::MixerBrush {
+    let stroke = if is_color_smudge_stroke(app, d.tool, d.erase, d.clear) {
+        EngineStroke::ColorSmudge(Box::new(LiveColorSmudge::begin(app, d)?))
+    } else if d.tool == Tool::MixerBrush {
         let points = app.stylus.stroke_points(&d.points);
         let p = stroke_params(app, d, points.get(..1)?);
         EngineStroke::Mixer(Box::new(photocraft_engine::brush_cmds::mixer_live::LiveMixer::begin(&app.session, &p).ok()?))
@@ -619,6 +727,32 @@ pub(super) fn draw_smoothing_string(painter: &egui::Painter, xf: &ViewXform, (br
     painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(110)));
     painter.line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
     painter.circle_filled(a, 2.5, Color32::WHITE);
+}
+
+/// Commit a Color Smudge / Blender stroke through `retouch.colorSmudge` (Workroom & Advanced).
+pub(super) fn commit_color_smudge_stroke(app: &mut PhotocraftApp, d: &Drag) {
+    let live = app.live_stroke.take();
+    let seed = live.as_ref().and_then(|l| l.stroke.seed()).unwrap_or_else(|| crate::retouch_ui::stroke_seed(&d.points));
+    let mut p = json!({
+        "points": app.stylus.stroke_points(&d.points),
+        "color": app.session.tools.foreground,
+        "seed": seed,
+        "target": paint_target(app),
+    });
+    if let Some(smudge) = app.session.tools.brush.smudge {
+        p["smudge"] = json!(smudge);
+    }
+    let started = crate::gpu_canvas::now_ms();
+    let result = app.run("retouch.colorSmudge", p);
+    app.perf.stage.stroke_ms += crate::gpu_canvas::now_ms() - started;
+    if let Err(e) = result {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
+    if let Some(LiveStroke { doc, key, damage, .. }) = live {
+        let shown = CommittedStroke { doc, revision: 0, key, damage, relayout: DRect::EMPTY };
+        shown_as_document(app, doc, |k| shown.since(k).is_some());
+    }
 }
 
 /// Commit a Brush, Pencil or Eraser drag. The live stroke already rendered it: its pixels are

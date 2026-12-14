@@ -115,6 +115,7 @@ fn make_stroke(canvas: CanvasId, id: u128, owner: OwnerId, depth: u8, pts: Vec<[
         erase: style.erase,
         brush: Some(Box::new(sb)),
         samples: None,
+        layer: 0,
     }
 }
 
@@ -631,7 +632,7 @@ fn wave1_zoom_out_multilod_fallback_and_offhome_sidebar_thumbnail() {
                 canonical: Arc::clone(&thumb_world_arc),
                 display: Arc::clone(&thumb_world_arc),
                 pending: 0,
-                viewer: Viewer { camera: thumb_cam, bookmarks: vec![], review: None },
+                viewer: Viewer { camera: thumb_cam, bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
                 notice: None,
             });
             let mut app = PhotocraftApp::new(session, crate::Services::default());

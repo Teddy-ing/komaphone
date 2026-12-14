@@ -1,0 +1,964 @@
+//! Creative Tools UI, Shared Canvas 8-Layer Panel, Live Color Smudge / Blender,
+//! Paint Bucket, Eyedropper, Workroom/Advanced `retouch.colorSmudge`, and
+//! headless `wgpu` 1× (`1280×720`) + 2× (`2560×1440`) visual verification tests.
+
+use std::sync::Arc;
+
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
+use photocraft_engine::{
+    Session,
+    paint::{BrushSettings, SmudgeMode, presets},
+    scene::{
+        CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, coordinates,
+        shared::{AcceptedOp, DeviceId, Edit, LAYER_COUNT, OpId, WorldOp, WorldState},
+        world_protocol::{CanvasSummary, Member, Person},
+    },
+    world_brush::to_stroke_brush,
+    worlds::{Account, Canvas, Viewer},
+};
+use serde_json::json;
+
+use crate::{
+    PhotocraftApp, Services, Tool, komaphone_workspace,
+    komaphone_world::{WorldTool, select_world_tool_kind},
+};
+
+fn hex(n: u128) -> String {
+    format!("{n:032x}")
+}
+
+fn canvas_id(n: u128) -> CanvasId {
+    CanvasId::new(&hex(0xA000 + n)).unwrap()
+}
+
+fn owner_id(n: u128) -> OwnerId {
+    OwnerId::new(&hex(0xB000 + n)).unwrap()
+}
+
+fn device_id(n: u128) -> DeviceId {
+    DeviceId::new(&hex(0xC000 + n)).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_layer_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts: Vec<[f64; 2]>, size: f32, color: [f32; 4], erase: bool) -> Stroke {
+    let mut brush: BrushSettings = presets::builtin().into_iter().find(|p| p.name == "Hard Round").expect("Hard Round").brush;
+    brush.size = size;
+    brush.hardness = 0.92;
+    brush.opacity = color[3];
+    brush.color = color;
+    brush.erase = erase;
+    brush.seed = 700 + id as u64;
+    let sb = to_stroke_brush(&brush, 1.0, false).unwrap();
+    Stroke {
+        id: StrokeId::new(&hex(0xD000 + id)).unwrap(),
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: f64::from(size),
+        color: Srgba { rgba: color },
+        erase,
+        brush: Some(Box::new(sb)),
+        samples: None,
+        layer,
+    }
+}
+
+fn apply_op(world: &mut WorldState, op_id: u128, author: OwnerId, device: DeviceId, action: Edit) {
+    let rev = world.revision + 1;
+    let seq = world.next_sequence(device).unwrap();
+    world
+        .apply(&AcceptedOp {
+            revision: rev,
+            op: WorldOp { id: OpId::new(&hex(0xE000 + op_id)).unwrap(), canvas: world.canvas, author, device, sequence: seq, authority_epoch: 1, action },
+        })
+        .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn world_app_with_sqlite(world: WorldState, me: OwnerId, my_dev: DeviceId) -> (PhotocraftApp, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let worlds_path = tmp.path().join("worlds.sqlite");
+    let mut session = Session::new();
+    session.enable_worlds(worlds_path, Default::default()).unwrap();
+    let cid = world.canvas;
+    session.world_open(cid).unwrap();
+    let home = coordinates::home(cid);
+    let summary = CanvasSummary {
+        canvas: cid,
+        owner: me,
+        name: world.name.clone(),
+        initial_name: world.name.clone(),
+        revision: world.revision,
+        epoch: 1,
+        updated_ms: 1_795_200_000_000,
+        import_origin: None,
+    };
+    let world_arc = Arc::new(world);
+    session.worlds.account = Some(Account { endpoint: "https://creative.example.invalid".into(), profile: me, device: my_dev });
+    session.worlds.items = vec![summary.clone()];
+    session.worlds.people = vec![Person { profile: me, display_name: "You".into() }];
+    session.worlds.members = vec![Member { profile: me, owner: true }];
+    session.worlds.active = Some(Canvas {
+        info: summary,
+        canonical: Arc::clone(&world_arc),
+        display: world_arc,
+        pending: 0,
+        viewer: Viewer { camera: home, bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
+        notice: None,
+    });
+    let mut app = PhotocraftApp::new(session, Services::default());
+    app.ui.komaphone.enabled = true;
+    app.ui.world.open = true;
+    (app, tmp)
+}
+
+fn run_world_frame(app: &mut PhotocraftApp, ctx: &egui::Context, size: Vec2, time: f64, events: Vec<Event>) -> egui::FullOutput {
+    let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(time), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| {
+        crate::komaphone_world::shortcuts(app, ui.ctx());
+        crate::komaphone_world::show(app, ui);
+        crate::paint_mouse::show_picker(app, ui.ctx());
+        crate::brush_panel::window(app, ui.ctx());
+    });
+    out.textures_delta.clear();
+    out
+}
+
+fn click_control(app: &mut PhotocraftApp, ctx: &egui::Context, size: Vec2, time: f64, control_id: &str) {
+    let rect = komaphone_workspace::control_rect(ctx, control_id).unwrap_or_else(|| panic!("missing control rect `{control_id}`"));
+    let center = rect.center();
+    run_world_frame(
+        app,
+        ctx,
+        size,
+        time,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    run_world_frame(app, ctx, size, time + 0.02, vec![]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layers_panel_eye_local_only_lock_hidden_refusal_rename_opacity_and_reorder() {
+    let me = owner_id(1);
+    let dev = device_id(1);
+    let cid = canvas_id(1);
+    let world = WorldState::new(cid, me, "Layer Controls Test".into()).unwrap();
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+
+    run_world_frame(&mut app, &ctx, size, 0.1, vec![]);
+    run_world_frame(&mut app, &ctx, size, 0.2, vec![]);
+
+    // 1. All 8 fixed layers appear top-to-bottom (`Layer 8` at top -> `Layer 1` at bottom).
+    let mut prev_y = -1.0f32;
+    for rev_idx in (0..LAYER_COUNT).rev() {
+        let r = komaphone_workspace::control_rect(&ctx, &format!("world.layer.{rev_idx}.select"))
+            .unwrap_or_else(|| panic!("layer {rev_idx} select row must be visible"));
+        assert!(r.center().y > prev_y, "layer {rev_idx} should be positioned below previous top layer");
+        prev_y = r.center().y;
+    }
+
+    // 2. Personal Eye toggle hides layer 0 locally ONLY (zero canonical/display revision change)
+    //    and shows clickable "1 hidden" badge in header.
+    let rev_before_eye = app.session.worlds.active.as_ref().unwrap().display.revision;
+    click_control(&mut app, &ctx, size, 0.3, "world.layer.0.eye");
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.hidden_layers, 1u8);
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_before_eye);
+    assert!(komaphone_workspace::control_rect(&ctx, "world.hiddenLayersBadge").is_some(), "header must show hidden-layers badge");
+
+    // 3. Attempting Brush, Blender, and Fill on locally hidden layer 0 refuses cleanly.
+    let draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+    let p = draw_rect.center();
+    for tool in [WorldTool::Brush, WorldTool::Blender, WorldTool::Fill] {
+        select_world_tool_kind(&mut app, tool);
+        run_world_frame(
+            &mut app,
+            &ctx,
+            size,
+            0.4,
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ],
+        );
+        assert_eq!(app.ui.world.message.as_deref(), Some("This layer is hidden in your view"), "tool {tool:?} must refuse hidden layer");
+        assert!(!app.ui.world.unfinished());
+        assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_before_eye);
+    }
+
+    // Clicking header hidden-layers badge restores all locally hidden layers.
+    click_control(&mut app, &ctx, size, 0.5, "world.hiddenLayersBadge");
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.hidden_layers, 0u8);
+    assert!(komaphone_workspace::control_rect(&ctx, "world.hiddenLayersBadge").is_none());
+
+    // 4. Shared Lock toggle locks layer 0 for everyone; Brush, Blender, Fill refuse with "Layer is locked".
+    click_control(&mut app, &ctx, size, 0.6, "world.layer.0.lock");
+    assert!(app.session.worlds.active.as_ref().unwrap().display.layers[0].locked);
+    let rev_after_lock = app.session.worlds.active.as_ref().unwrap().display.revision;
+    for tool in [WorldTool::Brush, WorldTool::Blender, WorldTool::Fill] {
+        select_world_tool_kind(&mut app, tool);
+        run_world_frame(
+            &mut app,
+            &ctx,
+            size,
+            0.7,
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ],
+        );
+        assert_eq!(app.ui.world.message.as_deref(), Some("Layer is locked"), "tool {tool:?} must refuse locked layer");
+        assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_after_lock);
+    }
+
+    // 5. Select Layer 2, rename it via inline rename control, update opacity, and reorder up.
+    click_control(&mut app, &ctx, size, 0.8, "world.layer.2.select");
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.active_layer, 2);
+
+    click_control(&mut app, &ctx, size, 0.9, "world.layer.rename");
+    assert!(app.ui.world.renaming_layer.is_some());
+    if let Some((_, buf)) = app.ui.world.renaming_layer.as_mut() {
+        *buf = "Lineart Ink".to_owned();
+    }
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        1.0,
+        vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    run_world_frame(&mut app, &ctx, size, 1.05, vec![]);
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.layers[2].name, "Lineart Ink");
+
+    // Opacity update through engine command seam.
+    app.run("komaphone.world.updateLayer", json!({"layer": 2, "opacity": 0.65})).unwrap();
+    assert!((app.session.worlds.active.as_ref().unwrap().display.layers[2].opacity - 0.65).abs() < 1e-4);
+
+    // Reorder Layer 2 up one slot via Up button.
+    let order_before = app.session.worlds.active.as_ref().unwrap().display.layer_order;
+    click_control(&mut app, &ctx, size, 1.2, "world.layer.2.up");
+    let order_after = app.session.worlds.active.as_ref().unwrap().display.layer_order;
+    assert_ne!(order_before, order_after);
+    assert_eq!(order_after[3], 2);
+    assert_eq!(order_after[2], 3);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blender_presets_controls_shortcuts_and_presets_popup_group() {
+    let me = owner_id(2);
+    let dev = device_id(2);
+    let cid = canvas_id(2);
+    let world = WorldState::new(cid, me, "Blender Controls Test".into()).unwrap();
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+
+    // Ensure "Blenders" group is present in presets (used by Presets popup).
+    let blender_group: Vec<_> = app.session.tools.presets.iter().filter(|p| p.group == "Blenders").map(|p| p.name.as_str()).collect();
+    assert_eq!(blender_group, vec!["Blender Blur", "Blender Basic", "Blender Knife Edge", "Blender Textured Soft", "Blender Rake"]);
+
+    run_world_frame(&mut app, &ctx, size, 0.1, vec![]);
+
+    // Keyboard shortcuts: M -> Blender, G -> Fill, I -> Eyedropper, E -> Eraser, B -> Brush, F5 -> Brush Settings.
+    let key_press = |k: Key| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    run_world_frame(&mut app, &ctx, size, 0.2, vec![key_press(Key::M)]);
+    run_world_frame(&mut app, &ctx, size, 0.22, vec![]);
+    assert_eq!(app.ui.world.tool, WorldTool::Blender);
+    assert!(app.session.tools.brush.smudge.is_some());
+
+    // All 5 Krita blender preset pills and sliders must be visible when Blender is active.
+    for id in [
+        "world.blender.strength",
+        "world.blender.radius",
+        "world.blender.colorRate",
+        "world.blender.allLayers",
+        "world.blender.preset.blur",
+        "world.blender.preset.basic",
+        "world.blender.preset.knifeEdge",
+        "world.blender.preset.texturedSoft",
+        "world.blender.preset.rake",
+    ] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing blender control {id}");
+    }
+
+    // Clicking each pill applies its expected SmudgeMode.
+    click_control(&mut app, &ctx, size, 0.3, "world.blender.preset.blur");
+    assert_eq!(app.session.tools.brush.smudge.unwrap().mode, SmudgeMode::Blur);
+    click_control(&mut app, &ctx, size, 0.4, "world.blender.preset.basic");
+    assert_eq!(app.session.tools.brush.smudge.unwrap().mode, SmudgeMode::Dulling);
+    click_control(&mut app, &ctx, size, 0.5, "world.blender.preset.knifeEdge");
+    assert_eq!(app.session.tools.brush.smudge.unwrap().mode, SmudgeMode::Smearing);
+    click_control(&mut app, &ctx, size, 0.6, "world.blender.preset.rake");
+    assert_eq!(app.session.tools.current_preset.as_deref(), Some("Blender Rake"));
+
+    // G -> Fill (and exposes Tolerance, Expand, Anti-alias, All layers), I -> Pick color, F5 -> Brush Settings, X -> swap colors.
+    run_world_frame(&mut app, &ctx, size, 0.7, vec![key_press(Key::G)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Fill);
+    run_world_frame(&mut app, &ctx, size, 0.75, vec![]);
+    for id in ["world.fill.tolerance", "world.fill.expand", "world.fill.antiAlias", "world.fill.allLayers"] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing fill control {id}");
+    }
+    run_world_frame(&mut app, &ctx, size, 0.8, vec![key_press(Key::I)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Eyedropper);
+    run_world_frame(&mut app, &ctx, size, 0.85, vec![key_press(Key::E)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Eraser);
+    run_world_frame(&mut app, &ctx, size, 0.9, vec![key_press(Key::B)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Brush);
+    let fg_before = app.session.tools.foreground;
+    let bg_before = app.session.tools.background;
+    run_world_frame(&mut app, &ctx, size, 0.95, vec![key_press(Key::X)]);
+    assert_eq!(app.session.tools.foreground, bg_before);
+    assert_eq!(app.session.tools.background, fg_before);
+    assert!(!app.ui.panels.brush_settings);
+    run_world_frame(&mut app, &ctx, size, 1.0, vec![key_press(Key::F5)]);
+    assert!(app.ui.panels.brush_settings);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn paint_bucket_closed_fill_and_unclosed_area_notice() {
+    let me = owner_id(3);
+    let dev = device_id(3);
+    let cid = canvas_id(3);
+    let mut world = WorldState::new(cid, me, "Paint Bucket Test".into()).unwrap();
+    // Draw a closed dark-ink square around the canvas origin `[-90..90] × [-90..90]`.
+    let outline = make_layer_stroke(
+        cid,
+        1,
+        me,
+        0,
+        vec![[-90.0, -90.0], [90.0, -90.0], [90.0, 90.0], [-90.0, 90.0], [-90.0, -90.0]],
+        14.0,
+        [0.08, 0.08, 0.12, 1.0],
+        false,
+    );
+    apply_op(&mut world, 1, me, dev, Edit::AddStroke { stroke: outline });
+
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    app.run("tools.setColors", json!({"foreground": [0.12, 0.72, 0.62, 1.0]})).unwrap();
+    select_world_tool_kind(&mut app, WorldTool::Fill);
+
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    run_world_frame(&mut app, &ctx, size, 0.1, vec![]);
+    let draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+
+    // 1. Click INSIDE the closed square -> fills cleanly and adds a PatchKind::Fill!
+    let inside = draw_rect.center();
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.2,
+        vec![
+            Event::PointerMoved(inside),
+            Event::PointerButton { pos: inside, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: inside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    assert!(app.ui.world.message.is_none(), "closed fill must succeed, got {:?}", app.ui.world.message);
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.patches.len(), 1);
+
+    // 2. Click OUTSIDE the square (open area reaching viewport border) -> refuses cleanly with
+    //    exact notice "Area isn't closed on screen" and emits ZERO new patch!
+    let outside = draw_rect.min + Vec2::new(24.0, 24.0);
+    let rev_before = app.session.worlds.active.as_ref().unwrap().display.revision;
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.3,
+        vec![
+            Event::PointerMoved(outside),
+            Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: outside, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    assert_eq!(app.ui.world.message.as_deref(), Some("Area isn't closed on screen"));
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.patches.len(), 1);
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn eyedropper_tool_and_alt_click_preserve_alt_mousewheel_pan() {
+    let me = owner_id(4);
+    let dev = device_id(4);
+    let cid = canvas_id(4);
+    let mut world = WorldState::new(cid, me, "Eyedropper Test".into()).unwrap();
+    // Solid vivid orange stroke on Layer 0 at center, covered by vivid green stroke on Layer 1.
+    let orange = [0.94, 0.42, 0.10, 1.0];
+    let green = [0.10, 0.78, 0.24, 1.0];
+    apply_op(&mut world, 1, me, dev, Edit::AddStroke { stroke: make_layer_stroke(cid, 1, me, 0, vec![[-80.0, 0.0], [80.0, 0.0]], 80.0, orange, false) });
+    apply_op(&mut world, 2, me, dev, Edit::AddStroke { stroke: make_layer_stroke(cid, 2, me, 1, vec![[-80.0, 0.0], [80.0, 0.0]], 80.0, green, false) });
+
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    app.run("tools.setColors", json!({"foreground": [0.0, 0.0, 0.0, 1.0]})).unwrap();
+
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    run_world_frame(&mut app, &ctx, size, 0.1, vec![]);
+    let draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+    let center = draw_rect.center();
+    let rev_before = app.session.worlds.active.as_ref().unwrap().display.revision;
+
+    // 1. Pick color (I) samples topmost visible green stroke, emitting ZERO server ops.
+    select_world_tool_kind(&mut app, WorldTool::Eyedropper);
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.2,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    let fg1 = app.session.tools.foreground;
+    assert!((fg1[0] - green[0]).abs() < 0.04 && (fg1[1] - green[1]).abs() < 0.04 && (fg1[2] - green[2]).abs() < 0.04, "expected green, got {fg1:?}");
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_before);
+
+    // 2. Locally hide Layer 1, switch to Brush, and Alt+click -> samples Layer 0 orange without starting a draft!
+    app.run("komaphone.world.setLayerHidden", json!({"layer": 1, "hidden": true})).unwrap();
+    select_world_tool_kind(&mut app, WorldTool::Brush);
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.3,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT },
+            Event::PointerButton { pos: center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT },
+        ],
+    );
+    let fg2 = app.session.tools.foreground;
+    assert!((fg2[0] - orange[0]).abs() < 0.04 && (fg2[1] - orange[1]).abs() < 0.04 && (fg2[2] - orange[2]).abs() < 0.04, "expected orange, got {fg2:?}");
+    assert!(!app.ui.world.unfinished(), "Alt+click quick-pick must not start a brush stroke");
+    assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_before);
+
+    // 3. Alt + MouseWheel still pans the camera cleanly without triggering a color pick!
+    let cam_before = app.session.worlds.active.as_ref().unwrap().viewer.camera.clone();
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.4,
+        vec![
+            Event::PointerMoved(center),
+            Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(60.0, -40.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::ALT,
+            },
+        ],
+    );
+    let cam_after = app.session.worlds.active.as_ref().unwrap().viewer.camera.clone();
+    assert_ne!(cam_before, cam_after, "Alt+MouseWheel must pan camera");
+    assert_eq!(app.session.tools.foreground, fg2, "Alt+MouseWheel must not overwrite foreground color");
+}
+
+#[test]
+fn workroom_and_advanced_color_smudge_preset_wiring_and_f5_panel() {
+    let mut session = Session::new();
+    session.execute("file.new", json!({"width": 128, "height": 64, "background": "transparent"})).unwrap();
+    // Paint red on left half [0..64) and blue on right half [64..128).
+    session
+        .edit("paint two-tone", |doc, _| {
+            let id = doc.layers[0].id;
+            let surf = doc.layer_mut(id).unwrap().surface_mut().unwrap();
+            let fmt = surf.format();
+            let n = fmt.channels();
+            let mut data = vec![0.0f32; 128 * 64 * n];
+            let mut enc = [0.0f32; 8];
+            for y in 0..64i32 {
+                for x in 0..128i32 {
+                    let rgba = if x < 64 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] };
+                    photocraft_raster::from_rgba_into(&fmt, rgba, &mut enc);
+                    let i = (y * 128 + x) as usize * n;
+                    data[i..i + n].copy_from_slice(&enc[..n]);
+                }
+            }
+            surf.write_region(photocraft_geom::Rect::new(0, 0, 128, 64), &data);
+            Ok(photocraft_geom::Rect::new(0, 0, 128, 64))
+        })
+        .unwrap();
+
+    let mut app = PhotocraftApp::new(session, Services::default());
+    app.ui.komaphone.enabled = true;
+    app.ui.tool = Tool::Brush;
+    app.ui.panels.brush_settings = true;
+
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    let journal_before = app.session.journal.len();
+    let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(0.1), ..Default::default() };
+    ctx.run_ui(raw, |ui| {
+        crate::brush_panel::window(&mut app, ui.ctx());
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(app.session.journal.len(), journal_before, "idle F5 Brush Settings render must issue zero commands");
+
+    // 1. Select "Blender Basic" preset, verify smudge is enabled, then disable via commit() (Some -> None null-patch fix).
+    app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
+    assert!(app.session.tools.brush.smudge.is_some());
+    let before_off = app.session.tools.brush.clone();
+    let mut after_off = before_off.clone();
+    after_off.smudge = None;
+    crate::brush_panel::commit(&mut app, &before_off, &after_off);
+    assert!(app.session.tools.brush.smudge.is_none(), "disabling smudge in Brush Settings must clear BrushSettings.smudge via tools.setBrush");
+
+    // 2. Re-select "Blender Basic" and finish a Brush stroke across the red/blue seam -> must dispatch `retouch.colorSmudge`!
+    app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
+    let drag = crate::canvas::Drag::new(
+        Tool::Brush,
+        [42.0, 32.0],
+        vec![[42.0, 32.0, 1.0], [56.0, 32.0, 1.0], [72.0, 32.0, 1.0], [86.0, 32.0, 1.0]],
+        Modifiers::NONE,
+        false,
+    );
+    crate::canvas::finish_gesture(&mut app, drag);
+    assert_eq!(app.session.journal.last().map(|e| e.0.as_str()), Some("retouch.colorSmudge"));
+    let px = {
+        let st = app.session.active().unwrap();
+        let id = st.active_layer.unwrap();
+        st.doc.layer(id).unwrap().surface().unwrap().rgba(70, 32)
+    };
+    assert!(px[0] > 0.15 && px[2] > 0.02 && px[2] < 0.95, "Blender Basic must pull red pigment into blue half: {px:?}");
+
+    // Undo restores exact pure blue pixel.
+    app.run("edit.undo", json!({})).unwrap();
+    let restored = {
+        let st = app.session.active().unwrap();
+        let id = st.active_layer.unwrap();
+        st.doc.layer(id).unwrap().surface().unwrap().rgba(70, 32)
+    };
+    assert!(restored[0] < 0.02 && restored[2] > 0.98, "Undo must restore original blue pixel: {restored:?}");
+
+    // 3. Default Tool::Smudge (without BrushSettings.smudge) still routes to Photoshop `paint.smudge`.
+    crate::tool_memory::select(&mut app, Tool::Smudge);
+    crate::paint_mouse::sync_tool_brush(&mut app);
+    assert!(app.session.tools.brush.smudge.is_none());
+    let ps_drag = crate::canvas::Drag::new(Tool::Smudge, [50.0, 32.0], vec![[50.0, 32.0, 1.0], [78.0, 32.0, 1.0]], Modifiers::NONE, false);
+    crate::canvas::finish_gesture(&mut app, ps_drag);
+    assert_eq!(app.session.journal.last().map(|e| e.0.as_str()), Some("paint.smudge"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod visual_captures {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn visuals_dir() -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../log/k7/v022-visuals");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn artifact_copy_dir() -> Option<PathBuf> {
+        let dir = PathBuf::from(r"C:\Users\taddy\.gemini\antigravity\brain\9dd367fb-c789-4281-ae94-15d8117738eb");
+        dir.is_dir().then_some(dir)
+    }
+
+    fn copy_if_1x(path: &std::path::Path, name: &str, density: f32) {
+        if (density - 1.0).abs() < 1e-3
+            && let Some(art) = artifact_copy_dir()
+        {
+            std::fs::copy(path, art.join(name)).unwrap();
+        }
+    }
+
+    fn settle_world(harness: &mut egui_kittest::Harness<'_, PhotocraftApp>) {
+        for _ in 0..80 {
+            harness.run_steps(2);
+            let st = harness.state();
+            if st.world_render.rendered_revision.is_some()
+                && !st.world_render.preparing
+                && !st.world_render.stats.is_refining
+                && st.world_render.stats.anim_pending_tiles == 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        harness.run_steps(4);
+    }
+
+    fn spawn_world_harness(
+        world: WorldState,
+        me: OwnerId,
+        dev: DeviceId,
+        density: f32,
+        active_layer: u8,
+        hidden_layers: u8,
+        tool: WorldTool,
+    ) -> (egui_kittest::Harness<'static, PhotocraftApp>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let worlds_path = tmp.path().join("worlds.sqlite");
+        let cid = world.canvas;
+        let home = coordinates::home(cid);
+        let summary = CanvasSummary {
+            canvas: cid,
+            owner: me,
+            name: world.name.clone(),
+            initial_name: world.name.clone(),
+            revision: world.revision,
+            epoch: 1,
+            updated_ms: 1_795_200_000_000,
+            import_origin: None,
+        };
+        let world_arc = Arc::new(world);
+        let harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 720.0))
+            .with_pixels_per_point(density)
+            .with_max_steps(32)
+            .wgpu()
+            .wgpu_setup(eframe::egui_wgpu::WgpuSetup::without_display_handle())
+            .build_eframe(move |cc| {
+                PhotocraftApp::setup_context(&cc.egui_ctx, crate::theme::ThemeKind::Studio);
+                let mut session = Session::new();
+                session.enable_worlds(worlds_path.clone(), Default::default()).unwrap();
+                session.world_open(cid).unwrap();
+                session.worlds.account = Some(Account { endpoint: "https://creative.example.invalid".into(), profile: me, device: dev });
+                session.worlds.items = vec![summary.clone()];
+                session.worlds.people = vec![Person { profile: me, display_name: "You".into() }];
+                session.worlds.members = vec![Member { profile: me, owner: true }];
+                session.worlds.active = Some(Canvas {
+                    info: summary,
+                    canonical: Arc::clone(&world_arc),
+                    display: world_arc,
+                    pending: 0,
+                    viewer: Viewer { camera: home, bookmarks: vec![], review: None, active_layer, hidden_layers },
+                    notice: None,
+                });
+                session.tools.foreground = [0.14, 0.56, 0.88, 1.0];
+                session.tools.background = [0.96, 0.72, 0.16, 1.0];
+                let mut app = PhotocraftApp::new(session, Services::default());
+                app.ui.komaphone.enabled = true;
+                app.ui.world.open = true;
+                select_world_tool_kind(&mut app, tool);
+                if let Some(state) = cc.wgpu_render_state.as_ref() {
+                    app.set_wgpu(state.clone());
+                }
+                app
+            });
+        (harness, tmp)
+    }
+
+    #[test]
+    fn creative_headless_wgpu_visual_captures_1x_and_2x() {
+        let _lock = photocraft_testkit::gpu_lock();
+        let me = owner_id(90);
+        let dev = device_id(90);
+
+        for (density, tag) in [(1.0f32, "1x"), (2.0f32, "2x")] {
+            // =========================================================================
+            // Scene 01: 8-Layer Panel (custom names, reordered stack, opacity 65%,
+            // locked layer, 2 locally hidden layers + header badge, per-layer erase)
+            // =========================================================================
+            {
+                let cid = canvas_id(101);
+                let mut world = WorldState::new(cid, me, "Layers Studio".into()).unwrap();
+                let custom = [
+                    (0u8, "Background Sky", 1.0f32, false),
+                    (1, "Color Wash", 0.85, false),
+                    (2, "Shading", 0.65, false),
+                    (3, "Lineart", 1.0, false),
+                    (4, "Highlights", 0.90, false),
+                    (5, "Draft Notes", 1.0, false),
+                    (6, "Foreground", 1.0, false),
+                    (7, "Annotations", 1.0, false),
+                ];
+                let mut op_seq = 1u128;
+                for (layer, name, opacity, locked) in custom {
+                    let exp = world.layers_revision;
+                    apply_op(&mut world, op_seq, me, dev, Edit::UpdateLayer { layer, name: name.into(), opacity, locked, expected_revision: exp });
+                    op_seq += 1;
+                }
+                // Reorder: place Lineart (3) above Highlights (4).
+                let exp = world.layers_revision;
+                apply_op(&mut world, op_seq, me, dev, Edit::ReorderLayers { order: [0, 1, 2, 4, 3, 5, 6, 7], expected_revision: exp });
+                op_seq += 1;
+
+                // Layer 0 (Background Sky): broad sky wash behind the green hill, then lock Layer 0!
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::AddStroke { stroke: make_layer_stroke(cid, 1, me, 0, vec![[-260.0, -35.0], [260.0, -35.0]], 220.0, [0.46, 0.74, 0.96, 1.0], false) },
+                );
+                op_seq += 1;
+                let exp = world.layers_revision;
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::UpdateLayer { layer: 0, name: "Background Sky".into(), opacity: 1.0, locked: true, expected_revision: exp },
+                );
+                op_seq += 1;
+                // Layer 1 (Color Wash): emerald hill + per-layer eraser notch (leaves sky intact!).
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::AddStroke { stroke: make_layer_stroke(cid, 2, me, 1, vec![[-260.0, 20.0], [260.0, 20.0]], 120.0, [0.20, 0.72, 0.44, 1.0], false) },
+                );
+                op_seq += 1;
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::AddStroke { stroke: make_layer_stroke(cid, 3, me, 1, vec![[0.0, -40.0], [0.0, 70.0]], 42.0, [1.0, 1.0, 1.0, 1.0], true) },
+                );
+                op_seq += 1;
+                // Layer 2 (Shading @ 65%): purple shadow arc.
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::AddStroke {
+                        stroke: make_layer_stroke(cid, 4, me, 2, vec![[-180.0, 80.0], [0.0, -20.0], [180.0, 80.0]], 52.0, [0.42, 0.16, 0.62, 1.0], false),
+                    },
+                );
+                op_seq += 1;
+                // Layer 3 (Lineart): crisp dark ink curve on top.
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::AddStroke {
+                        stroke: make_layer_stroke(
+                            cid,
+                            5,
+                            me,
+                            3,
+                            vec![[-210.0, 90.0], [-40.0, -110.0], [110.0, 60.0], [220.0, -70.0]],
+                            12.0,
+                            [0.10, 0.10, 0.14, 1.0],
+                            false,
+                        ),
+                    },
+                );
+                op_seq += 1;
+                // Layer 5 & 7 (hidden locally): loud red scribble that must NOT appear when hidden!
+                apply_op(
+                    &mut world,
+                    op_seq,
+                    me,
+                    dev,
+                    Edit::AddStroke { stroke: make_layer_stroke(cid, 6, me, 5, vec![[-240.0, -140.0], [240.0, 140.0]], 36.0, [0.95, 0.10, 0.10, 1.0], false) },
+                );
+
+                // Select Shading (layer 2, 65% opacity) as active layer, hide layers 5 and 7 locally ("2 hidden").
+                let hidden_mask = (1u8 << 5) | (1u8 << 7);
+                let (mut harness, _tmp) = spawn_world_harness(world, me, dev, density, 2, hidden_mask, WorldTool::Brush);
+                settle_world(&mut harness);
+                harness.state_mut().session.worlds.error = None;
+                harness.run_steps(2);
+                assert!(komaphone_workspace::control_rect(&harness.ctx, "world.hiddenLayersBadge").is_some(), "{tag}: expected 2 hidden badge");
+                assert!(komaphone_workspace::control_rect(&harness.ctx, "world.activeLayerBadge").is_some(), "{tag}: expected active layer badge");
+                let shot = harness.render().unwrap();
+                assert_eq!(shot.width(), (1280.0 * density) as u32);
+                assert_eq!(shot.height(), (720.0 * density) as u32);
+                let name = format!("01-layers-panel-{tag}.png");
+                let out = visuals_dir().join(&name);
+                shot.save(&out).unwrap();
+                copy_if_1x(&out, &name, density);
+            }
+
+            // =========================================================================
+            // Scene 02: All 5 Krita Blender Presets Applied Side-by-Side + Blender Controls + F5
+            // =========================================================================
+            {
+                let cid = canvas_id(102);
+                let mut world = WorldState::new(cid, me, "Five Krita Blenders".into()).unwrap();
+                let bars = [
+                    (-150.0, [0.90, 0.18, 0.20, 1.0], [0.14, 0.42, 0.90, 1.0], "Blender Blur"),
+                    (-75.0, [0.94, 0.62, 0.10, 1.0], [0.10, 0.64, 0.58, 1.0], "Blender Basic"),
+                    (0.0, [0.84, 0.18, 0.64, 1.0], [0.22, 0.78, 0.24, 1.0], "Blender Knife Edge"),
+                    (75.0, [0.56, 0.22, 0.86, 1.0], [0.96, 0.82, 0.16, 1.0], "Blender Textured Soft"),
+                    (150.0, [0.14, 0.34, 0.82, 1.0], [0.94, 0.36, 0.14, 1.0], "Blender Rake"),
+                ];
+                let mut sid = 1u128;
+                for &(y, left_col, right_col, _) in &bars {
+                    apply_op(
+                        &mut world,
+                        sid,
+                        me,
+                        dev,
+                        Edit::AddStroke { stroke: make_layer_stroke(cid, sid, me, 0, vec![[-540.0, y], [-340.0, y]], 52.0, left_col, false) },
+                    );
+                    sid += 1;
+                    apply_op(
+                        &mut world,
+                        sid,
+                        me,
+                        dev,
+                        Edit::AddStroke { stroke: make_layer_stroke(cid, sid, me, 0, vec![[-310.0, y], [-110.0, y]], 52.0, right_col, false) },
+                    );
+                    sid += 1;
+                }
+                let (mut harness, _tmp) = spawn_world_harness(world, me, dev, density, 0, 0, WorldTool::Blender);
+                harness.state_mut().ui.world.sidebar_collapsed = true;
+                settle_world(&mut harness);
+                let draw_rect = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();
+
+                // Apply each of the 5 Krita blender presets via REAL pointer drag across each two-tone color bar!
+                let center = draw_rect.center();
+                for &(y_off, _, _, preset_name) in &bars {
+                    harness.state_mut().run("tools.setBrush", json!({"preset": preset_name})).unwrap();
+                    harness.run_steps(2);
+                    let start = Pos2::new(center.x - 395.0, center.y + y_off as f32);
+                    let mid1 = Pos2::new(center.x - 325.0, center.y + y_off as f32);
+                    let mid2 = Pos2::new(center.x - 265.0, center.y + y_off as f32);
+                    let end = Pos2::new(center.x - 200.0, center.y + y_off as f32);
+                    harness.hover_at(start);
+                    harness.step();
+                    harness.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                    harness.step();
+                    harness.event(Event::PointerMoved(mid1));
+                    harness.step();
+                    harness.event(Event::PointerMoved(mid2));
+                    harness.step();
+                    harness.event(Event::PointerMoved(end));
+                    harness.step();
+                    harness.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                    harness.run_steps(4);
+                }
+                assert_eq!(harness.state().session.worlds.active.as_ref().unwrap().display.patches.len(), 5, "{tag}: expected 5 blend patches");
+
+                // Open F5 Brush Settings cleanly on the right side showing "Color Smudge / Blender" section!
+                harness.state_mut().run("tools.setBrush", json!({"preset": "Blender Rake"})).unwrap();
+                harness.state_mut().ui.panels.brush_settings = true;
+                harness.state_mut().ui.world.message = None;
+                harness.state_mut().session.worlds.error = None;
+                settle_world(&mut harness);
+                let shot = harness.render().unwrap();
+                let name = format!("02-five-blenders-{tag}.png");
+                let out = visuals_dir().join(&name);
+                shot.save(&out).unwrap();
+                copy_if_1x(&out, &name, density);
+            }
+
+            // =========================================================================
+            // Scene 03: Paint Bucket Closed Fill + "Area isn't closed on screen" Notice
+            // =========================================================================
+            {
+                let cid = canvas_id(103);
+                let mut world = WorldState::new(cid, me, "Paint Bucket Studio".into()).unwrap();
+                // Left closed diamond outline.
+                let closed = make_layer_stroke(
+                    cid,
+                    1,
+                    me,
+                    0,
+                    vec![[-180.0, -100.0], [-70.0, 0.0], [-180.0, 100.0], [-290.0, 0.0], [-180.0, -100.0]],
+                    14.0,
+                    [0.10, 0.12, 0.18, 1.0],
+                    false,
+                );
+                // Right open C-shape outline.
+                let open =
+                    make_layer_stroke(cid, 2, me, 0, vec![[210.0, -90.0], [90.0, -90.0], [90.0, 90.0], [210.0, 90.0]], 14.0, [0.10, 0.12, 0.18, 1.0], false);
+                apply_op(&mut world, 1, me, dev, Edit::AddStroke { stroke: closed });
+                apply_op(&mut world, 2, me, dev, Edit::AddStroke { stroke: open });
+
+                let (mut harness, _tmp) = spawn_world_harness(world, me, dev, density, 0, 0, WorldTool::Fill);
+                harness.state_mut().run("tools.setColors", json!({"foreground": [0.12, 0.72, 0.64, 1.0]})).unwrap();
+                settle_world(&mut harness);
+                let draw_rect = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();
+                let center = draw_rect.center();
+
+                // Click inside closed diamond -> fills cleanly!
+                let closed_seed = Pos2::new(center.x - 180.0, center.y);
+                harness.hover_at(closed_seed);
+                harness.step();
+                harness.event(Event::PointerButton { pos: closed_seed, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                harness.event(Event::PointerButton { pos: closed_seed, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                settle_world(&mut harness);
+                assert_eq!(harness.state().session.worlds.active.as_ref().unwrap().display.patches.len(), 1);
+
+                // Click inside open C-shape -> surfaces "Area isn't closed on screen" cleanly with ZERO new edit!
+                let open_seed = Pos2::new(center.x + 150.0, center.y);
+                harness.hover_at(open_seed);
+                harness.step();
+                harness.event(Event::PointerButton { pos: open_seed, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                harness.event(Event::PointerButton { pos: open_seed, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                harness.run_steps(4);
+                harness.state_mut().session.worlds.error = None;
+                harness.run_steps(2);
+                assert_eq!(harness.state().ui.world.message.as_deref(), Some("Area isn't closed on screen"));
+                assert_eq!(harness.state().session.worlds.active.as_ref().unwrap().display.patches.len(), 1);
+
+                let shot = harness.render().unwrap();
+                let name = format!("03-paint-bucket-and-unclosed-{tag}.png");
+                let out = visuals_dir().join(&name);
+                shot.save(&out).unwrap();
+                copy_if_1x(&out, &name, density);
+            }
+
+            // =========================================================================
+            // Scene 04: Eyedropper (I) Tool Active + Picked Foreground Swatch Matching Stroke
+            // =========================================================================
+            {
+                let cid = canvas_id(104);
+                let mut world = WorldState::new(cid, me, "Eyedropper Palette".into()).unwrap();
+                let coral = [0.94, 0.28, 0.42, 1.0];
+                let indigo = [0.22, 0.28, 0.86, 1.0];
+                let gold = [0.96, 0.74, 0.14, 1.0];
+                let mint = [0.14, 0.78, 0.56, 1.0];
+                for (i, (y, col)) in [(-120.0, indigo), (-40.0, coral), (40.0, gold), (120.0, mint)].into_iter().enumerate() {
+                    apply_op(
+                        &mut world,
+                        i as u128 + 1,
+                        me,
+                        dev,
+                        Edit::AddStroke { stroke: make_layer_stroke(cid, i as u128 + 1, me, 0, vec![[-220.0, y], [220.0, y]], 56.0, col, false) },
+                    );
+                }
+                let (mut harness, _tmp) = spawn_world_harness(world, me, dev, density, 0, 0, WorldTool::Eyedropper);
+                harness.state_mut().run("tools.setColors", json!({"foreground": [0.1, 0.1, 0.1, 1.0]})).unwrap();
+                settle_world(&mut harness);
+                let draw_rect = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();
+                let pick_pt = Pos2::new(draw_rect.center().x, draw_rect.center().y - 40.0);
+                harness.hover_at(pick_pt);
+                harness.step();
+                harness.event(Event::PointerButton { pos: pick_pt, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                harness.event(Event::PointerButton { pos: pick_pt, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                harness.run_steps(4);
+                harness.state_mut().session.worlds.error = None;
+                harness.run_steps(2);
+                let fg = harness.state().session.tools.foreground;
+                assert!((fg[0] - coral[0]).abs() < 0.04 && (fg[1] - coral[1]).abs() < 0.04 && (fg[2] - coral[2]).abs() < 0.04, "{tag}: picked fg={fg:?}");
+
+                let shot = harness.render().unwrap();
+                let name = format!("04-eyedropper-{tag}.png");
+                let out = visuals_dir().join(&name);
+                shot.save(&out).unwrap();
+                copy_if_1x(&out, &name, density);
+            }
+        }
+    }
+}

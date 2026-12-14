@@ -41,6 +41,7 @@ fn fixture() -> WorldState {
                             erase,
                             brush: None,
                             samples: None,
+                            layer: 0,
                         },
                     },
                 },
@@ -199,6 +200,7 @@ fn unavailable_verified_media_keeps_other_art_visible_and_reports_pending_assets
         width: 16.,
         height: 16.,
         looping: false,
+        layer: 0,
         frames: vec![MediaFrame { hash, byte_len: 1, width: 1, height: 1, duration_ms: 1000 }],
         provenance: Provenance {
             source: MediaSource::Gallery { entry: SourceId::new(&hex(901)).unwrap(), room: None, game: None, chain: 0, frame: None },
@@ -277,6 +279,7 @@ fn shared_gpu_brush_strokes_match_cpu_oracle_across_opacity_overlap_presets_and_
                             erase: brush.erase,
                             brush: Some(Box::new(sb)),
                             samples,
+                            layer: 0,
                         },
                     },
                 },
@@ -395,6 +398,7 @@ fn tiled_gpu_negative_coords_fractional_zoom_mixed_lod_and_conservative_budget()
                         erase: false,
                         brush: Some(Box::new(sb)),
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -524,6 +528,7 @@ fn async_animated_media_keeps_last_valid_frame_and_preserves_w4_order() {
                             height: 100.0,
                             frames,
                             looping: true,
+                            layer: 0,
                             provenance: Provenance {
                                 source: MediaSource::Canvas { canvas: CanvasId::new(&hex(999)).unwrap(), media: mid },
                                 source_revision: 1,
@@ -560,6 +565,7 @@ fn async_animated_media_keeps_last_valid_frame_and_preserves_w4_order() {
                         erase: true,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -649,6 +655,7 @@ fn cold_tile_live_draw_stays_nonblocking_and_converges_to_exact_w4() {
             erase,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         }
     };
     let s1 = mk_stroke(101, a1, vec![[-40.0, 0.0], [40.0, 0.0]], 20.0, [0.9, 0.1, 0.1, 1.0], false);
@@ -724,6 +731,7 @@ fn cold_tile_live_draw_stays_nonblocking_and_converges_to_exact_w4() {
         erase: false,
         brush: Some(Box::new(mult_sb)),
         samples: None,
+        layer: 0,
     };
     let mult_preview = SharedStroke { stroke: mult_stroke.clone(), device: d1, provenance: None, visible: true, created_revision: 100, changed_revision: 100 };
     let mut mult_live_brush = LiveTileBrush::new(&mult_stroke, target_lod).unwrap();
@@ -783,6 +791,7 @@ fn cold_tile_live_draw_with_non_overlapping_peer_preview_converges() {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         }
     };
     // Both d2 and d3 have committed strokes on the left tile (-180..=-140);
@@ -872,6 +881,7 @@ fn rapid_consecutive_strokes_on_invalidated_tile_never_flash_white_and_converge(
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         }
     };
     let append = |world: &mut WorldState, id: u128, stroke: Stroke| -> AcceptedOp {
@@ -1025,6 +1035,7 @@ fn zoom_out_across_depth_boundary_prefers_fresh_finer_tiles_over_stale_white_anc
         erase: false,
         brush: Some(Box::new(sb)),
         samples: None,
+        layer: 0,
     };
     let ev = AcceptedOp {
         revision: 1,
@@ -1130,6 +1141,7 @@ fn live_mode_invalidated_static_tile_retains_resident_gpu_slot_without_white_dro
                         erase: false,
                         brush: Some(Box::new(sb)),
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -1178,6 +1190,7 @@ fn live_mode_invalidated_static_tile_retains_resident_gpu_slot_without_white_dro
                     erase: false,
                     brush: Some(Box::new(sb2)),
                     samples: None,
+                    layer: 0,
                 },
             },
         },

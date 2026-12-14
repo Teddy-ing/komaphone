@@ -37,6 +37,7 @@ fn world(n: u128) -> Arc<WorldState> {
                             erase: false,
                             brush: None,
                             samples: None,
+                            layer: 0,
                         },
                     },
                 },
@@ -257,6 +258,7 @@ fn ack_plus_peer_stroke_takes_incremental_path_while_conflicting_ack_rebuilds() 
                         erase: false,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -298,6 +300,7 @@ fn ack_plus_peer_stroke_takes_incremental_path_while_conflicting_ack_rebuilds() 
                             erase: false,
                             brush: None,
                             samples: None,
+                            layer: 0,
                         },
                     },
                 },
@@ -363,6 +366,7 @@ fn dirty_rects_merge_preserves_none_and_coalesces_above_256() {
                         erase: false,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -445,6 +449,7 @@ fn worker_take_runs_before_request_and_retains_non_may_show_before_dirty_rects()
                         erase: false,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -542,6 +547,7 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     let old_rect = photocraft_engine::scene::spatial::stroke_world_rect(&s_old).unwrap();
     let seq_local = old_state.next_sequence(local_dev).unwrap();
@@ -574,6 +580,7 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     let peer_rect = photocraft_engine::scene::spatial::stroke_world_rect(&s_peer).unwrap();
     let seq_peer = new_state.next_sequence(peer_dev).unwrap();
@@ -603,6 +610,7 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     let seq_local2 = new_state.next_sequence(local_dev).unwrap();
     new_state
@@ -658,6 +666,7 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
                         erase: false,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },

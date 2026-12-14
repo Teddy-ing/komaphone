@@ -143,6 +143,15 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         if matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser) {
                             crate::symmetry_ui::menu(app, ui);
                         }
+                        if tool == Tool::Brush && b.smudge.is_some() {
+                            widgets::vline(ui, 22.0);
+                            let badge = ui
+                                .add(egui::Button::new(RichText::new("Blender").color(t.accent).size(11.5)).selected(true))
+                                .on_hover_text("Color Smudge / Blender active — click to open Brush Settings (F5)");
+                            if badge.clicked() {
+                                app.ui.panels.brush_settings = true;
+                            }
+                        }
                         crate::brush_panel::commit_gesture(app, ui.ctx(), &brush_before, &brush);
                     });
                     reveal_focused_control(ui);

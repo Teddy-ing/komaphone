@@ -1,4 +1,4 @@
-use super::{Camera, Draft, Pan, PhotocraftApp, Rect, Viewport, active_world_tool, json, run, scene, sync_world_tool};
+use super::{Camera, Draft, Pan, PhotocraftApp, Rect, Viewport, WorldTool, active_layer_edit_error, active_world_tool, json, run, scene, sync_world_tool};
 use scene::coordinates;
 #[cfg(test)]
 mod tests;
@@ -37,6 +37,7 @@ fn begin_world_draft(
     now: f64,
     pen: crate::stylus::PenSample,
 ) -> Result<Draft, String> {
+    let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
     sync_world_tool(app);
     let tool = active_world_tool(app);
     let mut brush = app.session.tools.brush.clone();
@@ -97,6 +98,7 @@ fn begin_world_draft(
     Ok(Draft {
         account,
         id,
+        layer,
         stroke: draft_stroke,
         brush: Some(stroke_brush),
         preview_brush: Some(preview_brush),
@@ -107,6 +109,268 @@ fn begin_world_draft(
         drawing: true,
         submitted: false,
     })
+}
+
+fn blender_stroke_point(screen: [f64; 2], pen: crate::stylus::PenSample, elapsed_ms: f64) -> photocraft_paint::StrokePoint {
+    let mut pt = photocraft_paint::StrokePoint::new(screen[0], screen[1], pen.pressure);
+    pt.tilt_x = pen.tilt_x;
+    pt.tilt_y = pen.tilt_y;
+    pt.rotation = pen.rotation;
+    pt.time = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 { elapsed_ms } else { 0.0 };
+    pt
+}
+
+fn begin_world_blender(
+    app: &mut PhotocraftApp,
+    account: photocraft_engine::worlds::Account,
+    current: &Viewport,
+    screen: [f64; 2],
+    now: f64,
+    pen: crate::stylus::PenSample,
+) -> Result<(), String> {
+    let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
+    sync_world_tool(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut brush = app.session.tools.brush.clone();
+        let _ = app.session.load_brush_tips(&mut brush);
+        brush.color = app.session.tools.foreground;
+        brush.background = app.session.tools.background;
+        brush.erase = false;
+        let smudge = brush.smudge.unwrap_or_default();
+        if app.ui.world.tools.lock_width
+            && let Some((depth, local)) = app.ui.world.world_locked_width
+        {
+            let width_world = local * 100.0_f64.powi(i32::from(current.camera.region.depth) - i32::from(depth));
+            let screen_px = width_world * current.camera.zoom;
+            if screen_px.is_finite() && screen_px > 0.0 {
+                brush.size = (screen_px as f32).clamp(1.0, photocraft_paint::MAX_BRUSH_SIZE);
+            }
+        }
+        let (origin, pixel_w, pixel_h, initial_premul) = super::render::capture_for_blender(app, current, layer, smudge.sample_all_layers)?;
+        let session = photocraft_engine::world_blender::WorldBlenderSession::new(
+            layer,
+            current.clone(),
+            origin,
+            pixel_w,
+            pixel_h,
+            initial_premul,
+            &brush,
+            smudge,
+            app.session.tools.foreground,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut active = super::render::ActiveBlender::new(account, current.camera.canvas, session, now);
+        active.push_screen_point(blender_stroke_point(screen, pen, 0.0));
+        app.world_render.live_blender = Some(Box::new(active));
+        app.ui.world.blender_active = true;
+        app.ui.world.message = None;
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (account, current, screen, now, pen, layer);
+        Err("Shared canvas blender requires the native app".into())
+    }
+}
+
+fn move_blender(app: &mut PhotocraftApp, screen: [f64; 2], now: f64, pen: crate::stylus::PenSample) -> bool {
+    if !app.ui.world.blender_active {
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
+            app.session.worlds.account.as_ref() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
+        });
+        if !same_scope {
+            app.world_render.clear_live_blender();
+            app.ui.world.blender_active = false;
+            return false;
+        }
+        if let Some(blender) = app.world_render.live_blender.as_deref_mut() {
+            let elapsed_ms = ((now - blender.start_time).max(0.0)) * 1000.0;
+            return blender.push_screen_point(blender_stroke_point(screen, pen, elapsed_ms));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (screen, now, pen);
+    }
+    false
+}
+
+pub(super) fn finish_blender(app: &mut PhotocraftApp) {
+    if !app.ui.world.blender_active {
+        return;
+    }
+    app.ui.world.blender_active = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(blender) = app.world_render.live_blender.take() else {
+            return;
+        };
+        let same_scope = app.session.worlds.account.as_ref() == Some(&blender.account)
+            && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == blender.canvas);
+        if !same_scope {
+            return;
+        }
+        let patch_id = match photocraft_engine::worlds::new_patch_id() {
+            Ok(id) => id,
+            Err(error) => {
+                app.ui.world.message = Some(error.to_string());
+                return;
+            }
+        };
+        match blender.session.finish(patch_id, blender.canvas, blender.account.profile) {
+            Ok(Some((patch, blobs))) => {
+                // Frame-0 instant optimistic display: register decoded patch PNGs into tile_manager immediately.
+                app.world_render.register_patch_blobs(&patch, &blobs);
+                use base64::Engine as _;
+                let b64_blobs: Vec<_> =
+                    blobs.iter().map(|(hash, png)| json!({ "hash": hash, "png_b64": base64::engine::general_purpose::STANDARD.encode(png) })).collect();
+                run(app, "komaphone.world.addPatch", json!({ "patch": patch, "blobs": b64_blobs }));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                app.ui.world.message = Some(error.to_string());
+            }
+        }
+    }
+}
+
+fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64; 2]) {
+    let layer = match active_layer_edit_error(app) {
+        Ok(l) => l,
+        Err(msg) => {
+            app.ui.world.message = Some(msg.to_owned());
+            return;
+        }
+    };
+    let max_side = f64::from(scene::shared::patch::MAX_PATCH_SIDE);
+    let max_dim = f64::from(current.width.max(current.height).max(1));
+    let scale = (max_side / max_dim).min(1.0);
+    let w = ((f64::from(current.width) * scale).round() as u32).clamp(1, scene::shared::patch::MAX_PATCH_SIDE);
+    let h = ((f64::from(current.height) * scale).round() as u32).clamp(1, scene::shared::patch::MAX_PATCH_SIDE);
+    let sx = (screen[0] * scale).floor().clamp(0.0, f64::from(w.saturating_sub(1))) as u32;
+    let sy = (screen[1] * scale).floor().clamp(0.0, f64::from(h.saturating_sub(1))) as u32;
+    let [r, g, b, a] = app.session.tools.foreground;
+    let color = scene::Srgba { rgba: [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a.clamp(0.0, 1.0)] };
+    let payload = json!({
+        "x": sx,
+        "y": sy,
+        "width": w,
+        "height": h,
+        "color": color,
+        "tolerance": app.ui.world.fill_tolerance,
+        "expand": app.ui.world.fill_expand.min(2),
+        "antiAlias": app.ui.world.fill_anti_alias,
+        "sampleAllLayers": app.ui.world.fill_all_layers,
+        "layer": layer,
+    });
+    match app.run("komaphone.world.paintBucket", payload) {
+        Ok(val) => {
+            app.ui.world.message = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(patch_str) = val.get("patch").and_then(serde_json::Value::as_str)
+                && let Ok(patch_id) = scene::shared::PatchId::new(patch_str)
+                && let Some(active) = app.session.worlds.active.as_ref()
+                && let Some(shared) = active.display.patches.get(&patch_id)
+            {
+                let canvas = active.info.canvas;
+                let patch = shared.patch.clone();
+                for (hash, _, role) in patch.typed_assets() {
+                    if let Some(bytes) = app.session.world_cached_patch_blob(canvas, hash) {
+                        app.world_render.register_patch_asset_png(hash, patch.pixel_w, patch.pixel_h, role, &bytes);
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = val;
+        }
+        Err(error) => {
+            app.ui.world.message = Some(error);
+        }
+    }
+}
+
+fn sample_eyedropper(app: &mut PhotocraftApp, current: &Viewport, screen: [f64; 2], elapsed_ms: u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    match super::render::sample_visible_pixel(app, current, screen, elapsed_ms) {
+        Ok(rgba) => {
+            app.ui.world.message = None;
+            let _ = app.run("tools.setColors", json!({ "foreground": rgba }));
+        }
+        Err(error) => {
+            app.ui.world.message = Some(error);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, current, screen, elapsed_ms);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_canvas_press(
+    app: &mut PhotocraftApp,
+    ui: &egui::Ui,
+    rect: Rect,
+    view: &Viewport,
+    camera: &Camera,
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    modifiers: egui::Modifiers,
+    space: bool,
+    reviewing: bool,
+    now: f64,
+    pen: crate::stylus::PenSample,
+) -> bool {
+    let screen = [f64::from(pos.x - rect.left()), f64::from(pos.y - rect.top())];
+    if button == egui::PointerButton::Primary
+        && !reviewing
+        && !space
+        && let Some(hit) = super::offscreen_peer_indicators(app, ui.ctx(), rect, view).into_iter().find(|ind| ind.pill_rect.contains(pos))
+    {
+        super::fly_to_peer_camera(app, &hit.camera);
+        return false;
+    }
+    let mut moved_draft = false;
+    let quick_pick = button == egui::PointerButton::Primary
+        && modifiers.alt
+        && matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Blender | WorldTool::Fill);
+    let current = Viewport { camera: camera.clone(), ..view.clone() };
+    if app.ui.world.tools.pan || space || button == egui::PointerButton::Middle {
+        app.ui.world.pan = Some(Pan { camera: camera.clone(), start: screen, button });
+    } else if !reviewing && (app.ui.world.tool == WorldTool::Eyedropper || quick_pick) {
+        sample_eyedropper(app, &current, screen, (now.max(0.0) * 1000.0) as u64);
+    } else if !reviewing && app.ui.world.tool == WorldTool::Fill {
+        apply_paint_bucket(app, &current, screen);
+    } else if !reviewing && app.ui.world.tool == WorldTool::Blender {
+        if let Some(account) = app.session.worlds.account.clone() {
+            if let Err(error) = begin_world_blender(app, account, &current, screen, now, pen) {
+                app.ui.world.message = Some(error);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+    } else if !reviewing && let Some(account) = app.session.worlds.account.clone() {
+        match begin_world_draft(app, account, &current, screen, now, pen) {
+            Ok(draft) => {
+                app.ui.world.draft = Some(Box::new(draft));
+                app.ui.world.message = None;
+                moved_draft = true;
+            }
+            Err(error) => app.ui.world.message = Some(error),
+        }
+    }
+    if app.session.worlds.tour_playback.is_some() {
+        run(app, "komaphone.world.tour.control", json!({"state":"cancel"}));
+    }
+    if app.session.worlds.flight.is_some() {
+        run(app, "komaphone.world.flight", json!({"state":"cancel"}));
+    }
+    moved_draft
 }
 
 pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, view: &Viewport) {
@@ -128,9 +392,10 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
         match event {
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => space = pressed,
             egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. }
-                if !app.ui.world.tools.pan
+                if matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender)
+                    && !app.ui.world.tools.pan
                     && !reviewing
-                    && app.ui.world.draft.is_none()
+                    && !app.ui.world.unfinished()
                     && app.ui.world.pan.is_none()
                     && response.enabled()
                     && rect.intersect(ui.clip_rect()).contains(pos)
@@ -139,61 +404,46 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                 sync_world_tool(app);
                 crate::brush_picker::open(&mut app.ui, ui.ctx(), [pos.x, pos.y]);
             }
-            egui::Event::PointerButton { pos, button, pressed: true, .. }
+            egui::Event::PointerButton { pos, button, pressed: true, modifiers }
                 if matches!(button, egui::PointerButton::Primary | egui::PointerButton::Middle)
-                    && app.ui.world.draft.is_none()
+                    && !app.ui.world.unfinished()
                     && app.ui.world.pan.is_none()
                     && response.enabled()
                     && rect.intersect(ui.clip_rect()).contains(pos)
                     && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
             {
-                if button == egui::PointerButton::Primary
-                    && !reviewing
-                    && !space
-                    && let Some(hit) = super::offscreen_peer_indicators(app, ui.ctx(), rect, view).into_iter().find(|ind| ind.pill_rect.contains(pos))
-                {
-                    super::fly_to_peer_camera(app, &hit.camera);
-                    continue;
-                }
-                if app.ui.world.tools.pan || space || button == egui::PointerButton::Middle {
-                    app.ui.world.pan = Some(Pan { camera: camera.clone(), start: screen(pos), button });
-                } else if !reviewing && let Some(account) = app.session.worlds.account.clone() {
-                    let current = Viewport { camera: camera.clone(), ..view.clone() };
-                    match begin_world_draft(app, account, &current, screen(pos), now, pen) {
-                        Ok(draft) => {
-                            app.ui.world.draft = Some(Box::new(draft));
-                            app.ui.world.message = None;
-                            moved_draft = true;
-                        }
-                        Err(error) => app.ui.world.message = Some(error),
-                    }
-                }
-                if app.session.worlds.tour_playback.is_some() {
-                    run(app, "komaphone.world.tour.control", json!({"state":"cancel"}));
-                }
-                if app.session.worlds.flight.is_some() {
-                    run(app, "komaphone.world.flight", json!({"state":"cancel"}));
-                }
+                moved_draft |= handle_canvas_press(app, ui, rect, view, &camera, pos, button, modifiers, space, reviewing, now, pen);
             }
             egui::Event::PointerMoved(pos) => {
-                moved_draft |= move_to(app, screen(pos), now, pen, &mut camera);
+                let s = screen(pos);
+                moved_draft |= move_to(app, s, now, pen, &mut camera);
+                if move_blender(app, s, now, pen) {
+                    ui.ctx().request_repaint();
+                }
             }
             egui::Event::PointerButton { pos, button, pressed: false, .. } => {
+                let s = screen(pos);
                 if app.ui.world.pan.as_ref().is_some_and(|pan| pan.button == button) {
-                    move_to(app, screen(pos), now, pen, &mut camera);
+                    move_to(app, s, now, pen, &mut camera);
                     app.ui.world.pan = None;
                 }
                 if button == egui::PointerButton::Primary && app.ui.world.draft.as_ref().is_some_and(|d| d.drawing) {
-                    move_to(app, screen(pos), now, pen, &mut camera);
+                    move_to(app, s, now, pen, &mut camera);
                     finish(app);
                     moved_draft = true;
+                }
+                if button == egui::PointerButton::Primary && app.ui.world.blender_active {
+                    let _ = move_blender(app, s, now, pen);
+                    finish_blender(app);
+                    ui.ctx().request_repaint();
                 }
             }
             egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                 app.ui.world.pan = None;
                 finish(app);
+                finish_blender(app);
             }
-            egui::Event::MouseWheel { unit, delta, modifiers, .. } if response.hovered() && app.ui.world.draft.is_none() && app.ui.world.pan.is_none() => {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if response.hovered() && !app.ui.world.unfinished() && app.ui.world.pan.is_none() => {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     let factor = match unit {
                         egui::MouseWheelUnit::Point => 1.0,
@@ -215,7 +465,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     }
                 }
             }
-            egui::Event::Zoom(factor) if response.hovered() && app.ui.world.draft.is_none() && app.ui.world.pan.is_none() => {
+            egui::Event::Zoom(factor) if response.hovered() && !app.ui.world.unfinished() && app.ui.world.pan.is_none() => {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     match coordinates::zoom_at(&Viewport { camera: camera.clone(), ..view.clone() }, screen(pos), f64::from(factor)) {
                         Ok(value) => camera = value,
@@ -309,6 +559,7 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
         "width": stroke.width,
         "color": stroke.color,
         "erase": stroke.erase,
+        "layer": draft.layer,
     });
     if let Some(brush) = &draft.brush {
         payload["brush"] = json!(brush);
@@ -357,6 +608,7 @@ fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport)
             erase: draft.stroke.erase,
             brush: draft.preview_brush.clone(),
             samples: preview_samples,
+            layer: draft.layer,
         });
     }
     let _ = app.run("komaphone.world.presence", json!({"camera":view.camera,"preview":preview,"cursor":cursor,"stroke":style}));

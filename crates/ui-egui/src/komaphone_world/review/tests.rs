@@ -39,6 +39,7 @@ fn deep_offset_remix_and_deletion_jump_to_immutable_media_center() {
         height: 200.,
         frames: vec![MediaFrame { hash: AssetHash::new(&"a".repeat(64)).unwrap(), byte_len: 1, width: 1, height: 1, duration_ms: 100 }],
         looping: false,
+        layer: 0,
         provenance: Provenance {
             source: MediaSource::Gallery { entry: SourceId::new(&format!("{:032x}", 5)).unwrap(), room: None, game: None, chain: 0, frame: None },
             source_revision: 1,
@@ -77,6 +78,7 @@ fn copied_stroke_navigation_and_hidden_history_use_exact_retained_bounds() {
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     append(&mut world, Edit::AddStroke { stroke: stroke.clone() });
     let copied_id = StrokeId::new(&format!("{:032x}", 7)).unwrap();

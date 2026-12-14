@@ -57,7 +57,7 @@ fn world_app() -> PhotocraftApp {
         canonical: Arc::clone(&world),
         display: world,
         pending: 0,
-        viewer: Viewer { camera: home, bookmarks: vec![], review: None },
+        viewer: Viewer { camera: home, bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
         notice: None,
     });
     let _ = alice_dev;
@@ -360,6 +360,7 @@ fn shared_canvas_clamped_peer_badge_and_offscreen_jump() {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         }),
         expires_at_ms: u64::MAX,
     }];
@@ -578,6 +579,7 @@ mod wgpu_visuals {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         }
     }
 
@@ -711,7 +713,7 @@ mod wgpu_visuals {
                         canonical: Arc::clone(&world_arc),
                         display: Arc::clone(&world_arc),
                         pending: 0,
-                        viewer: Viewer { camera: home, bookmarks, review: None },
+                        viewer: Viewer { camera: home, bookmarks, review: None, active_layer: 0, hidden_layers: 0 },
                         notice: None,
                     });
                     session.tools.foreground = [0.16, 0.44, 0.92, 1.0];

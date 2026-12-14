@@ -84,7 +84,7 @@ mod tests {
             canonical: world.clone(),
             display: world,
             pending: 0,
-            viewer: Viewer { camera: coordinates::home(canvas), bookmarks: vec![], review: None },
+            viewer: Viewer { camera: coordinates::home(canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
             notice: None,
         });
         app

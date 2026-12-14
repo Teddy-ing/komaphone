@@ -572,7 +572,7 @@ fn qol005_shared_world_and_local_canvas_isolate_finite_layer_ui_and_permissions(
         canonical: Arc::clone(&world),
         display: world,
         pending: 0,
-        viewer: Viewer { camera: home, bookmarks: vec![], review: None },
+        viewer: Viewer { camera: home, bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
         notice: None,
     });
     let world_hash_before = s.worlds.active.as_ref().unwrap().canonical.canonical_hash().unwrap();

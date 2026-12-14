@@ -40,7 +40,7 @@ fn fixture() -> (PhotocraftApp, Context) {
         canonical: world.clone(),
         display: world,
         pending: 0,
-        viewer: Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
         notice: None,
     });
     let ctx = Context::default();
@@ -84,6 +84,7 @@ fn stroke() -> SharedStroke {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         },
         device: DeviceId::new("66666666666666666666666666666666").unwrap(),
         provenance: None,

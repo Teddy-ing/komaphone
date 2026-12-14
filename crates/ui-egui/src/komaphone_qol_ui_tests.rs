@@ -171,7 +171,13 @@ fn world_fixture() -> PhotocraftApp {
         canonical: Arc::clone(&world),
         display: world,
         pending: 0,
-        viewer: Viewer { camera: home.clone(), bookmarks: vec![Bookmark { name: "Corner Detail".into(), camera: zoomed }], review: None },
+        viewer: Viewer {
+            camera: home.clone(),
+            bookmarks: vec![Bookmark { name: "Corner Detail".into(), camera: zoomed }],
+            review: None,
+            active_layer: 0,
+            hidden_layers: 0,
+        },
         notice: None,
     });
     let peer_cursor = coordinates::center(&home).unwrap();
@@ -190,6 +196,7 @@ fn world_fixture() -> PhotocraftApp {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         }),
         expires_at_ms: u64::MAX,
     }];

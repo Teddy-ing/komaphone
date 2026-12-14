@@ -23,7 +23,7 @@ fn world_frame_inspection_can_omit_hash_without_changing_scene_or_default_eviden
         canonical: Arc::clone(&state),
         display: Arc::clone(&state),
         pending: 0,
-        viewer: worlds::Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+        viewer: worlds::Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
         notice: None,
     });
     let mut app = PhotocraftApp::new(session, crate::Services::default());

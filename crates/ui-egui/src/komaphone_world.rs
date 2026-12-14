@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod input;
+mod layers_panel;
 mod panels;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
@@ -40,11 +41,28 @@ pub(crate) fn prune(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.world.pending_deep_link = None;
         app.ui.world.pending_invite_endpoint = None;
         app.ui.world.last_world_error = None;
+        app.ui.world.renaming_layer = None;
+        app.ui.world.layer_opacity_drag = None;
+        app.ui.world.blender_active = false;
+        app.world_render.clear_live_blender();
         if !app.ui.world.unfinished() {
             app.ui.world.message = None;
         }
         app.ui.world.highlights = Default::default();
     }
+}
+
+/// Active tool in the Shared Canvas workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorldTool {
+    #[default]
+    Brush,
+    Pencil,
+    Eraser,
+    Blender,
+    Fill,
+    Eyedropper,
+    Pan,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +71,11 @@ pub struct WorldUi {
     pub open: bool,
     pub sidebar_collapsed: bool,
     pub show_peer_labels: bool,
+    pub tool: WorldTool,
+    pub fill_tolerance: u8,
+    pub fill_expand: u8,
+    pub fill_anti_alias: bool,
+    pub fill_all_layers: bool,
     pub tools: crate::komaphone_canvas::CanvasUi,
     #[serde(skip)]
     pub name: String,
@@ -113,6 +136,12 @@ pub struct WorldUi {
     last_locked_brush_size: Option<f32>,
     #[serde(skip)]
     last_world_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) blender_active: bool,
+    #[serde(skip)]
+    pub(crate) renaming_layer: Option<(u8, String)>,
+    #[serde(skip)]
+    pub(crate) layer_opacity_drag: Option<(u8, f32)>,
 }
 impl Default for WorldUi {
     fn default() -> Self {
@@ -120,6 +149,11 @@ impl Default for WorldUi {
             open: false,
             sidebar_collapsed: false,
             show_peer_labels: true,
+            tool: WorldTool::Brush,
+            fill_tolerance: 32,
+            fill_expand: 1,
+            fill_anti_alias: true,
+            fill_all_layers: true,
             tools: Default::default(),
             name: "Our canvas".into(),
             rename: String::new(),
@@ -152,6 +186,9 @@ impl Default for WorldUi {
             pending_invite_endpoint: None,
             last_locked_brush_size: None,
             last_world_error: None,
+            blender_active: false,
+            renaming_layer: None,
+            layer_opacity_drag: None,
         }
     }
 }
@@ -159,6 +196,7 @@ impl Default for WorldUi {
 struct Draft {
     account: photocraft_engine::worlds::Account,
     id: StrokeId,
+    layer: u8,
     stroke: crate::komaphone_canvas::DraftStroke,
     brush: Option<Box<scene::brush::StrokeBrush>>,
     preview_brush: Option<Box<scene::brush::StrokeBrush>>,
@@ -181,7 +219,7 @@ pub(crate) struct DrawingSnapshot {
 }
 impl WorldUi {
     pub(crate) fn unfinished(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.blender_active
     }
     /// True only when an unfinished stroke is stranded (interrupted or failed
     /// to save) rather than actively being drawn or briefly awaiting its local
@@ -193,6 +231,9 @@ impl WorldUi {
     }
     pub(crate) fn cancel_gesture_for_switch(&mut self) {
         self.pan = None;
+        self.blender_active = false;
+        self.renaming_layer = None;
+        self.layer_opacity_drag = None;
         if let Some(draft) = self.draft.as_mut() {
             draft.drawing = false;
             self.message = Some("An unfinished stroke is retained. Return to its original account and canvas to save it.".into());
@@ -469,6 +510,70 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     .checkbox(&mut app.ui.world.show_peer_labels, "Collaborator names")
                     .on_hover_text("Show or hide name labels above collaborator cursors and live previews (local view only)");
                 remember(ui, "world.peerLabels", &labels_resp);
+                if let Some((active_layer_id, layer_name, locked, active_hidden, hidden_mask)) = app.session.worlds.active.as_ref().map(|active| {
+                    let layer_id = active.viewer.active_layer;
+                    let layer = active.display.layers.get(usize::from(layer_id));
+                    let name = layer.map_or_else(|| format!("Layer {}", usize::from(layer_id) + 1), |l| l.name.clone());
+                    let locked = layer.is_some_and(|l| l.locked);
+                    let hidden_mask = active.viewer.hidden_layers;
+                    let active_hidden = (hidden_mask & (1u8 << layer_id)) != 0;
+                    (layer_id, name, locked, active_hidden, hidden_mask)
+                }) {
+                    ui.separator();
+                    let status_suffix = if locked {
+                        " · locked"
+                    } else if active_hidden {
+                        " · hidden"
+                    } else {
+                        ""
+                    };
+                    let badge_text = if locked {
+                        format!("{layer_name} (Locked)")
+                    } else if active_hidden {
+                        format!("{layer_name} (Hidden)")
+                    } else {
+                        layer_name.clone()
+                    };
+                    let badge_color = if locked {
+                        tokens.warning
+                    } else if active_hidden {
+                        tokens.text_dim
+                    } else {
+                        tokens.text
+                    };
+                    let badge_resp = ui
+                        .scope(|ui| {
+                            ui.set_max_width(175.0);
+                            ui.add(egui::Button::new(egui::RichText::new(badge_text).color(badge_color).size(12.0)).truncate())
+                        })
+                        .inner
+                        .on_hover_text(format!(
+                            "Active layer: {layer_name}{status_suffix} (Layer {} of 8 — click to open Layers)",
+                            usize::from(active_layer_id) + 1
+                        ));
+                    remember(ui, "world.activeLayerBadge", &badge_resp);
+                    if badge_resp.clicked() {
+                        app.ui.world.sidebar_collapsed = false;
+                    }
+                    if hidden_mask != 0 {
+                        let hidden_count = hidden_mask.count_ones();
+                        let hidden_resp = ui
+                            .add_enabled(
+                                visual_enabled,
+                                egui::Button::new(egui::RichText::new(format!("{hidden_count} hidden")).color(tokens.warning).size(12.0))
+                                    .fill(tokens.accent_soft),
+                            )
+                            .on_hover_text("Layers hidden on your screen only. Click to show all layers.");
+                        remember(ui, "world.hiddenLayersBadge", &hidden_resp);
+                        if hidden_resp.clicked() && !app.ui.world.unfinished() {
+                            for layer_idx in 0..8u8 {
+                                if (hidden_mask & (1u8 << layer_idx)) != 0 {
+                                    run(app, "komaphone.world.setLayerHidden", json!({"layer": layer_idx, "hidden": false}));
+                                }
+                            }
+                        }
+                    }
+                }
                 let (rect, response) = ui.allocate_exact_size(egui::vec2((ui.available_width() - right - 6.0).max(0.0), 32.0), Sense::click_and_drag());
                 ui.ctx().data_mut(|data| data.insert_temp(crate::titlebar::modal_drag_area_id(), rect));
                 if response.drag_started() && app.custom_titlebar {
@@ -480,9 +585,11 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         });
     toolbar(app, ui);
-    egui::Panel::bottom("world-status").exact_size(64.0).frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(5)).show(ui, |ui| {
+    egui::Panel::bottom("world-status").exact_size(50.0).frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
         let status_text = if app.ui.world.has_stranded_draft() {
             "Current stroke has not been saved".into()
+        } else if app.ui.world.blender_active {
+            "Blending · stroke in progress".into()
         } else if app.ui.world.draft.as_ref().is_some_and(|d| d.drawing) {
             "Drawing · stroke in progress".into()
         } else if app.ui.world.draft.as_ref().is_some_and(|d| d.submitted) {
@@ -514,15 +621,14 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             ui.add(egui::Label::new(&status_text).selectable(false).truncate()).on_hover_text(&status_text);
         });
-        let banner_error = app
-            .session
-            .worlds
-            .error
-            .as_ref()
-            .or(app.ui.world.message.as_ref())
-            .filter(|msg| msg.as_str() != status_text.as_str());
+        let (banner_error, is_local_notice) = match (app.ui.world.message.as_ref(), app.session.worlds.error.as_ref()) {
+            (Some(msg), _) if msg.as_str() != status_text.as_str() => (Some(msg), true),
+            (_, Some(err)) if err.as_str() != status_text.as_str() => (Some(err), false),
+            _ => (None, false),
+        };
         if let Some(message) = banner_error {
-            ui.add(egui::Label::new(egui::RichText::new(message).color(tokens.danger)).selectable(false).truncate()).on_hover_text(message);
+            let color = if is_local_notice { tokens.warning } else { tokens.danger };
+            ui.add(egui::Label::new(egui::RichText::new(message).color(color)).selectable(false).truncate()).on_hover_text(message);
         } else if let Some(notice) = app.session.worlds.active.as_ref().and_then(|a| a.notice.as_ref()).or(app.session.worlds.notice.as_ref()) {
             ui.add(egui::Label::new(notice).selectable(false).truncate()).on_hover_text(notice);
         } else {
@@ -671,6 +777,11 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.ui.world.rename = app.session.worlds.active.as_ref().map_or_else(String::new, |a| a.info.name.clone());
         app.ui.world.pan = None;
         app.ui.world.view_save_due = None;
+        app.ui.world.blender_active = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.world_render.clear_live_blender();
+        app.ui.world.renaming_layer = None;
+        app.ui.world.layer_opacity_drag = None;
         if let Some(draft) = app.ui.world.draft.as_mut() {
             draft.drawing = false;
         }
@@ -773,40 +884,182 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         }
     }
 }
+pub(super) fn active_layer_edit_error(app: &PhotocraftApp) -> Result<u8, &'static str> {
+    let Some(active) = app.session.worlds.active.as_ref() else {
+        return Err("Open a shared canvas first");
+    };
+    let layer = active.viewer.active_layer;
+    if active.display.layers.get(usize::from(layer)).is_some_and(|l| l.locked) {
+        return Err("Layer is locked");
+    }
+    if (active.viewer.hidden_layers & (1u8 << layer)) != 0 {
+        return Err("This layer is hidden in your view");
+    }
+    Ok(layer)
+}
+
 pub(super) fn active_world_tool(app: &PhotocraftApp) -> crate::Tool {
-    if app.ui.world.tools.erase {
-        crate::Tool::Eraser
-    } else if app.ui.tool == crate::Tool::Pencil {
-        crate::Tool::Pencil
-    } else {
-        crate::Tool::Brush
+    match app.ui.world.tool {
+        WorldTool::Brush => crate::Tool::Brush,
+        WorldTool::Pencil => crate::Tool::Pencil,
+        WorldTool::Eraser => crate::Tool::Eraser,
+        WorldTool::Blender => crate::Tool::Smudge,
+        WorldTool::Fill => crate::Tool::PaintBucket,
+        WorldTool::Eyedropper => crate::Tool::Eyedropper,
+        WorldTool::Pan => {
+            if app.ui.world.tools.erase {
+                crate::Tool::Eraser
+            } else if app.ui.tool == crate::Tool::Pencil {
+                crate::Tool::Pencil
+            } else {
+                crate::Tool::Brush
+            }
+        }
     }
 }
 
 pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
-    if !app.ui.world.tools.pan {
-        let wanted = match app.ui.tool {
-            crate::Tool::Brush | crate::Tool::Pencil | crate::Tool::Eraser => app.ui.tool,
-            _ if app.ui.world.tools.erase => crate::Tool::Eraser,
-            _ => crate::Tool::Brush,
+    // Keep legacy `tools.pan` / `tools.erase` flags synchronized with `WorldTool`.
+    if app.ui.world.tools.pan && app.ui.world.tool != WorldTool::Pan {
+        app.ui.world.tool = WorldTool::Pan;
+    } else if !app.ui.world.tools.pan && app.ui.world.tool == WorldTool::Pan {
+        app.ui.world.tool = if app.ui.world.tools.erase {
+            WorldTool::Eraser
+        } else if app.ui.tool == crate::Tool::Pencil {
+            WorldTool::Pencil
+        } else {
+            WorldTool::Brush
         };
-        if app.ui.tool != wanted {
-            crate::tool_memory::select(app, wanted);
+    } else if app.ui.world.tool == WorldTool::Brush && app.ui.world.tools.erase {
+        app.ui.world.tool = WorldTool::Eraser;
+    } else if app.ui.world.tool == WorldTool::Brush && app.ui.tool == crate::Tool::Pencil {
+        app.ui.world.tool = WorldTool::Pencil;
+    } else if app.ui.world.tool == WorldTool::Brush && app.ui.tool == crate::Tool::Eraser {
+        app.ui.world.tool = WorldTool::Eraser;
+    }
+
+    match app.ui.world.tool {
+        WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender => {
+            let wanted = active_world_tool(app);
+            if app.ui.tool != wanted {
+                crate::tool_memory::select(app, wanted);
+            }
+            crate::paint_mouse::sync_tool_brush(app);
+            if app.ui.world.tool == WorldTool::Blender
+                && app.session.tools.brush.smudge.is_none()
+                && app.run("tools.setBrush", json!({"preset": "Blender Basic"})).is_err()
+            {
+                let before = app.session.tools.brush.clone();
+                let mut after = before.clone();
+                after.smudge = Some(photocraft_paint::SmudgeSettings::default());
+                crate::brush_panel::commit(app, &before, &after);
+            }
+            app.ui.world.tools.pan = false;
+            app.ui.world.tools.erase = app.ui.world.tool == WorldTool::Eraser;
         }
-        crate::paint_mouse::sync_tool_brush(app);
-        app.ui.world.tools.erase = app.ui.tool == crate::Tool::Eraser;
+        WorldTool::Fill => {
+            if app.ui.tool != crate::Tool::PaintBucket {
+                crate::tool_memory::select(app, crate::Tool::PaintBucket);
+            }
+            app.ui.world.tools.pan = false;
+            app.ui.world.tools.erase = false;
+        }
+        WorldTool::Eyedropper => {
+            if app.ui.tool != crate::Tool::Eyedropper {
+                crate::tool_memory::select(app, crate::Tool::Eyedropper);
+            }
+            app.ui.world.tools.pan = false;
+            app.ui.world.tools.erase = false;
+        }
+        WorldTool::Pan => {
+            app.ui.world.tools.pan = true;
+        }
     }
     app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE));
     app.ui.world.tools.color = app.session.tools.foreground;
 }
 
+#[cfg(test)]
 fn select_world_tool(app: &mut PhotocraftApp, tool: crate::Tool) {
-    app.ui.world.tools.pan = false;
-    app.ui.world.tools.erase = tool == crate::Tool::Eraser;
+    let kind = match tool {
+        crate::Tool::Pencil => WorldTool::Pencil,
+        crate::Tool::Eraser => WorldTool::Eraser,
+        crate::Tool::Smudge => WorldTool::Blender,
+        crate::Tool::PaintBucket => WorldTool::Fill,
+        crate::Tool::Eyedropper => WorldTool::Eyedropper,
+        crate::Tool::Hand => WorldTool::Pan,
+        _ => WorldTool::Brush,
+    };
+    select_world_tool_kind(app, kind);
+}
+
+pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
+    app.ui.world.tool = tool;
+    app.ui.world.tools.pan = tool == WorldTool::Pan;
+    app.ui.world.tools.erase = tool == WorldTool::Eraser;
     app.ui.world.message = None;
-    crate::tool_memory::select(app, tool);
-    crate::paint_mouse::sync_tool_brush(app);
+    match tool {
+        WorldTool::Brush => {
+            crate::tool_memory::select(app, crate::Tool::Brush);
+            crate::paint_mouse::sync_tool_brush(app);
+        }
+        WorldTool::Pencil => {
+            crate::tool_memory::select(app, crate::Tool::Pencil);
+            crate::paint_mouse::sync_tool_brush(app);
+        }
+        WorldTool::Eraser => {
+            crate::tool_memory::select(app, crate::Tool::Eraser);
+            crate::paint_mouse::sync_tool_brush(app);
+        }
+        WorldTool::Blender => {
+            crate::tool_memory::select(app, crate::Tool::Smudge);
+            crate::paint_mouse::sync_tool_brush(app);
+            if app.session.tools.brush.smudge.is_none() && app.run("tools.setBrush", json!({"preset": "Blender Basic"})).is_err() {
+                let before = app.session.tools.brush.clone();
+                let mut after = before.clone();
+                after.smudge = Some(photocraft_paint::SmudgeSettings::default());
+                crate::brush_panel::commit(app, &before, &after);
+            }
+        }
+        WorldTool::Fill => {
+            crate::tool_memory::select(app, crate::Tool::PaintBucket);
+        }
+        WorldTool::Eyedropper => {
+            crate::tool_memory::select(app, crate::Tool::Eyedropper);
+        }
+        WorldTool::Pan => {}
+    }
     sync_world_tool(app);
+}
+
+/// Keep Shared Canvas tool selection aligned when a user picks a preset from the Brush Picker popup:
+/// picking a preset with `smudge.is_some()` activates `Blender`; picking a regular brush preset while
+/// on `Blender` switches back to `Brush` without overwriting the outgoing tool's remembered brush.
+pub(crate) fn on_world_preset_picked(app: &mut PhotocraftApp, outgoing_brush: &photocraft_paint::BrushSettings) {
+    if !app.ui.world.open {
+        return;
+    }
+    let picked_smudge = app.session.tools.brush.smudge.is_some();
+    if picked_smudge && app.ui.world.tool != WorldTool::Blender {
+        let chosen = app.session.tools.brush.clone();
+        let preset_name = app.session.tools.current_preset.clone();
+        app.session.tools.brush = outgoing_brush.clone();
+        app.session.tools.brush_changed();
+        select_world_tool_kind(app, WorldTool::Blender);
+        app.session.tools.brush = chosen;
+        app.session.tools.current_preset = preset_name;
+        app.session.tools.brush_changed();
+    } else if !picked_smudge && app.ui.world.tool == WorldTool::Blender {
+        let chosen = app.session.tools.brush.clone();
+        let preset_name = app.session.tools.current_preset.clone();
+        app.session.tools.brush = outgoing_brush.clone();
+        app.session.tools.brush_changed();
+        select_world_tool_kind(app, WorldTool::Brush);
+        app.session.tools.brush = chosen;
+        app.session.tools.current_preset = preset_name;
+        app.session.tools.brush_changed();
+    }
+    refresh_locked_width_from_brush(app);
 }
 
 fn percent_control(ui: &mut egui::Ui, value: &mut f32, name: &str) -> bool {
@@ -820,194 +1073,397 @@ fn percent_control(ui: &mut egui::Ui, value: &mut f32, name: &str) -> bool {
     changed
 }
 
+fn percent_slider_control(ui: &mut egui::Ui, value: &mut f32, label: &str, name: &str, enabled: bool) -> bool {
+    let lbl = ui.add(egui::Label::new(label).selectable(false));
+    let mut percentage = (*value * 100.0).round();
+    let slider_resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = 52.0;
+            ui.add_enabled(enabled, egui::Slider::new(&mut percentage, 0.0..=100.0).show_value(false)).labelled_by(lbl.id)
+        })
+        .inner;
+    let drag_resp =
+        ui.add_enabled(enabled, egui::DragValue::new(&mut percentage).range(0.0..=100.0).speed(1.0).max_decimals(0).suffix("%")).labelled_by(lbl.id);
+    let changed = slider_resp.changed() || drag_resp.changed();
+    let resp = slider_resp.union(drag_resp);
+    remember(ui, name, &resp);
+    if changed {
+        *value = (percentage / 100.0).clamp(0.0, 1.0);
+    }
+    changed
+}
+
+const BLENDER_PRESET_BUTTONS: [(&str, &str); 5] = [
+    ("Blender Blur", "world.blender.preset.blur"),
+    ("Blender Basic", "world.blender.preset.basic"),
+    ("Blender Knife Edge", "world.blender.preset.knifeEdge"),
+    ("Blender Textured Soft", "world.blender.preset.texturedSoft"),
+    ("Blender Rake", "world.blender.preset.rake"),
+];
+
 fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     sync_world_tool(app);
     let tokens = Tokens::get(ui.ctx());
-    egui::Panel::top("world-tools").exact_size(42.0).frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(6)).show(ui, |ui| {
-        egui::ScrollArea::horizontal().id_salt("world-tools-scroll").auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding.x = 5.0;
-                ui.spacing_mut().interact_size.x = 34.0;
-                let idle = !app.ui.world.unfinished();
-                let visual_idle = !app.ui.world.has_stranded_draft();
-                let visual_editing = visual_idle && !reviewing(app);
-                let tool = active_world_tool(app);
-                for (label, target, id) in [
-                    ("Brush", Some(crate::Tool::Brush), "world.tool.brush"),
-                    ("Pencil", Some(crate::Tool::Pencil), "world.tool.pencil"),
-                    ("Eraser", Some(crate::Tool::Eraser), "world.tool.eraser"),
-                    ("Pan", None, "world.tool.pan"),
-                ] {
-                    let selected = match target {
-                        Some(t) => !app.ui.world.tools.pan && tool == t,
-                        None => app.ui.world.tools.pan,
-                    };
-                    let response = ui.add_enabled(visual_idle && (target.is_none() || visual_editing), egui::Button::new(label).selected(selected));
-                    remember(ui, id, &response);
-                    if response.clicked() && idle {
-                        match target {
-                            Some(t) => select_world_tool(app, t),
-                            None => {
-                                app.ui.world.tools.pan = true;
-                                app.ui.world.message = None;
+    let wtool = app.ui.world.tool;
+    let bar_height = if wtool == WorldTool::Blender { 90.0 } else { 62.0 };
+    egui::Panel::top("world-tools").exact_size(bar_height).frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(8, 4))).show(
+        ui,
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+            ui.spacing_mut().button_padding.x = 6.0;
+            let idle = !app.ui.world.unfinished();
+            let visual_idle = !app.ui.world.has_stranded_draft();
+            let visual_editing = visual_idle && !reviewing(app);
+
+            // Row 1: Primary tools, color controls, and undo/redo/home.
+            egui::ScrollArea::horizontal()
+                .id_salt("world-tools-row1")
+                .max_height(26.0)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
+                        ui.spacing_mut().interact_size.x = 34.0;
+                        for (label, target, id, tip) in [
+                            ("Brush", WorldTool::Brush, "world.tool.brush", "Brush (B)"),
+                            ("Pencil", WorldTool::Pencil, "world.tool.pencil", "Pencil"),
+                            ("Eraser", WorldTool::Eraser, "world.tool.eraser", "Eraser (E)"),
+                            ("Blender", WorldTool::Blender, "world.tool.blender", "Color Smudge / Blender (M)"),
+                            ("Fill", WorldTool::Fill, "world.tool.fill", "Paint Bucket Fill (G)"),
+                            ("Pick color", WorldTool::Eyedropper, "world.tool.eyedropper", "Eyedropper / Pick color (I, or Alt+click)"),
+                            ("Pan", WorldTool::Pan, "world.tool.pan", "Pan canvas (or hold Space)"),
+                        ] {
+                            let selected = wtool == target;
+                            let can_use = visual_idle && (target == WorldTool::Pan || visual_editing);
+                            let response = ui.add_enabled(can_use, egui::Button::new(label).selected(selected)).on_hover_text(tip);
+                            remember(ui, id, &response);
+                            if response.clicked() && idle {
+                                select_world_tool_kind(app, target);
                             }
                         }
-                    }
-                }
-                ui.separator();
-                let before = app.session.tools.brush.clone();
-                let mut brush = before.clone();
-                let active_tool = active_world_tool(app);
-                let size_label = ui.add(egui::Label::new("Size").selectable(false));
-                let slider_resp = ui
-                    .scope(|ui| {
-                        ui.spacing_mut().slider_width = 72.0;
-                        ui.add_enabled(
-                            visual_editing,
-                            egui::Slider::new(&mut brush.size, 1.0..=photocraft_paint::MAX_BRUSH_SIZE).logarithmic(true).show_value(false),
-                        )
-                        .labelled_by(size_label.id)
-                    })
-                    .inner;
-                let value_resp = ui
-                    .add_enabled(
-                        visual_editing,
-                        egui::DragValue::new(&mut brush.size).range(1.0..=photocraft_paint::MAX_BRUSH_SIZE).speed(0.5).max_decimals(1).suffix(" px"),
-                    )
-                    .labelled_by(size_label.id);
-                let size_changed = slider_resp.changed() || value_resp.changed();
-                let size_resp = slider_resp.union(value_resp);
-                remember(ui, "world.width", &size_resp);
-                ui.add(egui::Label::new("Opacity").selectable(false));
-                ui.add_enabled_ui(visual_editing, |ui| {
-                    percent_control(ui, &mut brush.opacity, "world.opacity");
-                });
-                let slot_h = ui.spacing().interact_size.y;
-                ui.allocate_ui_with_layout(egui::vec2(76.0, slot_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_min_size(egui::vec2(76.0, slot_h));
-                    if active_tool != crate::Tool::Pencil {
-                        ui.add(egui::Label::new("Flow").selectable(false));
-                        ui.add_enabled_ui(visual_editing, |ui| {
-                            percent_control(ui, &mut brush.flow, "world.flow");
+                        ui.separator();
+                        let [fg_r, fg_g, fg_b, _] = app.session.tools.foreground;
+                        let mut fg = [fg_r, fg_g, fg_b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let fg_title = crate::color_picker_ui::title_for(tl!("Foreground Color"));
+                        let fg_resp = crate::widgets::color_edit_button_srgb(ui, &mut fg, &fg_title).on_hover_text("Foreground color");
+                        remember(ui, "world.color", &fg_resp);
+                        if fg_resp.changed() {
+                            app.ui.world.message = None;
+                            let _ = app.run(
+                                "tools.setColors",
+                                json!({"foreground": [f32::from(fg[0]) / 255.0, f32::from(fg[1]) / 255.0, f32::from(fg[2]) / 255.0, 1.0]}),
+                            );
+                        }
+                        let swap_resp = ui.button("Swap").on_hover_text("Swap foreground and background colors (X)");
+                        remember(ui, "world.color.swap", &swap_resp);
+                        if swap_resp.clicked() {
+                            app.ui.world.message = None;
+                            let _ = app.run("tools.swapColors", json!({}));
+                        }
+                        let [bg_r, bg_g, bg_b, _] = app.session.tools.background;
+                        let mut bg = [bg_r, bg_g, bg_b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let bg_title = crate::color_picker_ui::title_for(tl!("Background Color"));
+                        let bg_resp = crate::widgets::color_edit_button_srgb(ui, &mut bg, &bg_title).on_hover_text("Background color");
+                        remember(ui, "world.color.bg", &bg_resp);
+                        if bg_resp.changed() {
+                            app.ui.world.message = None;
+                            let _ = app.run(
+                                "tools.setColors",
+                                json!({"background": [f32::from(bg[0]) / 255.0, f32::from(bg[1]) / 255.0, f32::from(bg[2]) / 255.0, 1.0]}),
+                            );
+                        }
+                        let colors_resp = ui.button("Colors").on_hover_text("Color picker and palette");
+                        remember(ui, "world.colors.panel", &colors_resp);
+                        egui::Popup::from_toggle_button_response(&colors_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                            ui.set_min_width(240.0);
+                            ui.set_max_width(260.0);
+                            ui.data_mut(|data| data.insert_temp(crate::panels::color_field_fill_id(), 160.0));
+                            crate::panels::color_field(app, ui);
+                            ui.separator();
+                            ui.collapsing("Palette", |ui| crate::panels::swatches_ui::panel(app, ui));
                         });
-                    }
+                        ui.separator();
+                        button(app, ui, "Undo mine", "komaphone.world.undo", json!({}), visual_editing);
+                        button(app, ui, "Redo mine", "komaphone.world.redo", json!({}), visual_editing);
+                        button(app, ui, "Home", "komaphone.world.home", json!({}), visual_idle);
+                        if app.ui.world.has_stranded_draft() && ui.button("Retry unfinished stroke").clicked() {
+                            input::finish(app);
+                        }
+                    });
                 });
-                let show_hard = active_tool != crate::Tool::Pencil && matches!(brush.tip, photocraft_paint::TipShape::Round);
-                ui.allocate_ui_with_layout(egui::vec2(76.0, slot_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_min_size(egui::vec2(76.0, slot_h));
-                    if show_hard {
-                        ui.add(egui::Label::new("Hard").selectable(false)).on_hover_text("Brush hardness");
-                        ui.add_enabled_ui(visual_editing, |ui| {
-                            percent_control(ui, &mut brush.hardness, "world.hardness");
+
+            // Row 2: Active tool options (plus quick Blender preset strip on row 3 when Blender is active).
+            let wtool = app.ui.world.tool;
+            egui::ScrollArea::horizontal()
+                .id_salt("world-tools-row2")
+                .max_height(26.0)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
+                        ui.spacing_mut().interact_size.x = 34.0;
+                        match wtool {
+                            WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser => {
+                                let before = app.session.tools.brush.clone();
+                                let mut brush = before.clone();
+                                let active_tool = active_world_tool(app);
+                                let size_label = ui.add(egui::Label::new("Size").selectable(false));
+                                let slider_resp = ui
+                                    .scope(|ui| {
+                                        ui.spacing_mut().slider_width = 72.0;
+                                        ui.add_enabled(
+                                            visual_editing,
+                                            egui::Slider::new(&mut brush.size, 1.0..=photocraft_paint::MAX_BRUSH_SIZE).logarithmic(true).show_value(false),
+                                        )
+                                        .labelled_by(size_label.id)
+                                    })
+                                    .inner;
+                                let value_resp = ui
+                                    .add_enabled(
+                                        visual_editing,
+                                        egui::DragValue::new(&mut brush.size)
+                                            .range(1.0..=photocraft_paint::MAX_BRUSH_SIZE)
+                                            .speed(0.5)
+                                            .max_decimals(1)
+                                            .suffix(" px"),
+                                    )
+                                    .labelled_by(size_label.id);
+                                let size_changed = slider_resp.changed() || value_resp.changed();
+                                let size_resp = slider_resp.union(value_resp);
+                                remember(ui, "world.width", &size_resp);
+                                ui.add(egui::Label::new("Opacity").selectable(false));
+                                ui.add_enabled_ui(visual_editing, |ui| {
+                                    percent_control(ui, &mut brush.opacity, "world.opacity");
+                                });
+                                let slot_h = ui.spacing().interact_size.y;
+                                ui.allocate_ui_with_layout(egui::vec2(76.0, slot_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.set_min_size(egui::vec2(76.0, slot_h));
+                                    if active_tool != crate::Tool::Pencil {
+                                        ui.add(egui::Label::new("Flow").selectable(false));
+                                        ui.add_enabled_ui(visual_editing, |ui| {
+                                            percent_control(ui, &mut brush.flow, "world.flow");
+                                        });
+                                    }
+                                });
+                                let show_hard = active_tool != crate::Tool::Pencil && matches!(brush.tip, photocraft_paint::TipShape::Round);
+                                ui.allocate_ui_with_layout(egui::vec2(76.0, slot_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.set_min_size(egui::vec2(76.0, slot_h));
+                                    if show_hard {
+                                        ui.add(egui::Label::new("Hard").selectable(false)).on_hover_text("Brush hardness");
+                                        ui.add_enabled_ui(visual_editing, |ui| {
+                                            percent_control(ui, &mut brush.hardness, "world.hardness");
+                                        });
+                                    }
+                                });
+                                ui.add(egui::Label::new("Smooth").selectable(false)).on_hover_text("Stroke smoothing");
+                                let mut smoothing = if brush.smoothing.enabled { brush.smoothing.amount } else { 0.0 };
+                                ui.add_enabled_ui(visual_editing, |ui| {
+                                    if percent_control(ui, &mut smoothing, "world.smoothing") {
+                                        brush.smoothing.enabled = smoothing > 0.0;
+                                        brush.smoothing.amount = smoothing;
+                                    }
+                                });
+                                brush_presets_and_settings_buttons(app, ui, idle, visual_editing);
+                                if idle {
+                                    if before != brush {
+                                        app.ui.world.message = None;
+                                    }
+                                    crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
+                                }
+                                lock_width_checkbox(app, ui, idle, visual_editing, size_changed);
+                            }
+                            WorldTool::Blender => {
+                                let before = app.session.tools.brush.clone();
+                                let mut brush = before.clone();
+                                let mut smudge = brush.smudge.unwrap_or_default();
+                                let size_label = ui.add(egui::Label::new("Size").selectable(false));
+                                let slider_resp = ui
+                                    .scope(|ui| {
+                                        ui.spacing_mut().slider_width = 64.0;
+                                        ui.add_enabled(
+                                            visual_editing,
+                                            egui::Slider::new(&mut brush.size, 1.0..=photocraft_paint::MAX_BRUSH_SIZE).logarithmic(true).show_value(false),
+                                        )
+                                        .labelled_by(size_label.id)
+                                    })
+                                    .inner;
+                                let value_resp = ui
+                                    .add_enabled(
+                                        visual_editing,
+                                        egui::DragValue::new(&mut brush.size)
+                                            .range(1.0..=photocraft_paint::MAX_BRUSH_SIZE)
+                                            .speed(0.5)
+                                            .max_decimals(1)
+                                            .suffix(" px"),
+                                    )
+                                    .labelled_by(size_label.id);
+                                let size_changed = slider_resp.changed() || value_resp.changed();
+                                let size_resp = slider_resp.union(value_resp);
+                                remember(ui, "world.width", &size_resp);
+
+                                let mut smudge_changed = false;
+                                smudge_changed |= percent_slider_control(ui, &mut smudge.smudge_length, "Strength", "world.blender.strength", visual_editing);
+                                smudge_changed |= percent_slider_control(ui, &mut smudge.smudge_radius, "Radius", "world.blender.radius", visual_editing);
+                                smudge_changed |= percent_slider_control(ui, &mut smudge.color_rate, "Color", "world.blender.colorRate", visual_editing);
+                                let all_resp = ui
+                                    .add_enabled(visual_editing, egui::Checkbox::new(&mut smudge.sample_all_layers, "All layers"))
+                                    .on_hover_text("Sample colors from all visible layers when blending");
+                                remember(ui, "world.blender.allLayers", &all_resp);
+                                smudge_changed |= all_resp.changed();
+                                if smudge_changed || brush.smudge.is_none() {
+                                    brush.smudge = Some(smudge);
+                                }
+                                brush_presets_and_settings_buttons(app, ui, idle, visual_editing);
+                                if idle {
+                                    if before != brush {
+                                        app.ui.world.message = None;
+                                    }
+                                    crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
+                                }
+                                lock_width_checkbox(app, ui, idle, visual_editing, size_changed);
+                            }
+                            WorldTool::Fill => {
+                                let tol_lbl = ui.add(egui::Label::new("Tolerance").selectable(false));
+                                let tol_slider = ui
+                                    .scope(|ui| {
+                                        ui.spacing_mut().slider_width = 80.0;
+                                        ui.add_enabled(visual_editing, egui::Slider::new(&mut app.ui.world.fill_tolerance, 0..=255).show_value(false))
+                                            .labelled_by(tol_lbl.id)
+                                    })
+                                    .inner;
+                                let tol_val = ui
+                                    .add_enabled(visual_editing, egui::DragValue::new(&mut app.ui.world.fill_tolerance).range(0..=255).speed(1.0))
+                                    .labelled_by(tol_lbl.id);
+                                remember(ui, "world.fill.tolerance", &tol_slider.union(tol_val));
+
+                                let exp_lbl =
+                                    ui.add(egui::Label::new("Expand").selectable(false)).on_hover_text("Expand fill under anti-aliased outlines (0–2 px)");
+                                let exp_resp = ui
+                                    .add_enabled(visual_editing, egui::DragValue::new(&mut app.ui.world.fill_expand).range(0..=2).speed(0.1).suffix(" px"))
+                                    .labelled_by(exp_lbl.id);
+                                remember(ui, "world.fill.expand", &exp_resp);
+
+                                let aa_resp = ui
+                                    .add_enabled(visual_editing, egui::Checkbox::new(&mut app.ui.world.fill_anti_alias, "Anti-alias"))
+                                    .on_hover_text("Smooth fill edges");
+                                remember(ui, "world.fill.antiAlias", &aa_resp);
+
+                                let all_resp = ui
+                                    .add_enabled(visual_editing, egui::Checkbox::new(&mut app.ui.world.fill_all_layers, "All layers"))
+                                    .on_hover_text("Use visible lines from all layers as fill boundaries");
+                                remember(ui, "world.fill.allLayers", &all_resp);
+                            }
+                            WorldTool::Eyedropper => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Click canvas to sample foreground color · Hold Alt + click with Brush, Pencil, Blender, or Fill to quick-pick",
+                                        )
+                                        .color(tokens.text_dim),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                            WorldTool::Pan => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Drag canvas to pan · Mouse wheel to zoom · Hold Space anytime to pan").color(tokens.text_dim),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                        }
+                    });
+                });
+
+            // Sub-row 3 (Blender only): Quick pills for the 5 built-in Krita Blender presets.
+            if app.ui.world.tool == WorldTool::Blender {
+                egui::ScrollArea::horizontal()
+                    .id_salt("world-tools-row3")
+                    .max_height(26.0)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(24.0);
+                            ui.add(egui::Label::new(egui::RichText::new("Blenders:").color(tokens.text_dim)).selectable(false));
+                            let current = app.session.tools.current_preset.clone();
+                            for (preset_name, control_id) in BLENDER_PRESET_BUTTONS {
+                                let selected = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(preset_name));
+                                let resp = ui
+                                    .add_enabled(visual_editing, egui::Button::new(preset_name).selected(selected))
+                                    .on_hover_text(format!("Apply Krita-style blender preset: {preset_name}"));
+                                remember(ui, control_id, &resp);
+                                if resp.clicked() && idle {
+                                    app.ui.world.message = None;
+                                    let _ = app.run("tools.setBrush", json!({"preset": preset_name}));
+                                    refresh_locked_width_from_brush(app);
+                                }
+                            }
+                            if let Some(smudge) = app.session.tools.brush.smudge.as_ref() {
+                                let mode_name = match smudge.mode {
+                                    photocraft_paint::SmudgeMode::Blur => "Blur",
+                                    photocraft_paint::SmudgeMode::Dulling => "Dulling",
+                                    photocraft_paint::SmudgeMode::Smearing => "Smearing",
+                                };
+                                ui.separator();
+                                ui.add(egui::Label::new(egui::RichText::new(format!("Mode: {mode_name}")).color(tokens.text_dim).size(12.0)).selectable(false));
+                            }
                         });
-                    }
-                });
-                ui.add(egui::Label::new("Smooth").selectable(false)).on_hover_text("Stroke smoothing");
-                let mut smoothing = if brush.smoothing.enabled { brush.smoothing.amount } else { 0.0 };
-                ui.add_enabled_ui(visual_editing, |ui| {
-                    if percent_control(ui, &mut smoothing, "world.smoothing") {
-                        brush.smoothing.enabled = smoothing > 0.0;
-                        brush.smoothing.amount = smoothing;
-                    }
-                });
-                let active_preset = app.session.tools.current_preset.as_deref().filter(|s| !s.is_empty());
-                let presets_label = match active_preset {
-                    Some(name) => format!("Preset: {name}"),
-                    None => "Presets".to_owned(),
-                };
-                let presets_hover = match active_preset {
-                    Some(name) => format!("Brush preset: {name} (click to choose, or right-click canvas)"),
-                    None => "Brush presets (or right-click canvas)".to_owned(),
-                };
-                let presets_resp = ui
-                    .scope(|ui| {
-                        ui.set_max_width(140.0);
-                        ui.add_enabled(visual_editing, egui::Button::new(presets_label).selected(app.ui.brush_picker.is_some()).truncate())
-                    })
-                    .inner
-                    .on_hover_text(presets_hover);
-                remember(ui, "world.brush.presets", &presets_resp);
-                if presets_resp.clicked() && idle {
-                    if app.ui.brush_picker.is_some() {
-                        crate::brush_picker::close(&mut app.ui);
-                    } else {
-                        crate::brush_picker::open(&mut app.ui, ui.ctx(), [presets_resp.rect.left(), presets_resp.rect.bottom()]);
-                    }
-                }
-                let settings_resp = ui
-                    .add_enabled(visual_editing, egui::Button::new("Settings").selected(app.ui.panels.brush_settings))
-                    .on_hover_text("Open Brush Settings (F5)");
-                remember(ui, "world.brush.settings", &settings_resp);
-                if settings_resp.clicked() && idle {
-                    app.ui.panels.brush_settings = !app.ui.panels.brush_settings;
-                }
-                if idle {
-                    if before != brush {
-                        app.ui.world.message = None;
-                    }
-                    crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
-                }
-                ui.separator();
-                let [fg_r, fg_g, fg_b, _] = app.session.tools.foreground;
-                let mut fg = [fg_r, fg_g, fg_b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                let fg_title = crate::color_picker_ui::title_for(tl!("Foreground Color"));
-                let fg_resp = crate::widgets::color_edit_button_srgb(ui, &mut fg, &fg_title).on_hover_text("Foreground color");
-                remember(ui, "world.color", &fg_resp);
-                if fg_resp.changed() {
-                    app.ui.world.message = None;
-                    let _ =
-                        app.run("tools.setColors", json!({"foreground": [f32::from(fg[0]) / 255.0, f32::from(fg[1]) / 255.0, f32::from(fg[2]) / 255.0, 1.0]}));
-                }
-                let swap_resp = ui.button("Swap").on_hover_text("Swap foreground and background colors (X)");
-                remember(ui, "world.color.swap", &swap_resp);
-                if swap_resp.clicked() {
-                    app.ui.world.message = None;
-                    let _ = app.run("tools.swapColors", json!({}));
-                }
-                let [bg_r, bg_g, bg_b, _] = app.session.tools.background;
-                let mut bg = [bg_r, bg_g, bg_b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                let bg_title = crate::color_picker_ui::title_for(tl!("Background Color"));
-                let bg_resp = crate::widgets::color_edit_button_srgb(ui, &mut bg, &bg_title).on_hover_text("Background color");
-                remember(ui, "world.color.bg", &bg_resp);
-                if bg_resp.changed() {
-                    app.ui.world.message = None;
-                    let _ =
-                        app.run("tools.setColors", json!({"background": [f32::from(bg[0]) / 255.0, f32::from(bg[1]) / 255.0, f32::from(bg[2]) / 255.0, 1.0]}));
-                }
-                let colors_resp = ui.button("Colors").on_hover_text("Color picker and palette");
-                remember(ui, "world.colors.panel", &colors_resp);
-                egui::Popup::from_toggle_button_response(&colors_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.set_min_width(240.0);
-                    ui.set_max_width(260.0);
-                    ui.data_mut(|data| data.insert_temp(crate::panels::color_field_fill_id(), 160.0));
-                    crate::panels::color_field(app, ui);
-                    ui.separator();
-                    ui.collapsing("Palette", |ui| crate::panels::swatches_ui::panel(app, ui));
-                });
-                let mut lock_width = app.ui.world.tools.lock_width;
-                let lock_resp = ui
-                    .add_enabled(visual_editing, egui::Checkbox::new(&mut lock_width, "Lock"))
-                    .on_hover_text("Keep this stroke thickness in canvas coordinates while zooming.");
-                remember(ui, "world.lockWidth", &lock_resp);
-                let brush_size_changed_externally = app.ui.world.last_locked_brush_size != Some(app.session.tools.brush.size);
-                if idle && (lock_resp.changed() || size_changed || (lock_width && (app.ui.world.world_locked_width.is_none() || brush_size_changed_externally)))
-                {
-                    app.ui.world.tools.lock_width = lock_width;
-                    refresh_locked_width_from_brush(app);
-                }
-                ui.separator();
-                button(app, ui, "Undo mine", "komaphone.world.undo", json!({}), visual_editing);
-                button(app, ui, "Redo mine", "komaphone.world.redo", json!({}), visual_editing);
-                button(app, ui, "Home", "komaphone.world.home", json!({}), visual_idle);
-                if app.ui.world.has_stranded_draft() && ui.button("Retry unfinished stroke").clicked() {
-                    input::finish(app);
-                }
-                app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE));
-                app.ui.world.tools.color = app.session.tools.foreground;
-            });
-        });
-    });
+                    });
+            }
+            app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE));
+            app.ui.world.tools.color = app.session.tools.foreground;
+        },
+    );
+}
+
+fn brush_presets_and_settings_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, visual_editing: bool) {
+    let active_preset = app.session.tools.current_preset.as_deref().filter(|s| !s.is_empty());
+    let presets_label = match active_preset {
+        Some(name) => format!("Preset: {name}"),
+        None => "Presets".to_owned(),
+    };
+    let presets_hover = match active_preset {
+        Some(name) => format!("Brush preset: {name} (click to choose, or right-click canvas)"),
+        None => "Brush presets (or right-click canvas)".to_owned(),
+    };
+    let presets_resp = ui
+        .scope(|ui| {
+            ui.set_max_width(140.0);
+            ui.add_enabled(visual_editing, egui::Button::new(presets_label).selected(app.ui.brush_picker.is_some()).truncate())
+        })
+        .inner
+        .on_hover_text(presets_hover);
+    remember(ui, "world.brush.presets", &presets_resp);
+    if presets_resp.clicked() && idle {
+        if app.ui.brush_picker.is_some() {
+            crate::brush_picker::close(&mut app.ui);
+        } else {
+            crate::brush_picker::open(&mut app.ui, ui.ctx(), [presets_resp.rect.left(), presets_resp.rect.bottom()]);
+        }
+    }
+    let settings_resp =
+        ui.add_enabled(visual_editing, egui::Button::new("Settings").selected(app.ui.panels.brush_settings)).on_hover_text("Open Brush Settings (F5)");
+    remember(ui, "world.brush.settings", &settings_resp);
+    if settings_resp.clicked() && idle {
+        app.ui.panels.brush_settings = !app.ui.panels.brush_settings;
+    }
+}
+
+fn lock_width_checkbox(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, visual_editing: bool, size_changed: bool) {
+    let mut lock_width = app.ui.world.tools.lock_width;
+    let lock_resp = ui
+        .add_enabled(visual_editing, egui::Checkbox::new(&mut lock_width, "Lock"))
+        .on_hover_text("Keep this stroke thickness in canvas coordinates while zooming.");
+    remember(ui, "world.lockWidth", &lock_resp);
+    let brush_size_changed_externally = app.ui.world.last_locked_brush_size != Some(app.session.tools.brush.size);
+    if idle && (lock_resp.changed() || size_changed || (lock_width && (app.ui.world.world_locked_width.is_none() || brush_size_changed_externally))) {
+        app.ui.world.tools.lock_width = lock_width;
+        refresh_locked_width_from_brush(app);
+    }
 }
 fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let (rect, response) = ui.allocate_exact_size(ui.available_size().max(egui::vec2(1.0, 1.0)), Sense::click_and_drag());
@@ -1032,12 +1488,16 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let _ = viewport;
         ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
     }
-    if response.hovered() || app.ui.world.pan.is_some() || app.ui.world.draft.as_ref().is_some_and(|d| d.drawing) {
+    if response.hovered() || app.ui.world.pan.is_some() || app.ui.world.draft.as_ref().is_some_and(|d| d.drawing) || app.ui.world.blender_active {
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
-        let space = ui.input(|i| i.key_down(egui::Key::Space));
+        let (space, alt_down) = ui.input(|i| (i.key_down(egui::Key::Space), i.modifiers.alt));
         let over_canvas_layer = hover_pos.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(response.layer_id));
         let over_pill = hover_pos
             .is_some_and(|p| over_canvas_layer && offscreen_peer_indicators(app, ui.ctx(), rect, &viewport).iter().any(|ind| ind.pill_rect.contains(p)));
+        let quick_pick = alt_down
+            && !app.ui.world.blender_active
+            && app.ui.world.draft.is_none()
+            && matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Blender | WorldTool::Fill);
         if over_pill {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if app.ui.world.pan.is_some() {
@@ -1046,6 +1506,16 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else if reviewing(app) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+        } else if app.ui.world.tool == WorldTool::Eyedropper || quick_pick {
+            if let Some(pos) = hover_pos.filter(|_| over_canvas_layer) {
+                let painter = ui.painter_at(rect);
+                let icon = crate::tool_cursor::crosshair(&painter, pos, 6.0, 2.0);
+                ui.ctx().set_cursor_icon(icon);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        } else if app.ui.world.tool == WorldTool::Fill {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         } else if let Some(pos) = hover_pos.filter(|_| over_canvas_layer) {
             let brush = &app.session.tools.brush;
             let cam = &viewport.camera;
@@ -1105,10 +1575,19 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
         run(app, "komaphone.world.redo", json!({}));
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::B)) {
-        select_world_tool(app, crate::Tool::Brush);
+        select_world_tool_kind(app, WorldTool::Brush);
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::E)) {
-        select_world_tool(app, crate::Tool::Eraser);
+        select_world_tool_kind(app, WorldTool::Eraser);
+    }
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
+        select_world_tool_kind(app, WorldTool::Blender);
+    }
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::G)) {
+        select_world_tool_kind(app, WorldTool::Fill);
+    }
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::I)) {
+        select_world_tool_kind(app, WorldTool::Eyedropper);
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::X)) {
         app.ui.world.message = None;

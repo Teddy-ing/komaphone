@@ -29,8 +29,16 @@ use photocraft_engine::{
         },
     },
     world_brush::LiveTileBrush,
-    world_tiles::{RgbaFrame, SplitWarmJob, TileBudget, WorldTileManager},
+    world_tiles::{LiveBlendPreview, RgbaFrame, SplitWarmJob, TileBudget, WorldTileManager},
 };
+
+#[derive(Clone, Copy)]
+pub(crate) struct LiveBlendInput<'a> {
+    pub(crate) blend_id: u64,
+    pub(crate) preview: LiveBlendPreview<'a>,
+    pub(crate) total_dirty: WorldRect,
+    pub(crate) dirty_stamps: &'a [(WorldRect, u64)],
+}
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod cp6_bench;
@@ -306,6 +314,7 @@ impl WorldGpu {
     /// tiles, animated-media tiles, or peer-preview tiles on the UI thread; uploads
     /// within per-frame caps, keeps the last valid presentation while async work
     /// completes, and executes 1 single GPU quad pass.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn present_interactive(
         &mut self,
@@ -314,7 +323,23 @@ impl WorldGpu {
         density: f32,
         elapsed_ms: u64,
         previews: &[SharedStroke],
+        live_tile_brush: Option<&mut LiveTileBrush>,
+        resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
+        retain_stale_for_review: bool,
+    ) -> Result<egui::TextureId> {
+        self.present_interactive_with_blend(mgr, view, density, elapsed_ms, previews, live_tile_brush, None, resolve_media, retain_stale_for_review)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_interactive_with_blend(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        view: &Viewport,
+        density: f32,
+        elapsed_ms: u64,
+        previews: &[SharedStroke],
         mut live_tile_brush: Option<&mut LiveTileBrush>,
+        live_blend: Option<LiveBlendInput<'_>>,
         resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
         retain_stale_for_review: bool,
     ) -> Result<egui::TextureId> {
@@ -367,16 +392,22 @@ impl WorldGpu {
         preregister_visible_anim_frames(mgr, view, elapsed_ms, resolve_media)?;
 
         // Partition visible tiles into:
+        // 0. Live Color Smudge / Blender tiles (incremental per-tile dirty blend preview).
         // 1. Local active-brush tiles (incremental LiveTileBrush path).
         // 2. Async dynamic tiles (animated media and/or peer previews — NEVER recomposed on UI thread).
         // 3. Static tiles (async static worker pool).
         let dynamic_items = collect_dynamic_items(mgr, view, previews, elapsed_ms)?;
+        let mut live_blend_tiles: Vec<TileKey> = Vec::new();
         let mut local_brush_tiles: Vec<TileKey> = Vec::new();
         let mut async_dynamic_tiles: Vec<TileKey> = Vec::new();
         let mut static_visible: Vec<TileKey> = Vec::with_capacity(visible.len());
         let mut active_async_set: BTreeSet<TileKey> = BTreeSet::new();
         for &tile in &visible {
             let phys = tile.physical_rect();
+            if live_blend.is_some_and(|lb| lb.total_dirty.intersects(&phys)) {
+                live_blend_tiles.push(tile);
+                continue;
+            }
             let has_local_brush = live_stroke_id.is_some_and(|lsid| dynamic_items.previews.iter().any(|(r, (sid, _))| *sid == lsid && r.intersects(&phys)));
             if has_local_brush {
                 local_brush_tiles.push(tile);
@@ -411,7 +442,7 @@ impl WorldGpu {
         if let Some(scene) = mgr.scene() {
             let world = scene.world();
             let vis_count = visible_object_count(world);
-            let total_count = world.strokes.len().saturating_add(world.media.len());
+            let total_count = world.strokes.len().saturating_add(world.media.len()).saturating_add(world.patches.len());
             if !retain_stale_for_review
                 && self.last_edit_seq != 0
                 && edit_seq != self.last_edit_seq
@@ -430,6 +461,26 @@ impl WorldGpu {
         }
         let undo_barrier_active = !retain_stale_for_review && self.undo_barrier_target_seq == Some(edit_seq);
         let mut fallback_child_quads_remaining = MAX_FALLBACK_CHILD_QUADS_PER_FRAME;
+
+        if let Some(lb) = live_blend
+            && !live_blend_tiles.is_empty()
+        {
+            let blend_pending = self.present_live_blend_tiles(
+                mgr,
+                view,
+                scope_gen,
+                edit_seq,
+                frame,
+                elapsed_ms,
+                &live_blend_tiles,
+                &dynamic_items,
+                lb,
+                previews,
+                resolve_media,
+                &mut uploads,
+            )?;
+            pending_assets = pending_assets.saturating_add(blend_pending);
+        }
 
         let local_counts = self.present_local_brush_tiles(
             mgr,
@@ -550,12 +601,13 @@ impl WorldGpu {
         // Eagerly enqueue zoom-out parent LOD tiles (`lod + 1`, `lod + 2`) when camera zoom changes rapidly.
         if prefetch_parents
             && local_brush_tiles.is_empty()
+            && live_blend_tiles.is_empty()
             && let Ok(vrect) = viewport_world_rect(view)
         {
             enqueue_rapid_zoom_parents(mgr, target_lod, vrect, &mut static_schedule);
         }
         // Schedule missing static tiles, cold `lod + 2` preview tiles, and (when idle) zoom-out parents + pan ring.
-        mgr.schedule_view_interactive(view, target_lod, &static_schedule, &missing_no_fallback, local_brush_tiles.is_empty());
+        mgr.schedule_view_interactive(view, target_lod, &static_schedule, &missing_no_fallback, local_brush_tiles.is_empty() && live_blend_tiles.is_empty());
 
         let uploads_count = uploads.len();
         self.upload_pending_tiles(&uploads)?;
@@ -608,6 +660,57 @@ impl WorldGpu {
             return Err(fault.to_string());
         }
         Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_live_blend_tiles(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        view: &Viewport,
+        scope_gen: u64,
+        edit_seq: u64,
+        frame: u64,
+        elapsed_ms: u64,
+        live_blend_tiles: &[TileKey],
+        dynamic_items: &DynamicItems,
+        live_blend: LiveBlendInput<'_>,
+        previews: &[SharedStroke],
+        resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
+        uploads: &mut Vec<PendingUpload>,
+    ) -> Result<usize> {
+        let mut pending_assets = 0usize;
+        let mut dirty_tiles: Vec<(TileKey, u64)> = Vec::new();
+        for &tile in live_blend_tiles {
+            let phys = tile.physical_rect();
+            let tile_rev = live_blend.dirty_stamps.iter().filter(|(r, _)| r.intersects(&phys)).map(|(_, v)| *v).max().unwrap_or(1);
+            let dyn_sig = compute_live_blend_tile_sig(scope_gen, edit_seq, live_blend.blend_id, tile_rev, phys, dynamic_items);
+            if dyn_sig != 0
+                && let Some((layer, meta)) = self.atlas.get_slot(tile, true, frame)
+                && meta.scope_gen == scope_gen
+                && meta.dynamic_sig == dyn_sig
+                && mgr.is_tile_valid_at(tile, meta.validated_seq)
+            {
+                self.quads.push_tile(tile, layer, view)?;
+            } else {
+                dirty_tiles.push((tile, dyn_sig));
+            }
+        }
+        if !dirty_tiles.is_empty() {
+            let keys: Vec<TileKey> = dirty_tiles.iter().map(|&(k, _)| k).collect();
+            let composed_batch = mgr.render_live_blend_tiles(&keys, elapsed_ms, previews, live_blend.preview, resolve_media).map_err(|e| e.to_string())?;
+            for ((tile, dyn_sig), (_, composed)) in dirty_tiles.into_iter().zip(composed_batch) {
+                pending_assets = pending_assets.saturating_add(composed.pending_assets.len());
+                let rgba8 = Arc::new(composed.rgba8);
+                let cached_sig = if composed.pending_assets.is_empty() { dyn_sig } else { 0 };
+                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, edit_seq, scope_gen, frame) {
+                    self.atlas.set_dynamic_sig(layer, cached_sig);
+                    self.atlas.set_provisional(layer, false);
+                    uploads.push(PendingUpload { layer, rgba8 });
+                    self.quads.push_tile(tile, layer, view)?;
+                }
+            }
+        }
+        Ok(pending_assets)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -747,7 +850,8 @@ impl WorldGpu {
                 }
             }
         }
-        mgr.schedule_split_warm_tiles(active_warm_set, &urgent_warm, &prefetch_warm);
+        let local_layer = previews.iter().find(|p| p.visible && p.stroke.id == lsid).map_or(0, |p| p.stroke.layer);
+        mgr.schedule_split_warm_tiles_for_layer(active_warm_set, &urgent_warm, &prefetch_warm, local_layer);
         Ok(counts)
     }
 
@@ -1270,6 +1374,9 @@ impl WorldGpu {
                 elapsed_ms,
                 previews,
                 live_brush: live_tile_arg,
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: true,
                 cancel: None,
             };
@@ -1545,6 +1652,25 @@ pub(crate) fn compute_dynamic_tile_sig(
     if h == 0 { 1 } else { h }
 }
 
+pub(crate) fn compute_live_blend_tile_sig(scope_gen: u64, edit_seq: u64, blend_id: u64, tile_rev: u64, phys: WorldRect, items: &DynamicItems) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64;
+    h = fnv_u64(h, scope_gen);
+    h = fnv_u64(h, edit_seq);
+    h = fnv_u64(h, blend_id ^ 0x5B5B_5B5B_A3A3_A3A3);
+    h = fnv_u64(h, tile_rev);
+    for (r, (_, psig)) in &items.previews {
+        if r.intersects(&phys) {
+            h = fnv_u64(h, *psig);
+        }
+    }
+    for (r, msig) in &items.anim_media {
+        if r.intersects(&phys) {
+            h = fnv_u64(h, *msig);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
 pub(crate) fn compute_bg_anim_tile_sig(scope_gen: u64, edit_seq: u64, exclude_stroke_id: Option<StrokeId>, phys: WorldRect, items: &DynamicItems) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325_u64;
     h = fnv_u64(h, scope_gen);
@@ -1745,7 +1871,8 @@ fn enqueue_rapid_zoom_parents(mgr: &WorldTileManager, target_lod: u8, vrect: Wor
 fn visible_object_count(world: &WorldState) -> usize {
     let s = world.strokes.values().filter(|s| s.visible).count();
     let m = world.media.values().filter(|m| m.visible).count();
-    s.saturating_add(m)
+    let p = world.patches.values().filter(|p| p.visible).count();
+    s.saturating_add(m).saturating_add(p)
 }
 
 fn is_undo_or_visibility_edit(
@@ -1765,7 +1892,7 @@ fn is_undo_or_visibility_edit(
         && prev_world_rev >= world.base_revision()
         && let Ok(events) = world.events_after(prev_world_rev, delta as usize)
     {
-        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. }));
+        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. }));
     }
     cur_visible_objects < prev_visible_objects || (cur_total_objects == prev_total_objects && cur_visible_objects != prev_visible_objects)
 }
@@ -1870,6 +1997,7 @@ mod w1_m4_tests {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         }
     }
 
