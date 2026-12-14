@@ -1,5 +1,7 @@
 //! Synthetic HTTP fixtures: no Google login, cloud service or real credentials.
 use super::*;
+use photocraft_party::protocol::{Operation, RpcRequest, RpcResponse};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},

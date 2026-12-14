@@ -170,6 +170,138 @@ fn decode_stored_reads_legacy_v1_v2_upload_arrays_while_wire_v3_requires_base64(
 }
 
 #[test]
+fn stored_compatibility_matrix_across_all_protocol_versions() {
+    let request_id = "11111111111111111111111111111111";
+    let room_id = "22222222222222222222222222222222";
+    let project_id = "33333333333333333333333333333333";
+    let hash = "4".repeat(64);
+    let sample_payload = b"KOMA_STORED_MATRIX_BYTES".to_vec();
+    let sample_b64 = "S09NQV9TVE9SRURfTUFUUklYX0JZVEVT";
+
+    let operations = [
+        ("poll", json!({"kind": "poll", "room": room_id, "after_revision": 0})),
+        ("create", json!({"kind": "create", "mode": serde_json::to_value(photocraft_party::Mode::Animation { rotations: 1 }).unwrap(), "timer_ms": null})),
+        ("join", json!({"kind": "join", "room": room_id, "invitation": "5".repeat(64)})),
+        ("disconnect", json!({"kind": "disconnect", "room": room_id})),
+        ("fetch", json!({"kind": "fetch", "room": room_id, "hash": hash, "offset": 0})),
+        (
+            "upload_b64",
+            json!({
+                "kind": "upload",
+                "room": room_id,
+                "hash": hash,
+                "total": sample_payload.len(),
+                "offset": 0,
+                "bytes": sample_b64,
+                "finish": true
+            }),
+        ),
+        (
+            "apply_submit_legacy_no_extent",
+            json!({
+                "kind": "apply",
+                "room": room_id,
+                "expected_revision": 1,
+                "action": {
+                    "kind": "submit",
+                    "epoch": 1,
+                    "submission": {
+                        "id": "66666666666666666666666666666666",
+                        "assignment": {"game": "77777777777777777777777777777777", "chain": 0, "round": 0},
+                        "author": "88888888888888888888888888888888",
+                        "project": project_id,
+                        "revision": 1,
+                        "image": {"hash": hash, "bytes": 4096},
+                        "checkpoint": {"id": "99999999999999999999999999999999", "asset": {"hash": hash, "bytes": 4096}},
+                        "replay": {
+                            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "baseline": {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "asset": {"hash": hash, "bytes": 4096}},
+                            "end_event": "cccccccccccccccccccccccccccccccc",
+                            "event_count": 1,
+                            "duration_ms": 20
+                        },
+                        "assets": [{"hash": hash, "bytes": 4096}],
+                        "note": "Follow the line",
+                        "seam": null
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for version in MIN_STORED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+        for (name, op) in &operations {
+            let raw = serde_json::to_vec(&json!({
+                "protocol_version": version,
+                "request_id": request_id,
+                "operation": op,
+            }))
+            .unwrap();
+            let stored = RpcRequest::decode_stored(&raw).unwrap_or_else(|e| panic!("v{version} {name} decode_stored failed: {e:?}"));
+            assert_eq!(stored.protocol_version, version);
+            if *name == "upload_b64" {
+                assert!(matches!(stored.operation, Operation::Upload { ref bytes, .. } if bytes == &sample_payload));
+            }
+            if *name == "apply_submit_legacy_no_extent" {
+                assert!(matches!(
+                    stored.operation,
+                    Operation::Apply { ref action, .. }
+                        if matches!(**action, photocraft_party::room::Action::Submit { ref submission, .. } if submission.extent.is_none())
+                ));
+            }
+
+            let wire = RpcRequest::decode(&raw);
+            if version == PROTOCOL_VERSION {
+                assert!(wire.is_ok(), "v{version} {name} wire decode must succeed");
+            } else {
+                assert!(matches!(wire, Err(Error::Version(v)) if v == version), "v{version} {name} wire decode must reject legacy version");
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_upload_arrays_and_out_of_range_versions_matrix() {
+    let request_id = "11111111111111111111111111111111";
+    let room_id = "22222222222222222222222222222222";
+    let hash = "4".repeat(64);
+    let sample_payload = b"KOMA_STORED_MATRIX_BYTES".to_vec();
+
+    // Legacy v1/v2 integer-array Upload decode_stored works while v3 and wire decode reject it.
+    for version in MIN_STORED_PROTOCOL_VERSION..PROTOCOL_VERSION {
+        let raw = serde_json::to_vec(&json!({
+            "protocol_version": version,
+            "request_id": request_id,
+            "operation": {
+                "kind": "upload",
+                "room": room_id,
+                "hash": hash,
+                "total": sample_payload.len(),
+                "offset": 0,
+                "bytes": sample_payload,
+                "finish": true
+            }
+        }))
+        .unwrap();
+        let stored = RpcRequest::decode_stored(&raw).unwrap();
+        assert_eq!(stored.protocol_version, version);
+        assert!(matches!(stored.operation, Operation::Upload { ref bytes, .. } if bytes == &sample_payload));
+        assert!(RpcRequest::decode(&raw).is_err());
+    }
+
+    for out_of_range in [0u16, PROTOCOL_VERSION + 1, u16::MAX] {
+        let raw = serde_json::to_vec(&json!({
+            "protocol_version": out_of_range,
+            "request_id": request_id,
+            "operation": {"kind": "poll", "room": room_id, "after_revision": 0}
+        }))
+        .unwrap();
+        assert!(matches!(RpcRequest::decode(&raw), Err(Error::Version(v)) if v == out_of_range));
+        assert!(matches!(RpcRequest::decode_stored(&raw), Err(Error::Version(v)) if v == out_of_range));
+    }
+}
+
+#[test]
 fn secret_validation_rejects_short_zero_unicode_or_noncanonical_values() {
     assert!(validate_secret(&"1".repeat(64)).is_ok());
     for value in ["1".repeat(63), "1".repeat(65), "0".repeat(64), "A".repeat(64), "é".repeat(32), "g".repeat(64)] {
