@@ -8,7 +8,7 @@ impl Client {
     /// Load the public Desktop OAuth client configuration bundled by the verified
     /// Komaphone launcher. Only sign-in uses this factory; sign-out uses `new`.
     pub fn from_installed_app(trusted_certificate_pem: Option<&[u8]>) -> Result<Self> {
-        let path = std::env::var_os("KOMAPHONE_GOOGLE_CLIENT_CONFIG");
+        let path = crate::env::google_client_config_path();
         Self::from_installed_path(trusted_certificate_pem, path.as_deref().map(Path::new))
     }
 

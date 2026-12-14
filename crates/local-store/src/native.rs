@@ -87,16 +87,18 @@ impl Store {
         if options.quota_bytes < 64 * 1024 || options.quota_bytes > 64 * 1024 * 1024 * 1024 {
             return Err(Error::Invalid("database quota must be 64 KiB through 64 GiB".into()));
         }
-        let (mut db, header) = photocraft_sqlite::open_and_harden(path, false, None).map_err(sqlite_error)?;
-        if header.user_version != 0 && header.user_version != SCHEMA_VERSION {
-            return Err(Error::Version(header.user_version));
-        }
-        if header.application_id != 0 && header.application_id != APPLICATION_ID {
-            return Err(Error::Corrupt("database belongs to another application".into()));
-        }
-        if header.user_version == 0 && header.table_count != 0 {
-            return Err(Error::Corrupt("unversioned nonempty database; original preserved".into()));
-        }
+        let (mut db, header) = photocraft_sqlite::open_and_harden_checked(path, false, None, sqlite_error, |header| {
+            if header.user_version != 0 && header.user_version != SCHEMA_VERSION {
+                return Err(Error::Version(header.user_version));
+            }
+            if header.application_id != 0 && header.application_id != APPLICATION_ID {
+                return Err(Error::Corrupt("database belongs to another application".into()));
+            }
+            if header.user_version == 0 && header.table_count != 0 {
+                return Err(Error::Corrupt("unversioned nonempty database; original preserved".into()));
+            }
+            Ok(())
+        })?;
         if header.user_version == 0 {
             initialize(&mut db)?;
         }

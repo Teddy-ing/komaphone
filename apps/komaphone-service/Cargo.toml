@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "photocraft-sync"
 description = "Komaphone private durable room service"
 version.workspace = true

@@ -1,6 +1,6 @@
 //! Archive restoration never accepts caller-supplied historical author authority.
 //! The original service proves the immutable prefix, then creates a private copy.
-use super::{Limits, media, patch, require_owner, scene_error, storage_v6, summary};
+use super::{Limits, media, patch, require_owner, scene_error, storage, summary};
 use crate::{Error, Result};
 use photocraft_party::Error as Domain;
 use photocraft_scene::shared::media::AssetHash;
@@ -23,7 +23,7 @@ pub(super) fn copy(
     if source == destination {
         return Err(Error::Invalid("archive restore requires a new canvas"));
     }
-    let original = storage_v6::reconstruct_world(db, source, true)?;
+    let original = storage::reconstruct_world(db, source, true)?;
     original.validate().map_err(|_| Error::Storage)?;
     if original.canvas != source
         || original.owner != profile
@@ -43,7 +43,7 @@ pub(super) fn copy(
     let copied = prefix.copy_to(destination).map_err(scene_error)?;
     if db.query_row("SELECT EXISTS(SELECT 1 FROM worlds WHERE id=?1)", [destination.as_str()], |r| r.get::<_, bool>(0))? {
         let existing_info = require_owner(db, destination, profile)?;
-        let existing = storage_v6::reconstruct_world(db, destination, true)?;
+        let existing = storage::reconstruct_world(db, destination, true)?;
         existing.validate().map_err(|_| Error::Storage)?;
         if existing.canvas != destination
             || existing.owner != profile
@@ -63,7 +63,7 @@ pub(super) fn copy(
     if count >= limits.canvases {
         return Err(Domain::Limit("canvas count").into());
     }
-    storage_v6::insert_world(db, &copied)?;
+    storage::insert_world(db, &copied)?;
     super::archive_import::store_origin(db, &copied)?;
     // One verified image at a time: never accumulate a second 512 MiB archive.
     let mut seen = BTreeSet::new();

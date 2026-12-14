@@ -620,6 +620,51 @@ impl Coordinator {
         self.outbound.push_back(Event::CachedCanvases { items: page.items });
         Ok(())
     }
+    fn preflight_and_commit_world_op(
+        &mut self,
+        canvas: CanvasId,
+        sequence: u64,
+        action: &Edit,
+        events: Option<&SyncSender<Stamped<Event>>>,
+        enqueue: impl FnOnce(&mut WorldOutbox, &Activation, &Mutex<patch::PatchBlobCache>) -> Result<WorldOp>,
+    ) -> Result<()> {
+        let lease = self.lease()?.clone();
+        if self.selected != Some(canvas) {
+            return Err(other("Wait for the selected canvas history to finish loading"));
+        }
+        self.ensure_pending_cached(&lease, canvas)?;
+        let Some(replica) = self.replicas.get(&canvas) else {
+            return Err(other("Wait for the selected canvas history to finish loading"));
+        };
+        let world = replica.accepted();
+        if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
+            return Err(other("Wait for the selected canvas history to finish loading"));
+        }
+        let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
+        let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
+        if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), action).is_some() {
+            return Err(Error::Rejected { code: "layer_locked".into(), message: "That layer is locked; unlock it or choose another layer to continue".into() });
+        }
+        let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
+            return Err(other("Wait for the selected canvas history to finish loading"));
+        };
+        if grant_epoch != replica.info().epoch {
+            return Err(other("Wait for the selected canvas history to finish loading"));
+        }
+        let operation = enqueue(&mut self.queue, &lease, &self.patch_cache)?;
+        if let Some(cached) = self.pending_cache.get_mut(&canvas) {
+            cached.push(operation.clone());
+        } else {
+            self.ensure_pending_cached(&lease, canvas)?;
+        }
+        self.outbound.push_back(Event::Saved { sequence, operation });
+        // Deliver durable local Event::Saved immediately before rebuilding optimistic display!
+        if let Some(events) = events {
+            self.flush_outbound(events);
+        }
+        self.publish(canvas)
+    }
+
     #[cfg(test)]
     fn command(&mut self, sequence: u64, command: Command) -> Result<()> {
         self.command_with_events(sequence, command, None)
@@ -683,95 +728,27 @@ impl Coordinator {
                 if matches!(action, Edit::AddPatch { .. }) {
                     return Err(other("Use add_patch to enqueue raster patches with their local PNG assets"));
                 }
-                let lease = self.lease()?.clone();
-                if self.selected != Some(canvas) {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
-                self.ensure_pending_cached(&lease, canvas)?;
-                let Some(replica) = self.replicas.get(&canvas) else {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                };
-                let world = replica.accepted();
-                if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
-                let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
-                let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
-                if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), &action).is_some() {
-                    return Err(Error::Rejected {
-                        code: "layer_locked".into(),
-                        message: "That layer is locked; unlock it or choose another layer to continue".into(),
-                    });
-                }
-                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                };
-                if grant_epoch != replica.info().epoch {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
-                if let Edit::PlaceMedia { media } = &action {
-                    media.validate().map_err(other)?;
-                    if matches!(media.provenance.source, photocraft_scene::shared::media::MediaSource::Gallery { room: None, .. }) {
-                        return Err(other("Prepare the authorized gallery source before placing media"));
+                let action_check = action.clone();
+                self.preflight_and_commit_world_op(canvas, sequence, &action_check, events, |queue, lease, _| {
+                    if let Edit::PlaceMedia { media } = &action {
+                        media.validate().map_err(other)?;
+                        if matches!(media.provenance.source, photocraft_scene::shared::media::MediaSource::Gallery { room: None, .. }) {
+                            return Err(other("Prepare the authorized gallery source before placing media"));
+                        }
                     }
-                }
-                let operation = self.queue.enqueue(&lease, canvas, action)?;
-                if let Some(cached) = self.pending_cache.get_mut(&canvas) {
-                    cached.push(operation.clone());
-                } else {
-                    self.ensure_pending_cached(&lease, canvas)?;
-                }
-                self.outbound.push_back(Event::Saved { sequence, operation });
-                // Deliver durable local Event::Saved immediately before rebuilding optimistic display!
-                if let Some(events) = events {
-                    self.flush_outbound(events);
-                }
-                self.publish(canvas)
+                    queue.enqueue(lease, canvas, action)
+                })
             }
             Command::AddPatch { canvas, patch, blobs } => {
-                let lease = self.lease()?.clone();
-                if self.selected != Some(canvas) {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
-                self.ensure_pending_cached(&lease, canvas)?;
-                let Some(replica) = self.replicas.get(&canvas) else {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                };
-                let world = replica.accepted();
-                if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
-                let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
-                let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
-                if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), &Edit::AddPatch { patch: patch.clone() }).is_some() {
-                    return Err(Error::Rejected {
-                        code: "layer_locked".into(),
-                        message: "That layer is locked; unlock it or choose another layer to continue".into(),
-                    });
-                }
-                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                };
-                if grant_epoch != replica.info().epoch {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
-                let operation = self.queue.enqueue_patch(&lease, canvas, *patch, blobs.clone())?;
-                {
-                    let mut cache = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let action_check = Edit::AddPatch { patch: patch.clone() };
+                self.preflight_and_commit_world_op(canvas, sequence, &action_check, events, |queue, lease, patch_cache| {
+                    let operation = queue.enqueue_patch(lease, canvas, *patch, blobs.clone())?;
+                    let mut cache = patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     for (asset_hash, bytes) in blobs {
                         cache.insert(canvas, asset_hash, Arc::new(bytes));
                     }
-                }
-                if let Some(cached) = self.pending_cache.get_mut(&canvas) {
-                    cached.push(operation.clone());
-                } else {
-                    self.ensure_pending_cached(&lease, canvas)?;
-                }
-                self.outbound.push_back(Event::Saved { sequence, operation });
-                if let Some(events) = events {
-                    self.flush_outbound(events);
-                }
-                self.publish(canvas)
+                    Ok(operation)
+                })
             }
             Command::ReadPatchBlob { canvas, hash } => {
                 let lease = self.lease()?.clone();

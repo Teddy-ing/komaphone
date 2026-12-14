@@ -178,16 +178,18 @@ impl CanvasStore {
         if !(64 * 1024..=64 * 1024 * 1024 * 1024).contains(&options.quota_bytes) {
             return Err(invalid("canvas database quota must be 64 KiB through 64 GiB"));
         }
-        let (mut db, header) = photocraft_sqlite::open_and_harden(path, false, Some(-256)).map_err(sqlite_err)?;
-        if header.user_version != 0 && header.user_version != CANVAS_STORE_SCHEMA {
-            return Err(Error::Version(header.user_version));
-        }
-        if header.application_id != 0 && header.application_id != APPLICATION_ID {
-            return Err(corrupt("not a Komaphone canvas database"));
-        }
-        if header.user_version == 0 && header.table_count != 0 {
-            return Err(corrupt("unversioned nonempty canvas database; original retained"));
-        }
+        let (mut db, header) = photocraft_sqlite::open_and_harden_checked(path, false, Some(-256), sqlite_err, |header| {
+            if header.user_version != 0 && header.user_version != CANVAS_STORE_SCHEMA {
+                return Err(Error::Version(header.user_version));
+            }
+            if header.application_id != 0 && header.application_id != APPLICATION_ID {
+                return Err(corrupt("not a Komaphone canvas database"));
+            }
+            if header.user_version == 0 && header.table_count != 0 {
+                return Err(corrupt("unversioned nonempty canvas database; original retained"));
+            }
+            Ok(())
+        })?;
         photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true).map_err(sqlite_err)?;
         if header.user_version == 0 {
             let owner = OwnerId::new(&random_id()?).map_err(invalid)?;

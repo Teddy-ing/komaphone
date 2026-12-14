@@ -178,16 +178,18 @@ impl GalleryStore {
         if !(64 * 1024..=MAX_ARCHIVE_BYTES).contains(&options.quota_bytes) {
             return Err(invalid("quota must be 64 KiB through 64 GiB"));
         }
-        let (mut db, header) = photocraft_sqlite::open_and_harden(path, false, None).map_err(sqlite_err)?;
-        if header.user_version != 0 && header.user_version != GALLERY_STORE_SCHEMA {
-            return Err(Error::Version(header.user_version));
-        }
-        if header.application_id != 0 && header.application_id != APPLICATION_ID {
-            return Err(invalid("database belongs to another application; original preserved"));
-        }
-        if header.user_version == 0 && header.table_count != 0 {
-            return Err(invalid("unversioned nonempty database; original preserved"));
-        }
+        let (mut db, header) = photocraft_sqlite::open_and_harden_checked(path, false, None, sqlite_err, |header| {
+            if header.user_version != 0 && header.user_version != GALLERY_STORE_SCHEMA {
+                return Err(Error::Version(header.user_version));
+            }
+            if header.application_id != 0 && header.application_id != APPLICATION_ID {
+                return Err(invalid("database belongs to another application; original preserved"));
+            }
+            if header.user_version == 0 && header.table_count != 0 {
+                return Err(invalid("unversioned nonempty database; original preserved"));
+            }
+            Ok(())
+        })?;
         photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true).map_err(sqlite_err)?;
         if header.user_version == 0 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;

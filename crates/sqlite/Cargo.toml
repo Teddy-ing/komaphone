@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "photocraft-sqlite"
 description = "Canonical SQLite durability, quota, and schema helpers for Komaphone stores"
 version.workspace = true

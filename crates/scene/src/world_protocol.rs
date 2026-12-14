@@ -39,7 +39,7 @@ pub struct Request {
     pub action: Action,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Identity {},
@@ -231,6 +231,121 @@ pub enum Action {
         canvas: CanvasId,
         stream: OpId,
     },
+}
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Identity {} => f.debug_struct("Identity").finish(),
+            Self::Create { canvas, name } => f.debug_struct("Create").field("canvas", canvas).field("name", name).finish(),
+            Self::RestoreCopy { source_canvas, source_revision, source_hash, new_canvas } => f
+                .debug_struct("RestoreCopy")
+                .field("source_canvas", source_canvas)
+                .field("source_revision", source_revision)
+                .field("source_hash", source_hash)
+                .field("new_canvas", new_canvas)
+                .finish(),
+            Self::ImportBegin { id, new_canvas, manifest_sha256, manifest_bytes, total_bytes } => f
+                .debug_struct("ImportBegin")
+                .field("id", id)
+                .field("new_canvas", new_canvas)
+                .field("manifest_sha256", manifest_sha256)
+                .field("manifest_bytes", manifest_bytes)
+                .field("total_bytes", total_bytes)
+                .finish(),
+            Self::ImportChunk { id, object, offset, bytes } => {
+                f.debug_struct("ImportChunk").field("id", id).field("object", object).field("offset", offset).field("bytes", bytes).finish()
+            }
+            Self::ImportCommit { id } => f.debug_struct("ImportCommit").field("id", id).finish(),
+            Self::ImportCancel { id } => f.debug_struct("ImportCancel").field("id", id).finish(),
+            Self::List { after, limit } => f.debug_struct("List").field("after", after).field("limit", limit).finish(),
+            Self::Trash { after, limit } => f.debug_struct("Trash").field("after", after).field("limit", limit).finish(),
+            Self::Delete { canvas, expected_epoch } => f.debug_struct("Delete").field("canvas", canvas).field("expected_epoch", expected_epoch).finish(),
+            Self::RestoreOriginal { canvas, expected_epoch } => {
+                f.debug_struct("RestoreOriginal").field("canvas", canvas).field("expected_epoch", expected_epoch).finish()
+            }
+            Self::Info { canvas } => f.debug_struct("Info").field("canvas", canvas).finish(),
+            Self::Members { canvas, after, limit } => f.debug_struct("Members").field("canvas", canvas).field("after", after).field("limit", limit).finish(),
+            Self::People { after, limit } => f.debug_struct("People").field("after", after).field("limit", limit).finish(),
+            Self::PrepareGameMedia { canvas, source } => f.debug_struct("PrepareGameMedia").field("canvas", canvas).field("source", source).finish(),
+            Self::RemixGame { operation, room } => f.debug_struct("RemixGame").field("operation", operation).field("room", room).finish(),
+            Self::RemixCanvas { operation, source_canvas, source_media } => {
+                f.debug_struct("RemixCanvas").field("operation", operation).field("source_canvas", source_canvas).field("source_media", source_media).finish()
+            }
+            Self::RemixStroke { operation } => f.debug_struct("RemixStroke").field("operation", operation).finish(),
+            Self::FetchMedia { canvas, hash, offset } => {
+                f.debug_struct("FetchMedia").field("canvas", canvas).field("hash", hash).field("offset", offset).finish()
+            }
+            Self::UploadPatchChunk { canvas, hash, total_bytes, offset, bytes } => f
+                .debug_struct("UploadPatchChunk")
+                .field("canvas", canvas)
+                .field("hash", hash)
+                .field("total_bytes", total_bytes)
+                .field("offset", offset)
+                .field("bytes", bytes)
+                .finish(),
+            Self::Invite { canvas, id, recipient, secret: _, expires_at_ms } => f
+                .debug_struct("Invite")
+                .field("canvas", canvas)
+                .field("id", id)
+                .field("recipient", recipient)
+                .field("secret", &"<redacted>")
+                .field("expires_at_ms", expires_at_ms)
+                .finish(),
+            Self::CancelInvite { canvas, id } => f.debug_struct("CancelInvite").field("canvas", canvas).field("id", id).finish(),
+            Self::PreviewInvite { code_or_token: _ } => f.debug_struct("PreviewInvite").field("code_or_token", &"<redacted>").finish(),
+            Self::Accept { canvas, id, secret: _ } => f.debug_struct("Accept").field("canvas", canvas).field("id", id).field("secret", &"<redacted>").finish(),
+            Self::AcceptCode { code_or_token: _ } => f.debug_struct("AcceptCode").field("code_or_token", &"<redacted>").finish(),
+            Self::GetPrefs { canvas } => f.debug_struct("GetPrefs").field("canvas", canvas).finish(),
+            Self::PutPrefs { canvas, reviewed_revision, bookmarks, bookmarks_updated_ms } => f
+                .debug_struct("PutPrefs")
+                .field("canvas", canvas)
+                .field("reviewed_revision", reviewed_revision)
+                .field("bookmarks", bookmarks)
+                .field("bookmarks_updated_ms", bookmarks_updated_ms)
+                .finish(),
+            Self::Remove { canvas, member } => f.debug_struct("Remove").field("canvas", canvas).field("member", member).finish(),
+            Self::Leave { canvas } => f.debug_struct("Leave").field("canvas", canvas).finish(),
+            Self::Append { operation } => f.debug_struct("Append").field("operation", operation).finish(),
+            Self::Events { canvas, after, through, limit } => {
+                f.debug_struct("Events").field("canvas", canvas).field("after", after).field("through", through).field("limit", limit).finish()
+            }
+            Self::CheckpointMeta { canvas } => f.debug_struct("CheckpointMeta").field("canvas", canvas).finish(),
+            Self::CheckpointChunk { canvas, revision, compressed_sha256, offset, len } => f
+                .debug_struct("CheckpointChunk")
+                .field("canvas", canvas)
+                .field("revision", revision)
+                .field("compressed_sha256", compressed_sha256)
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+            Self::Presence { canvas, epoch, camera, preview, cursor, stroke } => f
+                .debug_struct("Presence")
+                .field("canvas", canvas)
+                .field("epoch", epoch)
+                .field("camera", camera)
+                .field("preview", preview)
+                .field("cursor", cursor)
+                .field("stroke", stroke)
+                .finish(),
+            Self::Peers { canvas } => f.debug_struct("Peers").field("canvas", canvas).finish(),
+            Self::PresenceOpen { canvas, epoch, nonce } => {
+                f.debug_struct("PresenceOpen").field("canvas", canvas).field("epoch", epoch).field("nonce", nonce).finish()
+            }
+            Self::PresenceUpdate { canvas, epoch, stream, serial, camera, preview, cursor, stroke } => f
+                .debug_struct("PresenceUpdate")
+                .field("canvas", canvas)
+                .field("epoch", epoch)
+                .field("stream", stream)
+                .field("serial", serial)
+                .field("camera", camera)
+                .field("preview", preview)
+                .field("cursor", cursor)
+                .field("stroke", stroke)
+                .finish(),
+            Self::PresenceRead { canvas, stream } => f.debug_struct("PresenceRead").field("canvas", canvas).field("stream", stream).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -940,5 +1055,28 @@ mod tests {
         let req = Request { version: VERSION, action: Action::PutPrefs { canvas, reviewed_revision: 1, bookmarks: Some(many_long), bookmarks_updated_ms: 10 } };
         let encoded = serde_json::to_vec(&req).unwrap();
         assert!(Request::decode(&encoded).is_err());
+    }
+
+    #[test]
+    fn action_debug_redacts_secrets_and_invite_codes() {
+        let canvas = CanvasId::new(&hex(79)).unwrap();
+        let id = OpId::new(&hex(80)).unwrap();
+        let recipient = OwnerId::new(&hex(81)).unwrap();
+        let secret = "super-secret-capability-token-value";
+        let code = "ABCD-EFGH-SECRET-INVITE";
+
+        let invite = Action::Invite { canvas, id, recipient, secret: secret.into(), expires_at_ms: 12345 };
+        let accept = Action::Accept { canvas, id, secret: secret.into() };
+        let preview = Action::PreviewInvite { code_or_token: code.into() };
+        let accept_code = Action::AcceptCode { code_or_token: code.into() };
+
+        for dbg in [format!("{invite:?}"), format!("{accept:?}"), format!("{:?}", Request { version: VERSION, action: invite })] {
+            assert!(!dbg.contains(secret), "secret leaked in Debug output: {dbg}");
+            assert!(dbg.contains("<redacted>"));
+        }
+        for dbg in [format!("{preview:?}"), format!("{accept_code:?}"), format!("{:?}", Request { version: VERSION, action: accept_code })] {
+            assert!(!dbg.contains(code), "invite code leaked in Debug output: {dbg}");
+            assert!(dbg.contains("<redacted>"));
+        }
     }
 }

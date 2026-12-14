@@ -15,9 +15,9 @@ mod prefs;
 mod presence;
 pub(crate) use presence::Presence;
 mod restore;
-mod storage_v6;
-pub(crate) use storage_v6::{MAX_CHECKPOINT_BACKLOG, build_prepared_checkpoint_from_path, publish_prepared_checkpoint};
-pub use storage_v6::{PendingCheckpointJob, PreparedCheckpoint};
+mod storage;
+pub(crate) use storage::{MAX_CHECKPOINT_BACKLOG, build_prepared_checkpoint_from_path, publish_prepared_checkpoint};
+pub use storage::{PendingCheckpointJob, PreparedCheckpoint};
 mod stroke_copy;
 mod trash;
 
@@ -25,7 +25,7 @@ const MAX_INVITE_FAILURES_PER_MINUTE: u32 = 10;
 const MAX_INVITE_FAILURE_TRACKED: usize = 4096;
 
 pub(crate) fn scan_pending_checkpoints(db: &Connection) -> Result<Vec<PendingCheckpointJob>> {
-    storage_v6::scan_pending_checkpoints(db, MAX_CHECKPOINT_BACKLOG)
+    storage::scan_pending_checkpoints(db, MAX_CHECKPOINT_BACKLOG)
 }
 
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -92,7 +92,7 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
             version = 5;
         }
         if version == 5 {
-            storage_v6::migrate_v6(db, path)?;
+            storage::migrate_v6(db, path)?;
             version = 6;
         }
         if version == 6 {
@@ -130,7 +130,7 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
     tx.execute_batch(media::TABLES)?;
     tx.execute_batch(trash::TABLES)?;
     tx.execute_batch(archive_import::TABLES)?;
-    tx.execute_batch(storage_v6::TABLES)?;
+    tx.execute_batch(storage::TABLES)?;
     tx.execute_batch("ALTER TABLE world_meta ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;")?;
     tx.execute_batch(prefs::TABLES)?;
     tx.execute_batch(patch::TABLES)?;
@@ -350,7 +350,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         patch::verify(db)?;
     }
     if is_v6_plus {
-        return storage_v6::verify_v6(db, is_v8);
+        return storage::verify_v6(db, is_v8);
     }
     let mut stmt = db.prepare("SELECT CAST(substr(CAST(id AS BLOB),1,33) AS TEXT),CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),CAST(substr(CAST(name AS BLOB),1,97) AS TEXT),revision,CAST(substr(CAST(initial_name AS BLOB),1,97) AS TEXT) FROM worlds ORDER BY id")?;
     let mut rows = stmt.query([])?;
@@ -474,7 +474,7 @@ fn read_event(row: &rusqlite::Row<'_>, canvas: CanvasId) -> Result<(AcceptedOp, 
     let hash: String = row.get(1)?;
     let revision = read_u64(row, 2)?;
     let id: String = row.get(3)?;
-    let bytes = storage_v6::decode_event_body(&raw)?;
+    let bytes = storage::decode_event_body(&raw)?;
     if hash.len() != 64 || digest(&bytes) != hash {
         return Err(Error::Storage);
     }
@@ -580,9 +580,9 @@ impl Store {
         }
         let queued_ckpt = if let Response::Accepted { event } = &response
             && event.revision > 0
-            && event.revision.is_multiple_of(storage_v6::CHECKPOINT_STRIDE)
+            && event.revision.is_multiple_of(storage::CHECKPOINT_STRIDE)
         {
-            storage_v6::pending_job_at_head(&tx, event.op.canvas, event.revision)?
+            storage::pending_job_at_head(&tx, event.op.canvas, event.revision)?
         } else {
             None
         };
@@ -664,7 +664,7 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             let was_committed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM world_import_receipts WHERE id=?1)", [id.as_str()], |r| r.get(0))?;
             let response = archive_import::commit(db, profile, device, *id, now, limits)?;
             if !was_committed && let Response::Canvas { info } = &response {
-                storage_v6::touch_updated_ms(db, info.canvas, now)?;
+                storage::touch_updated_ms(db, info.canvas, now)?;
                 return Ok(Response::Canvas { info: summary(db, info.canvas, profile)? });
             }
             Ok(response)
@@ -674,14 +674,14 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
         Action::Delete { canvas, expected_epoch } => trash::delete(db, profile, *canvas, *expected_epoch, now),
         Action::RestoreOriginal { canvas, expected_epoch } => {
             let _ = trash::restore(db, profile, *canvas, *expected_epoch)?;
-            storage_v6::touch_updated_ms(db, *canvas, now)?;
+            storage::touch_updated_ms(db, *canvas, now)?;
             Ok(Response::Canvas { info: summary(db, *canvas, profile)? })
         }
         Action::RestoreCopy { source_canvas, source_revision, source_hash, new_canvas } => {
             let existed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM worlds WHERE id=?1)", [new_canvas.as_str()], |r| r.get(0))?;
             let response = restore::copy(db, profile, *source_canvas, *source_revision, *source_hash, *new_canvas, limits)?;
             if !existed && let Response::Canvas { info } = &response {
-                storage_v6::touch_updated_ms(db, info.canvas, now)?;
+                storage::touch_updated_ms(db, info.canvas, now)?;
                 return Ok(Response::Canvas { info: summary(db, info.canvas, profile)? });
             }
             Ok(response)
@@ -690,21 +690,21 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
         Action::RemixGame { operation, room } => {
             let resp = media::remix_game(db, profile, device, operation, *room)?;
             if let Response::Accepted { ref event } = resp {
-                storage_v6::touch_updated_ms(db, event.op.canvas, now)?;
+                storage::touch_updated_ms(db, event.op.canvas, now)?;
             }
             Ok(resp)
         }
         Action::RemixCanvas { operation, source_canvas, source_media } => {
             let resp = media::remix_canvas(db, profile, device, operation, *source_canvas, *source_media)?;
             if let Response::Accepted { ref event } = resp {
-                storage_v6::touch_updated_ms(db, event.op.canvas, now)?;
+                storage::touch_updated_ms(db, event.op.canvas, now)?;
             }
             Ok(resp)
         }
         Action::RemixStroke { operation } => {
             let resp = stroke_copy::copy(db, profile, device, operation)?;
             if let Response::Accepted { ref event } = resp {
-                storage_v6::touch_updated_ms(db, event.op.canvas, now)?;
+                storage::touch_updated_ms(db, event.op.canvas, now)?;
             }
             Ok(resp)
         }
@@ -742,8 +742,8 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
                 return Err(Domain::Limit("canvas count").into());
             }
             let world = WorldState::new(*canvas, profile, name.clone()).map_err(scene_error)?;
-            storage_v6::insert_world(db, &world)?;
-            storage_v6::touch_updated_ms(db, *canvas, now)?;
+            storage::insert_world(db, &world)?;
+            storage::touch_updated_ms(db, *canvas, now)?;
             Ok(Response::Canvas { info: summary(db, *canvas, profile)? })
         }
         Action::List { after, limit } => {
@@ -913,7 +913,7 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             if matches!(operation.action, Edit::Rename { .. }) {
                 require_owner(db, operation.canvas, profile)?;
             }
-            storage_v6::append_authorized_v6(db, operation, now)
+            storage::append_authorized_v6(db, operation, now)
         }
         Action::Events { canvas, after, through, limit } => {
             let info = summary(db, *canvas, profile)?;
@@ -946,9 +946,9 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             }
             Ok(Response::Events { events, through, next: (last < through).then_some(last) })
         }
-        Action::CheckpointMeta { canvas } => storage_v6::checkpoint_meta(db, profile, *canvas),
+        Action::CheckpointMeta { canvas } => storage::checkpoint_meta(db, profile, *canvas),
         Action::CheckpointChunk { canvas, revision, compressed_sha256, offset, len } => {
-            storage_v6::checkpoint_chunk(db, profile, *canvas, *revision, *compressed_sha256, *offset, *len)
+            storage::checkpoint_chunk(db, profile, *canvas, *revision, *compressed_sha256, *offset, *len)
         }
         Action::Presence { .. } | Action::Peers { .. } | Action::PresenceOpen { .. } | Action::PresenceUpdate { .. } | Action::PresenceRead { .. } => {
             Err(Error::Invalid("presence requires the live service channel"))
@@ -988,7 +988,7 @@ fn prior_receipt(db: &Connection, operation: &WorldOp) -> Result<Option<Response
 }
 
 fn append_authorized(db: &Connection, operation: &WorldOp) -> Result<Response> {
-    storage_v6::append_authorized_v6(db, operation, 0)
+    storage::append_authorized_v6(db, operation, 0)
 }
 
 fn generate_unique_short_invite(db: &Connection) -> Result<(String, String)> {

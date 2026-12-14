@@ -59,8 +59,10 @@ pub fn open_read_only(path: impl AsRef<Path>, busy_timeout_ms: Option<u64>) -> R
     Ok(conn)
 }
 
+/// Open a SQLite database (creating parent directories if needed), set `busy_timeout(2000ms)`,
+/// and read `DbHeader` without executing any write pragmas.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_and_harden(path: impl AsRef<Path>, init_page_size_and_autovacuum: bool, cache_size: Option<i64>) -> Result<(Connection, DbHeader)> {
+pub fn open_header(path: impl AsRef<Path>) -> Result<(Connection, DbHeader)> {
     let path = path.as_ref();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -68,10 +70,21 @@ pub fn open_and_harden(path: impl AsRef<Path>, init_page_size_and_autovacuum: bo
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_millis(2000))?;
     let user_version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let application_id: u32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let app_raw: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let application_id = i32::try_from(app_raw).map(|v| v as u32).map_err(|_| Error::Corrupt("invalid SQLite application_id".into()))?;
     let table_count: u64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| read_u64(r, 0))?;
     let all_table_count: u64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| read_u64(r, 0))?;
+    let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| read_u64(r, 0))?;
+    if page_size == 0 {
+        return Err(Error::Invalid("zero SQLite page size"));
+    }
+    Ok((conn, DbHeader { user_version, application_id, table_count, all_table_count, page_size }))
+}
 
+/// Apply durability pragmas and (for fresh databases) initial `page_size` / `auto_vacuum`,
+/// verifying read-back of `journal_mode=delete`, `synchronous=3`, `foreign_keys=1`, `trusted_schema=0`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn harden(conn: &Connection, header: &mut DbHeader, init_page_size_and_autovacuum: bool, cache_size: Option<i64>) -> Result<()> {
     let current_journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     if !current_journal.eq_ignore_ascii_case("delete") {
         conn.pragma_update(None, "journal_mode", "DELETE")?;
@@ -83,18 +96,39 @@ pub fn open_and_harden(path: impl AsRef<Path>, init_page_size_and_autovacuum: bo
         conn.pragma_update(None, "cache_size", cache)?;
     }
 
-    verify_durability_pragmas(&conn)?;
+    verify_durability_pragmas(conn)?;
 
-    if init_page_size_and_autovacuum && user_version == 0 && all_table_count == 0 && application_id == 0 {
+    if init_page_size_and_autovacuum && header.user_version == 0 && header.all_table_count == 0 && header.application_id == 0 {
         conn.pragma_update(None, "page_size", 16384)?;
         conn.pragma_update(None, "auto_vacuum", 1)?;
+        let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| read_u64(r, 0))?;
+        if page_size == 0 {
+            return Err(Error::Invalid("zero SQLite page size"));
+        }
+        header.page_size = page_size;
     }
-    let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| read_u64(r, 0))?;
-    if page_size == 0 {
-        return Err(Error::Invalid("zero SQLite page size"));
-    }
+    Ok(())
+}
 
-    Ok((conn, DbHeader { user_version, application_id, table_count, all_table_count, page_size }))
+/// Open, validate `DbHeader` BEFORE executing any write pragmas (preserving foreign/future DBs),
+/// and then harden durability settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_and_harden_checked<E>(
+    path: impl AsRef<Path>,
+    init_page_size_and_autovacuum: bool,
+    cache_size: Option<i64>,
+    map_sqlite_err: impl Fn(Error) -> E,
+    validate_header: impl FnOnce(&DbHeader) -> std::result::Result<(), E>,
+) -> std::result::Result<(Connection, DbHeader), E> {
+    let (conn, mut header) = open_header(path).map_err(&map_sqlite_err)?;
+    validate_header(&header)?;
+    harden(&conn, &mut header, init_page_size_and_autovacuum, cache_size).map_err(map_sqlite_err)?;
+    Ok((conn, header))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_and_harden(path: impl AsRef<Path>, init_page_size_and_autovacuum: bool, cache_size: Option<i64>) -> Result<(Connection, DbHeader)> {
+    open_and_harden_checked(path, init_page_size_and_autovacuum, cache_size, std::convert::identity, |_| Ok(()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -115,6 +149,9 @@ pub fn apply_quota(conn: &Connection, page_size: u64, quota_bytes: u64, verify_r
         return Err(Error::Invalid("zero SQLite page size"));
     }
     let requested_pages = quota_bytes / page_size;
+    if requested_pages == 0 {
+        return Err(Error::Invalid("SQLite quota smaller than one page"));
+    }
     conn.pragma_update(None, "max_page_count", sql_int(requested_pages)?)?;
     if verify_readback {
         let actual_pages: u64 = conn.pragma_query_value(None, "max_page_count", |r| read_u64(r, 0))?;
@@ -185,17 +222,10 @@ mod tests {
         assert_eq!(header.page_size, 16384);
 
         conn.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY);").unwrap();
-        let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
-        let sync: u32 = conn.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
-        let fk: u32 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0)).unwrap();
-        let ts: u32 = conn.pragma_query_value(None, "trusted_schema", |r| r.get(0)).unwrap();
+        verify_durability_pragmas(&conn).unwrap();
         let ps: u64 = conn.pragma_query_value(None, "page_size", |r| read_u64(r, 0)).unwrap();
         let av: u32 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).unwrap();
         let cs: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0)).unwrap();
-        assert_eq!(journal.to_lowercase(), "delete");
-        assert_eq!(sync, 3);
-        assert_eq!(fk, 1);
-        assert_eq!(ts, 0);
         assert_eq!(ps, 16384);
         assert_eq!(av, 1);
         assert_eq!(cs, -256);
@@ -225,6 +255,33 @@ mod tests {
     }
 
     #[test]
+    fn wal_mode_future_and_foreign_databases_stay_untouched_when_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, version, app_id) in [("wal-future.sqlite3", 99_u32, 0x12345678_u32), ("wal-foreign.sqlite3", 0_u32, 0x87654321_u32)] {
+            let path = dir.path().join(file);
+            {
+                let db = Connection::open(&path).unwrap();
+                let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+                let _ = mode;
+                db.pragma_update(None, "journal_mode", "WAL").unwrap();
+                db.execute("CREATE TABLE t(x INTEGER)", []).unwrap();
+                db.pragma_update(None, "user_version", version).unwrap();
+                db.pragma_update(None, "application_id", app_id as i32).unwrap();
+                db.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let result = open_and_harden_checked(&path, true, None, std::convert::identity, |header| {
+                if header.user_version == version && header.application_id == app_id { Err(Error::Invalid("rejected header")) } else { Ok(()) }
+            });
+            assert!(matches!(result, Err(Error::Invalid("rejected header"))), "unexpected result for {file}: {:?}", result.err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let check = open_read_only(&path, None).unwrap();
+            let mode: String = check.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_lowercase(), "wal");
+        }
+    }
+
+    #[test]
     fn open_read_only_rejects_missing_file_and_reads_existing() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.sqlite3");
@@ -239,10 +296,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_quota_rejects_zero_page_size_and_sql_int_rejects_overflow() {
+    fn apply_quota_rejects_zero_page_size_subpage_quota_and_sql_int_overflow() {
         let dir = tempfile::tempdir().unwrap();
-        let (conn, _) = open_and_harden(dir.path().join("q.sqlite3"), false, None).unwrap();
+        let (conn, header) = open_and_harden(dir.path().join("q.sqlite3"), false, None).unwrap();
         assert!(matches!(apply_quota(&conn, 0, 1024, true), Err(Error::Invalid(_))));
+        assert!(matches!(apply_quota(&conn, header.page_size, header.page_size - 1, false), Err(Error::Invalid(_))));
+        assert!(matches!(apply_quota(&conn, header.page_size, 0, true), Err(Error::Invalid(_))));
         assert!(matches!(sql_int(u64::MAX), Err(Error::Invalid(_))));
     }
 }

@@ -55,13 +55,15 @@ impl Store {
             return Err(Error::Invalid("store limits"));
         }
         let path = path.as_ref();
-        let (mut db, header) = photocraft_sqlite::open_and_harden(path, true, None)?;
-        if header.user_version > SCHEMA || (header.user_version != 0 && header.application_id != APPLICATION_ID) {
-            return Err(Error::Schema);
-        }
-        if header.user_version == 0 && (header.all_table_count != 0 || header.application_id != 0) {
-            return Err(Error::Schema);
-        }
+        let (mut db, header) = photocraft_sqlite::open_and_harden_checked(path, true, None, Error::from, |header| {
+            if header.user_version > SCHEMA || (header.user_version != 0 && header.application_id != APPLICATION_ID) {
+                return Err(Error::Schema);
+            }
+            if header.user_version == 0 && (header.all_table_count != 0 || header.application_id != 0) {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        })?;
         photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true)?;
         let version = header.user_version;
         if version == 0 {

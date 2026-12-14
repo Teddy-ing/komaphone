@@ -9,7 +9,7 @@ use photocraft_scene::world_protocol::{ImportObject, Response};
 use photocraft_scene::{CanvasId, OwnerId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Limits, media, patch, require_owner, scene_error, storage_v6, summary};
+use super::{Limits, media, patch, require_owner, scene_error, storage, summary};
 use crate::store::{digest, read_u64, sql_int};
 use crate::{Error, Result};
 
@@ -325,7 +325,7 @@ pub(super) fn commit(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, i
     let inventory = copied.archive_asset_inventory().map_err(scene_error)?;
     let patch_hashes: std::collections::BTreeSet<AssetHash> =
         copied.patches.values().flat_map(|p| p.patch.asset_hashes().into_iter().map(|(h, _)| h)).collect();
-    storage_v6::insert_world(db, &copied)?;
+    storage::insert_world(db, &copied)?;
     store_origin(db, &copied)?;
     for frame in &manifest.assets {
         let (bytes, received): (Vec<u8>, u64) = db

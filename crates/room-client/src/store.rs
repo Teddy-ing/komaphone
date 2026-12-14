@@ -81,15 +81,17 @@ fn request_id() -> Result<RequestId> {
 
 impl Outbox {
     pub fn open(path: impl AsRef<Path>, credentials: Box<dyn CredentialStore>) -> Result<Self> {
-        let (mut db, header) = photocraft_sqlite::open_and_harden(path.as_ref(), false, None).map_err(sqlite_err)?;
-        if (header.user_version != 0 && (!matches!(header.user_version, 1 | SCHEMA) || header.application_id != APPLICATION_ID))
-            || (header.application_id != 0 && header.application_id != APPLICATION_ID)
-        {
-            return Err(Error::Storage("Unsupported room database; preserve it and upgrade".into()));
-        }
-        if header.user_version == 0 && (header.all_table_count != 0 || header.application_id != 0) {
-            return Err(Error::Storage("Unrecognized existing database; preserve it and choose a fresh room data root".into()));
-        }
+        let (mut db, header) = photocraft_sqlite::open_and_harden_checked(path.as_ref(), false, None, sqlite_err, |header| {
+            if (header.user_version != 0 && (!matches!(header.user_version, 1 | SCHEMA) || header.application_id != APPLICATION_ID))
+                || (header.application_id != 0 && header.application_id != APPLICATION_ID)
+            {
+                return Err(Error::Storage("Unsupported room database; preserve it and upgrade".into()));
+            }
+            if header.user_version == 0 && (header.all_table_count != 0 || header.application_id != 0) {
+                return Err(Error::Storage("Unrecognized existing database; preserve it and choose a fresh room data root".into()));
+            }
+            Ok(())
+        })?;
         photocraft_sqlite::apply_quota(&db, header.page_size, 512 * 1024 * 1024, false).map_err(sqlite_err)?;
         if header.user_version == 1 {
             hosted::backup_v1(&db, path.as_ref())?;

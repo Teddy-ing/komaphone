@@ -1,7 +1,7 @@
 //! Explicit authenticated endpoint relocation; never merge two writer queues.
 use super::{
     APPLICATION_ID, Activation, CanvasId, DeviceId, MAX_DIRECTORY, MAX_PENDING, MAX_QUEUE_BYTES, OptionalExtension, OwnerId, Path, RecoveryReason, Result,
-    SCHEMA, TransactionBehavior, ViewerState, WorldOutbox, WorldScope, checksum, decode, hash, invalid, params, read_u64, sql, storage_v4, viewer, wire,
+    SCHEMA, TransactionBehavior, ViewerState, WorldOutbox, WorldScope, checksum, decode, hash, invalid, params, read_u64, sql, storage, viewer, wire,
 };
 use crate::{AccountRelocation, world_worker::VerifiedWorldIdentity};
 use rusqlite::{Connection, Transaction};
@@ -73,7 +73,7 @@ impl WorldOutbox {
         let source_lease = Activation { scope: source, key: source_key.clone(), generation };
         validate_grants(&tx, &source_key)?;
         migrate_operations(&tx, &source_lease, &target_key)?;
-        storage_v4::migrate_scope_v4(&tx, &source_key, &target_key)?;
+        storage::migrate_scope_v4(&tx, &source_key, &target_key)?;
         migrate_viewers(&tx, &source_lease, &target_key)?;
         tx.execute("UPDATE grants SET scope=?1 WHERE scope=?2", params![target_key, source_key]).map_err(sql)?;
         let next = generation.checked_add(1).ok_or_else(|| invalid("Account activation limit"))?;
@@ -113,7 +113,7 @@ fn receipt(db: &Connection, plan: &AccountRelocation, body: &[u8], source: &str,
 
 fn verify_empty(db: &Connection, key: &str) -> Result<()> {
     let count:u64=db.query_row("SELECT (SELECT count(*) FROM grants WHERE scope=?1)+(SELECT count(*) FROM operations WHERE scope=?1)+(SELECT count(*) FROM snapshots WHERE scope=?1)+(SELECT count(*) FROM viewers WHERE scope=?1)",[key],|row|read_u64(row,0)).map_err(sql)?;
-    let v4_count = storage_v4::count_scope_rows(db, key)?;
+    let v4_count = storage::count_scope_rows(db, key)?;
     if count.saturating_add(v4_count) > 0 {
         return Err(invalid("Destination already contains this writer's data; preserve both queues instead of merging or resetting sequences"));
     }

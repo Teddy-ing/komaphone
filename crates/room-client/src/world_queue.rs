@@ -23,8 +23,8 @@ pub(crate) const MAX_DIRECTORY: usize = 16_384;
 mod directory;
 mod patch_blobs;
 mod relocation;
-mod storage_v4;
-pub use storage_v4::PreparedLocalCheckpoint;
+mod storage;
+pub use storage::PreparedLocalCheckpoint;
 mod viewer;
 pub use viewer::ViewerState;
 
@@ -202,15 +202,17 @@ impl WorldOutbox {
     /// drawings/queues survive; no account resumes network work implicitly.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let (mut db, header) = photocraft_sqlite::open_and_harden(path, true, None).map_err(sqlite_err)?;
-        if (header.user_version != 0 && (!matches!(header.user_version, 1 | 2 | 3 | 4 | SCHEMA) || header.application_id != APPLICATION_ID))
-            || (header.user_version == 0 && header.application_id != 0)
-        {
-            return Err(invalid("Unsupported canvas queue database; preserve it and upgrade"));
-        }
-        if header.user_version == 0 && header.all_table_count != 0 {
-            return Err(invalid("Existing database is not a canvas queue; choose a fresh path"));
-        }
+        let (mut db, header) = photocraft_sqlite::open_and_harden_checked(path, true, None, sqlite_err, |header| {
+            if (header.user_version != 0 && (!matches!(header.user_version, 1 | 2 | 3 | 4 | SCHEMA) || header.application_id != APPLICATION_ID))
+                || (header.user_version == 0 && header.application_id != 0)
+            {
+                return Err(invalid("Unsupported canvas queue database; preserve it and upgrade"));
+            }
+            if header.user_version == 0 && header.all_table_count != 0 {
+                return Err(invalid("Existing database is not a canvas queue; choose a fresh path"));
+            }
+            Ok(())
+        })?;
         photocraft_sqlite::apply_quota(&db, header.page_size, 512 * 1024 * 1024, false).map_err(sqlite_err)?;
         photocraft_sqlite::quick_check(&db).map_err(sqlite_err)?;
         let version = header.user_version;
@@ -233,7 +235,7 @@ impl WorldOutbox {
               CREATE TABLE snapshots(scope TEXT NOT NULL,canvas TEXT NOT NULL,revision INTEGER NOT NULL,body BLOB NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(scope,canvas));").map_err(sql)?;
             tx.execute_batch("CREATE TABLE viewers(scope TEXT NOT NULL,canvas TEXT NOT NULL,body BLOB NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(scope,canvas));")
                 .map_err(sql)?;
-            tx.execute_batch(storage_v4::TABLES).map_err(sql)?;
+            tx.execute_batch(storage::TABLES).map_err(sql)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID).map_err(sql)?;
             tx.pragma_update(None, "user_version", SCHEMA).map_err(sql)?;
         }
@@ -247,9 +249,9 @@ impl WorldOutbox {
             }
         }
         if version > 0 && version < 4 {
-            storage_v4::migrate_from_legacy_snapshots(&tx)?;
+            storage::migrate_from_legacy_snapshots(&tx)?;
         } else if version == 4 {
-            storage_v4::migrate_v4_to_v5(&tx)?;
+            storage::migrate_v4_to_v5(&tx)?;
         } else if version == SCHEMA {
             let v5_tables: u32 = tx
                 .query_row(
@@ -354,10 +356,10 @@ impl WorldOutbox {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
         Self::grant_in_tx(&tx, lease, info.canvas, info.epoch, server_next_sequence)?;
-        let ckpt_trigger = storage_v4::append_accepted_events_v4(&tx, lease, info, std::slice::from_ref(event))?;
+        let ckpt_trigger = storage::append_accepted_events_v4(&tx, lease, info, std::slice::from_ref(event))?;
         if let Some(q) = queued {
             check_queued(&tx, q)?;
-            storage_v4::verify_accepted_for_ack(&tx, &q.activation, event)?;
+            storage::verify_accepted_for_ack(&tx, &q.activation, event)?;
             let next = integer(event.op.sequence.checked_add(1).ok_or_else(|| invalid("Canvas sequence limit"))?)?;
             tx.execute(
                 "UPDATE grants SET server_next=max(server_next,?3),next_sequence=max(next_sequence,?3) WHERE scope=?1 AND canvas=?2",
@@ -527,7 +529,7 @@ impl WorldOutbox {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, &queued.activation)?;
         check_queued(&tx, queued)?;
-        storage_v4::verify_accepted_for_ack(&tx, &queued.activation, accepted)?;
+        storage::verify_accepted_for_ack(&tx, &queued.activation, accepted)?;
         let next = integer(accepted.op.sequence.checked_add(1).ok_or_else(|| invalid("Canvas sequence limit"))?)?;
         tx.execute(
             "UPDATE grants SET server_next=max(server_next,?3),next_sequence=max(next_sequence,?3) WHERE scope=?1 AND canvas=?2",
@@ -627,7 +629,7 @@ impl WorldOutbox {
         if !allowed {
             return Err(invalid("Canvas has no current grant for this account"));
         }
-        storage_v4::save_snapshot_v4(&tx, lease, state)?;
+        storage::save_snapshot_v4(&tx, lease, state)?;
         tx.commit().map_err(sql)
     }
 
@@ -649,7 +651,7 @@ impl WorldOutbox {
         if revoked {
             return Err(invalid("Canvas access was revoked for this account"));
         }
-        let need_ckpt = storage_v4::append_accepted_events_v4(&tx, lease, info, events)?;
+        let need_ckpt = storage::append_accepted_events_v4(&tx, lease, info, events)?;
         tx.commit().map_err(sql)?;
         Ok(need_ckpt)
     }
@@ -659,12 +661,12 @@ impl WorldOutbox {
         canvas: CanvasId,
         ckpt: &photocraft_scene::shared::WorldCheckpoint,
         chain_hash: String,
-    ) -> Result<storage_v4::PreparedLocalCheckpoint> {
-        storage_v4::prepare_local_checkpoint(canvas, ckpt, chain_hash)
+    ) -> Result<storage::PreparedLocalCheckpoint> {
+        storage::prepare_local_checkpoint(canvas, ckpt, chain_hash)
     }
 
     /// Fast atomic write of a pre-compressed local checkpoint under the active `Activation` lease.
-    pub fn store_prepared_local_checkpoint(&mut self, lease: &Activation, prepared: &storage_v4::PreparedLocalCheckpoint) -> Result<bool> {
+    pub fn store_prepared_local_checkpoint(&mut self, lease: &Activation, prepared: &storage::PreparedLocalCheckpoint) -> Result<bool> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
         let revoked: bool = tx
@@ -675,7 +677,7 @@ impl WorldOutbox {
         if revoked {
             return Ok(false);
         }
-        let stored = storage_v4::store_prepared_local_checkpoint(&tx, lease, prepared)?;
+        let stored = storage::store_prepared_local_checkpoint(&tx, lease, prepared)?;
         tx.commit().map_err(sql)?;
         if stored {
             let _ = self.incremental_vacuum(64);
@@ -697,7 +699,7 @@ impl WorldOutbox {
         if revoked {
             return Err(invalid("Canvas access was revoked for this account"));
         }
-        storage_v4::read_staged_checkpoint_bytes(&self.db, lease, info, ckpt)
+        storage::read_staged_checkpoint_bytes(&self.db, lease, info, ckpt)
     }
 
     /// Phase 2: pure lock-free bounded decompression & validation run off the `WorldWorker` thread.
@@ -706,7 +708,7 @@ impl WorldOutbox {
         ckpt: &wire::CheckpointRef,
         compressed: &[u8],
     ) -> Result<(photocraft_scene::shared::WorldCheckpoint, WorldState)> {
-        storage_v4::verify_and_decode_checkpoint(info, ckpt, compressed)
+        storage::verify_and_decode_checkpoint(info, ckpt, compressed)
     }
 
     /// Phase 3: fast atomic publication of a pre-verified staged checkpoint under the active lease.
@@ -727,7 +729,7 @@ impl WorldOutbox {
         if revoked {
             return Err(invalid("Canvas access was revoked for this account"));
         }
-        storage_v4::commit_verified_checkpoint(&tx, lease, info, ckpt_ref, compressed, ckpt)?;
+        storage::commit_verified_checkpoint(&tx, lease, info, ckpt_ref, compressed, ckpt)?;
         tx.commit().map_err(sql)?;
         let _ = self.incremental_vacuum(64);
         Ok(())
@@ -737,7 +739,7 @@ impl WorldOutbox {
     pub fn begin_checkpoint_stage(&mut self, lease: &Activation, ckpt: &wire::CheckpointRef) -> Result<u64> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
-        let received = storage_v4::begin_checkpoint_stage(&tx, lease, ckpt)?;
+        let received = storage::begin_checkpoint_stage(&tx, lease, ckpt)?;
         tx.commit().map_err(sql)?;
         Ok(received)
     }
@@ -756,7 +758,7 @@ impl WorldOutbox {
     ) -> Result<u64> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
-        let received = storage_v4::stage_checkpoint_chunk(&tx, lease, canvas, revision, compressed_sha256, offset, bytes, total)?;
+        let received = storage::stage_checkpoint_chunk(&tx, lease, canvas, revision, compressed_sha256, offset, bytes, total)?;
         tx.commit().map_err(sql)?;
         Ok(received)
     }
@@ -765,7 +767,7 @@ impl WorldOutbox {
     pub fn clear_checkpoint_stage(&mut self, lease: &Activation, canvas: CanvasId) -> Result<()> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
-        storage_v4::clear_checkpoint_stage(&tx, &lease.key, canvas)?;
+        storage::clear_checkpoint_stage(&tx, &lease.key, canvas)?;
         tx.commit().map_err(sql)
     }
 
@@ -780,7 +782,7 @@ impl WorldOutbox {
         if revoked {
             return Err(invalid("Canvas access was revoked for this account"));
         }
-        let state = storage_v4::publish_checkpoint(&tx, lease, info, ckpt)?;
+        let state = storage::publish_checkpoint(&tx, lease, info, ckpt)?;
         tx.commit().map_err(sql)?;
         Ok(state)
     }
@@ -794,12 +796,12 @@ impl WorldOutbox {
     /// account/writer. This directory is never a new service membership grant.
     pub fn cached_summaries(&self, lease: &Activation, after: Option<CanvasId>, limit: usize) -> Result<CachedCanvasPage> {
         active(&self.db, lease)?;
-        storage_v4::cached_summaries_v4(&self.db, lease, after, limit)
+        storage::cached_summaries_v4(&self.db, lease, after, limit)
     }
 }
 
 fn read_snapshot(db: &Connection, lease: &Activation, canvas: CanvasId) -> Result<Option<WorldState>> {
-    storage_v4::read_world(db, &lease.key, canvas)
+    storage::read_world(db, &lease.key, canvas)
 }
 
 fn check_queued(db: &Connection, queued: &QueuedOperation) -> Result<()> {

@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "photocraft-room-client"
 description = "Durable native Komaphone room client and authenticated transport"
 version.workspace = true

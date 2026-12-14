@@ -153,7 +153,7 @@ pub struct ClientOptions {
 impl ClientOptions {
     /// Optional private CA trust is explicit and bounded; certificate verification stays on.
     pub fn from_environment() -> Result<Self> {
-        let Some(path) = std::env::var_os("KOMAPHONE_TRUSTED_CERT") else { return Ok(Self::default()) };
+        let Some(path) = crate::env::trusted_cert_path() else { return Ok(Self::default()) };
         Self::with_trusted_certificate_file(std::path::Path::new(&path))
     }
     pub fn with_trusted_certificate_file(path: &std::path::Path) -> Result<Self> {

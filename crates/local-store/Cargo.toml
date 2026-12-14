@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "photocraft-local-store"
 description = "Permanent transactional local Komaphone drafts and replay checkpoints"
 version.workspace = true
