@@ -5,7 +5,7 @@ use crate::shared::media::{AssetHash, MediaFrame, Provenance};
 use crate::shared::{AcceptedOp, DeviceId, MediaId, OpId, SourceId, WorldOp};
 use crate::{Camera, CanvasId, OwnerId, Point, RegionKey, Srgba, StrokeId};
 
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PAGE: u32 = 128;
@@ -125,6 +125,14 @@ pub enum Action {
         canvas: CanvasId,
         hash: AssetHash,
         offset: u64,
+    },
+    UploadPatchChunk {
+        canvas: CanvasId,
+        hash: AssetHash,
+        total_bytes: u64,
+        offset: u64,
+        #[serde(with = "serde_import_b64")]
+        bytes: Vec<u8>,
     },
     Invite {
         canvas: CanvasId,
@@ -318,6 +326,8 @@ pub struct PreviewStyle {
     pub brush: Option<Box<crate::brush::StrokeBrush>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<crate::brush::StrokeSample>>,
+    #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+    pub layer: u8,
 }
 
 /// Immutable pinned checkpoint metadata returned by `Action::CheckpointMeta`.
@@ -338,7 +348,7 @@ impl CheckpointRef {
     pub fn validate(&self) -> crate::Result<()> {
         if self.revision == 0
             || self.revision > i64::MAX as u64
-            || (self.schema_ver != crate::shared::SHARED_SCHEMA && self.schema_ver != crate::shared::SHARED_SCHEMA_BRUSH)
+            || !matches!(self.schema_ver, crate::shared::SHARED_SCHEMA | crate::shared::SHARED_SCHEMA_BRUSH | crate::shared::SHARED_SCHEMA_CREATIVE)
             || self.compressed_bytes == 0
             || self.compressed_bytes > MAX_CHECKPOINT_COMPRESSED_BYTES
             || self.uncompressed_bytes == 0
@@ -389,6 +399,10 @@ pub enum Response {
         #[serde(with = "serde_media_b64")]
         bytes: Vec<u8>,
         total: u64,
+    },
+    PatchChunk {
+        complete: bool,
+        received_bytes: u64,
     },
     Invited {
         id: OpId,
@@ -473,6 +487,15 @@ impl Request {
                 if bytes.is_empty() || bytes.len() > MAX_CHUNK_BYTES || offset.checked_add(bytes.len() as u64).is_none_or(|end| end > MAX_TOTAL_BYTES) =>
             {
                 return Err(crate::Error::Limit("archive import chunk"));
+            }
+            Action::UploadPatchChunk { total_bytes, offset, bytes, .. }
+                if *total_bytes == 0
+                    || *total_bytes > crate::shared::MAX_PATCH_RGBA_BYTES
+                    || bytes.is_empty()
+                    || bytes.len() > MAX_MEDIA_CHUNK_BYTES
+                    || offset.checked_add(bytes.len() as u64).is_none_or(|end| end > *total_bytes) =>
+            {
+                return Err(crate::Error::Limit("patch upload chunk bounds"));
             }
             Action::CheckpointChunk { revision, offset, len, .. }
                 if *revision == 0
@@ -640,6 +663,7 @@ fn validate_presence_fields(
             erase: style.erase,
             brush: style.brush.clone(),
             samples: style.samples.clone(),
+            layer: style.layer,
         };
         candidate.validate_preview().map_err(|_| crate::Error::Invalid("presence stroke preview"))?;
     } else if !preview.is_empty() {
@@ -763,8 +787,8 @@ mod tests {
     }
 
     #[test]
-    fn wire_version_is_v6_and_chunks_use_compact_base64() {
-        assert_eq!(VERSION, 6);
+    fn wire_version_is_v7_and_chunks_use_compact_base64() {
+        assert_eq!(VERSION, 7);
         let id = OpId::new(&hex(1)).unwrap();
         let req =
             Request { version: VERSION, action: Action::ImportChunk { id, object: ImportObject::Manifest {}, offset: 0, bytes: vec![0xAB; MAX_CHUNK_BYTES] } };
@@ -828,6 +852,7 @@ mod tests {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         };
 
         let client_frames = [

@@ -1,6 +1,6 @@
 //! Archive restoration never accepts caller-supplied historical author authority.
 //! The original service proves the immutable prefix, then creates a private copy.
-use super::{Limits, media, require_owner, scene_error, storage_v6, summary};
+use super::{Limits, media, patch, require_owner, scene_error, storage_v6, summary};
 use crate::{Error, Result};
 use photocraft_party::Error as Domain;
 use photocraft_scene::shared::media::AssetHash;
@@ -72,6 +72,19 @@ pub(super) fn copy(
             if seen.insert(frame.hash) {
                 let bytes = media::read_blob(db, source, frame.hash, Some(frame.byte_len))?;
                 media::store_blobs(db, destination, &BTreeMap::from([(frame.hash, bytes)]))?;
+            }
+        }
+    }
+    let has_v8 = patch::tables_exist(db)?;
+    for shared_patch in copied.patches.values() {
+        for (asset_hash, byte_len, role) in shared_patch.patch.typed_assets() {
+            if seen.insert(asset_hash) {
+                let bytes = media::read_blob(db, source, asset_hash, Some(byte_len))?;
+                patch::verify_patch_png(&bytes, (shared_patch.patch.pixel_w, shared_patch.patch.pixel_h), role)?;
+                media::store_blobs(db, destination, &BTreeMap::from([(asset_hash, bytes)]))?;
+            }
+            if has_v8 {
+                patch::record_canvas_blob(db, destination, asset_hash, byte_len, shared_patch.patch.pixel_w, shared_patch.patch.pixel_h, role)?;
             }
         }
     }

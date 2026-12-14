@@ -79,6 +79,7 @@ fn make_stroke(c: CanvasId, author: OwnerId, id_num: u128, point_count: usize) -
         width: 4.5,
         color: Srgba { rgba: [0.18, 0.42, 0.85, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     }
@@ -655,6 +656,7 @@ fn wave2_loopback_multi_client_ws_fallback_and_epoch_kick() {
         width: 5.0,
         color: Srgba { rgba: [0.2, 0.7, 0.4, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };

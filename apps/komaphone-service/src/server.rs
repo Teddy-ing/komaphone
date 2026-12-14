@@ -562,17 +562,15 @@ async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
         }
     }
     // Presence has a distinct bucket so dropped previews cannot exhaust durable writes.
-    let kind = if matches!(
-        request.action,
+    // Chunked patch uploads use a dedicated transfer bucket so large patches never starve edits.
+    let (kind, limit) = match request.action {
         wire::Action::Presence { .. }
-            | wire::Action::Peers { .. }
-            | wire::Action::PresenceOpen { .. }
-            | wire::Action::PresenceUpdate { .. }
-            | wire::Action::PresenceRead { .. }
-    ) {
-        5
-    } else {
-        6
+        | wire::Action::Peers { .. }
+        | wire::Action::PresenceOpen { .. }
+        | wire::Action::PresenceUpdate { .. }
+        | wire::Action::PresenceRead { .. } => (5, 1200),
+        wire::Action::UploadPatchChunk { .. } => (9, 10000),
+        _ => (6, 2048),
     };
     let allowed = {
         let mut rates = shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -584,7 +582,7 @@ async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
         } else {
             let counter = rates.entries.entry(key).or_insert((minute, 0));
             counter.1 = counter.1.saturating_add(1);
-            counter.1 <= if kind == 5 { 1200 } else { 2048 }
+            counter.1 <= limit
         }
     };
     if !allowed {
@@ -763,6 +761,7 @@ fn fault(error: Error) -> Response {
     let (status, code) = match &error {
         Error::Session => (StatusCode::UNAUTHORIZED, "session"),
         Error::PresenceStream => (StatusCode::CONFLICT, "presence_stream"),
+        Error::LayerLocked => (StatusCode::CONFLICT, "layer_locked"),
         Error::Domain(DomainError::Unauthorized) => (StatusCode::FORBIDDEN, "unauthorized"),
         Error::Domain(DomainError::Conflict) => (StatusCode::CONFLICT, "conflict"),
         Error::Domain(DomainError::Phase) => (StatusCode::CONFLICT, "phase"),

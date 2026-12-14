@@ -19,7 +19,7 @@ use crate::{Error, Result};
 const MAX_SOURCES: u64 = 4096;
 const MAX_SOURCE_BYTES: usize = 128 * 1024;
 const MAX_CANVAS_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_CANVAS_BLOBS: u64 = 4096;
+const MAX_CANVAS_BLOBS: u64 = 65_536;
 pub(super) const TABLES: &str = "CREATE TABLE world_media_sources(source_key TEXT PRIMARY KEY, artifact TEXT UNIQUE NOT NULL, body BLOB NOT NULL, hash TEXT NOT NULL);
     CREATE TABLE world_blobs(canvas TEXT NOT NULL REFERENCES worlds(id), hash TEXT NOT NULL, total INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(canvas,hash));";
 
@@ -97,6 +97,7 @@ fn validate_prepared(prepared: &PreparedMedia) -> Result<()> {
         id: MediaId::new(id).map_err(scene)?,
         canvas: CanvasId::new(id).map_err(scene)?,
         owner: OwnerId::new(id).map_err(scene)?,
+        layer: 0,
         anchor: Default::default(),
         offset: [0., 0.],
         width: 1.,
@@ -450,15 +451,30 @@ pub(super) fn verify_world(db: &Connection, world: &photocraft_scene::shared::Wo
     let mut verified = BTreeMap::new();
     for media in world.media.values() {
         for frame in &media.media.frames {
-            if let Some((bytes, width, height)) = verified.get(&frame.hash) {
-                if (*bytes, *width, *height) != (frame.byte_len, frame.width, frame.height) {
+            let desc = (frame.byte_len, frame.width, frame.height, photocraft_scene::shared::PatchAssetRole::Rgba8);
+            if let Some(&prior) = verified.get(&frame.hash) {
+                if prior != desc {
                     return Err(Error::Storage);
                 }
                 continue;
             }
             let bytes = read_blob(db, world.canvas, frame.hash, Some(frame.byte_len))?;
             decode(&bytes, (frame.width, frame.height))?;
-            verified.insert(frame.hash, (frame.byte_len, frame.width, frame.height));
+            verified.insert(frame.hash, desc);
+        }
+    }
+    for shared_patch in world.patches.values() {
+        for (asset_hash, byte_len, role) in shared_patch.patch.typed_assets() {
+            let desc = (byte_len, shared_patch.patch.pixel_w, shared_patch.patch.pixel_h, role);
+            if let Some(&prior) = verified.get(&asset_hash) {
+                if prior != desc {
+                    return Err(Error::Storage);
+                }
+                continue;
+            }
+            let bytes = read_blob(db, world.canvas, asset_hash, Some(byte_len))?;
+            super::patch::verify_patch_png(&bytes, (shared_patch.patch.pixel_w, shared_patch.patch.pixel_h), role).map_err(|_| Error::Storage)?;
+            verified.insert(asset_hash, desc);
         }
     }
     Ok(())

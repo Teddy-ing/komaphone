@@ -45,6 +45,8 @@ fn fixture() -> (tempfile::TempDir, WorldOutbox, AccountRelocation, VerifiedWorl
         review: Some(photocraft_scene::shared::ReviewState::first_visit(canvas, profile, 0).unwrap()),
         bookmarks_updated_ms: 0,
         prefs_dirty: false,
+        hidden_layers: 0,
+        active_layer: 0,
     };
     queue.save_view(&lease, canvas, &viewer).unwrap();
     let operation = queue.enqueue(&lease, canvas, Edit::Rename { name: "Pending".into(), expected_revision: 0 }).unwrap();
@@ -57,7 +59,7 @@ fn moves_exact_operations_sequences_snapshots_review_and_rejects_retired_source_
     queue.relocate_endpoint(&plan, &verified).unwrap();
     assert!(queue.ensure_current(&lease).is_err());
     assert!(queue.activate(lease.scope.clone()).is_err());
-    assert_eq!(queue.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 4);
+    assert_eq!(queue.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 5);
     drop(queue);
     let mut queue = WorldOutbox::open(temp.path().join("world.db")).unwrap();
     queue.relocate_endpoint(&plan, &verified).unwrap();
@@ -125,23 +127,23 @@ fn old_schema_gets_readable_backup_before_version_two_retirement_rules() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("old.db");
     let queue = WorldOutbox::open(&path).unwrap();
-    queue.db.execute_batch("DROP TABLE scope_moves; DROP TABLE canvas_heads; DROP TABLE accepted_events; DROP TABLE canvas_checkpoints; DROP TABLE checkpoint_staging; DROP TABLE checkpoint_staging_chunks; PRAGMA user_version=1;").unwrap();
+    queue.db.execute_batch("DROP TABLE scope_moves; DROP TABLE canvas_heads; DROP TABLE accepted_events; DROP TABLE canvas_checkpoints; DROP TABLE checkpoint_staging; DROP TABLE checkpoint_staging_chunks; DROP TABLE patch_blobs; PRAGMA user_version=1;").unwrap();
     drop(queue);
     let queue = WorldOutbox::open(&path).unwrap();
-    assert_eq!(queue.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 4);
+    assert_eq!(queue.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 5);
     let backup = Connection::open(path.with_file_name("old.db.pre-relocation-schema-v1.sqlite3")).unwrap();
     assert_eq!(backup.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 1);
     drop(queue);
     let path2 = temp.path().join("old2.db");
     let queue2 = WorldOutbox::open(&path2).unwrap();
-    queue2.db.execute_batch("DROP TABLE canvas_heads; DROP TABLE accepted_events; DROP TABLE canvas_checkpoints; DROP TABLE checkpoint_staging; DROP TABLE checkpoint_staging_chunks; PRAGMA user_version=2;").unwrap();
+    queue2.db.execute_batch("DROP TABLE canvas_heads; DROP TABLE accepted_events; DROP TABLE canvas_checkpoints; DROP TABLE checkpoint_staging; DROP TABLE checkpoint_staging_chunks; DROP TABLE patch_blobs; PRAGMA user_version=2;").unwrap();
     drop(queue2);
     let queue2 = WorldOutbox::open(&path2).unwrap();
-    assert_eq!(queue2.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 4);
+    assert_eq!(queue2.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 5);
     let backup2 = Connection::open(path2.with_file_name("old2.db.pre-brush-schema-v2.sqlite3")).unwrap();
     assert_eq!(backup2.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 2);
     drop(queue2);
-    // Schema v3 with legacy `snapshots` row migrates cleanly to v4 with backup and preserves artwork.
+    // Schema v3 with legacy `snapshots` row migrates cleanly to v5 with backup and preserves artwork.
     let path3 = temp.path().join("old3.db");
     let mut queue3 = WorldOutbox::open(&path3).unwrap();
     let profile = OwnerId::new(&"1".repeat(32)).unwrap();
@@ -153,12 +155,30 @@ fn old_schema_gets_readable_backup_before_version_two_retirement_rules() {
     let world = WorldState::new(canvas, profile, "Legacy v3".into()).unwrap();
     let raw = serde_json::to_vec(&world).unwrap();
     queue3.db.execute("INSERT INTO snapshots VALUES(?1,?2,0,?3,?4)", params![lease.key, canvas.as_str(), &raw, checksum(&lease.key, canvas, &raw)]).unwrap();
-    queue3.db.execute_batch("DROP TABLE canvas_heads; DROP TABLE accepted_events; DROP TABLE canvas_checkpoints; DROP TABLE checkpoint_staging; DROP TABLE checkpoint_staging_chunks; PRAGMA user_version=3;").unwrap();
+    queue3.db.execute_batch("DROP TABLE canvas_heads; DROP TABLE accepted_events; DROP TABLE canvas_checkpoints; DROP TABLE checkpoint_staging; DROP TABLE checkpoint_staging_chunks; DROP TABLE patch_blobs; PRAGMA user_version=3;").unwrap();
     drop(queue3);
     let mut queue3 = WorldOutbox::open(&path3).unwrap();
-    assert_eq!(queue3.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 4);
+    assert_eq!(queue3.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 5);
     let backup3 = Connection::open(path3.with_file_name("old3.db.pre-world-v4.sqlite3")).unwrap();
     assert_eq!(backup3.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 3);
-    let lease3 = queue3.activate(scope).unwrap();
+    let lease3 = queue3.activate(scope.clone()).unwrap();
     assert_eq!(queue3.load_snapshot(&lease3, canvas).unwrap().unwrap().name, "Legacy v3");
+    drop(queue3);
+
+    // Schema v4 with existing canvas_heads + viewers + pending ops migrates cleanly to v5 with backup.
+    let path4 = temp.path().join("old4.db");
+    let mut queue4 = WorldOutbox::open(&path4).unwrap();
+    let lease4 = queue4.activate(scope.clone()).unwrap();
+    queue4.grant(&lease4, canvas, 1, 1).unwrap();
+    queue4.save_snapshot(&lease4, &WorldState::new(canvas, profile, "Legacy v4".into()).unwrap()).unwrap();
+    let op4 = queue4.enqueue(&lease4, canvas, Edit::Rename { name: "Pending v4".into(), expected_revision: 0 }).unwrap();
+    queue4.db.execute_batch("DROP TABLE patch_blobs; PRAGMA user_version=4;").unwrap();
+    drop(queue4);
+    let mut queue4 = WorldOutbox::open(&path4).unwrap();
+    assert_eq!(queue4.db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 5);
+    let backup4 = Connection::open(path4.with_file_name("old4.db.pre-world-v5.sqlite3")).unwrap();
+    assert_eq!(backup4.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)).unwrap(), 4);
+    let lease4 = queue4.activate(scope).unwrap();
+    assert_eq!(queue4.load_snapshot(&lease4, canvas).unwrap().unwrap().name, "Legacy v4");
+    assert_eq!(queue4.pending(&lease4, 10).unwrap()[0].operation, op4);
 }

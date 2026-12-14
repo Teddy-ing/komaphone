@@ -495,6 +495,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
         width: 3.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };
@@ -524,6 +525,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
                         width: 2.0,
                         color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
                         erase: false,
+                        layer: 0,
                         brush: None,
                         samples: None,
                     },
@@ -562,6 +564,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
         width: 3.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };

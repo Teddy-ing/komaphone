@@ -5,8 +5,8 @@ use std::io::{Read, Write};
 
 use photocraft_scene::shared::media::AssetHash;
 use photocraft_scene::shared::{
-    AcceptedOp, Edit, ImportOrigin, Limits as ReducerLimits, MAX_EVENT_PAGE, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, WorldCheckpoint, WorldState, chain_hash_init,
-    chain_hash_step,
+    AcceptedOp, Edit, ImportOrigin, Limits as ReducerLimits, MAX_EVENT_PAGE, MAX_PATCH_RGBA_BYTES, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, SHARED_SCHEMA_CREATIVE,
+    WorldCheckpoint, WorldState, chain_hash_init, chain_hash_step,
 };
 use photocraft_scene::world_protocol as wire;
 use photocraft_scene::{CanvasId, OwnerId};
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS canvas_heads(
     initial_name TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision >= 0),
     base_revision INTEGER NOT NULL CHECK(base_revision >= 0 AND base_revision <= revision),
-    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2)),
+    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
     chain_hash TEXT NOT NULL,
     limits_json BLOB NOT NULL,
     import_origin_json BLOB,
@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS canvas_checkpoints(
     scope TEXT NOT NULL,
     canvas TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision > 0),
-    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2)),
+    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
     chain_hash TEXT NOT NULL,
     state_hash TEXT NOT NULL,
     compressed_sha256 TEXT NOT NULL,
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS checkpoint_staging(
     scope TEXT NOT NULL,
     canvas TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision > 0),
-    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2)),
+    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
     chain_hash TEXT NOT NULL,
     state_hash TEXT NOT NULL,
     compressed_sha256 TEXT NOT NULL,
@@ -83,6 +83,16 @@ CREATE TABLE IF NOT EXISTS checkpoint_staging_chunks(
     offset INTEGER NOT NULL CHECK(offset >= 0),
     data BLOB NOT NULL,
     PRIMARY KEY(scope, canvas, offset)
+);
+CREATE TABLE IF NOT EXISTS patch_blobs(
+    scope TEXT NOT NULL,
+    canvas TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    byte_len INTEGER NOT NULL CHECK(byte_len > 0),
+    uploaded INTEGER NOT NULL CHECK(uploaded IN (0, 1)),
+    data BLOB NOT NULL,
+    row_hash TEXT NOT NULL,
+    PRIMARY KEY(scope, canvas, hash)
 );
 ";
 
@@ -273,7 +283,7 @@ pub(super) fn read_head(db: &Connection, scope: &str, canvas: CanvasId) -> Resul
     }
     photocraft_scene::validate_name(&name).map_err(|_| invalid("Cached canvas name"))?;
     photocraft_scene::validate_name(&initial_name).map_err(|_| invalid("Cached canvas initial name"))?;
-    if schema_ver != SHARED_SCHEMA && schema_ver != SHARED_SCHEMA_BRUSH {
+    if !matches!(schema_ver, SHARED_SCHEMA | SHARED_SCHEMA_BRUSH | SHARED_SCHEMA_CREATIVE) {
         return Err(invalid("Unsupported cached canvas schema"));
     }
     let limits: ReducerLimits = serde_json::from_slice(&limits_json).map_err(|_| invalid("Cached canvas limits are invalid"))?;
@@ -505,6 +515,92 @@ fn latest_local_checkpoint_rev(db: &Connection, scope: &str, canvas: CanvasId) -
         })
         .map_err(sql)?;
     Ok(rev.unwrap_or(0))
+}
+
+/// Additive Schema 4 -> 5 migration: widens `schema_ver IN (1, 2, 3)` constraints without altering any
+/// existing rows or checksums, and creates `patch_blobs` for durable offline raster patches.
+pub(super) fn migrate_v4_to_v5(tx: &Transaction<'_>) -> Result<()> {
+    let v4_tables: u32 = tx
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('canvas_heads','accepted_events','canvas_checkpoints','checkpoint_staging','checkpoint_staging_chunks')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if v4_tables != 5 {
+        return Err(invalid("Canvas incremental storage tables are missing; preserve recovery data"));
+    }
+    tx.execute_batch(
+        "CREATE TABLE canvas_heads_v5(
+            scope TEXT NOT NULL,
+            canvas TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            name TEXT NOT NULL,
+            initial_name TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision >= 0),
+            base_revision INTEGER NOT NULL CHECK(base_revision >= 0 AND base_revision <= revision),
+            schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
+            chain_hash TEXT NOT NULL,
+            limits_json BLOB NOT NULL,
+            import_origin_json BLOB,
+            hash TEXT NOT NULL,
+            PRIMARY KEY(scope, canvas)
+        );
+        INSERT INTO canvas_heads_v5(scope,canvas,owner,name,initial_name,revision,base_revision,schema_ver,chain_hash,limits_json,import_origin_json,hash)
+            SELECT scope,canvas,owner,name,initial_name,revision,base_revision,schema_ver,chain_hash,limits_json,import_origin_json,hash FROM canvas_heads;
+        DROP TABLE canvas_heads;
+        ALTER TABLE canvas_heads_v5 RENAME TO canvas_heads;
+
+        CREATE TABLE canvas_checkpoints_v5(
+            scope TEXT NOT NULL,
+            canvas TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision > 0),
+            schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
+            chain_hash TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            compressed_sha256 TEXT NOT NULL,
+            compressed_bytes INTEGER NOT NULL CHECK(compressed_bytes > 0),
+            uncompressed_bytes INTEGER NOT NULL CHECK(uncompressed_bytes > 0),
+            body_zlib BLOB NOT NULL,
+            hash TEXT NOT NULL,
+            PRIMARY KEY(scope, canvas, revision)
+        );
+        INSERT INTO canvas_checkpoints_v5(scope,canvas,revision,schema_ver,chain_hash,state_hash,compressed_sha256,compressed_bytes,uncompressed_bytes,body_zlib,hash)
+            SELECT scope,canvas,revision,schema_ver,chain_hash,state_hash,compressed_sha256,compressed_bytes,uncompressed_bytes,body_zlib,hash FROM canvas_checkpoints;
+        DROP TABLE canvas_checkpoints;
+        ALTER TABLE canvas_checkpoints_v5 RENAME TO canvas_checkpoints;
+
+        CREATE TABLE checkpoint_staging_v5(
+            scope TEXT NOT NULL,
+            canvas TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision > 0),
+            schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
+            chain_hash TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            compressed_sha256 TEXT NOT NULL,
+            compressed_bytes INTEGER NOT NULL CHECK(compressed_bytes > 0),
+            uncompressed_bytes INTEGER NOT NULL CHECK(uncompressed_bytes > 0),
+            received_bytes INTEGER NOT NULL CHECK(received_bytes >= 0 AND received_bytes <= compressed_bytes),
+            PRIMARY KEY(scope, canvas)
+        );
+        INSERT INTO checkpoint_staging_v5(scope,canvas,revision,schema_ver,chain_hash,state_hash,compressed_sha256,compressed_bytes,uncompressed_bytes,received_bytes)
+            SELECT scope,canvas,revision,schema_ver,chain_hash,state_hash,compressed_sha256,compressed_bytes,uncompressed_bytes,received_bytes FROM checkpoint_staging;
+        DROP TABLE checkpoint_staging;
+        ALTER TABLE checkpoint_staging_v5 RENAME TO checkpoint_staging;
+
+        CREATE TABLE IF NOT EXISTS patch_blobs(
+            scope TEXT NOT NULL,
+            canvas TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            byte_len INTEGER NOT NULL CHECK(byte_len > 0),
+            uploaded INTEGER NOT NULL CHECK(uploaded IN (0, 1)),
+            data BLOB NOT NULL,
+            row_hash TEXT NOT NULL,
+            PRIMARY KEY(scope, canvas, hash)
+        );",
+    )
+    .map_err(sql)?;
+    Ok(())
 }
 
 /// Migrate any legacy `snapshots` rows (Schema 1/2/3) into `canvas_heads` + `accepted_events` (+ `canvas_checkpoints`).
@@ -807,8 +903,19 @@ pub(super) fn append_accepted_events_v4(
         head.revision = event.revision;
         match &event.op.action {
             Edit::Rename { name, .. } => head.name = name.clone(),
-            Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } if stroke.uses_brush_v2() => {
-                head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_BRUSH);
+            Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
+                if stroke.uses_brush_v2() {
+                    head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_BRUSH);
+                }
+                if stroke.layer != 0 {
+                    head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_CREATIVE);
+                }
+            }
+            Edit::PlaceMedia { media } if media.layer != 0 => {
+                head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_CREATIVE);
+            }
+            Edit::AddPatch { .. } | Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
+                head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_CREATIVE);
             }
             _ => {}
         }
@@ -1219,7 +1326,8 @@ pub(super) fn count_scope_rows(db: &Connection, scope: &str) -> Result<u64> {
                +(SELECT count(*) FROM accepted_events WHERE scope=?1)\
                +(SELECT count(*) FROM canvas_checkpoints WHERE scope=?1)\
                +(SELECT count(*) FROM checkpoint_staging WHERE scope=?1)\
-               +(SELECT count(*) FROM checkpoint_staging_chunks WHERE scope=?1)",
+               +(SELECT count(*) FROM checkpoint_staging_chunks WHERE scope=?1)\
+               +(SELECT count(*) FROM patch_blobs WHERE scope=?1)",
         [scope],
         |r| read_u64(r, 0),
     )
@@ -1310,6 +1418,45 @@ pub(super) fn migrate_scope_v4(tx: &Transaction<'_>, source_key: &str, target_ke
         tx.execute(
             "UPDATE canvas_checkpoints SET scope=?1,hash=?2 WHERE scope=?3 AND canvas=?4 AND revision=?5",
             params![target_key, new_hash, source_key, canvas_s, rev],
+        )
+        .map_err(sql)?;
+    }
+
+    // 5. Validate & move patch_blobs.
+    let mut patch_updates = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT canvas,hash,byte_len,uploaded,substr(CAST(data AS BLOB),1,?2),CAST(substr(CAST(row_hash AS BLOB),1,65) AS TEXT) \
+                 FROM patch_blobs WHERE scope=?1",
+            )
+            .map_err(sql)?;
+        let mut rows = stmt.query(params![source_key, (MAX_PATCH_RGBA_BYTES + 1) as i64]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let canvas_s: String = row.get(0).map_err(sql)?;
+            let canvas = CanvasId::new(&canvas_s).map_err(|_| invalid("Canvas migration patch blob canvas"))?;
+            let asset_hash_s: String = row.get(1).map_err(sql)?;
+            AssetHash::new(&asset_hash_s).map_err(|_| invalid("Canvas migration patch blob hash"))?;
+            let byte_len = read_u64(row, 2).map_err(sql)?;
+            let uploaded: i64 = row.get(3).map_err(sql)?;
+            let data: Vec<u8> = row.get(4).map_err(sql)?;
+            let row_hash: String = row.get(5).map_err(sql)?;
+            if !(0..=1).contains(&uploaded)
+                || byte_len == 0
+                || byte_len > MAX_PATCH_RGBA_BYTES
+                || data.len() as u64 != byte_len
+                || hash(&data) != asset_hash_s
+                || checksum(source_key, canvas, &data) != row_hash
+            {
+                return Err(invalid("Canvas migration patch blob checksum failed"));
+            }
+            patch_updates.push((canvas_s, asset_hash_s, checksum(target_key, canvas, &data)));
+        }
+    }
+    for (canvas_s, asset_hash_s, new_row_hash) in patch_updates {
+        tx.execute(
+            "UPDATE patch_blobs SET scope=?1,row_hash=?2 WHERE scope=?3 AND canvas=?4 AND hash=?5",
+            params![target_key, new_row_hash, source_key, canvas_s, asset_hash_s],
         )
         .map_err(sql)?;
     }

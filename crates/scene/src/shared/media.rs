@@ -148,6 +148,8 @@ pub struct MediaPlacement {
     pub id: MediaId,
     pub canvas: CanvasId,
     pub owner: OwnerId,
+    #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+    pub layer: u8,
     pub anchor: RegionKey,
     /// Upper-left in bounded region-local coordinates, independent of screen zoom.
     pub offset: [f64; 2],
@@ -159,6 +161,9 @@ pub struct MediaPlacement {
 }
 impl MediaPlacement {
     pub fn validate(&self) -> Result<()> {
+        if usize::from(self.layer) >= crate::LAYER_COUNT {
+            return Err(Error::Invalid("media layer"));
+        }
         coordinates::point(&self.anchor, self.offset)?;
         if !self.width.is_finite() || !self.height.is_finite() || self.width <= 0.0 || self.height <= 0.0 || self.width > 8192.0 || self.height > 8192.0 {
             return Err(Error::Invalid("media placement size"));

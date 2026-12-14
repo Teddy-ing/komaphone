@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::media::{AssetHash, MediaFrame};
-use super::{DeviceId, Edit, Error, Limits, MediaId, OpId, Result, TourId, WorldState};
+use super::patch::PatchAssetRole;
+use super::{DeviceId, Edit, Error, Limits, MediaId, OpId, PatchId, Result, TourId, WorldState};
 use crate::{CanvasId, OwnerId, StrokeId};
 
 pub const MAX_CHUNK_BYTES: usize = 65_536;
@@ -170,9 +171,11 @@ impl ArchiveManifest {
         #[derive(Deserialize)]
         struct SchemaProbe {
             schema: u32,
+            #[serde(default)]
+            events_zlib_b64: Option<serde::de::IgnoredAny>,
         }
         let probe: SchemaProbe = serde_json::from_slice(bytes).map_err(|_| Error::Invalid("archive manifest"))?;
-        if probe.schema == 3 {
+        if probe.schema == 3 && probe.events_zlib_b64.is_some() {
             return Self::decode_v3(bytes);
         }
         let value: Self = serde_json::from_slice(bytes).map_err(|_| Error::Invalid("archive manifest"))?;
@@ -185,7 +188,7 @@ impl ArchiveManifest {
         use std::io::Read;
         let v3: ArchiveManifestV3 = serde_json::from_slice(bytes).map_err(|_| Error::Invalid("archive v3 manifest"))?;
         if v3.schema != 3
-            || (v3.world_schema != super::SHARED_SCHEMA && v3.world_schema != super::SHARED_SCHEMA_BRUSH)
+            || !matches!(v3.world_schema, super::SHARED_SCHEMA | super::SHARED_SCHEMA_BRUSH | super::SHARED_SCHEMA_CREATIVE)
             || v3.events_uncompressed_bytes > MAX_ARCHIVE_V3_UNCOMPRESSED_BYTES
         {
             return Err(Error::Schema);
@@ -215,7 +218,7 @@ impl ArchiveManifest {
         if world.revision != v3.revision || world.schema != v3.world_schema {
             return Err(Error::Invalid("archive v3 revision or schema mismatch"));
         }
-        let manifest = Self { schema: if world.schema >= super::SHARED_SCHEMA_BRUSH { 2 } else { 1 }, world, assets: v3.assets };
+        let manifest = Self { schema: world.schema, world, assets: v3.assets };
         manifest.validate()?;
         Ok(manifest)
     }
@@ -223,6 +226,7 @@ impl ArchiveManifest {
         let expected_world_schema = match self.schema {
             1 => super::SHARED_SCHEMA,
             2 => super::SHARED_SCHEMA_BRUSH,
+            3 => super::SHARED_SCHEMA_CREATIVE,
             _ => return Err(Error::Schema),
         };
         self.world.validate()?;
@@ -230,18 +234,11 @@ impl ArchiveManifest {
             return Err(Error::Schema);
         }
         self.world.validate_complete_import()?;
-        if self.assets.len() > self.world.limits().max_media_frames {
+        let max_assets = self.world.limits().max_media_frames.saturating_add(self.world.limits().max_patches.saturating_mul(2));
+        if self.assets.len() > max_assets {
             return Err(Error::Limit("archive assets"));
         }
-        let mut expected = BTreeMap::new();
-        for media in self.world.media.values() {
-            for frame in &media.media.frames {
-                let descriptor = (frame.byte_len, frame.width, frame.height);
-                if expected.insert(frame.hash, descriptor).is_some_and(|old| old != descriptor) {
-                    return Err(Error::Invalid("conflicting archive asset descriptors"));
-                }
-            }
-        }
+        let expected = self.world.archive_asset_inventory()?;
         if expected.len() != self.assets.len() {
             return Err(Error::Invalid("archive asset inventory"));
         }
@@ -249,7 +246,7 @@ impl ArchiveManifest {
         let mut total = 0u64;
         for frame in &self.assets {
             frame.validate()?;
-            if !seen.insert(frame.hash) || expected.get(&frame.hash) != Some(&(frame.byte_len, frame.width, frame.height)) {
+            if !seen.insert(frame.hash) || expected.get(&frame.hash).map(|(b, w, h, _)| (*b, *w, *h)) != Some((frame.byte_len, frame.width, frame.height)) {
                 return Err(Error::Invalid("archive asset reference"));
             }
             total = total.checked_add(frame.byte_len).filter(|total| *total <= MAX_TOTAL_BYTES).ok_or(Error::Limit("archive total bytes"))?;
@@ -271,6 +268,29 @@ fn mapped(canvas: CanvasId, kind: &str, original: &str) -> Result<String> {
 }
 
 impl WorldState {
+    /// Complete deduplicated content-addressed asset inventory across both `media` and `patches`,
+    /// mapping each `AssetHash` to `(byte_len, width, height, expected_png_role)`.
+    pub fn archive_asset_inventory(&self) -> Result<BTreeMap<AssetHash, (u64, u32, u32, PatchAssetRole)>> {
+        let mut expected = BTreeMap::new();
+        for media in self.media.values() {
+            for frame in &media.media.frames {
+                let descriptor = (frame.byte_len, frame.width, frame.height, PatchAssetRole::Rgba8);
+                if expected.insert(frame.hash, descriptor).is_some_and(|old| old != descriptor) {
+                    return Err(Error::Invalid("conflicting archive asset descriptors"));
+                }
+            }
+        }
+        for shared_patch in self.patches.values() {
+            for (hash, byte_len, role) in shared_patch.patch.typed_assets() {
+                let descriptor = (byte_len, shared_patch.patch.pixel_w, shared_patch.patch.pixel_h, role);
+                if expected.insert(hash, descriptor).is_some_and(|old| old != descriptor) {
+                    return Err(Error::Invalid("conflicting archive asset descriptors"));
+                }
+            }
+        }
+        Ok(expected)
+    }
+
     /// Portable output must contain the whole retained imported history. Partial
     /// replay is valid for viewing, but is not a complete backup or import input.
     pub fn validate_complete_import(&self) -> Result<()> {
@@ -383,6 +403,12 @@ impl WorldState {
                     media.owner = event.op.author;
                 }
                 Edit::SetMediaVisible { media, .. } => *media = MediaId::new(&mapped(canvas, "media", media.as_str())?)?,
+                Edit::AddPatch { patch } => {
+                    patch.id = PatchId::new(&mapped(canvas, "patch", patch.id.as_str())?)?;
+                    patch.canvas = canvas;
+                    patch.owner = event.op.author;
+                }
+                Edit::SetPatchVisible { patch, .. } => *patch = PatchId::new(&mapped(canvas, "patch", patch.as_str())?)?,
                 Edit::PutTour { tour, .. } => {
                     tour.id = TourId::new(&mapped(canvas, "tour", tour.id.as_str())?)?;
                     tour.canvas = canvas;
@@ -394,7 +420,7 @@ impl WorldState {
                     }
                 }
                 Edit::RemoveTour { tour, .. } => *tour = TourId::new(&mapped(canvas, "tour", tour.as_str())?)?,
-                Edit::Rename { .. } => {}
+                Edit::Rename { .. } | Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {}
             }
             result.apply(&event)?;
         }

@@ -82,6 +82,7 @@ pub fn stroke_copy(source: &SharedStroke, source_canvas: CanvasId, source_credit
         erase: source.stroke.erase,
         brush: source.stroke.brush.clone(),
         samples: source.stroke.samples.clone(),
+        layer: source.stroke.layer,
     };
     stroke.validate()?;
     crate::render::spatial_cells(&stroke, crate::MAX_SPATIAL_CELLS)?;

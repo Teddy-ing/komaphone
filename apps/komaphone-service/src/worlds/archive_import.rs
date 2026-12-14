@@ -4,12 +4,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use photocraft_party::Error as Domain;
 use photocraft_scene::shared::archive_import::{ArchiveManifest, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES};
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{DeviceId, OpId};
+use photocraft_scene::shared::{DeviceId, OpId, PatchAssetRole};
 use photocraft_scene::world_protocol::{ImportObject, Response};
 use photocraft_scene::{CanvasId, OwnerId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Limits, media, require_owner, scene_error, storage_v6, summary};
+use super::{Limits, media, patch, require_owner, scene_error, storage_v6, summary};
 use crate::store::{digest, read_u64, sql_int};
 use crate::{Error, Result};
 
@@ -217,12 +217,19 @@ fn write_chunk(db: &Connection, table: &str, row: i64, received: u64, total: u64
     }
     Ok(received.max(end))
 }
-fn validate_asset(frame: &MediaFrame, bytes: &[u8]) -> Result<()> {
+fn validate_asset(frame: &MediaFrame, bytes: &[u8], role: PatchAssetRole) -> Result<()> {
     frame.validate().map_err(scene_error)?;
     if bytes.len() as u64 != frame.byte_len || digest(bytes) != frame.hash.as_str() {
         return Err(Error::Invalid("archive image checksum or length"));
     }
-    media::decode(bytes, (frame.width, frame.height))?;
+    match role {
+        PatchAssetRole::Rgba8 => {
+            media::decode(bytes, (frame.width, frame.height))?;
+        }
+        PatchAssetRole::Gray8 => {
+            patch::verify_patch_png(bytes, (frame.width, frame.height), PatchAssetRole::Gray8)?;
+        }
+    }
     Ok(())
 }
 
@@ -275,7 +282,10 @@ pub(super) fn chunk(
             let next = write_chunk(db, "world_import_assets", row, received, total, offset, bytes)?;
             if next == total && received != next {
                 let body: Vec<u8> = db.query_row("SELECT substr(data,1,8388609) FROM world_import_assets WHERE rowid=?1", [row], |r| r.get(0))?;
-                validate_asset(&MediaFrame { hash: *hash, byte_len: total, width, height, duration_ms: 10 }, &body)?;
+                let parsed = manifest(db, &item)?;
+                let inventory = parsed.world.archive_asset_inventory().map_err(scene_error)?;
+                let role = inventory.get(hash).map(|(_, _, _, role)| *role).ok_or(Error::Invalid("archive asset not in manifest"))?;
+                validate_asset(&MediaFrame { hash: *hash, byte_len: total, width, height, duration_ms: 10 }, &body, role)?;
             }
             db.execute("UPDATE world_import_assets SET received=?2 WHERE rowid=?1", params![row, sql_int(next)?])?;
             Ok(progress(id, object.clone(), next, total))
@@ -312,6 +322,9 @@ pub(super) fn commit(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, i
         return Err(Domain::Limit("canvas or retained import receipt capacity").into());
     }
     let copied = manifest.world.import_to(item.canvas, profile).map_err(scene_error)?;
+    let inventory = copied.archive_asset_inventory().map_err(scene_error)?;
+    let patch_hashes: std::collections::BTreeSet<AssetHash> =
+        copied.patches.values().flat_map(|p| p.patch.asset_hashes().into_iter().map(|(h, _)| h)).collect();
     storage_v6::insert_world(db, &copied)?;
     store_origin(db, &copied)?;
     for frame in &manifest.assets {
@@ -326,8 +339,12 @@ pub(super) fn commit(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, i
         if received != frame.byte_len {
             return Err(Error::Invalid("archive image upload incomplete"));
         }
-        validate_asset(frame, &bytes)?;
+        let role = inventory.get(&frame.hash).map(|(_, _, _, r)| *r).ok_or(Error::Invalid("archive image not in manifest"))?;
+        validate_asset(frame, &bytes, role)?;
         db.execute("INSERT INTO world_blobs VALUES(?1,?2,?3,?4)", params![item.canvas.as_str(), frame.hash.as_str(), sql_int(frame.byte_len)?, bytes])?;
+        if patch_hashes.contains(&frame.hash) && patch::tables_exist(db)? {
+            patch::record_canvas_blob(db, item.canvas, frame.hash, frame.byte_len, frame.width, frame.height, role)?;
+        }
     }
     media::verify_world(db, &copied)?;
     db.execute(
@@ -379,6 +396,7 @@ pub(super) fn verify(db: &Connection) -> Result<()> {
             }
             if received == len {
                 let parsed = manifest(db, &item)?;
+                let inventory = parsed.world.archive_asset_inventory().map_err(|_| Error::Storage)?;
                 let asset_count: u64 = db.query_row("SELECT count(*) FROM world_import_assets WHERE import_id=?1", [item.id.as_str()], |r| read_u64(r, 0))?;
                 if asset_count != parsed.assets.len() as u64 {
                     return Err(Error::Storage);
@@ -403,7 +421,8 @@ pub(super) fn verify(db: &Connection) -> Result<()> {
                             params![item.id.as_str(), frame.hash.as_str()],
                             |r| r.get(0),
                         )?;
-                        validate_asset(frame, &bytes)?;
+                        let role = inventory.get(&frame.hash).map(|(_, _, _, r)| *r).ok_or(Error::Storage)?;
+                        validate_asset(frame, &bytes, role)?;
                     }
                 }
             } else {

@@ -29,6 +29,11 @@ pub const MAX_BOOKMARKS: usize = 256;
 pub const MAX_NAME_BYTES: usize = 96;
 pub const MAX_STROKES: u64 = 1_000_000;
 pub const MAX_VIEW_SIDE: u32 = 8192;
+pub const LAYER_COUNT: usize = 8;
+
+pub(crate) fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -179,6 +184,10 @@ pub struct Stroke {
     /// Optional per-point timing and stylus sample metadata matching `points` 1:1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<brush::StrokeSample>>,
+    /// Shared-canvas layer index (`0..LAYER_COUNT`). Omitted when `0` so legacy
+    /// canonical JSON hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub layer: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -262,6 +271,9 @@ impl Stroke {
     }
 
     fn validate_inner(&self, preview: bool) -> Result<()> {
+        if usize::from(self.layer) >= LAYER_COUNT {
+            return Err(Error::Invalid("stroke layer"));
+        }
         coordinates::region_span(self.anchor.depth)?;
         coordinates::point(&self.anchor, [0.0, 0.0])?;
         if self.points.is_empty() || self.points.len() > MAX_POINTS {

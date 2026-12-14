@@ -37,6 +37,7 @@ fn stroke(n: u128, owner: OwnerId) -> Stroke {
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     }
 }
 fn accepted(revision: u64, writer: u128, sequence: u64, action: Edit) -> AcceptedOp {
@@ -443,6 +444,7 @@ fn media() -> MediaPlacement {
         id: MediaId::new(&hex(5000)).unwrap(),
         canvas: canvas(),
         owner: author(0),
+        layer: 0,
         anchor: RegionKey { depth: 6, ..RegionKey::default() },
         offset: [12.0, 40.0],
         width: 128.0,

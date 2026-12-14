@@ -156,6 +156,7 @@ fn public_fault(code: &str) -> (&'static str, &'static str) {
         "presence_stream" => ("presence_stream", "The transient presence stream changed; reconnect the preview stream"),
         "session" => ("session", "Application sign-in has expired or been revoked; reconnect to continue syncing saved artwork"),
         "unauthorized" => ("unauthorized", "Pairing or room membership does not permit this action"),
+        "layer_locked" => ("layer_locked", "That layer is locked; unlock it or choose another layer to continue"),
         "conflict" => ("conflict", "The room changed or this submission conflicts; retained local work is unchanged"),
         "phase" => ("phase", "This action is not available in the current room phase"),
         "version" => ("version", "The service uses an incompatible protocol; upgrade before reconnecting"),
@@ -175,6 +176,15 @@ mod presence_fault_tests {
         assert!(message.contains("preview stream"));
         assert_ne!(super::public_fault("unauthorized").0, code);
         assert_ne!(super::public_fault("session").0, code);
+    }
+
+    #[test]
+    fn layer_locked_fault_keeps_its_distinct_redacted_code() {
+        let (code, message) = super::public_fault("layer_locked");
+        assert_eq!(code, "layer_locked");
+        assert!(message.to_ascii_lowercase().contains("layer is locked"));
+        assert_ne!(super::public_fault("conflict").0, code);
+        assert_ne!(super::public_fault("invalid").0, code);
     }
 }
 

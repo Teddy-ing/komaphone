@@ -177,6 +177,7 @@ fn slow_http_upload_does_not_delay_second_local_durable_save() {
             width: 3.,
             color: Srgba { rgba: [0., 0., 0., 1.] },
             erase: false,
+            layer: 0,
             brush: None,
             samples: None,
         },
@@ -319,6 +320,7 @@ fn three_held_presence_http_requests_leave_local_saves_responsive() {
         width: 3.,
         color: Srgba { rgba: [0., 0., 0., 1.] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };

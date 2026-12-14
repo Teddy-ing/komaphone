@@ -292,6 +292,111 @@ class ContentReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "short_code_verifier"):
             receipt.inspect(s7_db, expected_s7, True)
 
+    def test_schema8_layers_patches_upgrade_comparability_and_tamper_rejection(self):
+        s7_db = self.database.with_name("schema7_upgrade.sqlite3")
+        ev1 = b'{"revision":1,"kind":"raw"}'
+        chain = receipt.chain_hash_init(CANVAS, AUTHOR, PRIVATE)
+        chain = receipt.chain_hash_step(chain, 1, receipt.sha(ev1))
+        image = b"synthetic accepted image bytes"
+        asset = {"hash": receipt.sha(image), "bytes": len(image)}
+        value = {"assignment": {"game": GAME, "round": 0, "chain": 0}, "author": AUTHOR,
+                 "assets": [asset], "image": asset, "note": PRIVATE}
+        state = {"id": ROOM, "game": GAME, "revision": 8, "phase": "reveal",
+                 "entries": [{"kind": "submitted", "value": value}], "private_label": PRIVATE,
+                 "members": [{"connected": True, "private_label": PRIVATE}], "waiting": [], "last_now_ms": 100}
+        with contextlib.closing(sqlite3.connect(s7_db)) as db:
+            with db:
+                db.executescript('''CREATE TABLE world_schema(version INTEGER NOT NULL);
+                    CREATE TABLE rooms(id TEXT PRIMARY KEY,snapshot BLOB);
+                    CREATE TABLE archives(room TEXT,revision INTEGER,snapshot BLOB,PRIMARY KEY(room,revision));
+                    CREATE TABLE objects(id INTEGER PRIMARY KEY,room TEXT,actor TEXT,hash TEXT,total INTEGER,received INTEGER,complete INTEGER,data BLOB);
+                    CREATE TABLE worlds(id TEXT PRIMARY KEY,owner TEXT,name TEXT,initial_name TEXT,revision INTEGER,state BLOB,hash TEXT);
+                    CREATE TABLE world_events(canvas TEXT,revision INTEGER,body BLOB,hash TEXT,PRIMARY KEY(canvas,revision));
+                    CREATE TABLE world_members(canvas TEXT,profile TEXT,epoch INTEGER,active INTEGER,PRIMARY KEY(canvas,profile));
+                    CREATE TABLE world_invites(canvas TEXT,id TEXT,recipient TEXT,verifier TEXT,expires INTEGER,status INTEGER,short_code_verifier TEXT,PRIMARY KEY(canvas,id));
+                    CREATE TABLE world_media_sources(source_key TEXT PRIMARY KEY,body BLOB,hash TEXT);
+                    CREATE TABLE world_blobs(canvas TEXT,hash TEXT,total INTEGER,data BLOB,PRIMARY KEY(canvas,hash));
+                    CREATE TABLE world_trash(canvas TEXT PRIMARY KEY,deleted_at_ms INTEGER,owner_epoch INTEGER);
+                    CREATE TABLE receipts(actor TEXT,id TEXT,hash TEXT,response BLOB,PRIMARY KEY(actor,id));
+                    CREATE TABLE world_meta(canvas TEXT PRIMARY KEY,schema_ver INTEGER,metadata_revision INTEGER,chain_hash TEXT,limits_json BLOB,stroke_count INTEGER,point_count INTEGER,media_count INTEGER,media_frame_count INTEGER,tour_count INTEGER,updated_ms INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE world_devices(canvas TEXT,device TEXT,author TEXT,last_sequence INTEGER,PRIMARY KEY(canvas,device));
+                    CREATE TABLE world_strokes_idx(canvas TEXT,stroke TEXT,owner TEXT,device TEXT,points INTEGER,visible INTEGER,created_revision INTEGER,changed_revision INTEGER,PRIMARY KEY(canvas,stroke));
+                    CREATE TABLE world_media_idx(canvas TEXT,media TEXT,owner TEXT,device TEXT,frame_count INTEGER,visible INTEGER,created_revision INTEGER,changed_revision INTEGER,PRIMARY KEY(canvas,media));
+                    CREATE TABLE world_tours_idx(canvas TEXT,tour TEXT,revision INTEGER,present INTEGER,PRIMARY KEY(canvas,tour));
+                    CREATE TABLE world_checkpoints(canvas TEXT,revision INTEGER,schema_ver INTEGER,chain_hash TEXT,state_hash TEXT,compressed_sha256 TEXT,compressed_bytes INTEGER,uncompressed_bytes INTEGER,body_zlib BLOB,PRIMARY KEY(canvas,revision));
+                    CREATE TABLE profile_prefs(profile TEXT NOT NULL,canvas TEXT NOT NULL,reviewed_revision INTEGER NOT NULL DEFAULT 0,bookmarks_json TEXT NOT NULL DEFAULT '[]',bookmarks_updated_ms INTEGER NOT NULL DEFAULT 0,updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile,canvas)) STRICT;''')
+                db.execute("INSERT INTO world_schema VALUES(7)")
+                db.execute("INSERT INTO rooms VALUES(?,?)", (ROOM, receipt.encoded(state)))
+                db.execute("INSERT INTO archives VALUES(?,?,?)", (ROOM, 8, receipt.encoded(state)))
+                db.execute("INSERT INTO objects VALUES(1,?,?,?,?,?,?,?)", (ROOM, AUTHOR, asset["hash"], len(image), len(image), 1, image))
+                db.execute("INSERT INTO worlds VALUES(?,?,?,?,?,?,?)", (CANVAS, AUTHOR, PRIVATE, PRIVATE, 1, b"", chain))
+                db.execute("INSERT INTO world_events VALUES(?,?,?,?)", (CANVAS, 1, ev1, receipt.sha(ev1)))
+                db.execute("INSERT INTO world_members VALUES(?,?,1,1)", (CANVAS, AUTHOR))
+                db.execute("INSERT INTO world_invites VALUES(?,?,?,?,?,?,?)",
+                           (CANVAS, ROOM, AUTHOR, receipt.sha(b"secret"), 999999, 0, receipt.sha(b"23456789")))
+                db.execute("INSERT INTO world_meta VALUES(?,2,0,?,X'7b7d',1,2,0,0,0,12345)", (CANVAS, chain))
+                db.execute("INSERT INTO world_strokes_idx VALUES(?,?,?,?,'2',1,1,1)", (CANVAS, "s1", AUTHOR, "d1"))
+                db.execute("INSERT INTO profile_prefs VALUES(?,?,?,?,?,?)",
+                           (AUTHOR, CANVAS, 1, json.dumps([{"name": PRIVATE, "camera": {}}]), 100, 12345))
+        expected_base = copy.deepcopy(self.expected)
+        expected_base["canvases"][0]["revision"] = 1
+        expected_base["canvases"][0]["state_sha256"] = chain
+        before_s7 = receipt.inspect(s7_db, expected_base, True)
+
+        s8_db = self.database.with_name("schema8.sqlite3")
+        shutil.copyfile(s7_db, s8_db)
+        with contextlib.closing(sqlite3.connect(s8_db)) as db:
+            with db:
+                db.executescript('''
+                    CREATE TABLE world_layers_state(canvas TEXT PRIMARY KEY,layers_revision INTEGER NOT NULL,layers_json BLOB NOT NULL,layer_order_json BLOB NOT NULL,patch_count INTEGER NOT NULL);
+                    CREATE TABLE world_object_layers(canvas TEXT NOT NULL,kind INTEGER NOT NULL,id TEXT NOT NULL,layer INTEGER NOT NULL,PRIMARY KEY(canvas,kind,id));
+                    CREATE TABLE world_patches_idx(canvas TEXT NOT NULL,patch TEXT NOT NULL,owner TEXT NOT NULL,device TEXT NOT NULL,visible INTEGER NOT NULL,created_revision INTEGER NOT NULL,changed_revision INTEGER NOT NULL,PRIMARY KEY(canvas,patch));
+                    CREATE TABLE world_patch_staging(canvas TEXT NOT NULL,device TEXT NOT NULL,hash TEXT NOT NULL,profile TEXT NOT NULL,total_bytes INTEGER NOT NULL,received_bytes INTEGER NOT NULL,updated_ms INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(canvas,device,hash));
+                    CREATE TABLE world_canvas_blobs(canvas TEXT NOT NULL,hash TEXT NOT NULL,byte_len INTEGER NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,color_type INTEGER NOT NULL,PRIMARY KEY(canvas,hash));
+                    UPDATE world_schema SET version=8;''')
+        after_s8 = receipt.inspect(s8_db, expected_base, True)
+        self.assertEqual(len(after_s8["tables"]), 22)
+        for table, digest in before_s7["tables"].items():
+            self.assertEqual(after_s8["tables"][table], digest, f"Schema 7->8 altered shared table {table}")
+        self.assertEqual(after_s8["canvases"][0]["patch_count"], 0)
+
+        # Populate valid Schema 8 layer & patch state and verify receipt + tamper detection.
+        patch_id, device_id = f"{9:032x}", f"{10:032x}"
+        patch_bytes = b"\x89PNG\r\n\x1a\nsynthetic-patch-mask"
+        patch_hash = receipt.sha(patch_bytes)
+        layers_json = receipt.encoded([{"id": i, "name": f"Layer {i+1}", "opacity": 1.0, "locked": False} for i in range(8)])
+        order_json = receipt.encoded([7, 6, 5, 4, 3, 2, 1, 0])
+        with contextlib.closing(sqlite3.connect(s8_db)) as db:
+            with db:
+                db.execute("INSERT INTO world_blobs VALUES(?,?,?,?)", (CANVAS, patch_hash, len(patch_bytes), patch_bytes))
+                db.execute("INSERT INTO world_canvas_blobs VALUES(?,?,?,?,?,?)", (CANVAS, patch_hash, len(patch_bytes), 64, 64, 2))
+                db.execute("INSERT INTO world_layers_state VALUES(?,?,?,?,?)", (CANVAS, 1, layers_json, order_json, 1))
+                db.execute("INSERT INTO world_object_layers VALUES(?,?,?,?)", (CANVAS, 3, patch_id, 2))
+                db.execute("INSERT INTO world_patches_idx VALUES(?,?,?,?,?,?,?)", (CANVAS, patch_id, AUTHOR, device_id, 1, 1, 1))
+        expected_s8 = copy.deepcopy(expected_base)
+        expected_s8["canvases"][0]["patch_count"] = 1
+        populated_s8 = receipt.inspect(s8_db, expected_s8, True)
+        self.assertEqual(populated_s8["canvases"][0]["patch_count"], 1)
+        self.assertNotIn(PRIVATE, json.dumps(populated_s8))
+        self.assertNotIn(AUTHOR, json.dumps(populated_s8))
+
+        # Tamper rejection on Schema 8 tables.
+        tamper_cases = [
+            ("UPDATE world_layers_state SET layer_order_json=?", (receipt.encoded([0, 0, 2, 3, 4, 5, 6, 7]),), "layer_order"),
+            ("UPDATE world_object_layers SET layer=8", (), "object layer"),
+            ("UPDATE world_layers_state SET patch_count=9", (), "patch index count"),
+            ("DELETE FROM world_blobs WHERE hash=?", (patch_hash,), "world_canvas_blobs"),
+        ]
+        for sql_stmt, sql_args, pattern in tamper_cases:
+            with self.subTest(pattern=pattern):
+                tampered = self.database.with_name(f"tampered_{pattern.replace(' ', '_')}.sqlite3")
+                shutil.copyfile(s8_db, tampered)
+                with contextlib.closing(sqlite3.connect(tampered)) as db:
+                    with db:
+                        db.execute(sql_stmt, sql_args)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    receipt.inspect(tampered, expected_s8, True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

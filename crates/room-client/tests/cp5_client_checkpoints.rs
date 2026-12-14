@@ -69,6 +69,7 @@ fn make_stroke(canvas: CanvasId, owner: OwnerId, idx: u64) -> Stroke {
         width: 10.0,
         color: Srgba { rgba: [0.2, 0.5, 0.8, 0.9] },
         erase: false,
+        layer: 0,
         brush: Some(Box::new(StrokeBrush { authored_size: 10.0, hardness: 0.5, opacity: 0.9, seed: idx, ..Default::default() })),
         samples: Some(samples),
     }
@@ -147,6 +148,8 @@ fn outbox_checkpoint_staging_rejects_zipbomb_bad_hashes_invalid_state_and_resume
         review: Some(ReviewState::first_visit(canvas, profile, 0).unwrap()),
         bookmarks_updated_ms: 0,
         prefs_dirty: false,
+        hidden_layers: 0,
+        active_layer: 0,
     };
     queue.save_view(&lease, canvas, &viewer).unwrap();
     let offline_op = queue.enqueue(&lease, canvas, Edit::AddStroke { stroke: make_stroke(canvas, profile, 9999) }).unwrap();
@@ -525,6 +528,7 @@ fn client_outbox_rev_10500_sqlite_size_append_and_cold_reopen_release() {
             width: 12.0,
             color: Srgba { rgba: [0.2, 0.5, 0.8, 0.9] },
             erase: false,
+            layer: 0,
             brush: Some(Box::new(StrokeBrush { authored_size: 12.0, hardness: 0.45, opacity: 0.85, seed: rev, ..Default::default() })),
             samples: Some(samples),
         };

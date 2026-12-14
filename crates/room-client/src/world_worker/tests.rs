@@ -54,6 +54,8 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
             presence: presence::Lane::default(),
             ws: None,
             ws_stopped: false,
+            patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
+            patch_lane: patch::PatchTransferLane::default(),
         },
         canvas,
     )
@@ -97,6 +99,7 @@ fn media(state: &Coordinator, canvas: CanvasId) -> Edit {
             id: MediaId::new(&format!("{:032x}", 10)).unwrap(),
             canvas,
             owner,
+            layer: 0,
             anchor: Default::default(),
             offset: [0., 0.],
             width: 10.,
@@ -240,6 +243,8 @@ fn duplicate_access_ack_preserves_saved_view_and_operation_receipts() {
                     review: None,
                     bookmarks_updated_ms: 0,
                     prefs_dirty: false,
+                    hidden_layers: 0,
+                    active_layer: 0,
                 },
             },
         )
@@ -408,6 +413,7 @@ fn account_pause_bypasses_full_queue_and_preserves_durable_receipts() {
         priority: Arc::new(Priority::default()),
         presence_slot: Arc::new(Mutex::new(None)),
         wakeup: Arc::new(Wakeup::default()),
+        patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
     };
     worker.send(Command::Retry).unwrap();
     let old = worker.auth_fence.ticket();
@@ -463,6 +469,7 @@ fn test_stroke(canvas: CanvasId, owner: OwnerId, n: u128) -> photocraft_scene::S
         width: 3.0,
         color: photocraft_scene::Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     }
@@ -549,6 +556,7 @@ fn rapid_presence_calls_coalesce_without_blocking_edit_and_disconnected_maps_to_
         priority: Arc::new(Priority::default()),
         presence_slot: Arc::new(Mutex::new(None)),
         wakeup: Arc::new(Wakeup::default()),
+        patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
     };
     let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
     let owner = OwnerId::new(&"2".repeat(32)).unwrap();
@@ -660,6 +668,8 @@ fn pending_cache_stays_consistent_across_enqueue_ack_and_restart() {
         presence: presence::Lane::default(),
         ws: None,
         ws_stopped: false,
+        patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
+        patch_lane: patch::PatchTransferLane::default(),
     };
     reopened.command(100, Command::Open(canvas)).unwrap();
     assert_eq!(reopened.pending_cache[&canvas].len(), 4);

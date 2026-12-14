@@ -334,6 +334,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
             width: 3.0,
             color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
             erase: false,
+            layer: 0,
             brush: None,
             samples: None,
         };
@@ -373,6 +374,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
         width: 3.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };
