@@ -28,7 +28,7 @@ use photocraft_paint::{
     tile::{Mips, PatternImage, b64_decode, b64_encode},
 };
 use photocraft_scene::{
-    Stroke, Viewport,
+    Double, Stroke, Viewport,
     brush::{
         BrushBlendMode, BrushColorDynamics, BrushControl, BrushDual, BrushDynamic, BrushMaskMode, BrushPattern, BrushPatternStyle, BrushPose, BrushScattering,
         BrushShapeDynamics, BrushSmoothing, BrushTexture, BrushTip, BrushTransfer, MAX_BRUSH_SIZE, MAX_PREVIEW_B64_BYTES, MAX_SAMPLED_B64_BYTES,
@@ -62,51 +62,15 @@ fn err(msg: impl Into<String>) -> EngineError {
 }
 
 // ---------------------------------------------------------------------------
-// 106-bit Double arithmetic (matches photocraft_scene::render::Double)
+// 106-bit Double pattern wrapping helpers (uses photocraft_scene::Double)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct Double {
-    hi: f64,
-    lo: f64,
+trait DoubleExt {
+    fn rem_euclid_period(self, period: Self) -> f64;
+    fn wrap_i32_cell(self) -> (i32, f64);
 }
 
-impl Double {
-    fn scalar(hi: f64) -> Self {
-        Self { hi, lo: 0.0 }
-    }
-    fn integer(n: i128) -> Self {
-        let hi = n as f64;
-        Self { hi, lo: (n - hi as i128) as f64 }
-    }
-    fn normalized(hi: f64, lo: f64) -> Self {
-        let sum = hi + lo;
-        Self { hi: sum, lo: lo - (sum - hi) }
-    }
-    fn add(self, b: Self) -> Self {
-        let sum = self.hi + b.hi;
-        let v = sum - self.hi;
-        let error = (self.hi - (sum - v)) + (b.hi - v) + self.lo + b.lo;
-        Self::normalized(sum, error)
-    }
-    fn neg(self) -> Self {
-        Self { hi: -self.hi, lo: -self.lo }
-    }
-    fn sub(self, b: Self) -> Self {
-        self.add(b.neg())
-    }
-    fn mul(self, b: Self) -> Self {
-        let product = self.hi * b.hi;
-        Self::normalized(product, self.hi.mul_add(b.hi, -product) + self.hi * b.lo + self.lo * b.hi + self.lo * b.lo)
-    }
-    fn div(self, b: Self) -> Self {
-        let q = self.hi / b.hi;
-        let remainder = self.sub(b.mul(Self::scalar(q)));
-        Self::normalized(q, (remainder.hi + remainder.lo) / b.hi)
-    }
-    fn value(self) -> f64 {
-        self.hi + self.lo
-    }
+impl DoubleExt for Double {
     /// Exact 106-bit Euclidean remainder modulo a positive `period`, preserving
     /// arbitrary pattern tiling periods across all 12 deep-zoom depths.
     fn rem_euclid_period(self, period: Self) -> f64 {

@@ -1,4 +1,5 @@
 //! Stable gallery/replay/export actions, shared by UI and authorized automation.
+use crate::cmd::komaphone_params::{fields, u64_range};
 use crate::commands::{CommandSpec, always};
 use crate::gallery::GalleryAction;
 use crate::{EngineError, Result, Session};
@@ -10,16 +11,6 @@ fn available(session: &Session) -> std::result::Result<(), String> {
 fn idle(session: &Session) -> std::result::Result<(), String> {
     available(session)?;
     if session.gallery.busy() { Err("Gallery is working".into()) } else { Ok(()) }
-}
-fn fields(params: &Value, allowed: &[&str]) -> Result<()> {
-    if params.is_null() && allowed.is_empty() {
-        return Ok(());
-    }
-    let object = params.as_object().ok_or_else(|| EngineError::Other("Gallery parameters must be an object".into()))?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(EngineError::Other("Unknown gallery parameter".into()));
-    }
-    Ok(())
 }
 fn request(session: &mut Session, params: &Value, action: &str) -> Result<Value> {
     session.gallery_action(GalleryAction::from_params(params, action)?)?;
@@ -37,17 +28,11 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             journal: false,
             run: |s, p| {
-                fields(p, &["replay_after", "replay_limit"])?;
-                let index = |name: &str, default: usize| -> Result<usize> {
-                    p.get(name).map_or(Ok(default), |value| {
-                        value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| EngineError::Other(format!("Invalid {name}")))
-                    })
-                };
-                let after = index("replay_after", 0)?;
-                let limit = index("replay_limit", 128)?;
-                if !(1..=512).contains(&limit) {
-                    return Err(EngineError::Other("Replay page size must be 1–512".into()));
-                }
+                fields(p, &["replay_after", "replay_limit"], "gallery")?;
+                let after = u64_range(p, "replay_after", 0..=(usize::MAX as u64), false, "Invalid replay_after")?
+                    .map_or(Ok(0), |n| usize::try_from(n).map_err(|_| EngineError::Other("Invalid replay_after".into())))?;
+                let limit = u64_range(p, "replay_limit", 1..=512, false, "Replay page size must be 1–512")?
+                    .map_or(Ok(128), |n| usize::try_from(n).map_err(|_| EngineError::Other("Replay page size must be 1–512".into())))?;
                 s.poll_rooms();
                 s.poll_gallery();
                 let items: Vec<_> = s.gallery.items.iter().filter(|item| s.gallery_item_allowed(item)).collect();
@@ -81,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: available,
             journal: false,
             run: |s, p| {
-                fields(p, &["game"])?;
+                fields(p, &["game"], "gallery")?;
                 let game =
                     p.get("game").map(|value| serde_json::from_value(value.clone()).map_err(|_| EngineError::Other("Invalid game ID".into()))).transpose()?;
                 s.download_gallery_game(game)?;
@@ -97,11 +82,8 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: available,
             journal: false,
             run: |s, p| {
-                fields(p, &["after_revision"])?;
-                let after_revision = match p.get("after_revision") {
-                    Some(value) => value.as_u64().ok_or_else(|| EngineError::Other("Invalid archive page revision".into()))?,
-                    None => 0,
-                };
+                fields(p, &["after_revision"], "gallery")?;
+                let after_revision = u64_range(p, "after_revision", 0..=u64::MAX, false, "Invalid archive page revision")?.unwrap_or(0);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let room = s.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("Connect to a private room first".into()))?.id;
@@ -127,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: available,
             journal: false,
             run: |s, p| {
-                fields(p, &[])?;
+                fields(p, &[], "gallery")?;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     s.room_request(photocraft_room_client::ClientCommand::CancelDownload)?;
@@ -188,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
         enabled: available,
         journal: false,
         run: |s, p| {
-            fields(p, &[])?;
+            fields(p, &[], "gallery")?;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let active = s.gallery.active.as_ref().ok_or_else(|| EngineError::Other("Open a saved game first".into()))?;
@@ -227,7 +209,7 @@ pub fn specs() -> Vec<CommandSpec> {
         enabled: available,
         journal: false,
         run: |s, p| {
-            fields(p, &[])?;
+            fields(p, &[], "gallery")?;
             let cancelled = s.cancel_gallery_export()?;
             Ok(json!({"cancelled":cancelled}))
         },

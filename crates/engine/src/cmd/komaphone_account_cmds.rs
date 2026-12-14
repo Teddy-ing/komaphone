@@ -1,17 +1,11 @@
 //! Hosted account actions. Capabilities never enter journals or drawing replay.
+use crate::cmd::komaphone_params::fields;
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use serde_json::json;
 
-fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
-    let object = value.as_object().ok_or_else(|| error("Expected account parameters"))?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(error("Unknown account parameter"));
-    }
-    Ok(())
-}
 fn error(message: &str) -> EngineError {
     EngineError::Other(message.into())
 }
@@ -23,7 +17,7 @@ fn idle(session: &Session) -> std::result::Result<(), String> {
     if session.rooms.status.signing_in { Err("Finish or cancel the current sign-in".into()) } else { Ok(()) }
 }
 fn sign_in(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &["endpoint", "display_name", "admission"])?;
+    fields(params, &["endpoint", "display_name", "admission"], "account")?;
     let endpoint = match params.get("endpoint") {
         None => "https://komaphone.tedsoftware.org",
         Some(Value::String(endpoint)) if !endpoint.is_empty() && endpoint.len() <= 2048 => endpoint,
@@ -53,7 +47,7 @@ fn sign_in(session: &mut Session, params: &Value) -> Result<Value> {
     }
 }
 fn select(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &["slot"])?;
+    fields(params, &["slot"], "account")?;
     let slot = match params.get("slot") {
         None | Some(Value::Null) => None,
         Some(Value::String(slot)) if slot.len() == 32 && slot.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) => Some(slot.clone()),
@@ -71,7 +65,7 @@ fn select(session: &mut Session, params: &Value) -> Result<Value> {
     }
 }
 fn relocate(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &["endpoint", "display_name"])?;
+    fields(params, &["endpoint", "display_name"], "account")?;
     let endpoint = match params.get("endpoint") {
         None => "https://komaphone.tedsoftware.org",
         Some(Value::String(endpoint)) if !endpoint.is_empty() && endpoint.len() <= 2048 => endpoint,
@@ -92,7 +86,7 @@ fn relocate(session: &mut Session, params: &Value) -> Result<Value> {
     }
 }
 fn simple(session: &mut Session, params: &Value, cancel: bool) -> Result<Value> {
-    fields(params, &[])?;
+    fields(params, &[], "account")?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let command = if cancel { photocraft_room_client::ClientCommand::CancelSignIn } else { photocraft_room_client::ClientCommand::SignOut };

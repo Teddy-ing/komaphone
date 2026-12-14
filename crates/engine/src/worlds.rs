@@ -64,7 +64,7 @@ pub struct RetainedPreview {
     pub stroke: photocraft_scene::shared::SharedStroke,
     pub last_seen: web_time::Instant,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitePreview {
     pub canvas: CanvasId,
     pub invite: photocraft_scene::shared::OpId,
@@ -74,6 +74,21 @@ pub struct InvitePreview {
     pub expires_at_ms: u64,
     pub code_or_token: String,
     pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for InvitePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InvitePreview")
+            .field("canvas", &self.canvas)
+            .field("invite", &self.invite)
+            .field("name", &self.name)
+            .field("owner_label", &self.owner_label)
+            .field("member_count", &self.member_count)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("code_or_token", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
 }
 #[derive(Clone, Debug, Default)]
 struct PendingRemotePrefs {
@@ -1085,5 +1100,28 @@ impl Session {
         if !self.worlds.prefs_sync.get(&canvas_id).is_some_and(|s| s.loaded) {
             let _ = self.world_request(wire::Action::GetPrefs { canvas: canvas_id });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_preview_debug_redacts_code_or_token() {
+        let preview = InvitePreview {
+            canvas: CanvasId::new("11111111111111111111111111111111").unwrap(),
+            invite: photocraft_scene::shared::OpId::new("22222222222222222222222222222222").unwrap(),
+            name: "Studio".into(),
+            owner_label: "Alice".into(),
+            member_count: 3,
+            expires_at_ms: 123_456,
+            code_or_token: "SECRET-TOKEN-VALUE".into(),
+            endpoint: Some("https://komaphone.example".into()),
+        };
+        let rendered = format!("{preview:?}");
+        assert!(!rendered.contains("SECRET-TOKEN-VALUE"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("Studio"));
     }
 }

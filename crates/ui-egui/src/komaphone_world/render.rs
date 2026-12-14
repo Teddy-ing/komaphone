@@ -512,10 +512,6 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
     }
 }
 
-fn tile_cache_dir_from_env() -> Option<std::path::PathBuf> {
-    std::env::var_os("KOMAPHONE_DATA_DIR").filter(|v| !v.is_empty()).map(|d| std::path::PathBuf::from(d).join("tile-cache"))
-}
-
 fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport, p: &mut Presentation) -> Result<Option<egui::TextureId>, String> {
     let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas".to_owned())?;
     let active_canvas_id = active.info.canvas;
@@ -594,7 +590,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
 
     let budget = p.gpu.as_ref().map_or_else(TileBudget::conservative, |g| g.budget());
     if p.tile_manager.is_none() {
-        let mut mgr = WorldTileManager::new(budget, tile_cache_dir_from_env());
+        let mut mgr = WorldTileManager::new(budget, app.services.komaphone_tile_cache_dir.clone());
         if let (Some(ready), Some(renderer)) = (p.ready.as_ref(), p.renderer.as_ref()) {
             let r_end = match ready.revision {
                 Revision::Live { .. } => None,

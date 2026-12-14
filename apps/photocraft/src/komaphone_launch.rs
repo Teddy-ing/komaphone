@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn gpu_fallback_child_fixture() {
-        if let Ok(code) = std::env::var("KOMAPHONE_TEST_GPU_FALLBACK_EXIT") {
+        if let Ok(code) = std::env::var(crate::komaphone_env::TEST_GPU_FALLBACK_EXIT) {
             std::thread::sleep(std::time::Duration::from_millis(80));
             std::process::exit(code.parse().unwrap());
         }
@@ -249,7 +249,7 @@ mod tests {
             let start = std::time::Instant::now();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "komaphone_launch::tests::gpu_fallback_child_fixture", "--nocapture"])
-                .env("KOMAPHONE_TEST_GPU_FALLBACK_EXIT", code.to_string())
+                .env(crate::komaphone_env::TEST_GPU_FALLBACK_EXIT, code.to_string())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()

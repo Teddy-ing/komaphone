@@ -1,16 +1,11 @@
 //! Explicit native profile binding commands; no supplied identity is trusted.
+use crate::cmd::komaphone_params::empty;
 use crate::{
-    EngineError, Result,
+    EngineError,
     commands::{CommandSpec, always},
 };
-use serde_json::{Value, json};
-fn empty(value: &Value) -> Result<()> {
-    if value.as_object().is_none_or(|object| !object.is_empty()) {
-        Err(EngineError::Other("This command accepts an empty object; account identity comes from the protected service connection".into()))
-    } else {
-        Ok(())
-    }
-}
+use serde_json::json;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -22,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             journal: false,
             run: |session, params| {
-                empty(params)?;
+                empty(params, "canvas link")?;
                 session.poll_canvases();
                 serde_json::to_value(&session.canvases.link).map_err(|e| EngineError::Other(e.to_string()))
             },
@@ -36,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             journal: false,
             run: |session, params| {
-                empty(params)?;
+                empty(params, "canvas link")?;
                 session.canvas_link_identity(false)?;
                 Ok(json!({"pending":true,"linked":false}))
             },
@@ -50,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             journal: false,
             run: |session, params| {
-                empty(params)?;
+                empty(params, "canvas link")?;
                 session.canvas_link_identity(true)?;
                 Ok(json!({"pending":true}))
             },

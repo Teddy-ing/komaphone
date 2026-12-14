@@ -15,7 +15,7 @@ use photocraft_scene::shared::{
     SharedStroke,
 };
 use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, WorldRect, pixel_ticks, stroke_world_rect, tile_span};
-use photocraft_scene::{LAYER_COUNT, Srgba, Stroke, StrokeId, coordinates};
+use photocraft_scene::{Double, LAYER_COUNT, Srgba, Stroke, StrokeId, coordinates};
 
 use super::index::{ChronologicalKey, SceneObject, SummaryEpoch, SummaryKey, TileQuery, WorldSceneIndex};
 use crate::world_brush::{
@@ -170,58 +170,6 @@ pub struct TileComposeResult {
     /// base tile for the current `edit_seq` and composited onto a non-white provisional fallback
     /// while the static tile finishes rasterizing off-thread.
     pub used_stale_base: bool,
-}
-
-/// Double-double (`106`-bit) helper matching `world_brush.rs` and `photocraft_scene::render`
-/// for exact tile-relative coordinates across depths `0..=12`.
-#[derive(Clone, Copy)]
-struct Double {
-    hi: f64,
-    lo: f64,
-}
-
-impl Double {
-    fn scalar(v: f64) -> Self {
-        Self { hi: v, lo: 0.0 }
-    }
-
-    fn integer(v: i128) -> Self {
-        let hi = v as f64;
-        let lo = v.saturating_sub(hi as i128) as f64;
-        Self::sum(hi, lo)
-    }
-
-    fn sum(a: f64, b: f64) -> Self {
-        let s = a + b;
-        let v = s - a;
-        Self { hi: s, lo: (a - (s - v)) + (b - v) }
-    }
-
-    fn add(self, o: Self) -> Self {
-        let s = Self::sum(self.hi, o.hi);
-        Self::sum(s.hi, s.lo + self.lo + o.lo)
-    }
-
-    fn sub(self, o: Self) -> Self {
-        self.add(Self { hi: -o.hi, lo: -o.lo })
-    }
-
-    fn mul(self, o: Self) -> Self {
-        let p = self.hi * o.hi;
-        let e = self.hi.mul_add(o.hi, -p);
-        Self::sum(p, e + self.hi * o.lo + self.lo * o.hi)
-    }
-
-    fn div(self, o: Self) -> Self {
-        let q1 = self.hi / o.hi;
-        let r = self.sub(o.mul(Self::scalar(q1)));
-        let q2 = (r.hi + r.lo) / o.hi;
-        Self::sum(q1, q2)
-    }
-
-    fn value(self) -> f64 {
-        self.hi + self.lo
-    }
 }
 
 #[inline]

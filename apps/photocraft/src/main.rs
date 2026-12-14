@@ -43,6 +43,7 @@ mod file_dialog_probe;
 mod gpu_startup;
 #[cfg(target_os = "linux")]
 mod icon_theme;
+mod komaphone_env;
 mod komaphone_launch;
 mod launch_args;
 #[cfg(target_os = "macos")]
@@ -224,9 +225,9 @@ fn claim_single_instance(
 ) -> std::ops::ControlFlow<Result<(), String>, Option<single_instance::Primary>> {
     use std::ops::ControlFlow::{Break, Continue};
     let new_instance_env = std::env::var("PHOTOCRAFT_NEW_INSTANCE").ok();
-    let launcher_env = std::env::var("KOMAPHONE_SINGLE_INSTANCE").ok();
+    let launcher_env = komaphone_env::single_instance_raw();
     let launcher_opt_in = single_instance::launcher_profile_opt_in(app_dirs::current().mode == app_dirs::Mode::Override, launcher_env.as_deref());
-    let forward_only = std::env::var("KOMAPHONE_FORWARD_ONLY").ok().is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    let forward_only = komaphone_env::forward_only();
     // A variable documented as the equivalent of a per-launch flag counts as that flag: a
     // launch that sets only `PHOTOCRAFT_PRESENT_MODE` (say) has per-process options too, so it
     // keeps its own process instead of handing its files over and being ignored.
@@ -551,32 +552,25 @@ fn main() -> eframe::Result {
             let mut app = PhotocraftApp::new(session, services);
             app.ui.komaphone.enabled = true;
             app.ui.tool = photocraft_ui_egui::Tool::Brush;
-            if let Some(endpoint) = std::env::var_os("KOMAPHONE_SERVICE_ENDPOINT") {
-                match endpoint.to_str().ok_or_else(|| "KOMAPHONE_SERVICE_ENDPOINT is not valid text".to_owned()).and_then(komaphone_launch::private_endpoint) {
+            if let Some(endpoint) = komaphone_env::service_endpoint_raw() {
+                match endpoint
+                    .to_str()
+                    .ok_or_else(|| format!("{} is not valid text", komaphone_env::SERVICE_ENDPOINT))
+                    .and_then(komaphone_launch::private_endpoint)
+                {
                     Ok(endpoint) => app.ui.rooms.endpoint = endpoint,
                     Err(error) => app.session.rooms.status.error = Some(error),
                 }
             }
-            let local_data = std::env::var_os("KOMAPHONE_DATA_DIR")
-                .map(std::path::PathBuf::from)
-                .map(|root| {
-                    if root.is_absolute() {
-                        root
-                    } else if let Ok(cwd) = std::env::current_dir() {
-                        cwd.join(&root)
-                    } else {
-                        root
-                    }
-                })
-                .or_else(|| std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Komaphone")));
-            if let Some(root) = local_data {
+            if let Some(root) = komaphone_env::data_dir() {
+                app.services.komaphone_tile_cache_dir = Some(root.join("tile-cache"));
                 if let Err(error) = photocraft_engine::rooms::ClientOptions::from_environment()
                     .map_err(|e| photocraft_engine::EngineError::Other(e.to_string()))
                     .and_then(|options| app.session.enable_rooms(root.join("rooms.sqlite3"), options))
                 {
                     app.session.rooms.status.error = Some(error.to_string());
                 }
-                let explicit_exports = std::env::var_os("KOMAPHONE_EXPORTS_DIR").map(std::path::PathBuf::from);
+                let explicit_exports = komaphone_env::exports_dir();
                 let exports_dir = photocraft_engine::gallery_exports::resolve_exports_dir(&root, explicit_exports.as_deref()).ok();
                 if let Some(dir) = exports_dir.clone() {
                     app.services.reveal_in_folder = Some(services::reveal_in_folder_service(dir));
@@ -594,7 +588,7 @@ fn main() -> eframe::Result {
                     app.session.worlds.error = Some(error.to_string());
                 }
             } else {
-                app.session.local_projects.error = Some("Set KOMAPHONE_DATA_DIR to a local folder to enable permanent drafts".into());
+                app.session.local_projects.error = Some(format!("Set {} to a local folder to enable permanent drafts", komaphone_env::DATA_DIR));
             }
             app.min_frame_ms = uncapped.then_some(1000.0 / 240.0);
             app.integrated_titlebar = cfg!(target_os = "macos");

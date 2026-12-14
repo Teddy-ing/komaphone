@@ -1,18 +1,9 @@
 //! Local party presentation commands share authorization with the native UI.
+use crate::cmd::komaphone_params::fields;
 use crate::commands::{CommandSpec, always};
 use crate::{EngineError, Result, Session};
 use serde_json::{Value, json};
 
-fn fields(params: &Value, allowed: &[&str]) -> Result<()> {
-    if params.is_null() && allowed.is_empty() {
-        return Ok(());
-    }
-    let object = params.as_object().ok_or_else(|| EngineError::Other("Expected game parameters as an object".into()))?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(EngineError::Other("Unknown game parameter".into()));
-    }
-    Ok(())
-}
 fn member(session: &Session) -> std::result::Result<(), String> {
     let room = session.rooms.status.room.as_ref().ok_or("Join a private room first")?;
     if !room.members.iter().any(|m| Some(m.participant.id) == session.rooms.status.profile.as_ref().map(|p| p.id)) {
@@ -34,7 +25,7 @@ fn revealed(session: &Session) -> std::result::Result<(), String> {
     Ok(())
 }
 fn copy(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &[])?;
+    fields(params, &[], "game")?;
     let room = session.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("No room".into()))?;
     let actor = session.rooms.status.profile.as_ref().ok_or_else(|| EngineError::Other("No profile".into()))?.id;
     let (asset, _) = crate::rooms::animation::previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
@@ -43,7 +34,7 @@ fn copy(session: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({"layer":layer.0}))
 }
 fn set_corpse_segment_height(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &["height", "allowCrop"])?;
+    fields(params, &["height", "allowCrop"], "game")?;
     let raw_height = params.get("height").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("height must be a positive integer in pixels".into()))?;
     let height = u32::try_from(raw_height).map_err(|_| {
         EngineError::Other(format!("Segment height must be between {} and {} px", crate::rooms::corpse::MIN_BAND_HEIGHT, crate::rooms::corpse::MAX_BAND_HEIGHT))
@@ -56,7 +47,7 @@ fn set_corpse_segment_height(session: &mut Session, params: &Value) -> Result<Va
     crate::rooms::corpse::resize_segment_height(session, height, allow_crop)
 }
 fn save_note(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &["note"])?;
+    fields(params, &["note"], "game")?;
     let note = params.get("note").and_then(Value::as_str).ok_or_else(|| EngineError::Other("note must be text".into()))?;
     photocraft_party::validate_label(note, photocraft_party::MAX_NOTE_BYTES, true).map_err(|e| EngineError::Other(e.to_string()))?;
     let assignment = session.rooms.status.room.as_ref().and_then(|r| r.assignment.as_ref()).ok_or_else(|| EngineError::Other("No active assignment".into()))?;
@@ -81,7 +72,7 @@ fn save_note(session: &mut Session, params: &Value) -> Result<Value> {
     }
 }
 fn save_reveal(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &["game", "chain", "frame", "fps", "looping", "visible_parts"])?;
+    fields(params, &["game", "chain", "frame", "fps", "looping", "visible_parts"], "game")?;
     let position: photocraft_room_client::RevealPosition =
         serde_json::from_value(params.clone()).map_err(|_| EngineError::Other("Invalid reveal position".into()))?;
     let room = session.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("No revealed game".into()))?;
@@ -110,7 +101,7 @@ fn save_reveal(session: &mut Session, params: &Value) -> Result<Value> {
     }
 }
 fn notes(session: &mut Session, params: &Value) -> Result<Value> {
-    fields(params, &[])?;
+    fields(params, &[], "game")?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         session.room_request(photocraft_room_client::ClientCommand::Notes)?;
@@ -183,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             journal: false,
             run: |session, params| {
-                fields(params, &[])?;
+                fields(params, &[], "game")?;
                 session.poll_rooms();
                 session.rooms.media.reconcile(&session.rooms.status);
                 let allowed = session

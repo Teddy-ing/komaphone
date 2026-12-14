@@ -1,9 +1,11 @@
 //! Single-user continuous canvas workspace. Scene mutations cross the engine command
 //! seam; this module keeps only controls, pointer gestures and presentation state.
 
+pub use crate::komaphone_stroke_draft::CanvasFrameSample;
+use crate::komaphone_stroke_draft::{DraftStroke, append_draft, record_frame_sample};
 use crate::{PhotocraftApp, theme::Tokens};
 use egui::{Color32, Pos2, Rect, Sense};
-use photocraft_engine::scene::{self, Camera, CanvasId, RegionKey, Srgba, Stroke, Viewport, coordinates};
+use photocraft_engine::scene::{self, Camera, CanvasId, Srgba, Stroke, Viewport, coordinates};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -11,18 +13,6 @@ use std::collections::VecDeque;
 /// The K5 drawing plane is opaque white artwork, independent of the shell theme.
 /// Transparent layers and imported/remixed scene assets belong to later world work.
 const PAPER: Color32 = Color32::WHITE;
-const MAX_FRAME_SAMPLES: usize = 240;
-
-/// Previous eframe CPU UI/tessellation duration and wall frame-start interval.
-/// CPU time excludes surface acquisition, queue submission and presentation.
-/// The interval includes scheduling/display waits, but neither value measures
-/// GPU completion or input-to-display latency.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct CanvasFrameSample {
-    pub frame: u64,
-    pub cpu_ms: f64,
-    pub interval_ms: Option<f64>,
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -130,29 +120,7 @@ impl CanvasUi {
 
     /// Retain a bounded measurement ring without persisting transient timings.
     pub fn record_frame(&mut self, frame: u64, cpu_ms: f64, at_seconds: f64) {
-        if !cpu_ms.is_finite()
-            || cpu_ms < 0.0
-            || !at_seconds.is_finite()
-            || at_seconds < 0.0
-            || self.frame_samples.back().is_some_and(|sample| sample.frame >= frame)
-        {
-            return;
-        }
-        let interval_ms = match self.previous_frame_time {
-            Some(previous) => {
-                let elapsed = (at_seconds - previous) * 1000.0;
-                if !elapsed.is_finite() || elapsed <= 0.0 {
-                    return;
-                }
-                Some(elapsed)
-            }
-            None => None,
-        };
-        if self.frame_samples.len() >= MAX_FRAME_SAMPLES {
-            self.frame_samples.pop_front();
-        }
-        self.frame_samples.push_back(CanvasFrameSample { frame, cpu_ms, interval_ms });
-        self.previous_frame_time = Some(at_seconds);
+        record_frame_sample(&mut self.frame_samples, &mut self.previous_frame_time, frame, cpu_ms, at_seconds);
     }
 }
 
@@ -160,17 +128,6 @@ impl CanvasUi {
 struct WidthLock {
     depth: u8,
     local: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DraftStroke {
-    pub(crate) viewport: Viewport,
-    pub(crate) anchor: RegionKey,
-    pub(crate) points: Vec<[f64; 2]>,
-    pub(crate) width: f64,
-    pub(crate) color: Srgba,
-    pub(crate) erase: bool,
-    pub(crate) warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -837,23 +794,6 @@ pub(crate) fn begin_draft(state: &CanvasUi, viewport: &Viewport, screen: [f64; 2
     Ok(draft)
 }
 
-pub(crate) fn append_draft(draft: &mut DraftStroke, screen: [f64; 2]) -> Result<(), String> {
-    let point = coordinates::screen_to_point(&draft.viewport, screen)
-        .and_then(|point| coordinates::local_at(&draft.anchor, point))
-        .map_err(|error| error.to_string())?;
-    if point.iter().any(|value| value.abs() > scene::MAX_STROKE_LOCAL) {
-        return Err("This stroke reached its local extent. Release the mouse and start another stroke to continue.".into());
-    }
-    if draft.points.last().is_some_and(|last| ((last[0] - point[0]).hypot(last[1] - point[1]) * draft.viewport.camera.zoom) < 0.25) {
-        return Ok(());
-    }
-    if draft.points.len() >= scene::MAX_POINTS {
-        return Err("This stroke reached its sample limit. Release the mouse and start another stroke to continue.".into());
-    }
-    draft.points.push(point);
-    Ok(())
-}
-
 fn commit(app: &mut PhotocraftApp, draft: &DraftStroke) -> bool {
     let accepted = run(
         app,
@@ -892,6 +832,7 @@ pub(crate) fn retry_retained(app: &mut PhotocraftApp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::komaphone_stroke_draft::MAX_FRAME_SAMPLES;
 
     fn viewport() -> Viewport {
         Viewport { camera: coordinates::home(CanvasId::new("11111111111111111111111111111111").unwrap()), width: 1024, height: 768 }

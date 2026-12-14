@@ -1,10 +1,12 @@
 //! Shared canvases: controls and pointer presentation only. All durable changes
 //! use the same engine commands as automation.
+use crate::komaphone_stroke_draft::{CanvasFrameSample, DraftStroke, record_frame_sample};
 use crate::{PhotocraftApp, theme::Tokens};
 use egui::{Rect, Sense};
 use photocraft_engine::scene::{self, Camera, CanvasId, StrokeId, Viewport, shared::TourStop};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 
 mod input;
 mod layers_panel;
@@ -65,6 +67,44 @@ pub enum WorldTool {
     Pan,
 }
 
+/// Tool state for the Shared Canvas workspace.
+/// Unknown fields from legacy persisted `CanvasUi` JSON are ignored so old `UiState`
+/// files continue to deserialize cleanly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorldToolState {
+    pub brush_width: f64,
+    pub color: [f32; 4],
+    pub erase: bool,
+    pub pan: bool,
+    pub lock_width: bool,
+    #[serde(skip)]
+    pub frame_samples: VecDeque<CanvasFrameSample>,
+    #[serde(skip)]
+    previous_frame_time: Option<f64>,
+}
+
+impl Default for WorldToolState {
+    fn default() -> Self {
+        Self {
+            brush_width: 5.0,
+            color: [0.08, 0.12, 0.18, 1.0],
+            erase: false,
+            pan: false,
+            lock_width: false,
+            frame_samples: VecDeque::new(),
+            previous_frame_time: None,
+        }
+    }
+}
+
+impl WorldToolState {
+    /// Retain a bounded measurement ring without persisting transient timings.
+    pub fn record_frame(&mut self, frame: u64, cpu_ms: f64, at_seconds: f64) {
+        record_frame_sample(&mut self.frame_samples, &mut self.previous_frame_time, frame, cpu_ms, at_seconds);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorldUi {
@@ -76,7 +116,7 @@ pub struct WorldUi {
     pub fill_expand: u8,
     pub fill_anti_alias: bool,
     pub fill_all_layers: bool,
-    pub tools: crate::komaphone_canvas::CanvasUi,
+    pub tools: WorldToolState,
     #[serde(skip)]
     pub name: String,
     #[serde(skip)]
@@ -197,7 +237,7 @@ struct Draft {
     account: photocraft_engine::worlds::Account,
     id: StrokeId,
     layer: u8,
-    stroke: crate::komaphone_canvas::DraftStroke,
+    stroke: DraftStroke,
     brush: Option<Box<scene::brush::StrokeBrush>>,
     preview_brush: Option<Box<scene::brush::StrokeBrush>>,
     samples: Vec<scene::brush::StrokeSample>,
@@ -1617,4 +1657,38 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
 }
 fn reviewing(app: &PhotocraftApp) -> bool {
     app.session.worlds.active.as_ref().is_some_and(|active| active.viewer.review.as_ref().is_some_and(|review| review.interval.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_tool_state_deserializes_legacy_canvas_ui_json_and_records_frames() {
+        let legacy = json!({
+            "open": true,
+            "name": "Legacy",
+            "rename": "Old",
+            "bookmark_name": "Spot",
+            "brush_width": 12.5,
+            "color": [0.2, 0.4, 0.6, 1.0],
+            "erase": true,
+            "pan": false,
+            "lock_width": true,
+            "render_ms": 4.2,
+            "drawn_paths": 10,
+            "drawn_points": 200
+        });
+        let mut tools: WorldToolState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(tools.brush_width, 12.5);
+        assert_eq!(tools.color, [0.2, 0.4, 0.6, 1.0]);
+        assert!(tools.erase);
+        assert!(!tools.pan);
+        assert!(tools.lock_width);
+        tools.record_frame(1, 3.0, 1.0);
+        tools.record_frame(2, 4.0, 1.016);
+        assert_eq!(tools.frame_samples.len(), 2);
+        assert_eq!(tools.frame_samples[0].interval_ms, None);
+        assert!((tools.frame_samples[1].interval_ms.unwrap() - 16.0).abs() < 1e-6);
+    }
 }

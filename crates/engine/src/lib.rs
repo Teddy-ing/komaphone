@@ -7,13 +7,11 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod account_cmds;
 mod actions_record;
 pub mod adjust_params;
 mod allocation;
 pub mod build_info;
 mod canvas_geom;
-pub mod canvas_link_cmds;
 pub mod canvases;
 mod channel_clip;
 mod clip_group;

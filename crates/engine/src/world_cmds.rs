@@ -6,6 +6,7 @@ use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::cmd::komaphone_params::{bounded_parse, empty as shared_empty};
 use crate::commands::{CommandSpec, always};
 use crate::{EngineError, Result, Session};
 
@@ -89,44 +90,10 @@ pub(super) fn check_layer_writable(s: &Session, layer: u8) -> Result<()> {
     Ok(())
 }
 fn empty(p: &Value) -> Result<()> {
-    if p.is_null() || p.as_object().is_some_and(|o| o.is_empty()) { Ok(()) } else { Err(error("This world command takes no parameters")) }
+    shared_empty(p, "world")
 }
 fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
-    // Check the already-parsed control payload before serde allocates owned arrays.
-    let mut stack = vec![(value, 0usize)];
-    let mut count = 0usize;
-    let mut bytes = 0usize;
-    while let Some((v, depth)) = stack.pop() {
-        count = count.saturating_add(1);
-        if depth > 24 || count > 65536 || bytes > wire::MAX_REQUEST_BYTES {
-            return Err(error("World command exceeds its bounded parameter budget"));
-        }
-        match v {
-            Value::String(s) => {
-                if s.len() > 8192 {
-                    return Err(error("World parameter string is too long"));
-                }
-                bytes = bytes.saturating_add(s.len());
-            }
-            Value::Array(a) => {
-                if a.len() > photocraft_scene::MAX_POINTS {
-                    return Err(error("World parameter array is too long"));
-                }
-                stack.extend(a.iter().map(|v| (v, depth + 1)));
-            }
-            Value::Object(o) => {
-                if o.len() > 32 {
-                    return Err(error("Too many world parameter fields"));
-                }
-                for (key, v) in o {
-                    bytes = bytes.saturating_add(key.len());
-                    stack.push((v, depth + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    T::deserialize(value).map_err(|e| error(format!("Invalid world parameters: {e}")))
+    bounded_parse(value, "world", wire::MAX_REQUEST_BYTES)
 }
 fn fresh() -> Result<String> {
     #[cfg(not(target_arch = "wasm32"))]

@@ -82,7 +82,7 @@ fn begin_world_draft(
     }
     let start = coordinates::screen_to_point(current, screen).map_err(|error| error.to_string())?;
     let anchor = coordinates::target(current.camera.canvas, start, current.camera.region.depth, current.camera.zoom).map_err(|error| error.to_string())?.region;
-    let mut draft_stroke = crate::komaphone_canvas::DraftStroke {
+    let mut draft_stroke = crate::komaphone_stroke_draft::DraftStroke {
         viewport: current.clone(),
         anchor,
         points: Vec::new(),
@@ -91,7 +91,7 @@ fn begin_world_draft(
         erase: brush.erase,
         warning: None,
     };
-    crate::komaphone_canvas::append_draft(&mut draft_stroke, screen)?;
+    crate::komaphone_stroke_draft::append_draft(&mut draft_stroke, screen)?;
     let smoothing_zoom = if current.camera.zoom.is_finite() && current.camera.zoom > 0.0 { current.camera.zoom as f32 } else { 1.0 };
     let stroke_brush = Box::new(photocraft_engine::world_brush::to_stroke_brush(&brush, smoothing_zoom, false).map_err(|e| e.to_string())?);
     let preview_brush = Box::new(photocraft_engine::world_brush::to_stroke_brush(&brush, smoothing_zoom, true).map_err(|e| e.to_string())?);
@@ -514,7 +514,7 @@ fn move_to(app: &mut PhotocraftApp, point: [f64; 2], now: f64, pen: crate::stylu
             return false;
         }
         let prev_len = draft.stroke.points.len();
-        if let Err(error) = crate::komaphone_canvas::append_draft(&mut draft.stroke, point) {
+        if let Err(error) = crate::komaphone_stroke_draft::append_draft(&mut draft.stroke, point) {
             draft.stroke.warning = Some(error.clone());
             app.ui.world.message = Some(error);
         } else if draft.stroke.points.len() > prev_len {

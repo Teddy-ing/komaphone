@@ -186,7 +186,7 @@ fn env_launch_options_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> 
 /// so `komaphone://` deep links hand off cleanly to an already-running Komaphone window while
 /// keeping portable copies and arbitrary config overrides isolated.
 pub fn launcher_profile_opt_in(is_override_dir: bool, env_value: Option<&str>) -> bool {
-    is_override_dir && env_value.is_some_and(|v| matches!(v.trim(), "1" | "true"))
+    is_override_dir && crate::komaphone_env::is_truthy(env_value)
 }
 
 /// Why this launch runs as its own instance, or `None` to take part in single-instance.

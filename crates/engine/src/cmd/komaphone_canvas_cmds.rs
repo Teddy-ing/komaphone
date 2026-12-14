@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::canvases::{Action, Flight};
+use crate::cmd::komaphone_params::{bounded_parse, empty as shared_empty};
 use crate::commands::{CommandSpec, always};
 use crate::{EngineError, Result, Session};
 
@@ -29,10 +30,10 @@ fn parse<T: serde::de::DeserializeOwned>(p: &Value) -> Result<T> {
     if p.get("name").and_then(Value::as_str).is_some_and(|name| name.len() > photocraft_scene::MAX_NAME_BYTES) {
         return Err(error("Canvas names are limited to 96 UTF-8 bytes"));
     }
-    T::deserialize(p).map_err(|e| error(format!("Invalid canvas request: {e}")))
+    bounded_parse(p, "canvas", photocraft_scene::world_protocol::MAX_REQUEST_BYTES)
 }
 fn empty(p: &Value) -> Result<()> {
-    if p.is_null() || p.as_object().is_some_and(|o| o.is_empty()) { Ok(()) } else { Err(error("This canvas command takes no parameters")) }
+    shared_empty(p, "canvas")
 }
 fn pending(s: &mut Session, action: Action) -> Result<Value> {
     s.canvas_action(action)?;
