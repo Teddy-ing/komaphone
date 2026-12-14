@@ -12,11 +12,11 @@ use std::{
     sync::Arc,
 };
 
-const MAX_DURABLE_STROKES: usize = 1024;
+pub(super) const MAX_DURABLE_STROKES: usize = 1024;
 const MAX_PRESENCE_REQUESTS: usize = 64;
-const MAX_RETAINED_PREVIEWS_PER_CANVAS: usize = 64;
-const MAX_PATCH_BLOB_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const RETAINED_PREVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const MAX_RETAINED_PREVIEWS_PER_CANVAS: usize = 64;
+pub(super) const MAX_PATCH_BLOB_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const RETAINED_PREVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(not(target_arch = "wasm32"))]
 mod activation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +26,14 @@ mod request_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod response;
 mod validation;
+
+mod patch_cache;
+mod prefs;
+mod previews;
+
+pub use patch_cache::{new_patch_id, new_stroke_id};
+use prefs::{CanvasPrefsSync, PendingRemotePrefs};
+pub use previews::{InvitePreview, RetainedPreview};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Account {
@@ -55,53 +63,6 @@ pub struct Canvas {
 pub struct Recovery {
     pub operation: photocraft_scene::shared::WorldOp,
     pub reason: String,
-}
-#[derive(Clone, Debug)]
-pub struct RetainedPreview {
-    pub canvas: CanvasId,
-    pub profile: OwnerId,
-    pub device: DeviceId,
-    pub stroke: photocraft_scene::shared::SharedStroke,
-    pub last_seen: web_time::Instant,
-}
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvitePreview {
-    pub canvas: CanvasId,
-    pub invite: photocraft_scene::shared::OpId,
-    pub name: String,
-    pub owner_label: String,
-    pub member_count: u32,
-    pub expires_at_ms: u64,
-    pub code_or_token: String,
-    pub endpoint: Option<String>,
-}
-
-impl std::fmt::Debug for InvitePreview {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InvitePreview")
-            .field("canvas", &self.canvas)
-            .field("invite", &self.invite)
-            .field("name", &self.name)
-            .field("owner_label", &self.owner_label)
-            .field("member_count", &self.member_count)
-            .field("expires_at_ms", &self.expires_at_ms)
-            .field("code_or_token", &"<redacted>")
-            .field("endpoint", &self.endpoint)
-            .finish()
-    }
-}
-#[derive(Clone, Debug, Default)]
-struct PendingRemotePrefs {
-    reviewed_revision: u64,
-    bookmarks: Vec<Bookmark>,
-    bookmarks_updated_ms: u64,
-}
-#[derive(Clone, Debug, Default)]
-struct CanvasPrefsSync {
-    bookmarks_updated_ms: u64,
-    prefs_dirty: bool,
-    loaded: bool,
-    pending_remote: Option<PendingRemotePrefs>,
 }
 #[derive(Default)]
 pub struct Worlds {
@@ -198,43 +159,6 @@ impl Worlds {
             .len()
             .saturating_add(self.requests.values().filter(|action| matches!(action, wire::Action::Presence { .. } | wire::Action::Peers { .. })).count())
     }
-    pub fn clear_invite_preview(&mut self) {
-        self.invite_preview = None;
-    }
-    pub(crate) fn prefs_snapshot_for_rollback(&self, canvas: CanvasId) -> Option<(u64, bool)> {
-        self.prefs_sync.get(&canvas).map(|s| (s.bookmarks_updated_ms, s.prefs_dirty))
-    }
-    pub(crate) fn restore_prefs_snapshot(&mut self, canvas: CanvasId, prior: Option<(u64, bool)>) {
-        match prior {
-            Some((bookmarks_updated_ms, prefs_dirty)) => {
-                let sync = self.prefs_sync.entry(canvas).or_default();
-                sync.bookmarks_updated_ms = bookmarks_updated_ms;
-                sync.prefs_dirty = prefs_dirty;
-            }
-            None => {
-                self.prefs_sync.remove(&canvas);
-            }
-        }
-    }
-    pub fn sort_canvases(&mut self) {
-        self.items.sort_by(|a, b| {
-            let a_ms = a.updated_ms.max(self.local_mru_ms.get(&a.canvas).copied().unwrap_or(0));
-            let b_ms = b.updated_ms.max(self.local_mru_ms.get(&b.canvas).copied().unwrap_or(0));
-            b_ms.cmp(&a_ms).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.canvas.cmp(&b.canvas))
-        });
-    }
-    pub(crate) fn record_local_mru(&mut self, canvas: CanvasId) {
-        let now = now_utc_ms().max(1);
-        let next = self.local_mru_ms.get(&canvas).copied().unwrap_or(0).max(now);
-        if !self.local_mru_ms.contains_key(&canvas)
-            && self.local_mru_ms.len() >= 16_384
-            && let Some(oldest) = self.local_mru_ms.iter().min_by_key(|(k, v)| (*v, *k)).map(|(k, _)| *k)
-        {
-            self.local_mru_ms.remove(&oldest);
-        }
-        self.local_mru_ms.insert(canvas, next);
-        self.sort_canvases();
-    }
     pub fn status(&self) -> String {
         if self.has_pending_edits() {
             return "Saving locally…".into();
@@ -293,121 +217,8 @@ impl Worlds {
         self.auto_open.clear();
         self.activation = self.activation.saturating_add(1);
     }
-    fn cache_patch_blob(&mut self, canvas: CanvasId, hash: photocraft_scene::shared::media::AssetHash, bytes: Arc<Vec<u8>>) {
-        let key = (canvas, hash);
-        self.pending_patch_blobs.remove(&key);
-        if self.patch_blobs.contains_key(&key) {
-            return;
-        }
-        let size = bytes.len();
-        if size > MAX_PATCH_BLOB_CACHE_BYTES {
-            return;
-        }
-        while self.patch_blobs_bytes.saturating_add(size) > MAX_PATCH_BLOB_CACHE_BYTES {
-            if let Some(oldest) = self.patch_blobs_order.pop_front() {
-                if let Some(evicted) = self.patch_blobs.remove(&oldest) {
-                    self.patch_blobs_bytes = self.patch_blobs_bytes.saturating_sub(evicted.len());
-                }
-            } else {
-                self.patch_blobs.clear();
-                self.patch_blobs_bytes = 0;
-                break;
-            }
-        }
-        self.patch_blobs_bytes = self.patch_blobs_bytes.saturating_add(size);
-        self.patch_blobs.insert(key, bytes);
-        self.patch_blobs_order.push_back(key);
-    }
-    fn record_durable_stroke(&mut self, canvas: CanvasId, stroke_id: photocraft_scene::StrokeId) {
-        let key = (canvas, stroke_id);
-        self.durable_strokes_order.retain(|entry| self.durable_strokes.contains(entry));
-        if self.durable_strokes.contains(&key) {
-            return;
-        }
-        while self.durable_strokes.len() >= MAX_DURABLE_STROKES {
-            if let Some(oldest) = self.durable_strokes_order.pop_front() {
-                self.durable_strokes.remove(&oldest);
-            } else {
-                self.durable_strokes.clear();
-                break;
-            }
-        }
-        if self.durable_strokes.insert(key) {
-            self.durable_strokes_order.push_back(key);
-        }
-    }
-    pub fn prune_retained_peer_previews(&mut self) {
-        let now = web_time::Instant::now();
-        self.retained_peer_previews.retain(|(canvas, _, stroke_id), entry| {
-            if now.saturating_duration_since(entry.last_seen) >= RETAINED_PREVIEW_TTL {
-                return false;
-            }
-            if let Some(active) = self.active.as_ref()
-                && active.info.canvas == *canvas
-                && (active.display.strokes.contains_key(stroke_id) || active.canonical.strokes.contains_key(stroke_id))
-            {
-                return false;
-            }
-            true
-        });
-    }
-    pub fn retain_peer_previews(&mut self, canvas: CanvasId, peers: &[wire::Peer]) {
-        self.prune_retained_peer_previews();
-        let now = web_time::Instant::now();
-        let local_device = self.account.as_ref().map(|a| a.device);
-        let active_for_canvas = self.active.as_ref().filter(|a| a.info.canvas == canvas);
-        for peer in peers {
-            if peer.camera.canvas != canvas || local_device == Some(peer.device) {
-                continue;
-            }
-            let Some(style) = &peer.stroke else {
-                continue;
-            };
-            if peer.preview.is_empty() {
-                continue;
-            }
-            if active_for_canvas.is_some_and(|a| a.display.strokes.contains_key(&style.id) || a.canonical.strokes.contains_key(&style.id)) {
-                self.retained_peer_previews.remove(&(canvas, peer.device, style.id));
-                continue;
-            }
-            let shared = photocraft_scene::shared::SharedStroke {
-                stroke: photocraft_scene::Stroke {
-                    id: style.id,
-                    canvas,
-                    owner: peer.profile,
-                    revision: 0,
-                    anchor: style.anchor,
-                    points: peer.preview.clone(),
-                    width: style.width,
-                    color: style.color,
-                    erase: style.erase,
-                    brush: style.brush.clone(),
-                    samples: style.samples.clone(),
-                    layer: style.layer,
-                },
-                device: peer.device,
-                provenance: None,
-                visible: true,
-                created_revision: 0,
-                changed_revision: 0,
-            };
-            self.retained_peer_previews.insert(
-                (canvas, peer.device, style.id),
-                RetainedPreview { canvas, profile: peer.profile, device: peer.device, stroke: shared, last_seen: now },
-            );
-        }
-        loop {
-            let count = self.retained_peer_previews.keys().filter(|(c, _, _)| *c == canvas).count();
-            if count <= MAX_RETAINED_PREVIEWS_PER_CANVAS {
-                break;
-            }
-            let oldest = self.retained_peer_previews.iter().filter(|((c, _, _), _)| *c == canvas).min_by_key(|(k, v)| (v.last_seen, *k)).map(|(k, _)| *k);
-            let Some(key) = oldest else { break };
-            self.retained_peer_previews.remove(&key);
-        }
-    }
 }
-fn error(value: impl std::fmt::Display) -> EngineError {
+pub(super) fn error(value: impl std::fmt::Display) -> EngineError {
     EngineError::Other(value.to_string())
 }
 pub(crate) fn now_utc_ms() -> u64 {
@@ -459,31 +270,6 @@ fn apply_optimistic_edit(
     let _ = Arc::make_mut(display).apply(&accepted);
 }
 /// Allocate a transient stroke identity before sending its ephemeral preview.
-pub fn new_stroke_id() -> Result<photocraft_scene::StrokeId> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(error)?;
-        photocraft_scene::StrokeId::new(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).map_err(error)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Err(error("Shared drawing requires the native app"))
-    }
-}
-/// Allocate a fresh raster patch identity for Blender or Paint Bucket commits.
-pub fn new_patch_id() -> Result<photocraft_scene::shared::PatchId> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(error)?;
-        photocraft_scene::shared::PatchId::new(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).map_err(error)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Err(error("Shared drawing requires the native app"))
-    }
-}
 impl Session {
     pub fn world_recovery_page(&mut self, after: Option<photocraft_scene::shared::OpId>) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -727,126 +513,6 @@ impl Session {
     }
     pub fn world_reorder_layers(&mut self, canvas: CanvasId, order: [u8; photocraft_scene::shared::LAYER_COUNT], expected_revision: u64) -> Result<()> {
         self.world_edit(canvas, photocraft_scene::shared::Edit::ReorderLayers { order, expected_revision })
-    }
-    /// Non-blocking cache lookup for a content-addressed patch PNG blob.
-    pub fn world_cached_patch_blob(&self, canvas: CanvasId, hash: photocraft_scene::shared::media::AssetHash) -> Option<Arc<Vec<u8>>> {
-        if let Some(bytes) = self.worlds.patch_blobs.get(&(canvas, hash)) {
-            return Some(Arc::clone(bytes));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.worlds.worker.as_ref().and_then(|worker| worker.cached_patch_blob(canvas, hash))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
-    }
-    /// Lookup a patch PNG blob from local memory/worker cache, or enqueue an async fetch if missing.
-    pub fn world_request_patch_blob(&mut self, canvas: CanvasId, hash: photocraft_scene::shared::media::AssetHash) -> Result<Option<Arc<Vec<u8>>>> {
-        if let Some(bytes) = self.world_cached_patch_blob(canvas, hash) {
-            self.worlds.cache_patch_blob(canvas, hash, Arc::clone(&bytes));
-            return Ok(Some(bytes));
-        }
-        let key = (canvas, hash);
-        if self.worlds.pending_patch_blobs.contains(&key) {
-            return Ok(None);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
-            let sequence = worker.read_patch_blob(canvas, hash).map_err(error)?;
-            self.worlds.pending_patch_blobs.insert(key);
-            self.worlds.patch_blob_requests.insert(sequence, key);
-            Ok(None)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Err(error("Shared canvases require the native app"))
-        }
-    }
-    pub fn world_save_view(&mut self) -> Result<()> {
-        let active = self.worlds.active.as_ref().ok_or_else(|| error("Open a shared canvas first"))?;
-        if !self.worlds.view_needs_save() {
-            return Ok(());
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let sync = self.worlds.prefs_sync.get(&active.info.canvas).cloned().unwrap_or_default();
-            let state = photocraft_room_client::world_queue::ViewerState {
-                camera: active.viewer.camera.clone(),
-                bookmarks: active.viewer.bookmarks.clone(),
-                review: active.viewer.review.clone(),
-                bookmarks_updated_ms: sync.bookmarks_updated_ms,
-                prefs_dirty: sync.prefs_dirty,
-                hidden_layers: active.viewer.hidden_layers,
-                active_layer: active.viewer.active_layer.min((photocraft_scene::shared::LAYER_COUNT - 1) as u8),
-            };
-            let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
-            let sequence = worker.send(photocraft_room_client::world_worker::Command::SaveView { canvas: active.info.canvas, state }).map_err(error)?;
-            self.worlds.view_pending.insert(sequence, (active.info.canvas, active.viewer.clone()));
-            self.worlds.pending.insert(sequence);
-            Ok(())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = active;
-            Err(error("Shared canvases require the native app"))
-        }
-    }
-    pub(crate) fn mark_world_prefs_changed(&mut self, canvas: CanvasId, bookmarks_changed: bool) {
-        let sync = self.worlds.prefs_sync.entry(canvas).or_default();
-        sync.prefs_dirty = true;
-        if bookmarks_changed {
-            let now = now_utc_ms().max(1);
-            sync.bookmarks_updated_ms = sync.bookmarks_updated_ms.saturating_add(1).max(now);
-        }
-    }
-    pub(crate) fn push_world_prefs(&mut self, canvas: CanvasId, include_bookmarks: bool) {
-        let Some(active) = self.worlds.active.as_ref().filter(|a| a.info.canvas == canvas) else { return };
-        let reviewed_revision = active.viewer.review.as_ref().map_or(0, |r| r.reviewed_revision);
-        let sync = self.worlds.prefs_sync.get(&canvas).cloned().unwrap_or_default();
-        let (bookmarks, bookmarks_updated_ms) = if include_bookmarks { (Some(active.viewer.bookmarks.clone()), sync.bookmarks_updated_ms) } else { (None, 0) };
-        let _ = self.world_request(wire::Action::PutPrefs { canvas, reviewed_revision, bookmarks, bookmarks_updated_ms });
-    }
-    pub(crate) fn apply_pending_remote_prefs(&mut self, canvas: CanvasId) {
-        let Some(remote) = self.worlds.prefs_sync.get(&canvas).and_then(|s| s.pending_remote.clone()) else {
-            return;
-        };
-        let Some(active) = self.worlds.active.as_mut().filter(|a| a.info.canvas == canvas) else {
-            return;
-        };
-        let mut changed = false;
-        let mut local_reviewed = 0_u64;
-        let mut interval_active = false;
-        if let Some(review) = active.viewer.review.as_mut() {
-            interval_active = review.interval.is_some();
-            let target = review.reviewed_revision.max(remote.reviewed_revision).min(active.canonical.revision);
-            if target > review.reviewed_revision && !interval_active {
-                review.reviewed_revision = target;
-                changed = true;
-            }
-            local_reviewed = review.reviewed_revision;
-        }
-        let canonical_rev = active.canonical.revision;
-        let sync = self.worlds.prefs_sync.entry(canvas).or_default();
-        if remote.bookmarks_updated_ms > sync.bookmarks_updated_ms {
-            active.viewer.bookmarks = remote.bookmarks.clone();
-            sync.bookmarks_updated_ms = remote.bookmarks_updated_ms;
-            changed = true;
-        }
-        let local_bm_ms = sync.bookmarks_updated_ms;
-        let local_ahead = local_reviewed > remote.reviewed_revision || local_bm_ms > remote.bookmarks_updated_ms;
-        sync.prefs_dirty = local_ahead;
-        if !interval_active && canonical_rev >= remote.reviewed_revision {
-            sync.pending_remote = None;
-        }
-        if changed {
-            let _ = self.world_save_view();
-        }
-        if local_ahead {
-            self.push_world_prefs(canvas, local_bm_ms > remote.bookmarks_updated_ms);
-        }
     }
     pub fn poll_worlds(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1100,28 +766,5 @@ impl Session {
         if !self.worlds.prefs_sync.get(&canvas_id).is_some_and(|s| s.loaded) {
             let _ = self.world_request(wire::Action::GetPrefs { canvas: canvas_id });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invite_preview_debug_redacts_code_or_token() {
-        let preview = InvitePreview {
-            canvas: CanvasId::new("11111111111111111111111111111111").unwrap(),
-            invite: photocraft_scene::shared::OpId::new("22222222222222222222222222222222").unwrap(),
-            name: "Studio".into(),
-            owner_label: "Alice".into(),
-            member_count: 3,
-            expires_at_ms: 123_456,
-            code_or_token: "SECRET-TOKEN-VALUE".into(),
-            endpoint: Some("https://komaphone.example".into()),
-        };
-        let rendered = format!("{preview:?}");
-        assert!(!rendered.contains("SECRET-TOKEN-VALUE"));
-        assert!(rendered.contains("<redacted>"));
-        assert!(rendered.contains("Studio"));
     }
 }

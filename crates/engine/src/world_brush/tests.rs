@@ -1,0 +1,514 @@
+use super::rasterize::{AccumTile, BrushTransform, DabSampler, StrokeRenderCtx, deposit_dab_pixel, finalize_single_tile, prepare_assets, sample_texture};
+use super::*;
+use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+use photocraft_color::BlendMode;
+use photocraft_paint::{
+    BrushSettings, Pattern, PatternStyle, TipShape, dynamics::DabGenerator, procedural::chalk_tip, render::texture_combine, rng::hash2, tile::b64_encode,
+};
+use photocraft_scene::brush::{BrushDynamic, BrushMaskMode, BrushPattern, BrushTexture, StrokeSample};
+use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, Viewport, Wide, coordinates};
+use std::collections::BTreeMap;
+
+/// Naive reference rasterizer (sequential, no saturation early-out, no core fast-fill,
+/// no fast-round specialization, full `to_paint_settings`) used as the exact equivalence oracle.
+fn rasterize_reference(stroke: &Stroke, view: &Viewport, density: f32) -> Option<RasterizedBrushStroke> {
+    let brush = stroke.brush.as_deref()?;
+    let xf = BrushTransform::new(stroke, brush, view, density).unwrap();
+    let assets = prepare_assets(brush).unwrap();
+    let settings = to_paint_settings(stroke, brush).unwrap();
+    let smoothing_zoom = brush.smoothing.as_ref().map_or(1.0, |sm| sm.zoom);
+    let mut generator = DabGenerator::new(&settings, smoothing_zoom);
+    let points = stroke_points_in_brush_space(stroke, brush);
+    let mut dabs = Vec::new();
+    let mut duals = Vec::new();
+    generator.push(&points, &mut dabs, &mut duals);
+    generator.finish(&mut dabs, &mut duals);
+
+    let ctx = StrokeRenderCtx::new(stroke, brush, assets, xf);
+    let mut tiles: BTreeMap<(u32, u32), AccumTile> = BTreeMap::new();
+    for (d, dual) in dabs.iter().map(|d| (d, false)).chain(duals.iter().map(|d| (d, true))).take(MAX_STROKE_DABS) {
+        let Some(mut pd) = ctx.prepare_dab(d, dual) else { continue };
+        // Force generic non-specialized path and disable core fast-fill & tile min_cov early-out.
+        pd.fast_round = false;
+        pd.core2 = 0.0;
+        let t0x = pd.x0 / WORLD_BRUSH_TILE;
+        let t1x = (pd.x1 - 1) / WORLD_BRUSH_TILE;
+        let t0y = pd.y0 / WORLD_BRUSH_TILE;
+        let t1y = (pd.y1 - 1) / WORLD_BRUSH_TILE;
+        for ty in t0y..=t1y {
+            for tx in t0x..=t1x {
+                let tile = tiles.entry((tx, ty)).or_insert_with(|| AccumTile::new_dense(ctx.wet, ctx.per_dab_color, ctx.has_dual));
+                tile.min_cov = -1.0; // disable whole-tile early-out
+                let mips = if pd.dual { ctx.assets.dual_tip.as_deref() } else { ctx.assets.tip.as_deref() };
+                let sampler = DabSampler { pd: &pd, dbx: ctx.xf.brush_per_phys_x, dby: ctx.xf.brush_per_phys_y, mips };
+                let tile_x0 = tx * WORLD_BRUSH_TILE;
+                let tile_y0 = ty * WORLD_BRUSH_TILE;
+                let tile_w = ctx.xf.phys_w.saturating_sub(tile_x0).min(WORLD_BRUSH_TILE);
+                let tile_h = ctx.xf.phys_h.saturating_sub(tile_y0).min(WORLD_BRUSH_TILE);
+                let px0 = tile_x0.max(pd.x0);
+                let px1 = (tile_x0 + tile_w).min(pd.x1);
+                let py0 = tile_y0.max(pd.y0);
+                let py1 = (tile_y0 + tile_h).min(pd.y1);
+                let half_w = f64::from(ctx.xf.phys_w) * 0.5;
+                let half_h = f64::from(ctx.xf.phys_h) * 0.5;
+                let dbx = ctx.xf.brush_per_phys_x;
+                let dby = ctx.xf.brush_per_phys_y;
+                let stride = WORLD_BRUSH_TILE as usize;
+                let tex_origin =
+                    pd.tex_tip.then(|| ctx.assets.texture.as_deref().map(|pat| (pat, ctx.xf.tile_tex_origin(px0, py0, pat, pd.tex_scale)))).flatten();
+                let hash_origin = pd.noise.then(|| ctx.xf.tile_hash_origin(px0, py0));
+                for py in py0..py1 {
+                    let dy_base = pd.dab_off_y + (f64::from(py) + 0.5 - half_h) * dby;
+                    let ly = (py - tile_y0) as usize;
+                    let sy_step = py - py0;
+                    let hy = hash_origin.map(|(_, _, hy0, fy0)| ctx.xf.hash_cell_y(hy0, fy0, sy_step, py));
+                    let row_tex_y = tex_origin.map(|(_, (_, ty0))| ty0 + f64::from(sy_step) * dby);
+                    for px in px0..px1 {
+                        let dx_base = pd.dab_off_x + (f64::from(px) + 0.5 - half_w) * dbx;
+                        let Some((mut val, rn)) = sampler.sample(dx_base, dy_base) else { continue };
+                        if val <= 0.0 {
+                            continue;
+                        }
+                        let sx_step = px - px0;
+                        if let (Some((hx0, fx0, _, _)), Some(hy_val)) = (hash_origin, hy)
+                            && val < 1.0
+                        {
+                            let hx_val = ctx.xf.hash_cell_x(hx0, fx0, sx_step, px);
+                            let n = hash2(hx_val, hy_val, NOISE_SALT);
+                            let hard = if n < val { 1.0 } else { 0.0 };
+                            val += (hard - val) * 0.7;
+                        }
+                        if let (Some((pat, (tx0, _))), Some(wy)) = (tex_origin, row_tex_y) {
+                            let wx = tx0 + f64::from(sx_step) * dbx;
+                            val = texture_combine(pd.tex_mode, val, sample_texture(pat, pd.tex_scale, wx, wy), pd.depth);
+                        }
+                        let v = val * pd.alpha;
+                        if v <= 0.0 {
+                            continue;
+                        }
+                        let lx = (px - tile_x0) as usize;
+                        deposit_dab_pixel(tile, ly * stride + lx, &pd, ctx.per_dab_color, v, rn);
+                    }
+                }
+            }
+        }
+    }
+    let out_tiles: Vec<BrushTile> = tiles.iter().filter_map(|(&(tx, ty), tile)| finalize_single_tile(&ctx, tx, ty, tile)).collect();
+    (!out_tiles.is_empty()).then_some(RasterizedBrushStroke {
+        mode: blend_mode_to_paint(brush.mode),
+        behind: brush.behind && !stroke.erase,
+        erase: stroke.erase,
+        aliased: brush.aliased,
+        phys_w: xf.phys_w,
+        phys_h: xf.phys_h,
+        tiles: out_tiles,
+    })
+}
+
+fn test_ids() -> (CanvasId, OwnerId, StrokeId) {
+    (
+        CanvasId::new("11111111111111111111111111111111").unwrap(),
+        OwnerId::new("22222222222222222222222222222222").unwrap(),
+        StrokeId::new("33333333333333333333333333333333").unwrap(),
+    )
+}
+
+fn make_view(canvas: CanvasId, zoom: f64, depth: u8, center_local: [f64; 2]) -> Viewport {
+    let region = RegionKey { depth, x: Wide(0), y: Wide(0) };
+    let pt = coordinates::point(&region, center_local).unwrap();
+    let camera = coordinates::target(canvas, pt, depth, zoom).unwrap();
+    Viewport { camera, width: 320, height: 240 }
+}
+
+fn tiles_map(r: &Option<RasterizedBrushStroke>) -> BTreeMap<(u32, u32), &BrushTile> {
+    let mut m = BTreeMap::new();
+    if let Some(r) = r {
+        for t in &r.tiles {
+            m.insert((t.x0, t.y0), t);
+        }
+    }
+    m
+}
+
+fn max_raster_diff(a: &Option<RasterizedBrushStroke>, b: &Option<RasterizedBrushStroke>) -> f32 {
+    let ma = tiles_map(a);
+    let mb = tiles_map(b);
+    assert_eq!(ma.keys().collect::<Vec<_>>(), mb.keys().collect::<Vec<_>>(), "tile keys differ");
+    let stride = WORLD_BRUSH_TILE as usize;
+    let pixel_at = |t: &BrushTile, lx: usize, ly: usize| -> ([f32; 4], f32) {
+        if let Some(u) = t.uniform_pixel {
+            return u;
+        }
+        let i = ly * stride + lx;
+        (t.pixels.get(i).copied().unwrap_or([0.0; 4]), t.mask.get(i).copied().unwrap_or(0.0))
+    };
+    let mut max_d = 0.0f32;
+    for (k, ta) in &ma {
+        let tb = mb[k];
+        assert_eq!((ta.width, ta.height), (tb.width, tb.height));
+        for ly in 0..ta.height as usize {
+            for lx in 0..ta.width as usize {
+                let (pa, xa) = pixel_at(ta, lx, ly);
+                let (pb, xb) = pixel_at(tb, lx, ly);
+                for c in 0..4 {
+                    max_d = max_d.max((pa[c] - pb[c]).abs());
+                }
+                max_d = max_d.max((xa - xb).abs());
+            }
+        }
+    }
+    max_d
+}
+
+#[test]
+fn optimized_rasterizer_matches_reference_exact_across_brushes_and_zooms() {
+    let (canvas, owner, id) = test_ids();
+    let pts: Vec<[f64; 2]> = (0..25).map(|i| [40.0 + i as f64 * 9.0, 60.0 + (i as f64 * 0.4).sin() * 35.0]).collect();
+    let samples: Vec<StrokeSample> = (0..25).map(|i| StrokeSample { time_ms: i as f64 * 40.0, ..Default::default() }).collect();
+
+    let make_brush = |mut b: BrushSettings| {
+        b.seed = 42;
+        to_stroke_brush(&b, 1.0, false).unwrap()
+    };
+    let mut hard = BrushSettings { size: 30.0, hardness: 1.0, spacing: 0.05, opacity: 1.0, flow: 1.0, ..Default::default() };
+    hard.smoothing.enabled = false;
+    let mut airbrush =
+        BrushSettings { size: 64.0, hardness: 0.0, spacing: 0.10, opacity: 1.0, flow: 0.10, build_up: true, build_up_rate: 25.0, ..Default::default() };
+    airbrush.smoothing.enabled = false;
+    let mut water = BrushSettings { size: 48.0, hardness: 0.3, spacing: 0.10, opacity: 0.8, flow: 0.6, wet_edges: true, ..Default::default() };
+    water.texture.enabled = true;
+    water.texture.pattern = Pattern::Procedural { style: PatternStyle::Paper, size: 128, seed: 7 };
+    water.smoothing.enabled = false;
+    let mut chalk =
+        BrushSettings { size: 36.0, hardness: 1.0, spacing: 0.12, opacity: 0.9, flow: 0.8, tip: TipShape::Sampled(chalk_tip(64, 7)), ..Default::default() };
+    chalk.smoothing.enabled = false;
+    let mut color_dyn = BrushSettings { size: 32.0, hardness: 0.5, spacing: 0.15, opacity: 0.85, flow: 0.5, noise: true, ..Default::default() };
+    color_dyn.color_dynamics.enabled = true;
+    color_dyn.color_dynamics.per_tip = true;
+    color_dyn.color_dynamics.hue_jitter = 0.4;
+    color_dyn.mode = BlendMode::Multiply;
+    color_dyn.smoothing.enabled = false;
+
+    let cases = [
+        ("hard_1x", make_brush(hard.clone()), 1.0, false),
+        ("hard_4x", make_brush(hard.clone()), 4.0, false),
+        ("hard_16x", make_brush(hard), 16.0, false),
+        ("airbrush_4x", make_brush(airbrush.clone()), 4.0, true),
+        ("airbrush_16x", make_brush(airbrush), 16.0, true),
+        ("watercolor_4x", make_brush(water), 4.0, false),
+        ("chalk_4x", make_brush(chalk), 4.0, false),
+        ("colordyn_mult_2x", make_brush(color_dyn), 2.0, false),
+    ];
+
+    for (label, brush, zoom, with_samples) in cases {
+        let stroke = Stroke {
+            id,
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey { depth: 0, x: Wide(0), y: Wide(0) },
+            points: pts.clone(),
+            width: f64::from(brush.authored_size),
+            color: Srgba { rgba: [0.2, 0.5, 0.85, 1.0] },
+            erase: false,
+            brush: Some(Box::new(brush)),
+            samples: with_samples.then(|| samples.clone()),
+            layer: 0,
+        };
+        let view = make_view(canvas, zoom, 0, [140.0, 60.0]);
+        let mut work = 0u64;
+        let opt = rasterize_world_stroke(&stroke, &view, 1.0, &mut work, MAX_BRUSH_WORK_SAMPLES).unwrap();
+        let reference = rasterize_reference(&stroke, &view, 1.0);
+        let diff = max_raster_diff(&opt, &reference);
+        assert!(diff <= 1e-4, "{label}: optimized vs reference max f32 diff = {diff}");
+        if let (Some(a), Some(b)) = (&opt, &reference)
+            && a.is_direct_premul()
+        {
+            let ma = tiles_map(&opt);
+            let mb = tiles_map(&reference);
+            let mut max_u8 = 0u8;
+            for (k, ta) in &ma {
+                let pa = ta.to_premul_rgba8_padded(a.aliased);
+                let pb = mb[k].to_premul_rgba8_padded(b.aliased);
+                for (&xa, &xb) in pa.iter().zip(&pb) {
+                    max_u8 = max_u8.max(xa.abs_diff(xb));
+                }
+            }
+            assert_eq!(max_u8, 0, "{label}: optimized vs reference max u8 diff = {max_u8}");
+        }
+    }
+}
+
+#[test]
+fn custom_non_pow2_pattern_preserves_exact_native_period_past_65536() {
+    let (canvas, owner, id) = test_ids();
+    // 96×96 custom gradient tile (96 does NOT divide 65536) at scale 1.37 -> exact period 131.52.
+    let side = 96u16;
+    let mut pixels = vec![0u8; (side as usize) * (side as usize)];
+    for y in 0..side as usize {
+        for x in 0..side as usize {
+            pixels[y * side as usize + x] = ((x * 255) / (side as usize - 1)) as u8;
+        }
+    }
+    let img = Image::from_u8(u32::from(side), u32::from(side), ChannelLayout::Gray, pixels).unwrap();
+    let png = photocraft_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+    let png_b64 = b64_encode(&png);
+    let scale = 1.37_f32;
+    let period = f64::from(side) * f64::from(scale);
+
+    let make_stroke_at = |x_offset: f64| {
+        let mut b = BrushSettings { size: 40.0, hardness: 1.0, spacing: 0.1, opacity: 1.0, flow: 1.0, ..Default::default() };
+        b.smoothing.enabled = false;
+        let mut sb = to_stroke_brush(&b, 1.0, false).unwrap();
+        sb.texture = Some(BrushTexture {
+            pattern: BrushPattern::Tile { width: side, height: side, png_b64: png_b64.clone() },
+            invert: false,
+            scale,
+            brightness: 0.0,
+            contrast: 0.0,
+            each_tip: false,
+            mode: BrushMaskMode::Multiply,
+            depth: 1.0,
+            depth_jitter: BrushDynamic::default(),
+        });
+        Stroke {
+            id,
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey { depth: 0, x: Wide(0), y: Wide(0) },
+            points: vec![[x_offset, 100.0], [x_offset + 60.0, 100.0]],
+            width: 40.0,
+            color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
+            erase: false,
+            brush: Some(Box::new(sb)),
+            samples: None,
+            layer: 0,
+        }
+    };
+
+    // Shift by an exact multiple of the pattern's native period (`period * 600 = 78,912 > 65,536`).
+    // With an arbitrary 65536 wrap, these two strokes would jump out of phase; with exact
+    // per-pattern period wrapping, their texture phases match identically!
+    let x0 = 50.0;
+    let x1 = x0 + period * 600.0;
+    assert!(x1 > 65536.0 && x1 <= 8192.0 * 10.0);
+    // Use a fine brush_per_local (authored_size = 400, stroke.width = 40 -> 10x) so local coords stay within MAX_STROKE_LOCAL!
+    let mut s0 = make_stroke_at(50.0);
+    s0.brush.as_mut().unwrap().authored_size = 400.0;
+    s0.width = 40.0; // brush_per_local = 10 -> p0 = 50 -> bx = 500
+    let local_shift = (period * 600.0) / 10.0; // 7891.2 local -> 78912 brush units (> 65536!)
+    let mut s1 = make_stroke_at(50.0 + local_shift);
+    s1.brush.as_mut().unwrap().authored_size = 400.0;
+    s1.width = 40.0;
+
+    let v0 = make_view(canvas, 1.0, 0, [80.0, 100.0]);
+    let v1 = make_view(canvas, 1.0, 0, [80.0 + local_shift, 100.0]);
+    let mut w0 = 0u64;
+    let mut w1 = 0u64;
+    let r0 = rasterize_world_stroke(&s0, &v0, 1.0, &mut w0, MAX_BRUSH_WORK_SAMPLES).unwrap();
+    let r1 = rasterize_world_stroke(&s1, &v1, 1.0, &mut w1, MAX_BRUSH_WORK_SAMPLES).unwrap();
+    let diff = max_raster_diff(&r0, &r1);
+    assert!(diff <= 2e-3, "pattern shifted by exact 600*native_period past 65536 drifted by {diff}");
+}
+
+#[test]
+fn live_brush_dirty_tile_cache_matches_full_raster_with_smoothing_tail() {
+    let (canvas, owner, id) = test_ids();
+    let mut b = BrushSettings { size: 32.0, hardness: 0.4, spacing: 0.1, opacity: 0.75, flow: 0.4, wet_edges: true, ..Default::default() };
+    b.smoothing.enabled = true;
+    b.smoothing.amount = 0.6;
+    b.smoothing.catch_up_on_end = true;
+    b.seed = 99;
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let pts: Vec<[f64; 2]> = (0..30).map(|i| [20.0 + i as f64 * 8.0, 40.0 + (i as f64 * 0.3).cos() * 40.0]).collect();
+    let samples: Vec<StrokeSample> = (0..30).map(|i| StrokeSample { time_ms: i as f64 * 16.0, ..Default::default() }).collect();
+    let full_stroke = Stroke {
+        id,
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey { depth: 0, x: Wide(0), y: Wide(0) },
+        points: pts.clone(),
+        width: 32.0,
+        color: Srgba { rgba: [0.8, 0.2, 0.3, 1.0] },
+        erase: false,
+        brush: Some(Box::new(sb)),
+        samples: Some(samples.clone()),
+        layer: 0,
+    };
+    let view = make_view(canvas, 1.0, 0, [140.0, 40.0]);
+    let mut init = full_stroke.clone();
+    init.points = vec![pts[0]];
+    init.samples = Some(vec![samples[0]]);
+    let mut live = LiveWorldBrush::new(&init, &view, 1.0).unwrap();
+    for end in 2..=pts.len() {
+        live.sync_points(&pts[..end], Some(&samples[..end])).unwrap();
+        let _ = live.preview_raster().unwrap();
+    }
+    let live_final = live.preview_raster().unwrap();
+    let mut work = 0u64;
+    let batch_final = rasterize_world_stroke(&full_stroke, &view, 1.0, &mut work, MAX_BRUSH_WORK_SAMPLES).unwrap();
+    let diff = max_raster_diff(&live_final, &batch_final);
+    assert!(diff <= 1e-5, "LiveWorldBrush incremental cache diverged from full raster by {diff}");
+}
+
+#[test]
+fn cp8_deep_zoom_uniform_equivalence_matches_dense_oracle() {
+    let (canvas, owner, id) = test_ids();
+    let pts: Vec<[f64; 2]> = (0..16).map(|i| [-60.0 + i as f64 * 10.0, -20.0 + (i as f64 * 0.35).sin() * 14.0]).collect();
+    let samples: Vec<StrokeSample> = (0..16).map(|i| StrokeSample { time_ms: i as f64 * 16.0, ..Default::default() }).collect();
+    let make_brush = |mut b: BrushSettings| {
+        b.seed = 77;
+        b.smoothing.enabled = false;
+        to_stroke_brush(&b, 1.0, false).unwrap()
+    };
+    let hard = BrushSettings { size: 40.0, hardness: 1.0, spacing: 0.1, opacity: 1.0, flow: 1.0, ..Default::default() };
+    let soft = BrushSettings { size: 48.0, hardness: 0.0, spacing: 0.12, opacity: 0.7, flow: 0.25, ..Default::default() };
+    let airbrush =
+        BrushSettings { size: 50.0, hardness: 0.0, spacing: 0.10, opacity: 1.0, flow: 0.10, build_up: true, build_up_rate: 20.0, ..Default::default() };
+    let mut water = BrushSettings { size: 44.0, hardness: 0.3, spacing: 0.12, opacity: 0.85, flow: 0.6, wet_edges: true, ..Default::default() };
+    water.texture.enabled = true;
+    water.texture.pattern = Pattern::Procedural { style: PatternStyle::Paper, size: 256, seed: 5 };
+    let chalk =
+        BrushSettings { size: 36.0, hardness: 1.0, spacing: 0.12, opacity: 0.9, flow: 0.8, tip: TipShape::Sampled(chalk_tip(64, 5)), ..Default::default() };
+    let mut dissolve_noise = BrushSettings { size: 36.0, hardness: 0.5, spacing: 0.15, opacity: 0.75, flow: 0.5, noise: true, ..Default::default() };
+    dissolve_noise.mode = BlendMode::Dissolve;
+    let mut color_dyn = BrushSettings { size: 38.0, hardness: 0.4, spacing: 0.15, opacity: 0.85, flow: 0.5, ..Default::default() };
+    color_dyn.color_dynamics.enabled = true;
+    color_dyn.color_dynamics.per_tip = true;
+    color_dyn.color_dynamics.hue_jitter = 0.35;
+    color_dyn.mode = BlendMode::Multiply;
+
+    let cases = [
+        ("hard_d6_interior", make_brush(hard.clone()), 6u8, [0.0, 0.0], true),
+        ("hard_d6_rim_aa", make_brush(hard.clone()), 6u8, [-60.0, 0.0], false),
+        ("soft_d6", make_brush(soft), 6u8, [0.0, 0.0], true),
+        ("airbrush_d12", make_brush(airbrush), 12u8, [0.0, 0.0], true),
+        ("watercolor_d6", make_brush(water.clone()), 6u8, [0.0, 0.0], true),
+        ("watercolor_d12", make_brush(water), 12u8, [0.0, 0.0], true),
+        ("chalk_d12", make_brush(chalk), 12u8, [0.0, 0.0], true),
+        ("dissolve_noise_d6", make_brush(dissolve_noise), 6u8, [0.0, 0.0], true),
+        ("colordyn_mult_d12", make_brush(color_dyn), 12u8, [0.0, 0.0], true),
+    ];
+
+    for (label, sb, depth, center_local, expect_uniform) in cases {
+        let stroke = Stroke {
+            id,
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey { depth: 0, x: Wide(0), y: Wide(0) },
+            points: pts.clone(),
+            width: f64::from(sb.authored_size),
+            color: Srgba { rgba: [0.18, 0.44, 0.82, 1.0] },
+            erase: false,
+            brush: Some(Box::new(sb)),
+            samples: Some(samples.clone()),
+            layer: 0,
+        };
+        let view = make_view(canvas, 1.0, depth, center_local);
+        let mut work = 0u64;
+        let fast = rasterize_world_stroke(&stroke, &view, 1.0, &mut work, MAX_BRUSH_WORK_SAMPLES).unwrap();
+        let oracle = rasterize_reference(&stroke, &view, 1.0);
+        let diff = max_raster_diff(&fast, &oracle);
+        assert!(diff <= 1e-4, "{label}: uniform fast path diverged from dense oracle by {diff}");
+        if expect_uniform && let Some(ref f) = fast {
+            assert!(f.tiles.iter().any(|t| t.uniform_pixel.is_some()), "{label}: expected uniform sub-tile shortcut to engage at depth {depth}");
+        }
+        if let (Some(fa), Some(or)) = (&fast, &oracle) {
+            let ma = tiles_map(&fast);
+            let mb = tiles_map(&oracle);
+            for (k, ta) in &ma {
+                let pa = ta.to_premul_rgba8_padded(fa.aliased);
+                let pb = mb[k].to_premul_rgba8_padded(or.aliased);
+                let max_u8 = pa.iter().zip(&pb).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+                assert_eq!(max_u8, 0, "{label}: RGBA8 delta {max_u8} != 0 vs dense oracle");
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition() {
+    use photocraft_scene::spatial::{TILE_PHYSICAL, TileKey, select_target_lod};
+    let (canvas, owner, id) = test_ids();
+    let view = make_view(canvas, 1.0, 0, [80.0, 60.0]);
+    let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+    let tile = TileKey::new(lod, 0, 0).unwrap();
+
+    // Prepare a partial-opacity paint stroke on a transparent layer, plus a white-paper RGBA8 base.
+    let mut paint_b = BrushSettings { size: 32.0, hardness: 0.7, spacing: 0.1, opacity: 0.8, color: [0.1, 0.3, 0.9, 1.0], ..Default::default() };
+    paint_b.smoothing.enabled = false;
+    let paint_sb = to_stroke_brush(&paint_b, 1.0, false).unwrap();
+    let paint_stroke = Stroke {
+        id,
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[30.0, 60.0], [130.0, 60.0]],
+        width: 32.0,
+        color: Srgba { rgba: paint_b.color },
+        erase: false,
+        brush: Some(Box::new(paint_sb)),
+        samples: None,
+        layer: 0,
+    };
+    let mut work = 0u64;
+    let paint_raster = rasterize_world_stroke_in_tile(&paint_stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap().unwrap();
+    let side = TILE_PHYSICAL as usize;
+    let mut layer = vec![[0.0f32; 4]; side * side];
+    composite_brush_onto_layer(&paint_raster, &mut layer, TILE_PHYSICAL, |_| {});
+    let mut paper = vec![[1.0f32; 4]; side * side];
+    for (dst, src) in paper.iter_mut().zip(&layer) {
+        let inv = 1.0 - src[3];
+        for ch in 0..4 {
+            dst[ch] = (src[ch] + dst[ch] * inv).clamp(0.0, 1.0);
+        }
+    }
+    let base_rgba8 = pack_world_tile_rgba8(tile, &paper, false);
+
+    // Now build a LiveTileBrush for a 50% shared-paper eraser crossing the stroke.
+    let mut erase_b = BrushSettings { size: 28.0, hardness: 0.6, spacing: 0.1, opacity: 0.5, erase: true, ..Default::default() };
+    erase_b.smoothing.enabled = false;
+    let erase_sb = to_stroke_brush(&erase_b, 1.0, false).unwrap();
+    let erase_id = StrokeId::new("44444444444444444444444444444444").unwrap();
+    let erase_stroke = Stroke {
+        id: erase_id,
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[80.0, 20.0], [80.0, 100.0]],
+        width: 28.0,
+        color: Srgba { rgba: [0.0; 4] },
+        erase: true,
+        brush: Some(Box::new(erase_sb)),
+        samples: None,
+        layer: 0,
+    };
+    let mut live_tile_brush = LiveTileBrush::new(&erase_stroke, tile.lod).unwrap();
+    live_tile_brush.prepare_tiles(&[tile]).unwrap();
+    let (_, erase_raster) = live_tile_brush.get_prepared_tile(tile).unwrap();
+
+    let fast_rgba8 = composite_brush_onto_rgba8_tile(tile, erase_raster, &base_rgba8, false);
+
+    // Reference: erase transparent `layer` and composite once over white paper `[1.0; 4]`.
+    composite_brush_onto_layer(erase_raster, &mut layer, TILE_PHYSICAL, |_| {});
+    let mut ref_paper = vec![[1.0f32; 4]; side * side];
+    for (dst, src) in ref_paper.iter_mut().zip(&layer) {
+        let inv = 1.0 - src[3];
+        for ch in 0..4 {
+            dst[ch] = (src[ch] + dst[ch] * inv).clamp(0.0, 1.0);
+        }
+    }
+    let ref_rgba8 = pack_world_tile_rgba8(tile, &ref_paper, false);
+
+    for (a, b) in fast_rgba8.iter().zip(&ref_rgba8) {
+        assert!(a.abs_diff(*b) <= 1, "shared-paper live eraser diverged from transparent layer: {a} vs {b}");
+    }
+    // Center intersection (physical ~82, 62) must be lighter than original blue stroke.
+    let center_off = (62 * side + 82) * 4;
+    assert!(fast_rgba8[center_off] > base_rgba8[center_off], "eraser must lighten stroke toward white paper");
+}

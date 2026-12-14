@@ -342,9 +342,8 @@ fn resolve_system_viewer(instant: DateTime<Utc>) -> (ResolvedZone, ClockFormat) 
 
 #[cfg(target_arch = "wasm32")]
 fn resolve_system_viewer(_instant: DateTime<Utc>) -> (ResolvedZone, ClockFormat) {
-    // UTC+0 is always valid; `FixedOffset::east_opt(0)` cannot fail.
-    #[allow(clippy::expect_used)]
-    let utc = FixedOffset::east_opt(0).expect("UTC offset 0 is always valid");
+    use chrono::Offset;
+    let utc = Utc.fix();
     (ResolvedZone { offset: utc, label: Some("UTC"), is_utc_fallback: true }, ClockFormat::Hour12)
 }
 
