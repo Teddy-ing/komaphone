@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::curve::ResponseCurve;
 use crate::mixer::MixerSettings;
+use crate::smudge::SmudgeSettings;
 use crate::tile::{GrayTile, StoredTile};
 
 /// Largest brush diameter accepted by the rasterizer and brush controls.
@@ -617,6 +618,9 @@ pub struct BrushSettings {
     pub locks: SectionLocks,
     /// Mixer Brush options (Wet, Load, Mix, Flow, Sample All Layers) used by `paint.mixerBrush`.
     pub mixer: MixerSettings,
+    /// Color Smudge / Blender options (`None` for standard painting brushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smudge: Option<SmudgeSettings>,
     /// Random seed for jitters (commands derive it from the stroke when not given), so strokes replay.
     pub seed: u64,
 }
@@ -660,6 +664,7 @@ impl Default for BrushSettings {
             protect_texture: false,
             locks: SectionLocks::default(),
             mixer: MixerSettings::default(),
+            smudge: None,
             seed: 0,
         }
     }

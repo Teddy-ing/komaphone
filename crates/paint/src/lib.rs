@@ -30,6 +30,7 @@ pub mod render;
 pub mod replace;
 pub mod retouch;
 pub mod rng;
+pub mod smudge;
 pub mod symmetry;
 pub mod tile;
 
@@ -40,6 +41,7 @@ pub use brush::{
 pub use curve::ResponseCurve;
 pub use mixer::MixerSettings;
 pub use render::{BrushContext, StrokeRenderer, UnionLive, grid_center, grid_square, render_stroke};
+pub use smudge::{SmudgeCanvas, SmudgeMode, SmudgeSession, SmudgeSettings, apply_blend_patch, apply_smudge_stroke, apply_smudge_stroke_masked};
 pub use tile::{GrayTile, StoredTile};
 
 /// One input sample. Missing stylus data defaults to "mouse": full pressure, no tilt/rotation.

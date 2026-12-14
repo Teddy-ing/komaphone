@@ -210,6 +210,7 @@ macro_rules! brush_params {
 }
 
 mod clone;
+mod color_smudge;
 mod dab;
 mod heal;
 mod sampling;
@@ -366,6 +367,18 @@ pub fn specs() -> Vec<CommandSpec> {
             params: brush_params!(r#","strength":1..100=50,"fingerPainting":bool=false (starts with the foreground colour),"sampleAllLayers":bool=false"#),
             enabled: has_pixel_layer,
             run: |s, p| dab_cmd(s, p, "paint.smudge"),
+            journal: true,
+        },
+        CommandSpec {
+            id: "retouch.colorSmudge",
+            label: "Color Smudge",
+            menu: &[],
+            shortcut: None,
+            params: brush_params!(
+                r##","preset":string?,"brush":object?,"smudge":object?,"mode":"blur|dulling|smearing"="dulling","smudgeLength":0..1=0.72,"smudgeRadius":0..1=0.45,"colorRate":0..1=0,"sampleAllLayers":bool=false,"color":[r,g,b,a?]|"#rrggbb(aa)"?=foreground,"seed":u64? → {"damage"}"##
+            ),
+            enabled: has_pixel_layer,
+            run: color_smudge::run,
             journal: true,
         },
         CommandSpec {

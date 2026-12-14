@@ -9,9 +9,10 @@ use crate::brush::{
     TipShape, Transfer,
 };
 use crate::procedural::{bristle_tip, chalk_tip, charcoal_tip, grass_tip, leaf_tip, rake_tip, spatter_tip, sponge_tip, star_tip};
+use crate::smudge::{SmudgeMode, SmudgeSettings};
 
 /// Preset groups, in panel order.
-pub const GROUPS: [&str; 4] = ["General", "Dry Media", "Wet Media", "Special Effects"];
+pub const GROUPS: [&str; 5] = ["General", "Dry Media", "Wet Media", "Special Effects", "Blenders"];
 
 fn preset(group: &str, name: &str, brush: BrushSettings) -> BrushPreset {
     BrushPreset { name: name.to_string(), brush, builtin: true, group: group.to_string(), folder: Vec::new(), captures: Default::default() }
@@ -438,6 +439,89 @@ impl Texture {
     }
 }
 
+/// Built-in Krita-style Color Smudge / Blender presets (group `"Blenders"`).
+pub fn blender_presets() -> Vec<BrushPreset> {
+    let base = BrushSettings { pressure_size: false, spacing: 0.25, ..Default::default() };
+    let g = |n: &str, b: BrushSettings| preset("Blenders", n, b);
+    vec![
+        g(
+            "Blender Blur",
+            BrushSettings {
+                size: 48.0,
+                hardness: 0.0,
+                spacing: 0.12,
+                smudge: Some(SmudgeSettings { mode: SmudgeMode::Blur, smudge_length: 0.55, smudge_radius: 0.85, color_rate: 0.0, sample_all_layers: false }),
+                ..base.clone()
+            },
+        ),
+        g(
+            "Blender Basic",
+            BrushSettings {
+                size: 40.0,
+                hardness: 0.35,
+                spacing: 0.08,
+                smudge: Some(SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.72, smudge_radius: 0.45, color_rate: 0.0, sample_all_layers: false }),
+                ..base.clone()
+            },
+        ),
+        g(
+            "Blender Knife Edge",
+            BrushSettings {
+                size: 48.0,
+                hardness: 0.90,
+                roundness: 0.12,
+                spacing: 0.06,
+                shape_dynamics: ShapeDynamics { enabled: true, angle: Dynamic::controlled(Control::Direction), ..Default::default() },
+                smudge: Some(SmudgeSettings {
+                    mode: SmudgeMode::Smearing,
+                    smudge_length: 0.88,
+                    smudge_radius: 0.15,
+                    color_rate: 0.0,
+                    sample_all_layers: false,
+                }),
+                ..base.clone()
+            },
+        ),
+        g(
+            "Blender Textured Soft",
+            BrushSettings {
+                size: 48.0,
+                tip: TipShape::Sampled(chalk_tip(64, 17)),
+                spacing: 0.14,
+                texture: paper(17, 0.55),
+                smudge: Some(SmudgeSettings {
+                    mode: SmudgeMode::Smearing,
+                    smudge_length: 0.68,
+                    smudge_radius: 0.35,
+                    color_rate: 0.0,
+                    sample_all_layers: false,
+                }),
+                ..base.clone()
+            },
+        ),
+        g(
+            "Blender Rake",
+            BrushSettings {
+                size: 64.0,
+                tip: TipShape::Sampled(rake_tip(64, 23, 5)),
+                // `rake_tip` places its row of bristles along the tip X axis; rotating 90° keeps
+                // the bristles swept perpendicular to `Control::Direction`.
+                angle: 90.0,
+                spacing: 0.08,
+                shape_dynamics: ShapeDynamics { enabled: true, angle: Dynamic::controlled(Control::Direction), ..Default::default() },
+                smudge: Some(SmudgeSettings {
+                    mode: SmudgeMode::Smearing,
+                    smudge_length: 0.85,
+                    smudge_radius: 0.10,
+                    color_rate: 0.0,
+                    sample_all_layers: false,
+                }),
+                ..base
+            },
+        ),
+    ]
+}
+
 /// The built-in preset set, in display order (grouped by [`GROUPS`]).
 pub fn builtin() -> Vec<BrushPreset> {
     let base = BrushSettings { pressure_size: false, spacing: 0.25, ..Default::default() };
@@ -445,6 +529,7 @@ pub fn builtin() -> Vec<BrushPreset> {
     v.extend(dry_media(&base));
     v.extend(wet_media(&base));
     v.extend(special_effects(&base));
+    v.extend(blender_presets());
     v
 }
 
@@ -460,14 +545,16 @@ mod tests {
     #[test]
     fn builtins_are_grouped_and_unique() {
         let v = builtin();
-        assert!((30..=40).contains(&v.len()), "{}", v.len());
+        assert!((35..=50).contains(&v.len()), "{}", v.len());
         let mut names: Vec<&str> = v.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), v.len(), "duplicate preset names");
         for g in GROUPS {
-            assert!(v.iter().filter(|p| p.group == g).count() >= 6, "{g}");
+            assert!(v.iter().filter(|p| p.group == g).count() >= 5, "{g}");
         }
+        assert_eq!(blender_presets().len(), 5);
+        assert!(blender_presets().iter().all(|p| p.group == "Blenders" && p.brush.smudge.is_some()));
         assert!(v.iter().all(|p| p.builtin && GROUPS.contains(&p.group.as_str())));
         // Groups are contiguous, in panel order.
         let order: Vec<usize> = v.iter().filter_map(|p| GROUPS.iter().position(|g| *g == p.group)).collect();
