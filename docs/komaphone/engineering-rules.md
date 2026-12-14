@@ -1,6 +1,6 @@
 # Komaphone Engineering Rules & Operational Checklists
 
-Practical guardrails derived from real Komaphone incidents (`HIC-01..HIC-13`). Keep these rules concise, enforceable, and current whenever a new recurring failure mode is resolved.
+Practical guardrails derived from real Komaphone incidents (`HIC-01..HIC-14`). Keep these rules concise, enforceable, and current whenever a new recurring failure mode is resolved.
 
 ---
 

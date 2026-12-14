@@ -393,7 +393,55 @@ fn non_test_code_lines(src: &str) -> Vec<(usize, String)> {
 }
 
 fn is_cfg_test_attr(compact: &str) -> bool {
-    compact == "#[cfg(test)]" || compact.starts_with("#[cfg(test)]")
+    let Some(rest) = compact.strip_prefix("#[cfg(") else {
+        return false;
+    };
+    let Some((inner, _)) = split_balanced_parens(rest) else {
+        return false;
+    };
+    if inner == "test" {
+        return true;
+    }
+    if let Some(all_inner) = inner.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        return split_top_level_commas(all_inner).any(|item| item == "test");
+    }
+    false
+}
+
+fn split_balanced_parens(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 1usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[..idx], &s[idx + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts.into_iter()
 }
 
 fn is_attribute_only(compact: &str) -> bool {
@@ -616,10 +664,10 @@ mod tests {
     fn valid_baseline_passes_all_six_checks_and_ignores_cfg_test_and_comments() {
         let tree = TempTree::new();
         tree.write_valid_baseline();
-        // Comments & inline #[cfg(test)] blocks must not trigger false positives.
+        // Comments & inline #[cfg(test)] / #[cfg(all(test, ...))] blocks must not trigger false positives.
         tree.write(
             "crates/room-client/src/store.rs",
-            b"// Connection::open\n#[cfg(test)]\nmod tests {\n    #[allow(clippy::unwrap_used)]\n    fn t() { let _ = Connection::open(\"x\").unwrap(); }\n}\n",
+            b"// Connection::open\n#[cfg(test)]\nmod tests {\n    #[allow(clippy::unwrap_used)]\n    fn t() { let _ = Connection::open(\"x\").unwrap(); }\n}\n#[cfg(all(test, not(target_arch = \"wasm32\")))]\nmod native_tests {\n    #[allow(clippy::expect_used)]\n    fn t2() { let _ = Connection::open(\"y\").expect(\"ok\"); }\n}\n",
         );
         tree.write(
             "scripts/komaphone/k65-launcher/src/main.rs",
@@ -689,6 +737,11 @@ mod tests {
         check_never_panic_and_unsafe(&tree.root, &mut v).unwrap();
         assert!(v.iter().any(|m| m.contains("[5:crate-root]") && m.contains("crates/party/src/lib.rs")));
         assert!(v.iter().any(|m| m.contains("[5:never-panic]") && m.contains("komaphone_time.rs:2")));
+        assert!(is_cfg_test_attr("#[cfg(test)]"));
+        assert!(is_cfg_test_attr("#[cfg(all(test,windows))]"));
+        assert!(is_cfg_test_attr("#[cfg(all(not(target_arch=\"wasm32\"),test))]"));
+        assert!(!is_cfg_test_attr("#[cfg(not(test))]"));
+        assert!(!is_cfg_test_attr("#[cfg(all(not(test),windows))]"));
     }
 
     #[test]
