@@ -427,7 +427,18 @@ fn reconnect_over_http(pause_during_ack: bool) {
         wait_worker_status(&worker, |status| !status.polling && status.pending == 3);
         assert!(received_rx.recv_timeout(Duration::from_millis(350)).is_err(), "a newer explicit pause fences the old reply and all following HTTP");
     } else {
-        let uploaded = received_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Under heavy CPU load, >= 250ms (`ROOM_HTTP_POLL_FALLBACK`) may elapse between the initial
+        // poll and post-Disconnect ack, so `network_step_with_ws` may legitimately emit an intervening
+        // periodic Poll before dequeuing `art_id` from the outbox.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let uploaded = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let request = received_rx.recv_timeout(remaining).unwrap();
+            if matches!(request.operation, Operation::Poll { .. }) {
+                continue;
+            }
+            break request;
+        };
         assert_eq!(uploaded.request_id, art_id);
         assert!(uploaded.operation == art);
         assert!(

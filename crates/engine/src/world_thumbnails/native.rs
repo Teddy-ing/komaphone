@@ -108,7 +108,7 @@ fn same_grant(stored: &Key, current: &Key) -> bool {
         && stored.info.revision <= current.info.revision
 }
 fn is_blank_thumbnail(thumb: &Thumbnail) -> bool {
-    thumb.rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255])
+    thumb.rgba.as_chunks::<4>().0.iter().all(|&px| px == [255, 255, 255, 255])
 }
 
 impl State {

@@ -521,14 +521,14 @@ impl BrushTile {
             }
             for (ly, dst_row) in out.chunks_exact_mut(stride * 4).take(h).enumerate() {
                 let py = (self.y0 as usize + ly) as i32;
-                let dst_chunks = dst_row.chunks_exact_mut(4).take(w);
+                let dst_chunks = dst_row.as_chunks_mut::<4>().0.iter_mut().take(w);
                 if aliased {
                     let a = (px_val[3].clamp(0.0, 1.0) * 255.0).round() as u8;
                     let r = ((px_val[0].clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
                     let g = ((px_val[1].clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
                     let b = ((px_val[2].clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
                     for slot in dst_chunks {
-                        slot.copy_from_slice(&[r, g, b, a]);
+                        *slot = [r, g, b, a];
                     }
                 } else {
                     for (lx, slot) in dst_chunks.enumerate() {
@@ -547,7 +547,7 @@ impl BrushTile {
         for (ly, (src_row, dst_row)) in self.pixels.chunks_exact(stride).zip(out.chunks_exact_mut(stride * 4)).take(h).enumerate() {
             let py = (self.y0 as usize + ly) as i32;
             let src_slice = src_row.get(..w).unwrap_or_default();
-            let dst_chunks = dst_row.chunks_exact_mut(4).take(w);
+            let dst_chunks = dst_row.as_chunks_mut::<4>().0.iter_mut().take(w);
             if aliased {
                 for (px_val, slot) in src_slice.iter().zip(dst_chunks) {
                     if px_val[3] <= 0.0 {
@@ -1060,9 +1060,9 @@ fn accum_round_early_out(tile: &mut AccumTile, ctx: &StrokeRenderCtx, span: &Til
             let u_row = dx0_f * pd.a_ux + dy_f * pd.a_uy;
             let v_row = dx0_f * pd.a_vx + dy_f * pd.a_vy;
             let row = tile.cov.get_mut(ly * stride + span.lx0..ly * stride + span.lx1).unwrap_or_default();
-            let mut chunks = row.chunks_exact_mut(4);
+            let (chunks, rem) = row.as_chunks_mut::<4>();
             let mut base_i = 0_u32;
-            for chunk in &mut chunks {
+            for chunk in chunks {
                 let mut us = [0.0_f32; 4];
                 let mut vs = [0.0_f32; 4];
                 for lane in 0..4 {
@@ -1081,7 +1081,7 @@ fn accum_round_early_out(tile: &mut AccumTile, ctx: &StrokeRenderCtx, span: &Til
                 }
                 base_i += 4;
             }
-            for (k, cov_slot) in chunks.into_remainder().iter_mut().enumerate() {
+            for (k, cov_slot) in rem.iter_mut().enumerate() {
                 let lf = (base_i + k as u32) as f32;
                 let u = u_row + lf * du_dx;
                 let v = v_row + lf * dv_dx;
@@ -1802,7 +1802,7 @@ pub fn pack_world_tile_rgba8(tile: photocraft_scene::spatial::TileKey, pixels: &
     let base_wy = tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
     for (ly, (src_row, dst_row)) in pixels.chunks_exact(side).zip(out.chunks_exact_mut(side * 4)).take(side).enumerate() {
         let wy = base_wy.wrapping_add(ly as i128);
-        for (lx, (px_val, slot)) in src_row.iter().zip(dst_row.chunks_exact_mut(4)).enumerate() {
+        for (lx, (px_val, slot)) in src_row.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()).enumerate() {
             if px_val[3] <= 0.0 {
                 continue;
             }

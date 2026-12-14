@@ -336,7 +336,7 @@ impl WorldRenderer {
                         } else if let Some(projected) = render::project(stroke, view).map_err(other)? {
                             let mesh =
                                 round::mesh(&projected.paths, projected.width, [view.width, view.height], 1.0, round::MAX_MESH_VERTICES).map_err(other)?;
-                            for triangle in mesh.indices.chunks_exact(3) {
+                            for triangle in mesh.indices.as_chunks::<3>().0 {
                                 let a = mesh.vertices.get(triangle[0] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
                                 let b = mesh.vertices.get(triangle[1] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;
                                 let c = mesh.vertices.get(triangle[2] as usize).ok_or_else(|| error("Invalid stroke triangle"))?;

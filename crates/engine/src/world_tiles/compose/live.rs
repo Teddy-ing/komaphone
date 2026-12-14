@@ -384,7 +384,9 @@ fn composite_live_stroke_onto_rgba8(
     }
     let mut out = if base_rgba8.len() == TILE_PIXELS * 4 {
         base_rgba8
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, f32::from(c[3]) / 255.0])
             .collect::<Vec<_>>()
     } else {

@@ -36,7 +36,7 @@ fn validate_mesh(mesh: &StrokeMesh, budget: usize) {
 /// Non-grid-aligned probe positions avoid double-counting shared triangle edges.
 fn coverage_at(mesh: &StrokeMesh, point: [f64; 2]) -> f64 {
     let mut result = 0.0;
-    for indices in mesh.indices.chunks_exact(3) {
+    for indices in mesh.indices.as_chunks::<3>().0 {
         let vertices = [&mesh.vertices[indices[0] as usize], &mesh.vertices[indices[1] as usize], &mesh.vertices[indices[2] as usize]];
         let a = vertices[0].position.map(f64::from);
         let b = vertices[1].position.map(f64::from);

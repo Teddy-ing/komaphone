@@ -583,8 +583,13 @@ pub fn gif_bytes_with(bundle: &GalleryBundle, chain: u8, options: AnimationOptio
 fn gif_frame(image: &RoomImage, delay_cs: u16) -> Result<photocraft_codecs::web::GifFrame> {
     use photocraft_algo::quantize::{self, Dither, Forced, PaletteKind};
     valid_image(image.width, image.height, image.rgba.len())?;
-    let mut pixels: Vec<[f32; 4]> =
-        image.rgba.chunks_exact(4).map(|p| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0, f32::from(p[3]) / 255.0]).collect();
+    let mut pixels: Vec<[f32; 4]> = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0, f32::from(p[3]) / 255.0])
+        .collect();
     let visible: Vec<[f32; 4]> = pixels.iter().filter(|p| p[3] >= 0.5).map(|p| [p[0], p[1], p[2], 1.0]).collect();
     let input = if visible.is_empty() { &pixels } else { &visible };
     // Reserve a transparent index even for opaque frames. The shared encoder uses
