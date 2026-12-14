@@ -104,6 +104,7 @@ fn make_stroke(c: CanvasId, author: u128, id_num: u128) -> Stroke {
         width: 5.0,
         color: Srgba { rgba: [0.2, 0.4, 0.8, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     }
@@ -360,6 +361,11 @@ async fn probe_1_schema6_to_7_migration_backup_receipt_rollback_and_http_426() {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
+             DROP TABLE IF EXISTS world_canvas_blobs;
+             DROP TABLE IF EXISTS world_patch_staging;
+             DROP TABLE IF EXISTS world_patches_idx;
+             DROP TABLE IF EXISTS world_object_layers;
+             DROP TABLE IF EXISTS world_layers_state;
              DROP TABLE profile_prefs;
              DROP INDEX IF EXISTS world_invites_short_code_idx;
              CREATE TABLE world_invites_v6(canvas TEXT NOT NULL REFERENCES worlds(id), id TEXT NOT NULL, recipient TEXT NOT NULL, verifier TEXT NOT NULL, expires INTEGER NOT NULL, status INTEGER NOT NULL CHECK(status IN (0,1,2)), PRIMARY KEY(canvas,id));
@@ -398,11 +404,11 @@ async fn probe_1_schema6_to_7_migration_backup_receipt_rollback_and_http_426() {
         assert_eq!(acct_count, 1);
     }
 
-    // Verify migrated DB has user_version=7, world_schema=7, and 100% preserved OIDC, devices, rooms, worlds, grants, invites.
+    // Verify migrated DB has user_version=8, world_schema=8, and 100% preserved OIDC, devices, rooms, worlds, grants, invites.
     {
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0)).unwrap(), 7);
-        assert_eq!(conn.query_row::<u32, _, _>("SELECT version FROM world_schema", [], |r| r.get(0)).unwrap(), 7);
+        assert_eq!(conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0)).unwrap(), 8);
+        assert_eq!(conn.query_row::<u32, _, _>("SELECT version FROM world_schema", [], |r| r.get(0)).unwrap(), 8);
         let sub_prof: String = conn
             .query_row("SELECT profile FROM identity_accounts WHERE issuer='https://accounts.google.com' AND subject='google-sub-alice'", [], |r| r.get(0))
             .unwrap();

@@ -228,6 +228,7 @@ fn build_anim4500_archive(helper_owner: OwnerId, helper_device: DeviceId) -> (Ve
             id: MediaId::new(&hex(8800 + m_idx)).unwrap(),
             canvas: src_canvas,
             owner: helper_owner,
+            layer: 0,
             anchor: RegionKey::default(),
             offset: if m_idx == 0 { [-100.0, -70.0] } else { [10.0, -35.0] },
             width: 140.0,
@@ -286,6 +287,7 @@ fn build_anim4500_archive(helper_owner: OwnerId, helper_device: DeviceId) -> (Ve
             width: f64::from(brush.authored_size),
             color: Srgba { rgba: palette[(i % 4) as usize] },
             erase: i.is_multiple_of(37),
+            layer: 0,
             brush: Some(Box::new(brush)),
             samples: None,
         };
@@ -333,6 +335,7 @@ fn brush_stroke_60pt(c: CanvasId, author: OwnerId, seq: u64) -> Stroke {
         width: 14.0,
         color: Srgba { rgba: [0.20, 0.45, 0.80, 0.75] },
         erase: seq.is_multiple_of(23),
+        layer: 0,
         brush: Some(Box::new(StrokeBrush { authored_size: 14.0, hardness: 0.45, opacity: 0.75, flow: 0.55, seed: seq.max(1), ..Default::default() })),
         samples: Some(samples),
     }

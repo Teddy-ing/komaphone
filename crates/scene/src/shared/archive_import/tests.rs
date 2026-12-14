@@ -47,6 +47,7 @@ fn populated(artists: u128) -> WorldState {
             erase: n == 2,
             brush: None,
             samples: None,
+            layer: 0,
         };
         // Device order intentionally differs from event/author order.
         append(&mut world, 10 + n, 1000 + artists - n, Edit::AddStroke { stroke });
@@ -217,8 +218,15 @@ fn actor_bound_rejects_129_without_mutation_and_worst_page_fits_response_budget(
     assert_eq!(source.canonical_hash().unwrap(), before);
     let mut accepted = populated(128).import_to(canvas(2), owner(900)).unwrap();
     let origin = accepted.import_origin.as_mut().unwrap();
-    origin.limits =
-        Limits { max_operations: 1_048_576, max_strokes: 262_144, max_points: 4_194_304, max_tours: 1024, max_media: 4096, max_media_frames: 65_536 };
+    origin.limits = Limits {
+        max_operations: 1_048_576,
+        max_strokes: 262_144,
+        max_points: 4_194_304,
+        max_tours: 1024,
+        max_media: 4096,
+        max_media_frames: 65_536,
+        max_patches: super::super::DEFAULT_MAX_PATCHES,
+    };
     origin.source_revision = origin.limits.max_operations as u64;
     origin.device_count = origin.limits.max_operations as u32;
     origin.device_prefix = u64::MAX;
@@ -301,6 +309,7 @@ fn import_then_new_edits_then_reimport_retains_ultimate_credits_and_all_owner_re
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     append(&mut first, 10, 7000, Edit::AddStroke { stroke });
     let archived = ArchiveManifest { schema: 1, world: first.clone(), assets: vec![] };
@@ -337,6 +346,7 @@ fn animated_hidden_media_keeps_frames_timing_and_credits_through_independent_imp
         id: MediaId::new(&hex(50)).unwrap(),
         canvas: source.canvas,
         owner: owner(10),
+        layer: 0,
         anchor: RegionKey { depth: 6, ..Default::default() },
         offset: [20., 30.],
         width: 12.,

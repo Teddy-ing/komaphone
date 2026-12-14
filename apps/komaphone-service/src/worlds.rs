@@ -10,6 +10,7 @@ use crate::{Error, Result, SaveStage, Store};
 
 mod archive_import;
 mod media;
+mod patch;
 mod prefs;
 mod presence;
 pub(crate) use presence::Presence;
@@ -99,15 +100,19 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
             version = 7;
         }
         if version == 7 {
+            migrate_v8(db, path)?;
+            version = 8;
+        }
+        if version == 8 {
             let user_ver: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if user_ver != 7 {
-                db.pragma_update(None, "user_version", 7)?;
+            if user_ver != 8 {
+                db.pragma_update(None, "user_version", 8)?;
             }
         }
         return Ok(());
     }
     let partial: u32 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints','profile_prefs')",
+        "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints','profile_prefs','world_layers_state','world_object_layers','world_patches_idx','world_patch_staging','world_canvas_blobs')",
         [],
         |r| r.get(0),
     )?;
@@ -115,7 +120,7 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
         return Err(Error::Schema);
     }
     let tx = db.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=7)); INSERT INTO world_schema VALUES(7);
+    tx.execute_batch("CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=8)); INSERT INTO world_schema VALUES(8);
         CREATE TABLE worlds(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES identity_profiles(profile), name TEXT NOT NULL, initial_name TEXT NOT NULL, revision INTEGER NOT NULL, state BLOB NOT NULL, hash TEXT NOT NULL);
         CREATE TABLE world_members(canvas TEXT NOT NULL REFERENCES worlds(id), profile TEXT NOT NULL REFERENCES identity_profiles(profile), epoch INTEGER NOT NULL CHECK(epoch>0), active INTEGER NOT NULL CHECK(active IN (0,1)), PRIMARY KEY(canvas,profile));
         CREATE INDEX world_member_list ON world_members(profile,active,canvas);
@@ -128,7 +133,8 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
     tx.execute_batch(storage_v6::TABLES)?;
     tx.execute_batch("ALTER TABLE world_meta ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;")?;
     tx.execute_batch(prefs::TABLES)?;
-    tx.pragma_update(None, "user_version", 7)?;
+    tx.execute_batch(patch::TABLES)?;
+    tx.pragma_update(None, "user_version", 8)?;
     tx.commit()?;
     Ok(())
 }
@@ -183,6 +189,69 @@ fn migrate_v7(db: &Connection, path: &std::path::Path, now_ms: u64) -> Result<()
     Ok(())
 }
 
+fn migrate_v8(db: &Connection, path: &std::path::Path) -> Result<()> {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let file_name = path.file_name().ok_or(Error::Invalid("canvas migration database path"))?;
+    let mut name = file_name.to_os_string();
+    name.push(format!(".before-schema8-{stamp}.sqlite3"));
+    let mut backup_path = path.with_file_name(&name);
+    if backup_path.try_exists()? {
+        let mut random = [0u8; 4];
+        getrandom::fill(&mut random).map_err(|_| Error::Storage)?;
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let mut alt = file_name.to_os_string();
+        alt.push(format!(".before-schema8-{stamp}-{suffix}.sqlite3"));
+        backup_path = path.with_file_name(alt);
+    }
+    crate::backup::copy(db, &backup_path)?;
+
+    let tx = db.unchecked_transaction()?;
+    // Widen `schema_ver` CHECK(1, 2) -> CHECK(1, 2, 3) on `world_meta` and `world_checkpoints`
+    // while preserving every existing column and row bit-identically.
+    tx.execute_batch(
+        "CREATE TABLE world_meta_v8(
+            canvas TEXT PRIMARY KEY REFERENCES worlds(id),
+            schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
+            metadata_revision INTEGER NOT NULL CHECK(metadata_revision >= 0),
+            chain_hash TEXT NOT NULL,
+            limits_json BLOB NOT NULL,
+            stroke_count INTEGER NOT NULL CHECK(stroke_count >= 0),
+            point_count INTEGER NOT NULL CHECK(point_count >= 0),
+            media_count INTEGER NOT NULL CHECK(media_count >= 0),
+            media_frame_count INTEGER NOT NULL CHECK(media_frame_count >= 0),
+            tour_count INTEGER NOT NULL CHECK(tour_count >= 0),
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO world_meta_v8(canvas,schema_ver,metadata_revision,chain_hash,limits_json,stroke_count,point_count,media_count,media_frame_count,tour_count,updated_ms)
+            SELECT canvas,schema_ver,metadata_revision,chain_hash,limits_json,stroke_count,point_count,media_count,media_frame_count,tour_count,updated_ms FROM world_meta;
+        DROP TABLE world_meta;
+        ALTER TABLE world_meta_v8 RENAME TO world_meta;
+
+        CREATE TABLE world_checkpoints_v8(
+            canvas TEXT NOT NULL REFERENCES worlds(id),
+            revision INTEGER NOT NULL CHECK(revision > 0),
+            schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
+            chain_hash TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            compressed_sha256 TEXT NOT NULL,
+            compressed_bytes INTEGER NOT NULL CHECK(compressed_bytes > 0),
+            uncompressed_bytes INTEGER NOT NULL CHECK(uncompressed_bytes > 0),
+            body_zlib BLOB NOT NULL,
+            PRIMARY KEY(canvas, revision)
+        );
+        INSERT INTO world_checkpoints_v8(canvas,revision,schema_ver,chain_hash,state_hash,compressed_sha256,compressed_bytes,uncompressed_bytes,body_zlib)
+            SELECT canvas,revision,schema_ver,chain_hash,state_hash,compressed_sha256,compressed_bytes,uncompressed_bytes,body_zlib FROM world_checkpoints;
+        DROP TABLE world_checkpoints;
+        ALTER TABLE world_checkpoints_v8 RENAME TO world_checkpoints;",
+    )?;
+    tx.execute_batch(patch::TABLES)?;
+    tx.execute_batch("DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=8)); INSERT INTO world_schema VALUES(8);")?;
+    tx.pragma_update(None, "user_version", 8)?;
+    verify(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_v5(db: &Connection, path: &std::path::Path) -> Result<()> {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| Error::Storage)?;
@@ -203,14 +272,14 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='world_schema')", [], |r| r.get(0))?;
     if !exists {
         let partial: u32 = db.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints','profile_prefs')",
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('worlds','world_members','world_invites','world_events','world_media_sources','world_blobs','world_trash','world_imports','world_import_assets','world_import_receipts','world_import_origins','world_meta','world_devices','world_strokes_idx','world_media_idx','world_tours_idx','world_checkpoints','profile_prefs','world_layers_state','world_object_layers','world_patches_idx','world_patch_staging','world_canvas_blobs')",
             [],
             |r| r.get(0),
         )?;
         return if partial == 0 { Ok(()) } else { Err(Error::Schema) };
     }
     let versions: Vec<u32> = db.prepare("SELECT version FROM world_schema LIMIT 2")?.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5] | [6] | [7]) {
+    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8]) {
         return Err(Error::Schema);
     }
     let media_tables: u32 = db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('world_media_sources','world_blobs')", [], |r| r.get(0))?;
@@ -221,7 +290,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         media::verify(db)?;
     }
     let trash_tables: u32 = db.query_row("SELECT count(*) FROM sqlite_master WHERE name='world_trash'", [], |r| r.get(0))?;
-    let has_trash = matches!(versions.as_slice(), [3] | [4] | [5] | [6] | [7]);
+    let has_trash = matches!(versions.as_slice(), [3] | [4] | [5] | [6] | [7] | [8]);
     if (has_trash && trash_tables != 1) || (!has_trash && trash_tables != 0) {
         return Err(Error::Schema);
     }
@@ -233,7 +302,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    let has_imports = matches!(versions.as_slice(), [4] | [5] | [6] | [7]);
+    let has_imports = matches!(versions.as_slice(), [4] | [5] | [6] | [7] | [8]);
     if (has_imports && import_tables != 4) || (!has_imports && import_tables != 0) {
         return Err(Error::Schema);
     }
@@ -245,8 +314,17 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    let is_v6_plus = matches!(versions.as_slice(), [6] | [7]);
+    let is_v6_plus = matches!(versions.as_slice(), [6] | [7] | [8]);
     if (is_v6_plus && v6_tables != 6) || (!is_v6_plus && v6_tables != 0) {
+        return Err(Error::Schema);
+    }
+    let v8_tables: u32 = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name IN ('world_layers_state','world_object_layers','world_patches_idx','world_patch_staging','world_canvas_blobs')",
+        [],
+        |r| r.get(0),
+    )?;
+    let is_v8 = versions == [8];
+    if (is_v8 && v8_tables != 5) || (!is_v8 && v8_tables != 0) {
         return Err(Error::Schema);
     }
     let invalid:u64=db.query_row("SELECT count(*) FROM world_members m LEFT JOIN worlds w ON w.id=m.canvas LEFT JOIN identity_profiles p ON p.profile=m.profile WHERE w.id IS NULL OR p.profile IS NULL OR typeof(m.epoch)!='integer' OR m.epoch<1 OR m.active NOT IN (0,1)",[],|r|read_u64(r,0))?;
@@ -263,7 +341,7 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
     if invalid_events != 0 || invalid_invites != 0 || canvas_count > 16384 {
         return Err(Error::Storage);
     }
-    if versions == [7] {
+    if matches!(versions.as_slice(), [7] | [8]) {
         if !column_exists(db, "world_invites", "short_code_verifier")? || !column_exists(db, "world_meta", "updated_ms")? {
             return Err(Error::Schema);
         }
@@ -279,8 +357,11 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         }
         prefs::verify(db)?;
     }
+    if is_v8 {
+        patch::verify(db)?;
+    }
     if is_v6_plus {
-        return storage_v6::verify_v6(db);
+        return storage_v6::verify_v6(db, is_v8);
     }
     let mut stmt = db.prepare("SELECT CAST(substr(CAST(id AS BLOB),1,33) AS TEXT),CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),CAST(substr(CAST(name AS BLOB),1,97) AS TEXT),revision,CAST(substr(CAST(initial_name AS BLOB),1,97) AS TEXT) FROM worlds ORDER BY id")?;
     let mut rows = stmt.query([])?;
@@ -639,6 +720,9 @@ fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId, action: &A
             Ok(resp)
         }
         Action::FetchMedia { canvas, hash, offset } => media::fetch(db, profile, *canvas, *hash, *offset),
+        Action::UploadPatchChunk { canvas, hash, total_bytes, offset, bytes } => {
+            patch::upload_chunk(db, profile, device, *canvas, *hash, *total_bytes, *offset, bytes, now)
+        }
         Action::People { after, limit } => {
             let limit = page(*limit)?;
             let mut stmt = db.prepare(

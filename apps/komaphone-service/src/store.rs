@@ -13,7 +13,7 @@ use std::{
 };
 
 const APPLICATION_ID: u32 = 0x4b504852;
-const SCHEMA: u32 = 7;
+const SCHEMA: u32 = 8;
 const MAX_IDENTITIES: u64 = 256;
 const MAX_ROOMS: u64 = 128;
 const MAX_RECEIPTS: u64 = 65536;

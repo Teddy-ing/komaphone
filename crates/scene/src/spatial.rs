@@ -8,7 +8,7 @@
 //!
 //! Pure L1 math (no OS/UI/thread dependencies; 100% WASM-compatible).
 use crate::coordinates::{center, extent, local_unit, point, validate_view};
-use crate::shared::MediaPlacement;
+use crate::shared::{MediaPlacement, RasterPatch};
 use crate::{CHILD_SCALE, Error, LOCAL_SUBPIXELS, MAX_DEPTH, Result, Stroke, Viewport};
 
 /// Logical interior width/height of a world-space tile in pixels.
@@ -424,6 +424,13 @@ pub fn stroke_world_rect(stroke: &Stroke) -> Result<WorldRect> {
 pub fn media_world_rect(media: &MediaPlacement) -> Result<WorldRect> {
     let a = point(&media.anchor, media.offset)?;
     let b = point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height])?;
+    Ok(WorldRect::new(a.x.0, a.y.0, b.x.0, b.y.0))
+}
+
+/// Exact world-tick AABB of a `RasterPatch`.
+pub fn patch_world_rect(patch: &RasterPatch) -> Result<WorldRect> {
+    let a = point(&patch.anchor, patch.offset)?;
+    let b = point(&patch.anchor, [patch.offset[0] + patch.width, patch.offset[1] + patch.height])?;
     Ok(WorldRect::new(a.x.0, a.y.0, b.x.0, b.y.0))
 }
 

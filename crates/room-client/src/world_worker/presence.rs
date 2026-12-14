@@ -424,6 +424,7 @@ fn validate_peers(canvas: CanvasId, peers: &[wire::Peer]) -> Result<()> {
                     width: style.width,
                     color: style.color,
                     erase: style.erase,
+                    layer: style.layer,
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
                 }

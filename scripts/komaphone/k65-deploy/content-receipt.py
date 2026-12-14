@@ -19,6 +19,14 @@ SCHEMA6_TABLES = {"world_meta": "canvas", "world_devices": "canvas,device",
                   "world_strokes_idx": "canvas,stroke", "world_media_idx": "canvas,media",
                   "world_tours_idx": "canvas,tour", "world_checkpoints": "canvas,revision"}
 SCHEMA7_TABLES = {**SCHEMA6_TABLES, "profile_prefs": "profile,canvas"}
+SCHEMA8_TABLES = {
+    **SCHEMA7_TABLES,
+    "world_layers_state": "canvas",
+    "world_object_layers": "canvas,kind,id",
+    "world_patches_idx": "canvas,patch",
+    "world_patch_staging": "canvas,device,hash",
+    "world_canvas_blobs": "canvas,hash",
+}
 EVENT_ZLIB_MAGIC = b"KZ1\x00"
 MAX_CELL = 64 * 1024 * 1024
 
@@ -134,6 +142,10 @@ def inspect(path, expectations=None, require_populated=False):
             active_tables.update(SCHEMA6_TABLES)
         elif wschema == 7:
             active_tables.update(SCHEMA7_TABLES)
+        elif wschema == 8:
+            active_tables.update(SCHEMA8_TABLES)
+        elif wschema is not None:
+            raise ValueError(f"Unsupported world_schema version: {wschema}")
         tables = {table: table_receipt(database, table, order) for table, order in active_tables.items()}
         objects = {}
         complete_bytes = complete_count = 0
@@ -175,8 +187,8 @@ def inspect(path, expectations=None, require_populated=False):
             if key not in games or games[key]["revision"] < summary["revision"]:
                 games[key] = summary
         canvases = {}
-        if wschema in (6, 7):
-            if wschema == 7:
+        if wschema in (6, 7, 8):
+            if wschema in (7, 8):
                 invite_cols = {row[1] for row in database.execute('PRAGMA table_info("world_invites")').fetchall()}
                 require("short_code_verifier" in invite_cols, "Schema 7 world_invites.short_code_verifier missing")
                 bad_codes = database.execute(
@@ -201,19 +213,73 @@ def inspect(path, expectations=None, require_populated=False):
                             "Invalid profile_prefs bookmarks_json")
                     bookmarks = json.loads(p_bm_json)
                     require(isinstance(bookmarks, list) and len(bookmarks) <= 128, "Invalid profile_prefs bookmarks list")
+            if wschema == 8:
+                world_blob_sizes = {
+                    (c, h): total
+                    for c, h, total in database.execute("SELECT canvas,hash,total FROM world_blobs")
+                }
+                for l_canvas, l_rev, l_layers_raw, l_order_raw, l_patches in database.execute(
+                    "SELECT canvas,layers_revision,layers_json,layer_order_json,patch_count FROM world_layers_state"
+                ):
+                    identifier(l_canvas)
+                    require(type(l_rev) is int and l_rev >= 0, "Invalid Schema 8 layers_revision")
+                    require(type(l_patches) is int and l_patches >= 0, "Invalid Schema 8 patch_count")
+                    require(isinstance(l_layers_raw, bytes) and len(l_layers_raw) <= 8192, "Invalid Schema 8 layers_json")
+                    require(isinstance(l_order_raw, bytes) and len(l_order_raw) <= 256, "Invalid Schema 8 layer_order_json")
+                    layers_list = json.loads(l_layers_raw)
+                    order_list = json.loads(l_order_raw)
+                    require(isinstance(layers_list, list) and len(layers_list) == 8, "Invalid Schema 8 layers array")
+                    require(isinstance(order_list, list) and sorted(order_list) == list(range(8)), "Invalid Schema 8 layer_order permutation")
+                for o_canvas, o_kind, o_id, o_layer in database.execute(
+                    "SELECT canvas,kind,id,layer FROM world_object_layers"
+                ):
+                    identifier(o_canvas)
+                    require(o_kind in (1, 2, 3), "Invalid Schema 8 world_object_layers kind")
+                    identifier(o_id)
+                    require(type(o_layer) is int and 0 <= o_layer < 8, "Invalid Schema 8 object layer index")
+                for p_canvas, p_id, p_owner, p_device, p_vis, p_created, p_changed in database.execute(
+                    "SELECT canvas,patch,owner,device,visible,created_revision,changed_revision FROM world_patches_idx"
+                ):
+                    identifier(p_canvas)
+                    identifier(p_id)
+                    identifier(p_owner)
+                    identifier(p_device)
+                    require(p_vis in (0, 1), "Invalid Schema 8 patch visible flag")
+                    require(type(p_created) is int and p_created > 0 and type(p_changed) is int and p_changed >= p_created,
+                            "Invalid Schema 8 patch revision bounds")
+                for b_canvas, b_hash, b_len, b_w, b_h, b_color in database.execute(
+                    "SELECT canvas,hash,byte_len,width,height,color_type FROM world_canvas_blobs"
+                ):
+                    identifier(b_canvas)
+                    require(isinstance(b_hash, str) and re.fullmatch("[0-9a-f]{64}", b_hash), "Invalid Schema 8 canvas blob hash")
+                    require(type(b_len) is int and 0 < b_len <= 4 * 1024 * 1024, "Invalid Schema 8 canvas blob byte_len")
+                    require(type(b_w) is int and 1 <= b_w <= 2048 and type(b_h) is int and 1 <= b_h <= 2048,
+                            "Invalid Schema 8 canvas blob dimensions")
+                    require(b_color in (1, 2), "Invalid Schema 8 canvas blob color_type")
+                    require(world_blob_sizes.get((b_canvas, b_hash)) == b_len, "Schema 8 world_canvas_blobs missing backing world_blobs entry")
+                for s_canvas, s_device, s_hash, s_prof, s_total, s_recv, s_data in database.execute(
+                    "SELECT canvas,device,hash,profile,total_bytes,received_bytes,data FROM world_patch_staging"
+                ):
+                    identifier(s_canvas)
+                    identifier(s_device)
+                    identifier(s_prof)
+                    require(isinstance(s_hash, str) and re.fullmatch("[0-9a-f]{64}", s_hash), "Invalid Schema 8 patch staging hash")
+                    require(type(s_total) is int and 0 < s_total <= 4 * 1024 * 1024, "Invalid Schema 8 patch staging total_bytes")
+                    require(type(s_recv) is int and 0 <= s_recv <= s_total, "Invalid Schema 8 patch staging received_bytes")
+                    require(isinstance(s_data, bytes) and len(s_data) == s_total, "Invalid Schema 8 patch staging data length")
             for canvas, owner, initial_name, revision, state_body, digest in database.execute(
                 "SELECT id,owner,initial_name,revision,state,hash FROM worlds ORDER BY id"
             ):
-                require(len(state_body) == 0, "Schema 6/7 worlds.state must be empty")
+                require(len(state_body) == 0, "Schema 6/7/8 worlds.state must be empty")
                 meta = database.execute(
                     "SELECT chain_hash,stroke_count,media_count,tour_count FROM world_meta WHERE canvas=?",
                     (canvas,),
                 ).fetchone()
-                require(meta is not None and meta[0] == digest, "Canvas schema 6/7 metadata mismatch")
-                if wschema == 7:
+                require(meta is not None and meta[0] == digest, "Canvas schema 6/7/8 metadata mismatch")
+                if wschema in (7, 8):
                     updated_ms = database.execute("SELECT updated_ms FROM world_meta WHERE canvas=?", (canvas,)).fetchone()
                     require(updated_ms is not None and type(updated_ms[0]) is int and updated_ms[0] >= 0,
-                            "Canvas schema 7 updated_ms mismatch")
+                            "Canvas schema 7/8 updated_ms mismatch")
                 meta_chain, stroke_count, media_count, tour_count = meta
                 chain = chain_hash_init(canvas, owner, initial_name)
                 event_count = 0
@@ -240,7 +306,7 @@ def inspect(path, expectations=None, require_populated=False):
                     (canvas,),
                 ):
                     require(0 < c_rev <= revision and len(c_body) == c_bytes and sha(c_body) == c_sha, "Canvas checkpoint integrity mismatch")
-                canvases[canvas] = {
+                canvas_entry = {
                     "canvas": identifier(canvas),
                     "revision": revision,
                     "state_sha256": digest,
@@ -251,6 +317,13 @@ def inspect(path, expectations=None, require_populated=False):
                     "media_count": media_count,
                     "tour_count": tour_count,
                 }
+                if wschema == 8:
+                    patch_idx_count = database.execute("SELECT COUNT(*) FROM world_patches_idx WHERE canvas=?", (canvas,)).fetchone()[0]
+                    ls_row = database.execute("SELECT patch_count FROM world_layers_state WHERE canvas=?", (canvas,)).fetchone()
+                    expected_patches = ls_row[0] if ls_row is not None else 0
+                    require(patch_idx_count == expected_patches, "Canvas Schema 8 patch index count mismatch")
+                    canvas_entry["patch_count"] = patch_idx_count
+                canvases[canvas] = canvas_entry
         else:
             for canvas, revision, state_body, digest in database.execute("SELECT id,revision,state,hash FROM worlds ORDER BY id"):
                 require(len(state_body) <= 32 * 1024 * 1024 and sha(state_body) == digest, "Canvas state hash mismatch")

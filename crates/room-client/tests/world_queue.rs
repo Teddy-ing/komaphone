@@ -349,6 +349,8 @@ fn viewer_camera_bookmarks_and_fixed_review_interval_survive_restart_without_mar
         review: Some(review),
         bookmarks_updated_ms: 0,
         prefs_dirty: false,
+        hidden_layers: 0,
+        active_layer: 0,
     };
     queue.save_view(&active, canvas(), &view).unwrap();
     let second = queue.enqueue(&active, canvas(), Edit::Rename { name: "Second".into(), expected_revision: 1 }).unwrap();

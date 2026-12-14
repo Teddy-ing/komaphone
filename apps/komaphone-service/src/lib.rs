@@ -32,6 +32,8 @@ pub enum Error {
     IdentityProvider,
     #[error("The transient presence stream expired or changed; open a fresh stream before publishing.")]
     PresenceStream,
+    #[error("Layer is locked")]
+    LayerLocked,
     #[error("Invalid request: {0}")]
     Invalid(&'static str),
     #[error("Service I/O failed: {0}")]

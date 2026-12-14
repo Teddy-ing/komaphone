@@ -771,6 +771,7 @@ impl WsHub {
                 erase: style.erase,
                 brush: style.brush.clone(),
                 samples: style.samples.clone(),
+                layer: style.layer,
             };
             candidate.validate_preview().map_err(|_| Error::Invalid("presence stroke preview"))?;
         } else if !preview.is_empty() {

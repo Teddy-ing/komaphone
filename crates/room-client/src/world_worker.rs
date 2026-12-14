@@ -7,8 +7,8 @@ use crate::{
     world_replica::WorldReplica,
 };
 use photocraft_scene::{
-    CanvasId, OwnerId,
-    shared::{DeviceId, Edit, OpId, WorldOp, WorldState},
+    CanvasId, LAYER_COUNT, OwnerId,
+    shared::{DeviceId, Edit, MAX_PATCH_RGBA_BYTES, OpId, PatchId, RasterPatch, WorldOp, WorldState, media::AssetHash},
     world_protocol::{self as wire, Action, Response},
 };
 use std::{
@@ -118,6 +118,8 @@ pub enum Command {
     Request(Action),
     Open(CanvasId),
     Edit { canvas: CanvasId, action: Edit },
+    AddPatch { canvas: CanvasId, patch: Box<RasterPatch>, blobs: Vec<(AssetHash, Vec<u8>)> },
+    ReadPatchBlob { canvas: CanvasId, hash: AssetHash },
     SaveView { canvas: CanvasId, state: ViewerState },
     RecoveryPage { after: Option<OpId>, limit: usize },
     ResumeRecovery { canvas: CanvasId },
@@ -149,6 +151,12 @@ pub enum Event {
     Saved {
         sequence: u64,
         operation: WorldOp,
+    },
+    PatchBlob {
+        sequence: u64,
+        canvas: CanvasId,
+        hash: AssetHash,
+        bytes: Arc<Vec<u8>>,
     },
     ViewSaved {
         sequence: u64,
@@ -247,6 +255,7 @@ pub struct WorldWorker {
     priority: Arc<Priority<Envelope>>,
     presence_slot: Arc<Mutex<Option<PresenceEnvelope>>>,
     wakeup: Arc<Wakeup>,
+    patch_cache: Arc<Mutex<patch::PatchBlobCache>>,
 }
 fn other(value: impl std::fmt::Display) -> Error {
     Error::Invalid(value.to_string())
@@ -272,25 +281,58 @@ impl WorldWorker {
         let priority = Arc::new(Priority::default());
         let presence_slot = Arc::new(Mutex::new(None));
         let wakeup = Arc::new(Wakeup::default());
+        let patch_cache = Arc::new(Mutex::new(patch::PatchBlobCache::default()));
         let worker_fence = Arc::clone(&auth_fence);
         let worker_priority = Arc::clone(&priority);
         let worker_presence = Arc::clone(&presence_slot);
         let worker_wakeup = Arc::clone(&wakeup);
+        let worker_patch_cache = Arc::clone(&patch_cache);
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let running = Arc::clone(&alive);
         let join = std::thread::Builder::new()
             .name("komaphone-world-local".into())
             .spawn(move || {
-                if let Err(error) =
-                    run(database, trusted_certificate, commands, &events, Arc::clone(&worker_fence), worker_priority, worker_presence, worker_wakeup)
-                {
+                if let Err(error) = run(
+                    database,
+                    trusted_certificate,
+                    commands,
+                    &events,
+                    Arc::clone(&worker_fence),
+                    worker_priority,
+                    worker_presence,
+                    worker_wakeup,
+                    worker_patch_cache,
+                ) {
                     running.store(false, Ordering::Release);
                     let _ = events.try_send(Stamped { ticket: worker_fence.ticket(), value: Event::Stopped { message: error.to_string() } });
                 }
                 running.store(false, Ordering::Release);
             })
             .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, presence_slot, wakeup, alive })
+        Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, presence_slot, wakeup, alive, patch_cache })
+    }
+    pub fn add_patch(&self, canvas: CanvasId, patch: RasterPatch, blobs: Vec<(AssetHash, Vec<u8>)>) -> Result<u64> {
+        self.send(Command::AddPatch { canvas, patch: Box::new(patch), blobs })
+    }
+    pub fn set_patch_visible(&self, canvas: CanvasId, patch: PatchId, visible: bool) -> Result<u64> {
+        self.send(Command::Edit { canvas, action: Edit::SetPatchVisible { patch, visible } })
+    }
+    pub fn update_layer(&self, canvas: CanvasId, layer: u8, name: String, opacity: f32, locked: bool, expected_revision: u64) -> Result<u64> {
+        self.send(Command::Edit { canvas, action: Edit::UpdateLayer { layer, name, opacity, locked, expected_revision } })
+    }
+    pub fn reorder_layers(&self, canvas: CanvasId, order: [u8; LAYER_COUNT], expected_revision: u64) -> Result<u64> {
+        self.send(Command::Edit { canvas, action: Edit::ReorderLayers { order, expected_revision } })
+    }
+    pub fn read_patch_blob(&self, canvas: CanvasId, hash: AssetHash) -> Result<u64> {
+        self.send(Command::ReadPatchBlob { canvas, hash })
+    }
+    pub fn cached_patch_blob(&self, canvas: CanvasId, hash: AssetHash) -> Option<Arc<Vec<u8>>> {
+        let guard = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ticket = guard.auth_ticket?;
+        if !self.auth_fence.allowed(ticket) {
+            return None;
+        }
+        guard.get(canvas, hash)
     }
     pub fn pause_authenticated(&self) {
         self.auth_fence.pause();
@@ -508,8 +550,11 @@ struct Coordinator {
     presence: presence::Lane,
     ws: Option<WsSlot>,
     ws_stopped: bool,
+    patch_cache: Arc<Mutex<patch::PatchBlobCache>>,
+    patch_lane: patch::PatchTransferLane,
 }
 mod directory;
+mod patch;
 mod presence;
 struct RecoveryResume {
     sequence: u64,
@@ -526,6 +571,9 @@ impl Coordinator {
         if self.access == access && (access.is_none() || self.lease.is_some()) {
             // Redundant handoffs acknowledge their own sequence without losing
             // pending local durability acknowledgments or resetting the queue.
+            let mut cache = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.set_ticket(access.is_some().then_some(self.auth_ticket));
+            drop(cache);
             self.outbound.push_back(Event::Activated { sequence, scope: access.as_ref().map(|value| value.scope.clone()) });
             return Ok(());
         }
@@ -546,8 +594,13 @@ impl Coordinator {
         self.directory_scan = None;
         self.ws = None;
         self.ws_stopped = false;
+        self.patch_lane.clear();
         self.invalidate_presence()?;
         self.access = access;
+        {
+            let mut cache = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.reset(self.access.is_some().then_some(self.auth_ticket));
+        }
         if let Some(access) = &self.access {
             self.lease = Some(self.queue.activate(access.scope.clone())?);
             self.outbound.push_back(Event::Activated { sequence, scope: Some(access.scope.clone()) });
@@ -587,7 +640,14 @@ impl Coordinator {
                 if self.requests.len() >= 32 {
                     return Err(Error::Busy);
                 }
-                if matches!(action, Action::Append { .. } | Action::RemixGame { .. } | Action::RemixCanvas { .. } | Action::RemixStroke { .. }) {
+                if matches!(
+                    action,
+                    Action::Append { .. }
+                        | Action::UploadPatchChunk { .. }
+                        | Action::RemixGame { .. }
+                        | Action::RemixCanvas { .. }
+                        | Action::RemixStroke { .. }
+                ) {
                     return Err(other("Drawing operations must be durably enqueued before upload"));
                 }
                 self.directory_request(sequence, &action);
@@ -620,10 +680,14 @@ impl Coordinator {
                 Ok(())
             }
             Command::Edit { canvas, action } => {
+                if matches!(action, Edit::AddPatch { .. }) {
+                    return Err(other("Use add_patch to enqueue raster patches with their local PNG assets"));
+                }
                 let lease = self.lease()?.clone();
                 if self.selected != Some(canvas) {
                     return Err(other("Wait for the selected canvas history to finish loading"));
                 }
+                self.ensure_pending_cached(&lease, canvas)?;
                 let Some(replica) = self.replicas.get(&canvas) else {
                     return Err(other("Wait for the selected canvas history to finish loading"));
                 };
@@ -636,6 +700,14 @@ impl Coordinator {
                 };
                 if grant_epoch != replica.info().epoch {
                     return Err(other("Wait for the selected canvas history to finish loading"));
+                }
+                let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
+                let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
+                if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), &action).is_some() {
+                    return Err(Error::Rejected {
+                        code: "layer_locked".into(),
+                        message: "That layer is locked; unlock it or choose another layer to continue".into(),
+                    });
                 }
                 if let Edit::PlaceMedia { media } = &action {
                     media.validate().map_err(other)?;
@@ -655,6 +727,70 @@ impl Coordinator {
                     self.flush_outbound(events);
                 }
                 self.publish(canvas)
+            }
+            Command::AddPatch { canvas, patch, blobs } => {
+                let lease = self.lease()?.clone();
+                if self.selected != Some(canvas) {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                }
+                self.ensure_pending_cached(&lease, canvas)?;
+                let Some(replica) = self.replicas.get(&canvas) else {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                };
+                let world = replica.accepted();
+                if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                }
+                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                };
+                if grant_epoch != replica.info().epoch {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                }
+                let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
+                let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
+                if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), &Edit::AddPatch { patch: patch.clone() }).is_some() {
+                    return Err(Error::Rejected {
+                        code: "layer_locked".into(),
+                        message: "That layer is locked; unlock it or choose another layer to continue".into(),
+                    });
+                }
+                let operation = self.queue.enqueue_patch(&lease, canvas, *patch, blobs.clone())?;
+                {
+                    let mut cache = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (asset_hash, bytes) in blobs {
+                        cache.insert(canvas, asset_hash, Arc::new(bytes));
+                    }
+                }
+                if let Some(cached) = self.pending_cache.get_mut(&canvas) {
+                    cached.push(operation.clone());
+                } else {
+                    self.ensure_pending_cached(&lease, canvas)?;
+                }
+                self.outbound.push_back(Event::Saved { sequence, operation });
+                if let Some(events) = events {
+                    self.flush_outbound(events);
+                }
+                self.publish(canvas)
+            }
+            Command::ReadPatchBlob { canvas, hash } => {
+                let lease = self.lease()?.clone();
+                self.patch_lane.failed_downloads.remove(&(canvas, hash));
+                let cached = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(canvas, hash);
+                if let Some(bytes) = cached {
+                    self.outbound.push_back(Event::PatchBlob { sequence, canvas, hash, bytes });
+                    return Ok(());
+                }
+                if let Some(bytes) = self.queue.load_patch_blob(&lease, canvas, hash)? {
+                    let bytes = Arc::new(bytes);
+                    self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(canvas, hash, Arc::clone(&bytes));
+                    self.outbound.push_back(Event::PatchBlob { sequence, canvas, hash, bytes });
+                    return Ok(());
+                }
+                if !self.patch_lane.enqueue_download(sequence, canvas, hash, true) {
+                    return Err(Error::Busy);
+                }
+                Ok(())
             }
             Command::SaveView { canvas, state } => {
                 let lease = self.lease()?.clone();
@@ -681,6 +817,7 @@ impl Coordinator {
                 Ok(())
             }
             Command::Retry => {
+                self.patch_lane.failed_downloads.clear();
                 self.network_after = Instant::now();
                 self.next_poll = Instant::now();
                 Ok(())
@@ -723,7 +860,9 @@ impl Coordinator {
         }
         self.ensure_pending_cached(&lease, canvas)?;
         let Some(replica) = self.replicas.get(&canvas) else { return Ok(()) };
+        let info = replica.info().clone();
         let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
+        let pending_count = pending.len();
         let canonical = replica.accepted_arc();
         let (display, notice) = if pending.is_empty() {
             (Arc::clone(&canonical), None)
@@ -734,9 +873,29 @@ impl Coordinator {
             }
         };
         let view = self.queue.load_view(&lease, canvas)?;
+        self.warm_and_queue_patch_blobs(&lease, canvas, &canonical, &display)?;
         // Replace stale presentation snapshots, but retain every durable save/error acknowledgment.
         self.outbound.retain(|event| !matches!(event,Event::State {info,..} if info.canvas==canvas));
-        self.outbound.push_back(Event::State { info: replica.info().clone(), canonical, display, pending: pending.len(), view, notice });
+        self.outbound.push_back(Event::State { info, canonical, display, pending: pending_count, view, notice });
+        Ok(())
+    }
+    fn warm_and_queue_patch_blobs(&mut self, lease: &Activation, canvas: CanvasId, canonical: &WorldState, display: &WorldState) -> Result<()> {
+        if display.patches.is_empty() {
+            return Ok(());
+        }
+        for (patch_id, shared) in &display.patches {
+            let is_canonical = canonical.patches.contains_key(patch_id);
+            for (asset_hash, _) in shared.patch.asset_hashes() {
+                if self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(canvas, asset_hash) {
+                    continue;
+                }
+                if let Some(bytes) = self.queue.load_patch_blob(lease, canvas, asset_hash)? {
+                    self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(canvas, asset_hash, Arc::new(bytes));
+                } else if is_canonical && !self.patch_lane.failed_downloads.contains(&(canvas, asset_hash)) {
+                    let _ = self.patch_lane.enqueue_download(0, canvas, asset_hash, false);
+                }
+            }
+        }
         Ok(())
     }
     fn ready(&mut self, canvas: CanvasId) -> Result<()> {
@@ -778,15 +937,34 @@ impl Coordinator {
         if matches!(action, Action::List { .. }) {
             self.directory_scan = None;
         }
+        if let Action::UploadPatchChunk { .. } = action {
+            self.patch_lane.active_upload = None;
+        }
+        if let Action::FetchMedia { canvas, hash, .. } = action
+            && self.patch_lane.active_download.as_ref().is_some_and(|d| d.canvas == *canvas && d.hash == *hash)
+            && let Some(active) = self.patch_lane.active_download.take()
+        {
+            if matches!(&error, Error::Rejected { code, .. } if matches!(code.as_str(), "unauthorized" | "invalid" | "conflict" | "limit")) {
+                self.patch_lane.failed_downloads.insert((*canvas, *hash));
+            }
+            let message = error.to_string();
+            for waiter in active.sequences {
+                if waiter != sequence {
+                    self.outbound.push_back(Event::Error { sequence: waiter, message: message.clone() });
+                }
+            }
+        }
         if let Error::Rejected { code, .. } = &error {
             let canvas = match action {
                 Action::Append { operation }
                 | Action::RemixGame { operation, .. }
                 | Action::RemixCanvas { operation, .. }
                 | Action::RemixStroke { operation } => Some(operation.canvas),
-                Action::Info { canvas } | Action::Events { canvas, .. } | Action::CheckpointMeta { canvas } | Action::CheckpointChunk { canvas, .. } => {
-                    Some(*canvas)
-                }
+                Action::Info { canvas }
+                | Action::Events { canvas, .. }
+                | Action::CheckpointMeta { canvas }
+                | Action::CheckpointChunk { canvas, .. }
+                | Action::UploadPatchChunk { canvas, .. } => Some(*canvas),
                 _ => None,
             };
             if let Some(canvas) = canvas {
@@ -797,6 +975,8 @@ impl Coordinator {
                     self.replicas.remove(&canvas);
                     self.pending_cache.remove(&canvas);
                     self.checkpoint_transfers.remove(&canvas);
+                    self.patch_lane.remove_canvas(canvas);
+                    self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_canvas(canvas);
                     if self.selected == Some(canvas) {
                         self.selected = None;
                         self.invalidate_presence()?;
@@ -821,7 +1001,22 @@ impl Coordinator {
                         ));
                         return Ok(());
                     }
-                } else if (source_rejected || matches!(code.as_str(), "conflict" | "invalid"))
+                } else if matches!(code.as_str(), "invalid" | "limit")
+                    && let Action::UploadPatchChunk { hash, .. } = action
+                {
+                    self.ensure_pending_cached(lease, canvas)?;
+                    let matching = self.pending_cache.get(&canvas).and_then(|ops| {
+                        ops.iter().find(|op| matches!(&op.action, Edit::AddPatch { patch } if patch.asset_hashes().iter().any(|(h, _)| h == hash))).cloned()
+                    });
+                    if let Some(op) = matching {
+                        let queued = self.queue.wrap_queued(lease, op);
+                        let reason = if code == "invalid" { RecoveryReason::Invalid } else { RecoveryReason::Conflict };
+                        self.queue.reject(&queued, reason)?;
+                        self.pending_cache.remove(&canvas);
+                        self.publish(canvas)?;
+                        self.requests.push_front((0, Action::Info { canvas }));
+                    }
+                } else if (source_rejected || matches!(code.as_str(), "conflict" | "invalid" | "layer_locked"))
                     && let Action::Append { operation }
                     | Action::RemixGame { operation, .. }
                     | Action::RemixCanvas { operation, .. }
@@ -830,7 +1025,8 @@ impl Coordinator {
                     self.ensure_pending_cached(lease, canvas)?;
                     if let Some(op) = self.pending_cache.get(&canvas).and_then(|ops| ops.iter().find(|op| op.id == operation.id).cloned()) {
                         let queued = self.queue.wrap_queued(lease, op);
-                        self.queue.reject(&queued, RecoveryReason::Conflict)?;
+                        let reason = if code == "layer_locked" { RecoveryReason::LayerLocked } else { RecoveryReason::Conflict };
+                        self.queue.reject(&queued, reason)?;
                         self.pending_cache.remove(&canvas);
                         self.publish(canvas)?;
                         // A remix requires both source and destination access.
@@ -1084,12 +1280,69 @@ impl Coordinator {
                     let _ = self.queue.save_view(&lease, *got, &viewer);
                 }
             }
+            (Action::UploadPatchChunk { canvas, hash, total_bytes, .. }, Response::PatchChunk { complete, received_bytes }) => {
+                if *received_bytes > *total_bytes {
+                    self.patch_lane.active_upload = None;
+                    return Err(other("Service returned an out-of-bounds patch upload offset"));
+                }
+                if *complete {
+                    if *received_bytes != *total_bytes {
+                        self.patch_lane.active_upload = None;
+                        return Err(other("Service completed patch upload with mismatched byte count"));
+                    }
+                    self.queue.mark_patch_blob_uploaded(&lease, *canvas, *hash)?;
+                    self.patch_lane.active_upload = None;
+                } else if let Some(active) = self.patch_lane.active_upload.as_mut()
+                    && active.canvas == *canvas
+                    && active.hash == *hash
+                {
+                    active.next_offset = *received_bytes;
+                }
+            }
+            (Action::FetchMedia { canvas, hash, offset }, Response::MediaChunk { bytes, total })
+                if self.patch_lane.active_download.as_ref().is_some_and(|d| d.canvas == *canvas && d.hash == *hash) =>
+            {
+                let mut dl = self.patch_lane.active_download.take().ok_or_else(|| other("Patch download state missing"))?;
+                if *offset != dl.bytes.len() as u64
+                    || *total == 0
+                    || *total > MAX_PATCH_RGBA_BYTES
+                    || bytes.is_empty()
+                    || dl.expected_total.is_some_and(|expected| expected != *total)
+                    || (dl.bytes.len() as u64).checked_add(bytes.len() as u64).is_none_or(|end| end > *total)
+                {
+                    self.patch_lane.failed_downloads.insert((*canvas, *hash));
+                    return Err(other("Service returned an invalid patch asset chunk"));
+                }
+                dl.expected_total = Some(*total);
+                dl.bytes.extend_from_slice(bytes);
+                if (dl.bytes.len() as u64) < *total {
+                    self.patch_lane.active_download = Some(dl);
+                } else {
+                    if patch::sha256_hex(&dl.bytes) != hash.as_str() {
+                        self.patch_lane.failed_downloads.insert((*canvas, *hash));
+                        return Err(other("Downloaded patch asset checksum mismatch"));
+                    }
+                    self.queue.save_patch_blob(&lease, *canvas, *hash, &dl.bytes, true)?;
+                    let arc = Arc::new(dl.bytes);
+                    self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(*canvas, *hash, Arc::clone(&arc));
+                    if dl.sequences.is_empty() {
+                        self.outbound.push_back(Event::PatchBlob { sequence: 0, canvas: *canvas, hash: *hash, bytes: arc });
+                    } else {
+                        for seq in dl.sequences {
+                            self.outbound.push_back(Event::PatchBlob { sequence: seq, canvas: *canvas, hash: *hash, bytes: Arc::clone(&arc) });
+                        }
+                    }
+                }
+                return Ok(());
+            }
             (Action::Leave { canvas } | Action::Delete { canvas, .. }, Response::Done) => {
                 self.queue.revoke(&lease, *canvas)?;
                 self.replicas.remove(canvas);
                 self.pending_cache.remove(canvas);
                 self.checkpoint_transfers.remove(canvas);
                 self.verifying_checkpoints.remove(canvas);
+                self.patch_lane.remove_canvas(*canvas);
+                self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_canvas(*canvas);
                 if self.selected == Some(*canvas) {
                     self.selected = None;
                     self.invalidate_presence()?;
@@ -1105,6 +1358,7 @@ impl Coordinator {
                     | Action::Events { .. }
                     | Action::CheckpointMeta { .. }
                     | Action::CheckpointChunk { .. }
+                    | Action::UploadPatchChunk { .. }
                     | Action::Append { .. }
                     | Action::RemixGame { .. }
                     | Action::RemixCanvas { .. }
@@ -1326,10 +1580,27 @@ impl Coordinator {
             Some(work)
         } else if let Some(queued) = self.queue.pending(&lease, 1)?.first() {
             if self.replicas.get(&queued.operation.canvas).is_some_and(WorldReplica::complete) {
-                Some((0, upload_action(queued.operation.clone())?))
+                if let Some((hash, bytes)) = self.queue.next_pending_patch_blob(&lease, queued.operation.canvas, &queued.operation)? {
+                    let reuse = self
+                        .patch_lane
+                        .active_upload
+                        .as_ref()
+                        .is_some_and(|u| u.canvas == queued.operation.canvas && u.hash == hash && u.next_offset < u.bytes.len() as u64);
+                    if !reuse {
+                        self.patch_lane.active_upload = Some(patch::PatchUploadState { canvas: queued.operation.canvas, hash, bytes, next_offset: 0 });
+                    }
+                    self.patch_lane.active_upload.as_ref().and_then(patch::PatchUploadState::next_chunk_action).map(|action| (0, action))
+                } else {
+                    self.patch_lane.active_upload = None;
+                    Some((0, upload_action(queued.operation.clone())?))
+                }
             } else {
                 Some((0, Action::Info { canvas: queued.operation.canvas }))
             }
+        } else if let Some(dl) = &self.patch_lane.active_download {
+            Some((dl.sequences.first().copied().unwrap_or(0), Action::FetchMedia { canvas: dl.canvas, hash: dl.hash, offset: dl.bytes.len() as u64 }))
+        } else if let Some(work) = self.next_patch_download_work(&lease)? {
+            Some(work)
         } else if now >= self.next_poll {
             self.next_poll = now + poll_interval;
             self.selected.map(|canvas| (0, Action::Info { canvas }))
@@ -1352,6 +1623,31 @@ impl Coordinator {
         self.inflight = true;
         Ok(())
     }
+
+    fn next_patch_download_work(&mut self, lease: &Activation) -> Result<Option<(u64, Action)>> {
+        while let Some((seq, canvas, hash)) = self.patch_lane.download_queue.pop_front() {
+            let cached = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(canvas, hash);
+            if let Some(bytes) = cached {
+                if seq != 0 {
+                    self.outbound.push_back(Event::PatchBlob { sequence: seq, canvas, hash, bytes });
+                }
+                continue;
+            }
+            if let Some(bytes) = self.queue.load_patch_blob(lease, canvas, hash)? {
+                let bytes = Arc::new(bytes);
+                self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(canvas, hash, Arc::clone(&bytes));
+                if seq != 0 {
+                    self.outbound.push_back(Event::PatchBlob { sequence: seq, canvas, hash, bytes });
+                }
+                continue;
+            }
+            let mut dl = patch::PatchDownloadState { canvas, hash, sequences: Vec::new(), bytes: Vec::new(), expected_total: None };
+            dl.add_sequence(seq);
+            self.patch_lane.active_download = Some(dl);
+            return Ok(Some((seq, Action::FetchMedia { canvas, hash, offset: 0 })));
+        }
+        Ok(None)
+    }
 }
 
 fn take_presence(slot: &Mutex<Option<PresenceEnvelope>>) -> Option<PresenceEnvelope> {
@@ -1368,6 +1664,7 @@ fn run(
     priority: Arc<Priority<Envelope>>,
     presence_slot: Arc<Mutex<Option<PresenceEnvelope>>>,
     wakeup: Arc<Wakeup>,
+    patch_cache: Arc<Mutex<patch::PatchBlobCache>>,
 ) -> Result<()> {
     let queue = WorldOutbox::open(database)?;
     let transport = Transport::new(trusted_certificate.as_deref())?;
@@ -1415,6 +1712,8 @@ fn run(
         presence: presence::Lane::default(),
         ws: None,
         ws_stopped: false,
+        patch_cache,
+        patch_lane: patch::PatchTransferLane::default(),
     };
     loop {
         if !auth_fence.current(state.auth_ticket) {
@@ -1423,13 +1722,20 @@ fn run(
                 state.access = None;
                 state.lease = None;
                 state.requests.clear();
+                state.patch_lane.clear();
+                state.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset(None);
                 state.outbound.retain(|event| matches!(event, Event::Saved { .. } | Event::ViewSaved { .. }));
                 state.outbound.push_back(Event::Error { sequence: 0, message: error.to_string() });
             }
         }
         wakeup.clear();
         let immediate = priority.take();
-        let wait = if state.inflight || !state.requests.is_empty() || !state.verifying_checkpoints.is_empty() || state.presence_active() {
+        let wait = if state.inflight
+            || !state.requests.is_empty()
+            || !state.verifying_checkpoints.is_empty()
+            || state.patch_lane.has_active_work()
+            || state.presence_active()
+        {
             Duration::from_millis(1)
         } else {
             Duration::from_millis(10)

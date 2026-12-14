@@ -11,22 +11,28 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::LAYER_COUNT;
 use crate::{CanvasId, OwnerId, RegionKey, Stroke, StrokeId};
 
 pub mod archive_import;
 pub mod media;
+pub mod patch;
 pub use archive_import::{ImportOrigin, ImportedActor};
 pub mod review;
 mod stroke_copy;
 pub mod tours;
 pub use media::{MediaPlacement, SharedMedia};
+pub use patch::{MAX_PATCH_MASK_BYTES, MAX_PATCH_RGBA_BYTES, MAX_PATCH_SIDE, PatchAssetRole, PatchKind, RasterPatch, SharedPatch};
 pub use review::{Change, ReviewState};
 pub use stroke_copy::{StrokeCopyTarget, StrokeProvenance, stroke_copy};
 pub use tours::{Tour, TourFrame, TourStop};
 
 pub const SHARED_SCHEMA: u32 = 1;
 pub const SHARED_SCHEMA_BRUSH: u32 = 2;
+pub const SHARED_SCHEMA_CREATIVE: u32 = 3;
 pub const MAX_EVENT_PAGE: usize = 256;
+pub const DEFAULT_MAX_PATCHES: usize = 16_384;
+pub const MAX_PATCHES_HARD_LIMIT: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -42,6 +48,8 @@ pub enum Error {
     Revision { expected: u64 },
     #[error("Metadata changed; retain the proposed value as a recovery variant (current revision {current})")]
     Conflict { current: u64 },
+    #[error("Layer is locked")]
+    LayerLocked,
     #[error("An operation identity was reused with different content")]
     DuplicateMismatch,
     #[error("Unsupported shared canvas schema")]
@@ -71,6 +79,71 @@ identity!(OpId);
 identity!(TourId);
 identity!(MediaId);
 identity!(SourceId);
+identity!(PatchId);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldLayer {
+    pub id: u8,
+    pub name: String,
+    pub opacity: f32,
+    pub locked: bool,
+}
+
+impl WorldLayer {
+    pub fn validate(&self, expected_id: u8) -> Result<()> {
+        if self.id != expected_id || usize::from(self.id) >= LAYER_COUNT {
+            return Err(Error::Invalid("layer index"));
+        }
+        crate::validate_name(&self.name)?;
+        if !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) {
+            return Err(Error::Invalid("layer opacity"));
+        }
+        Ok(())
+    }
+}
+
+pub fn default_world_layers() -> [WorldLayer; LAYER_COUNT] {
+    std::array::from_fn(|index| WorldLayer { id: index as u8, name: format!("Layer {}", index + 1), opacity: 1.0, locked: false })
+}
+
+pub fn default_layer_order() -> [u8; LAYER_COUNT] {
+    [0, 1, 2, 3, 4, 5, 6, 7]
+}
+
+pub fn is_default_world_layers(layers: &[WorldLayer; LAYER_COUNT]) -> bool {
+    *layers == default_world_layers()
+}
+
+pub fn is_default_layer_order(order: &[u8; LAYER_COUNT]) -> bool {
+    *order == default_layer_order()
+}
+
+pub fn validate_layer_order(order: &[u8; LAYER_COUNT]) -> Result<()> {
+    let mut seen = 0_u8;
+    for &id in order {
+        if usize::from(id) >= LAYER_COUNT {
+            return Err(Error::Invalid("layer order"));
+        }
+        let bit = 1_u8 << id;
+        if seen & bit != 0 {
+            return Err(Error::Invalid("layer order"));
+        }
+        seen |= bit;
+    }
+    if seen != u8::MAX {
+        return Err(Error::Invalid("layer order"));
+    }
+    Ok(())
+}
+
+fn default_max_patches() -> usize {
+    DEFAULT_MAX_PATCHES
+}
+
+fn is_default_max_patches(value: &usize) -> bool {
+    *value == DEFAULT_MAX_PATCHES
+}
 
 /// Configurable operational bounds, independent of membership count. The hard
 /// maxima keep the in-memory reducer bounded; adapters may choose lower limits.
@@ -83,10 +156,20 @@ pub struct Limits {
     pub max_tours: usize,
     pub max_media: usize,
     pub max_media_frames: usize,
+    #[serde(default = "default_max_patches", skip_serializing_if = "is_default_max_patches")]
+    pub max_patches: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
-        Self { max_operations: 262_144, max_strokes: 65_536, max_points: 2_097_152, max_tours: 128, max_media: 1024, max_media_frames: 4096 }
+        Self {
+            max_operations: 262_144,
+            max_strokes: 65_536,
+            max_points: 2_097_152,
+            max_tours: 128,
+            max_media: 1024,
+            max_media_frames: 4096,
+            max_patches: DEFAULT_MAX_PATCHES,
+        }
     }
 }
 impl Limits {
@@ -103,6 +186,8 @@ impl Limits {
             || self.max_media > 4096
             || self.max_media_frames == 0
             || self.max_media_frames > 65_536
+            || self.max_patches == 0
+            || self.max_patches > MAX_PATCHES_HARD_LIMIT
         {
             return Err(Error::Invalid("reducer limits"));
         }
@@ -151,6 +236,14 @@ pub struct WorldCheckpoint {
     pub strokes: BTreeMap<StrokeId, SharedStroke>,
     pub tours: BTreeMap<TourId, Tour>,
     pub media: BTreeMap<MediaId, SharedMedia>,
+    #[serde(default = "default_world_layers", skip_serializing_if = "is_default_world_layers")]
+    pub layers: [WorldLayer; LAYER_COUNT],
+    #[serde(default = "default_layer_order", skip_serializing_if = "is_default_layer_order")]
+    pub layer_order: [u8; LAYER_COUNT],
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub layers_revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patches: BTreeMap<PatchId, SharedPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_origin: Option<Box<ImportOrigin>>,
     pub limits: Limits,
@@ -211,9 +304,9 @@ impl WorldCheckpoint {
         Ok(ckpt)
     }
 
-    /// Full structural, limits, authorship, stroke, media, tour, and import-origin validation.
+    /// Full structural, limits, authorship, stroke, media, patch, layer, tour, and import-origin validation.
     pub fn validate(&self) -> Result<()> {
-        if self.schema != SHARED_SCHEMA && self.schema != SHARED_SCHEMA_BRUSH {
+        if !matches!(self.schema, SHARED_SCHEMA | SHARED_SCHEMA_BRUSH | SHARED_SCHEMA_CREATIVE) {
             return Err(Error::Schema);
         }
         crate::validate_name(&self.name)?;
@@ -221,7 +314,13 @@ impl WorldCheckpoint {
         self.limits.validate()?;
         valid_revision(self.revision)?;
         valid_revision(self.metadata_revision)?;
+        valid_revision(self.layers_revision)?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.validate(index as u8)?;
+        }
+        validate_layer_order(&self.layer_order)?;
         if self.metadata_revision > self.revision
+            || self.layers_revision > self.revision
             || self.revision > self.limits.max_operations as u64
             || self.strokes.len() > self.limits.max_strokes
             || self.points > self.limits.max_points
@@ -229,6 +328,7 @@ impl WorldCheckpoint {
             || self.tour_revisions.len() > self.limits.max_tours
             || self.media.len() > self.limits.max_media
             || self.media_frames > self.limits.max_media_frames
+            || self.patches.len() > self.limits.max_patches
         {
             return Err(Error::Limit("checkpoint invariants"));
         }
@@ -245,6 +345,8 @@ impl WorldCheckpoint {
         }
         let mut total_points = 0usize;
         let mut uses_brush = false;
+        let mut uses_creative =
+            !is_default_world_layers(&self.layers) || !is_default_layer_order(&self.layer_order) || self.layers_revision > 0 || !self.patches.is_empty();
         for (&id, shared) in &self.strokes {
             shared.stroke.validate()?;
             crate::render::spatial_cells(&shared.stroke, crate::MAX_SPATIAL_CELLS)?;
@@ -265,6 +367,9 @@ impl WorldCheckpoint {
             if shared.stroke.uses_brush_v2() {
                 uses_brush = true;
             }
+            if shared.stroke.layer != 0 {
+                uses_creative = true;
+            }
             total_points = total_points.checked_add(shared.stroke.points.len()).ok_or(Error::Limit("checkpoint points"))?;
         }
         if total_points != self.points || (uses_brush && self.schema < SHARED_SCHEMA_BRUSH) {
@@ -283,10 +388,29 @@ impl WorldCheckpoint {
             {
                 return Err(Error::Invalid("checkpoint media invariants"));
             }
+            if shared.media.layer != 0 {
+                uses_creative = true;
+            }
             total_frames = total_frames.checked_add(shared.media.frames.len()).ok_or(Error::Limit("checkpoint frames"))?;
         }
         if total_frames != self.media_frames {
             return Err(Error::Invalid("checkpoint media frame count"));
+        }
+        for (&id, shared) in &self.patches {
+            shared.patch.validate()?;
+            if shared.patch.id != id
+                || shared.patch.canvas != self.canvas
+                || shared.created_revision == 0
+                || shared.created_revision > self.revision
+                || shared.changed_revision < shared.created_revision
+                || shared.changed_revision > self.revision
+                || self.device_authors.get(&shared.device) != Some(&shared.patch.owner)
+            {
+                return Err(Error::Invalid("checkpoint patch invariants"));
+            }
+        }
+        if uses_creative && self.schema < SHARED_SCHEMA_CREATIVE {
+            return Err(Error::Invalid("checkpoint creative schema"));
         }
         for (&id, tour) in &self.tours {
             tour.validate()?;
@@ -343,6 +467,24 @@ pub enum Edit {
         tour: TourId,
         expected_revision: u64,
     },
+    AddPatch {
+        patch: Box<RasterPatch>,
+    },
+    SetPatchVisible {
+        patch: PatchId,
+        visible: bool,
+    },
+    UpdateLayer {
+        layer: u8,
+        name: String,
+        opacity: f32,
+        locked: bool,
+        expected_revision: u64,
+    },
+    ReorderLayers {
+        order: [u8; LAYER_COUNT],
+        expected_revision: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -392,7 +534,27 @@ impl WorldOp {
                 valid_revision(*expected_revision)?;
             }
             Edit::RemoveTour { expected_revision, .. } => valid_revision(*expected_revision)?,
-            Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } => {}
+            Edit::AddPatch { patch } => {
+                patch.validate()?;
+                if patch.canvas != self.canvas || patch.owner != self.author {
+                    return Err(Error::Invalid("patch canvas or owner"));
+                }
+            }
+            Edit::UpdateLayer { layer, name, opacity, expected_revision, .. } => {
+                if usize::from(*layer) >= LAYER_COUNT {
+                    return Err(Error::Invalid("layer index"));
+                }
+                crate::validate_name(name)?;
+                if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+                    return Err(Error::Invalid("layer opacity"));
+                }
+                valid_revision(*expected_revision)?;
+            }
+            Edit::ReorderLayers { order, expected_revision } => {
+                validate_layer_order(order)?;
+                valid_revision(*expected_revision)?;
+            }
+            Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. } => {}
         }
         Ok(())
     }
@@ -445,6 +607,14 @@ pub struct WorldState {
     pub strokes: BTreeMap<StrokeId, SharedStroke>,
     pub tours: BTreeMap<TourId, Tour>,
     pub media: BTreeMap<MediaId, SharedMedia>,
+    #[serde(default = "default_world_layers", skip_serializing_if = "is_default_world_layers")]
+    pub layers: [WorldLayer; LAYER_COUNT],
+    #[serde(default = "default_layer_order", skip_serializing_if = "is_default_layer_order")]
+    pub layer_order: [u8; LAYER_COUNT],
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub layers_revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patches: BTreeMap<PatchId, SharedPatch>,
     /// Untrusted archive provenance, never live membership or authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_origin: Option<Box<ImportOrigin>>,
@@ -478,6 +648,10 @@ impl WorldState {
             strokes: BTreeMap::new(),
             tours: BTreeMap::new(),
             media: BTreeMap::new(),
+            layers: default_world_layers(),
+            layer_order: default_layer_order(),
+            layers_revision: 0,
+            patches: BTreeMap::new(),
             import_origin: None,
             limits,
             points: 0,
@@ -503,6 +677,10 @@ impl WorldState {
             strokes: ckpt.strokes,
             tours: ckpt.tours,
             media: ckpt.media,
+            layers: ckpt.layers,
+            layer_order: ckpt.layer_order,
+            layers_revision: ckpt.layers_revision,
+            patches: ckpt.patches,
             import_origin: ckpt.import_origin,
             limits: ckpt.limits,
             points: ckpt.points,
@@ -527,6 +705,10 @@ impl WorldState {
             strokes: self.strokes.clone(),
             tours: self.tours.clone(),
             media: self.media.clone(),
+            layers: self.layers.clone(),
+            layer_order: self.layer_order,
+            layers_revision: self.layers_revision,
+            patches: self.patches.clone(),
             import_origin: self.import_origin.clone(),
             limits: self.limits,
             points: self.points,
@@ -580,8 +762,11 @@ impl WorldState {
         let end = start.saturating_add(limit).min(self.events.len());
         self.events.get(start..end).ok_or(Error::Invalid("event range"))
     }
+    pub fn is_layer_locked(&self, layer: u8) -> Result<bool> {
+        self.layers.get(usize::from(layer)).map(|item| item.locked).ok_or(Error::Invalid("layer index"))
+    }
     pub fn apply(&mut self, accepted: &AcceptedOp) -> Result<Applied> {
-        if self.schema != SHARED_SCHEMA && self.schema != SHARED_SCHEMA_BRUSH {
+        if !matches!(self.schema, SHARED_SCHEMA | SHARED_SCHEMA_BRUSH | SHARED_SCHEMA_CREATIVE) {
             return Err(Error::Schema);
         }
         accepted.op.validate()?;
@@ -622,6 +807,9 @@ impl WorldState {
                 if self.media.contains_key(&media.id) {
                     return Err(Error::DuplicateMismatch);
                 }
+                if self.is_layer_locked(media.layer)? {
+                    return Err(Error::LayerLocked);
+                }
                 if self.media.len() >= self.limits.max_media || self.media_frames.saturating_add(media.frames.len()) > self.limits.max_media_frames {
                     return Err(Error::Limit("retained media or frames"));
                 }
@@ -631,10 +819,16 @@ impl WorldState {
                 if existing.device != op.device || existing.media.owner != op.author {
                     return Err(Error::Permission);
                 }
+                if self.is_layer_locked(existing.media.layer)? {
+                    return Err(Error::LayerLocked);
+                }
             }
             Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
                 if self.strokes.contains_key(&stroke.id) {
                     return Err(Error::DuplicateMismatch);
+                }
+                if self.is_layer_locked(stroke.layer)? {
+                    return Err(Error::LayerLocked);
                 }
                 if self.strokes.len() >= self.limits.max_strokes {
                     return Err(Error::Limit("stroke count"));
@@ -647,6 +841,34 @@ impl WorldState {
                 let existing = self.strokes.get(stroke).ok_or(Error::Invalid("missing stroke"))?;
                 if existing.device != op.device || existing.stroke.owner != op.author {
                     return Err(Error::Permission);
+                }
+                if self.is_layer_locked(existing.stroke.layer)? {
+                    return Err(Error::LayerLocked);
+                }
+            }
+            Edit::AddPatch { patch } => {
+                if self.patches.contains_key(&patch.id) {
+                    return Err(Error::DuplicateMismatch);
+                }
+                if self.is_layer_locked(patch.layer)? {
+                    return Err(Error::LayerLocked);
+                }
+                if self.patches.len() >= self.limits.max_patches {
+                    return Err(Error::Limit("patch count"));
+                }
+            }
+            Edit::SetPatchVisible { patch, .. } => {
+                let existing = self.patches.get(patch).ok_or(Error::Invalid("missing patch"))?;
+                if existing.device != op.device || existing.patch.owner != op.author {
+                    return Err(Error::Permission);
+                }
+                if self.is_layer_locked(existing.patch.layer)? {
+                    return Err(Error::LayerLocked);
+                }
+            }
+            Edit::UpdateLayer { expected_revision, .. } | Edit::ReorderLayers { expected_revision, .. } => {
+                if *expected_revision != self.layers_revision {
+                    return Err(Error::Conflict { current: self.layers_revision });
                 }
             }
             Edit::Rename { expected_revision, .. } => {
@@ -681,6 +903,9 @@ impl WorldState {
         }
         match &op.action {
             Edit::PlaceMedia { media } => {
+                if media.layer != 0 {
+                    self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
+                }
                 self.media_frames += media.frames.len();
                 self.media.insert(
                     media.id,
@@ -701,6 +926,9 @@ impl WorldState {
             Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
                 if stroke.uses_brush_v2() {
                     self.schema = self.schema.max(SHARED_SCHEMA_BRUSH);
+                }
+                if stroke.layer != 0 {
+                    self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
                 }
                 self.points += stroke.points.len();
                 self.strokes.insert(
@@ -724,6 +952,35 @@ impl WorldState {
                 let existing = self.strokes.get_mut(stroke).ok_or(Error::Invalid("missing stroke"))?;
                 existing.visible = *visible;
                 existing.changed_revision = accepted.revision;
+            }
+            Edit::AddPatch { patch } => {
+                self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
+                self.patches.insert(
+                    patch.id,
+                    SharedPatch {
+                        patch: *patch.clone(),
+                        device: op.device,
+                        visible: true,
+                        created_revision: accepted.revision,
+                        changed_revision: accepted.revision,
+                    },
+                );
+            }
+            Edit::SetPatchVisible { patch, visible } => {
+                let existing = self.patches.get_mut(patch).ok_or(Error::Invalid("missing patch"))?;
+                existing.visible = *visible;
+                existing.changed_revision = accepted.revision;
+            }
+            Edit::UpdateLayer { layer, name, opacity, locked, .. } => {
+                let slot = self.layers.get_mut(usize::from(*layer)).ok_or(Error::Invalid("layer index"))?;
+                *slot = WorldLayer { id: *layer, name: name.clone(), opacity: *opacity, locked: *locked };
+                self.layers_revision = accepted.revision;
+                self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
+            }
+            Edit::ReorderLayers { order, .. } => {
+                self.layer_order = *order;
+                self.layers_revision = accepted.revision;
+                self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
             }
             Edit::Rename { name, .. } => {
                 self.name = name.clone();
@@ -750,7 +1007,7 @@ impl WorldState {
     /// Validate untrusted/deserialized checkpoints once at the storage boundary.
     /// Transport adapters must additionally cap encoded/decompressed input bytes.
     pub fn validate(&self) -> Result<()> {
-        if self.schema != SHARED_SCHEMA && self.schema != SHARED_SCHEMA_BRUSH {
+        if !matches!(self.schema, SHARED_SCHEMA | SHARED_SCHEMA_BRUSH | SHARED_SCHEMA_CREATIVE) {
             return Err(Error::Schema);
         }
         self.limits.validate()?;
@@ -760,6 +1017,7 @@ impl WorldState {
             || self.tour_revisions.len() > self.limits.max_tours
             || self.media.len() > self.limits.max_media
             || self.media_frames > self.limits.max_media_frames
+            || self.patches.len() > self.limits.max_patches
         {
             return Err(Error::Limit("checkpoint"));
         }
@@ -837,6 +1095,7 @@ impl WorldState {
             match &mut event.op.action {
                 Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => stroke.canvas = canvas,
                 Edit::PlaceMedia { media } => media.canvas = canvas,
+                Edit::AddPatch { patch } => patch.canvas = canvas,
                 Edit::PutTour { tour, .. } => {
                     tour.canvas = canvas;
                     for stop in &mut tour.stops {
@@ -859,7 +1118,9 @@ impl WorldState {
             Edit::SetMediaVisible { media, .. } => self.media.get(media).map(|value| value.media.anchor),
             Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => Some(stroke.anchor),
             Edit::SetStrokeVisible { stroke, .. } => self.strokes.get(stroke).map(|value| value.stroke.anchor),
-            _ => None,
+            Edit::AddPatch { patch } => Some(patch.anchor),
+            Edit::SetPatchVisible { patch, .. } => self.patches.get(patch).map(|value| value.patch.anchor),
+            Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => None,
         };
         Ok(Change { revision: event.revision, author: event.op.author, device: event.op.device, region })
     }

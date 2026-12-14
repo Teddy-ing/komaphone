@@ -304,6 +304,7 @@ fn make_stroke(c: CanvasId, author: u128, id_num: u128) -> Stroke {
         width: 4.0,
         color: Srgba { rgba: [0.1, 0.2, 0.8, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     }
@@ -394,6 +395,7 @@ async fn ws_live_revision_push_presence_fanout_and_http_interoperability() {
         width: 5.0,
         color: Srgba { rgba: [0.2, 0.6, 0.9, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };

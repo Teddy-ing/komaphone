@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 
 const APPLICATION_ID: u32 = 0x4b575151;
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const MAX_PENDING: u64 = 8192;
 const MAX_QUEUE_BYTES: u64 = 384 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
@@ -21,6 +21,7 @@ const MAX_PAGE: usize = 256;
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_DIRECTORY: usize = 16_384;
 mod directory;
+mod patch_blobs;
 mod relocation;
 mod storage_v4;
 pub use storage_v4::PreparedLocalCheckpoint;
@@ -86,6 +87,7 @@ pub enum RecoveryReason {
     AccessRemoved,
     Conflict,
     Invalid,
+    LayerLocked,
 }
 impl RecoveryReason {
     fn code(self) -> i64 {
@@ -93,6 +95,7 @@ impl RecoveryReason {
             Self::AccessRemoved => 1,
             Self::Conflict => 2,
             Self::Invalid => 3,
+            Self::LayerLocked => 4,
         }
     }
     fn from_code(value: i64) -> Result<Self> {
@@ -100,6 +103,7 @@ impl RecoveryReason {
             1 => Ok(Self::AccessRemoved),
             2 => Ok(Self::Conflict),
             3 => Ok(Self::Invalid),
+            4 => Ok(Self::LayerLocked),
             _ => Err(invalid("Canvas recovery reason")),
         }
     }
@@ -200,7 +204,7 @@ impl WorldOutbox {
         db.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
         let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(sql)?;
         let app: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(sql)?;
-        if (version != 0 && (!matches!(version, 1 | 2 | 3 | SCHEMA) || app != APPLICATION_ID)) || (version == 0 && app != 0) {
+        if (version != 0 && (!matches!(version, 1 | 2 | 3 | 4 | SCHEMA) || app != APPLICATION_ID)) || (version == 0 && app != 0) {
             return Err(invalid("Unsupported canvas queue database; preserve it and upgrade"));
         }
         if version == 0 {
@@ -234,6 +238,8 @@ impl WorldOutbox {
             relocation::backup_schema_two(&db, path)?;
         } else if version == 3 {
             relocation::backup_schema_three(&db, path)?;
+        } else if version == 4 {
+            relocation::backup_schema_four(&db, path)?;
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         if version == 0 {
@@ -258,17 +264,19 @@ impl WorldOutbox {
                 return Err(invalid("Canvas migration receipts are missing; preserve this database instead of reusing an old writer"));
             }
         }
-        if version > 0 && version < SCHEMA {
+        if version > 0 && version < 4 {
             storage_v4::migrate_from_legacy_snapshots(&tx)?;
+        } else if version == 4 {
+            storage_v4::migrate_v4_to_v5(&tx)?;
         } else if version == SCHEMA {
-            let v4_tables: u32 = tx
+            let v5_tables: u32 = tx
                 .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('canvas_heads','accepted_events','canvas_checkpoints','checkpoint_staging','checkpoint_staging_chunks')",
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('canvas_heads','accepted_events','canvas_checkpoints','checkpoint_staging','checkpoint_staging_chunks','patch_blobs')",
                     [],
                     |row| row.get(0),
                 )
                 .map_err(sql)?;
-            if v4_tables != 5 {
+            if v5_tables != 6 {
                 return Err(invalid("Canvas incremental storage tables are missing; preserve recovery data"));
             }
         }

@@ -133,6 +133,7 @@ fn peer(profile: OwnerId, device: DeviceId, action: &Action, now: u64) -> Result
             erase: style.erase,
             brush: style.brush.clone(),
             samples: style.samples.clone(),
+            layer: style.layer,
         };
         candidate.validate_preview().map_err(|_| Error::Invalid("presence stroke preview"))?;
     } else if !preview.is_empty() {
@@ -387,6 +388,7 @@ mod tests {
                     erase: false,
                     brush: None,
                     samples: None,
+                    layer: 0,
                 }),
             };
             let sample = peer(profile, other, &action, 100).unwrap();
@@ -445,6 +447,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             }),
         };
         store.world_execute(&token, &wire::Request { version: wire::VERSION, action: update }, 101).unwrap();
@@ -469,6 +472,7 @@ mod tests {
                     erase: false,
                     brush: None,
                     samples: None,
+                    layer: 0,
                 },
             },
         };
@@ -501,6 +505,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             }),
         };
         let Response::PresenceSnapshot { peers, .. } = store.world_execute(&token, &wire::Request { version: wire::VERSION, action: replay }, 104).unwrap()
@@ -531,6 +536,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             }),
         };
         let Response::PresenceSnapshot { peers, .. } = store.world_execute(&token, &wire::Request { version: wire::VERSION, action: after }, 300).unwrap()

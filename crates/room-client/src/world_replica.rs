@@ -69,6 +69,7 @@ impl WorldReplica {
     pub fn accepted(&self) -> &WorldState {
         &self.accepted
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn accepted_arc(&self) -> Arc<WorldState> {
         Arc::clone(&self.accepted)
     }

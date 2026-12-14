@@ -28,6 +28,7 @@ fn fixture() -> (CanvasId, Vec<Stroke>) {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             });
         }
     }

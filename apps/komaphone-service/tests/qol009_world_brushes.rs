@@ -68,6 +68,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         width: 8.0,
         color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
         erase: false,
+        layer: 0,
         brush: None,
         samples: None,
     };
@@ -108,7 +109,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute("UPDATE worlds SET state=?1,hash=?2 WHERE id=?3", rusqlite::params![&legacy_bytes, &legacy_hash, c.as_str()]).unwrap();
     db.execute_batch(
-        "DROP TABLE IF EXISTS profile_prefs; DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=4)); INSERT INTO world_schema VALUES(4); PRAGMA user_version=4;",
+        "DROP TABLE IF EXISTS world_canvas_blobs; DROP TABLE IF EXISTS world_patch_staging; DROP TABLE IF EXISTS world_patches_idx; DROP TABLE IF EXISTS world_object_layers; DROP TABLE IF EXISTS world_layers_state; DROP TABLE IF EXISTS profile_prefs; DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=4)); INSERT INTO world_schema VALUES(4); PRAGMA user_version=4;",
     )
     .unwrap();
     drop(db);
@@ -160,6 +161,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         width: 40.0,
         color: Srgba { rgba: [0.8, 0.1, 0.2, 1.0] },
         erase: false,
+        layer: 0,
         brush: Some(Box::new(brush.clone())),
         samples: Some(samples.clone()),
     };
@@ -196,6 +198,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         width: 40.0,
         color: Srgba { rgba: [0.8, 0.1, 0.2, 1.0] },
         erase: false,
+        layer: 0,
         brush: Some(Box::new(brush.clone())),
         samples: Some(samples.clone()),
     };
@@ -324,6 +327,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 36.0,
         color: Srgba { rgba: [0.1, 0.4, 0.9, 0.45] },
         erase: false,
+        layer: 0,
         brush: Some(Box::new(soft_brush.clone())),
         samples: Some(timed_samples.clone()),
     };
@@ -360,6 +364,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 36.0,
         color: Srgba { rgba: [0.1, 0.4, 0.9, 0.45] },
         erase: false,
+        layer: 0,
         brush: Some(Box::new(soft_brush.clone())),
         samples: Some(timed_samples.clone()),
     };
@@ -373,6 +378,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 20.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 0.6] },
         erase: true,
+        layer: 0,
         brush: Some(Box::new(StrokeBrush { authored_size: 20.0, hardness: 0.2, opacity: 0.6, seed: 78, ..Default::default() })),
         samples: None,
     };
@@ -386,6 +392,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 24.0,
         color: Srgba { rgba: [0.85, 0.25, 0.1, 0.8] },
         erase: false,
+        layer: 0,
         brush: Some(Box::new(StrokeBrush {
             authored_size: 24.0,
             opacity: 0.8,
@@ -519,6 +526,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
                 width: 8.0,
                 color: Srgba { rgba: [0.2, 0.7, 0.3, 0.5] },
                 erase: false,
+                layer: 0,
                 brush: Some(Box::new(StrokeBrush { authored_size: 16.0, hardness: 0.5, opacity: 0.5, seed: 80, ..Default::default() })),
                 samples: None,
             },

@@ -17,11 +17,19 @@ pub struct ViewerState {
     pub bookmarks_updated_ms: u64,
     #[serde(default)]
     pub prefs_dirty: bool,
+    #[serde(default)]
+    pub hidden_layers: u8,
+    #[serde(default)]
+    pub active_layer: u8,
 }
 impl ViewerState {
     pub(super) fn validate(&self, canvas: CanvasId, viewer: OwnerId, available: u64) -> Result<()> {
-        if self.camera.canvas != canvas || self.bookmarks.len() > photocraft_scene::MAX_BOOKMARKS || self.bookmarks_updated_ms > i64::MAX as u64 {
-            return Err(invalid("Canvas viewer identity or bookmark limit"));
+        if self.camera.canvas != canvas
+            || self.bookmarks.len() > photocraft_scene::MAX_BOOKMARKS
+            || self.bookmarks_updated_ms > i64::MAX as u64
+            || usize::from(self.active_layer) >= photocraft_scene::LAYER_COUNT
+        {
+            return Err(invalid("Canvas viewer identity, layer, or bookmark limit"));
         }
         coordinates::center(&self.camera).map_err(|e| invalid(&e.to_string()))?;
         for bookmark in &self.bookmarks {
@@ -146,7 +154,39 @@ mod tests {
         let decoded: ViewerState = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.bookmarks_updated_ms, 0);
         assert!(!decoded.prefs_dirty);
+        assert_eq!(decoded.hidden_layers, 0);
+        assert_eq!(decoded.active_layer, 0);
         assert!(decoded.validate(canvas, viewer_id, 5).is_ok());
+    }
+
+    #[test]
+    fn legacy_v4_with_prefs_deserializes_with_default_layer_state_and_validates_active_layer() {
+        let canvas = CanvasId::new(&hex(11)).unwrap();
+        let viewer_id = OwnerId::new(&hex(22)).unwrap();
+        let v4_json = serde_json::json!({
+            "camera": coordinates::home(canvas),
+            "bookmarks": [],
+            "review": ReviewState::first_visit(canvas, viewer_id, 2).unwrap(),
+            "bookmarks_updated_ms": 1234,
+            "prefs_dirty": true,
+        });
+        let mut decoded: ViewerState = serde_json::from_slice(&serde_json::to_vec(&v4_json).unwrap()).unwrap();
+        assert_eq!(decoded.bookmarks_updated_ms, 1234);
+        assert!(decoded.prefs_dirty);
+        assert_eq!(decoded.hidden_layers, 0);
+        assert_eq!(decoded.active_layer, 0);
+        assert!(decoded.validate(canvas, viewer_id, 2).is_ok());
+
+        decoded.hidden_layers = 0b0010_0101;
+        decoded.active_layer = 7;
+        assert!(decoded.validate(canvas, viewer_id, 2).is_ok());
+        // Merging remote prefs never overwrites local layer visibility or active layer.
+        let _ = decoded.merge_remote_prefs(canvas, viewer_id, 2, 2, &[], 5000).unwrap();
+        assert_eq!(decoded.hidden_layers, 0b0010_0101);
+        assert_eq!(decoded.active_layer, 7);
+
+        decoded.active_layer = 8;
+        assert!(decoded.validate(canvas, viewer_id, 2).is_err());
     }
 
     #[test]
@@ -159,6 +199,8 @@ mod tests {
             review: Some(ReviewState::first_visit(canvas, viewer_id, 3).unwrap()),
             bookmarks_updated_ms: 500,
             prefs_dirty: true,
+            hidden_layers: 0,
+            active_layer: 0,
         };
         let remote_bm = vec![Bookmark { name: "Remote".into(), camera: coordinates::home(canvas) }];
 

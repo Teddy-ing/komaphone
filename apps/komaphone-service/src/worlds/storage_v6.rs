@@ -6,14 +6,14 @@ use std::io::{Read, Write};
 use photocraft_party::Error as Domain;
 use photocraft_scene::shared::media::AssetHash;
 use photocraft_scene::shared::{
-    AcceptedOp, DeviceId, Edit, Limits as ReducerLimits, MAX_EVENT_PAGE, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, WorldCheckpoint, WorldOp, WorldState,
-    chain_hash_init, chain_hash_step,
+    AcceptedOp, DeviceId, Edit, Limits as ReducerLimits, MAX_EVENT_PAGE, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, SHARED_SCHEMA_CREATIVE, WorldCheckpoint,
+    WorldLayer, WorldOp, WorldState, chain_hash_init, chain_hash_step,
 };
 use photocraft_scene::world_protocol::{self as wire, CheckpointRef, Response};
 use photocraft_scene::{CanvasId, OwnerId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{MAX_EVENT_BYTES, archive_import, grant, media, member_epoch, prior_receipt, read_event, scene_error};
+use super::{MAX_EVENT_BYTES, archive_import, grant, media, member_epoch, patch, prior_receipt, read_event, scene_error};
 use crate::store::{digest, read_u64, sql_int};
 use crate::{Error, Result};
 
@@ -54,7 +54,7 @@ const MAX_LIMITS_JSON_BYTES: usize = 4096;
 pub(super) const TABLES: &str = "
 CREATE TABLE world_meta(
     canvas TEXT PRIMARY KEY REFERENCES worlds(id),
-    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2)),
+    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
     metadata_revision INTEGER NOT NULL CHECK(metadata_revision >= 0),
     chain_hash TEXT NOT NULL,
     limits_json BLOB NOT NULL,
@@ -103,7 +103,7 @@ CREATE TABLE world_tours_idx(
 CREATE TABLE world_checkpoints(
     canvas TEXT NOT NULL REFERENCES worlds(id),
     revision INTEGER NOT NULL CHECK(revision > 0),
-    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2)),
+    schema_ver INTEGER NOT NULL CHECK(schema_ver IN (1, 2, 3)),
     chain_hash TEXT NOT NULL,
     state_hash TEXT NOT NULL,
     compressed_sha256 TEXT NOT NULL,
@@ -228,7 +228,7 @@ fn load_meta(db: &Connection, canvas: CanvasId) -> Result<CanvasMetaRow> {
     if state_len != 0 || !is_hex64(&world_hash) || world_hash != chain_hash || limits_json.len() > MAX_LIMITS_JSON_BYTES {
         return Err(Error::Storage);
     }
-    if schema_ver != SHARED_SCHEMA && schema_ver != SHARED_SCHEMA_BRUSH {
+    if !matches!(schema_ver, SHARED_SCHEMA | SHARED_SCHEMA_BRUSH | SHARED_SCHEMA_CREATIVE) {
         return Err(Error::Schema);
     }
     photocraft_scene::validate_name(&name).map_err(|_| Error::Storage)?;
@@ -282,6 +282,7 @@ fn populate_indexes_from_world(db: &Connection, world: &WorldState, chain_hash: 
             params![world.canvas.as_str(), dev.as_str(), author.as_str(), sql_int(seq)?],
         )?;
     }
+    let has_v8 = patch::tables_exist(db)?;
     for (stroke_id, shared) in &ckpt.strokes {
         db.execute(
             "INSERT INTO world_strokes_idx(canvas,stroke,owner,device,points,visible,created_revision,changed_revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -296,6 +297,9 @@ fn populate_indexes_from_world(db: &Connection, world: &WorldState, chain_hash: 
                 sql_int(shared.changed_revision)?,
             ],
         )?;
+        if has_v8 {
+            patch::record_object_layer(db, world.canvas, patch::OBJECT_KIND_STROKE, stroke_id.as_str(), shared.stroke.layer)?;
+        }
     }
     for (media_id, shared) in &ckpt.media {
         db.execute(
@@ -311,6 +315,9 @@ fn populate_indexes_from_world(db: &Connection, world: &WorldState, chain_hash: 
                 sql_int(shared.changed_revision)?,
             ],
         )?;
+        if has_v8 {
+            patch::record_object_layer(db, world.canvas, patch::OBJECT_KIND_MEDIA, media_id.as_str(), shared.media.layer)?;
+        }
     }
     for (tour_id, &rev) in &ckpt.tour_revisions {
         let present = ckpt.tours.contains_key(tour_id);
@@ -318,6 +325,30 @@ fn populate_indexes_from_world(db: &Connection, world: &WorldState, chain_hash: 
             "INSERT INTO world_tours_idx(canvas,tour,revision,present) VALUES(?1,?2,?3,?4)",
             params![world.canvas.as_str(), tour_id.as_str(), sql_int(rev)?, i64::from(present)],
         )?;
+    }
+    if has_v8 {
+        for (patch_id, shared) in &ckpt.patches {
+            db.execute(
+                "INSERT INTO world_patches_idx(canvas,patch,owner,device,layer,visible,created_revision,changed_revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    world.canvas.as_str(),
+                    patch_id.as_str(),
+                    shared.patch.owner.as_str(),
+                    shared.device.as_str(),
+                    i64::from(shared.patch.layer),
+                    i64::from(shared.visible),
+                    sql_int(shared.created_revision)?,
+                    sql_int(shared.changed_revision)?,
+                ],
+            )?;
+        }
+        let layers_state = patch::LayersStateRow {
+            layers_revision: ckpt.layers_revision,
+            layers: ckpt.layers.clone(),
+            layer_order: ckpt.layer_order,
+            patch_count: ckpt.patches.len() as u64,
+        };
+        patch::save_layers_state(db, world.canvas, &layers_state)?;
     }
     Ok(())
 }
@@ -450,6 +481,11 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
     }
 
     // Validate full action preconditions before any write.
+    let mut layers_state = patch::load_layers_state(db, operation.canvas)?;
+    let layer_locked = |layer: u8, state: &patch::LayersStateRow| -> Result<bool> {
+        state.layers.get(usize::from(layer)).map(|item| item.locked).ok_or(Error::Invalid("layer index"))
+    };
+    let mut layers_state_dirty = false;
     let mut new_tour_insert = false;
     match &operation.action {
         Edit::PlaceMedia { media } => {
@@ -460,6 +496,9 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             )?;
             if exists {
                 return Err(Domain::Conflict.into());
+            }
+            if layer_locked(media.layer, &layers_state)? {
+                return Err(Error::LayerLocked);
             }
             if meta.media_count >= meta.limits.max_media as u64
                 || meta.media_frame_count.saturating_add(media.frames.len() as u64) > meta.limits.max_media_frames as u64
@@ -480,6 +519,10 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             if device.as_str() != operation.device.as_str() || owner.as_str() != operation.author.as_str() {
                 return Err(Domain::Unauthorized.into());
             }
+            let target_layer = patch::object_layer(db, operation.canvas, patch::OBJECT_KIND_MEDIA, media.as_str())?;
+            if layer_locked(target_layer, &layers_state)? {
+                return Err(Error::LayerLocked);
+            }
         }
         Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
             let exists: bool = db.query_row(
@@ -489,6 +532,9 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             )?;
             if exists {
                 return Err(Domain::Conflict.into());
+            }
+            if layer_locked(stroke.layer, &layers_state)? {
+                return Err(Error::LayerLocked);
             }
             if meta.stroke_count >= meta.limits.max_strokes as u64
                 || meta.point_count.saturating_add(stroke.points.len() as u64) > meta.limits.max_points as u64
@@ -508,6 +554,49 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             let (owner, device) = found.ok_or(Error::Invalid("canvas operation"))?;
             if device.as_str() != operation.device.as_str() || owner.as_str() != operation.author.as_str() {
                 return Err(Domain::Unauthorized.into());
+            }
+            let target_layer = patch::object_layer(db, operation.canvas, patch::OBJECT_KIND_STROKE, stroke.as_str())?;
+            if layer_locked(target_layer, &layers_state)? {
+                return Err(Error::LayerLocked);
+            }
+        }
+        Edit::AddPatch { patch: item } => {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM world_patches_idx WHERE canvas=?1 AND patch=?2)",
+                params![operation.canvas.as_str(), item.id.as_str()],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Err(Domain::Conflict.into());
+            }
+            if layer_locked(item.layer, &layers_state)? {
+                return Err(Error::LayerLocked);
+            }
+            if layers_state.patch_count >= meta.limits.max_patches as u64 {
+                return Err(Domain::Limit("canvas operation/history capacity; retain local work").into());
+            }
+            patch::authorize_patch_assets(db, operation.canvas, item)?;
+        }
+        Edit::SetPatchVisible { patch: patch_id, .. } => {
+            let found: Option<(String, String, u8)> = db
+                .query_row(
+                    "SELECT CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),CAST(substr(CAST(device AS BLOB),1,33) AS TEXT),layer \
+                     FROM world_patches_idx WHERE canvas=?1 AND patch=?2",
+                    params![operation.canvas.as_str(), patch_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (owner, device, target_layer) = found.ok_or(Error::Invalid("canvas operation"))?;
+            if device.as_str() != operation.device.as_str() || owner.as_str() != operation.author.as_str() {
+                return Err(Domain::Unauthorized.into());
+            }
+            if layer_locked(target_layer, &layers_state)? {
+                return Err(Error::LayerLocked);
+            }
+        }
+        Edit::UpdateLayer { expected_revision, .. } | Edit::ReorderLayers { expected_revision, .. } => {
+            if *expected_revision != layers_state.layers_revision {
+                return Err(Domain::Conflict.into());
             }
         }
         Edit::Rename { expected_revision, .. } => {
@@ -563,6 +652,9 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
     // Apply O(1) index updates.
     match &operation.action {
         Edit::PlaceMedia { media } => {
+            if media.layer != 0 {
+                meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
+            }
             meta.media_count = meta.media_count.saturating_add(1);
             meta.media_frame_count = meta.media_frame_count.saturating_add(media.frames.len() as u64);
             db.execute(
@@ -577,6 +669,7 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
                     sql_int(next_rev)?,
                 ],
             )?;
+            patch::record_object_layer(db, operation.canvas, patch::OBJECT_KIND_MEDIA, media.id.as_str(), media.layer)?;
         }
         Edit::SetMediaVisible { media, visible } => {
             db.execute(
@@ -587,6 +680,9 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
         Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
             if stroke.uses_brush_v2() {
                 meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_BRUSH);
+            }
+            if stroke.layer != 0 {
+                meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
             }
             meta.stroke_count = meta.stroke_count.saturating_add(1);
             meta.point_count = meta.point_count.saturating_add(stroke.points.len() as u64);
@@ -602,12 +698,49 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
                     sql_int(next_rev)?,
                 ],
             )?;
+            patch::record_object_layer(db, operation.canvas, patch::OBJECT_KIND_STROKE, stroke.id.as_str(), stroke.layer)?;
         }
         Edit::SetStrokeVisible { stroke, visible } => {
             db.execute(
                 "UPDATE world_strokes_idx SET visible=?3,changed_revision=?4 WHERE canvas=?1 AND stroke=?2",
                 params![operation.canvas.as_str(), stroke.as_str(), i64::from(*visible), sql_int(next_rev)?],
             )?;
+        }
+        Edit::AddPatch { patch: item } => {
+            meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
+            layers_state.patch_count = layers_state.patch_count.saturating_add(1);
+            layers_state_dirty = true;
+            db.execute(
+                "INSERT INTO world_patches_idx(canvas,patch,owner,device,layer,visible,created_revision,changed_revision) \
+                 VALUES(?1,?2,?3,?4,?5,1,?6,?6)",
+                params![
+                    operation.canvas.as_str(),
+                    item.id.as_str(),
+                    item.owner.as_str(),
+                    operation.device.as_str(),
+                    i64::from(item.layer),
+                    sql_int(next_rev)?,
+                ],
+            )?;
+        }
+        Edit::SetPatchVisible { patch: patch_id, visible } => {
+            db.execute(
+                "UPDATE world_patches_idx SET visible=?3,changed_revision=?4 WHERE canvas=?1 AND patch=?2",
+                params![operation.canvas.as_str(), patch_id.as_str(), i64::from(*visible), sql_int(next_rev)?],
+            )?;
+        }
+        Edit::UpdateLayer { layer, name, opacity, locked, .. } => {
+            let slot = layers_state.layers.get_mut(usize::from(*layer)).ok_or(Error::Invalid("layer index"))?;
+            *slot = WorldLayer { id: *layer, name: name.clone(), opacity: *opacity, locked: *locked };
+            layers_state.layers_revision = next_rev;
+            layers_state_dirty = true;
+            meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
+        }
+        Edit::ReorderLayers { order, .. } => {
+            layers_state.layer_order = *order;
+            layers_state.layers_revision = next_rev;
+            layers_state_dirty = true;
+            meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
         }
         Edit::Rename { name, .. } => {
             meta.name = name.clone();
@@ -629,6 +762,9 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
                 params![operation.canvas.as_str(), tour.as_str(), sql_int(next_rev)?],
             )?;
         }
+    }
+    if layers_state_dirty {
+        patch::save_layers_state(db, operation.canvas, &layers_state)?;
     }
 
     db.execute(
@@ -1139,8 +1275,8 @@ pub(super) fn migrate_v6(db: &Connection, path: &std::path::Path) -> Result<()> 
     Ok(())
 }
 
-/// Full integrity verification of all v6 tables, event chains, index tables, and stored checkpoints.
-pub(super) fn verify_v6(db: &Connection) -> Result<()> {
+/// Full integrity verification of all v6/v7/v8 tables, event chains, index tables, and stored checkpoints.
+pub(super) fn verify_v6(db: &Connection, verify_v8: bool) -> Result<()> {
     for table in TABLE_NAMES {
         let orphans: u64 =
             db.query_row(&format!("SELECT count(*) FROM {table} t LEFT JOIN worlds w ON w.id=t.canvas WHERE w.id IS NULL"), [], |r| read_u64(r, 0))?;
@@ -1276,12 +1412,12 @@ pub(super) fn verify_v6(db: &Connection) -> Result<()> {
             return Err(Error::Storage);
         }
 
-        verify_canvas_indexes(db, id, &ckpt)?;
+        verify_canvas_indexes(db, id, &ckpt, verify_v8)?;
     }
     Ok(())
 }
 
-fn verify_canvas_indexes(db: &Connection, canvas: CanvasId, ckpt: &WorldCheckpoint) -> Result<()> {
+fn verify_canvas_indexes(db: &Connection, canvas: CanvasId, ckpt: &WorldCheckpoint, verify_v8: bool) -> Result<()> {
     // 1. world_devices
     let mut dstmt = db.prepare(
         "SELECT CAST(substr(CAST(device AS BLOB),1,33) AS TEXT),CAST(substr(CAST(author AS BLOB),1,33) AS TEXT),last_sequence \
@@ -1385,6 +1521,86 @@ fn verify_canvas_indexes(db: &Connection, canvas: CanvasId, ckpt: &WorldCheckpoi
     }
     if tcount != ckpt.tour_revisions.len() {
         return Err(Error::Storage);
+    }
+
+    if verify_v8 {
+        // 5. world_layers_state
+        let layers_state = patch::load_layers_state(db, canvas)?;
+        if layers_state.layers_revision != ckpt.layers_revision
+            || layers_state.layers != ckpt.layers
+            || layers_state.layer_order != ckpt.layer_order
+            || layers_state.patch_count != ckpt.patches.len() as u64
+        {
+            return Err(Error::Storage);
+        }
+
+        // 6. world_object_layers
+        let mut ostmt = db.prepare("SELECT kind,CAST(substr(CAST(id AS BLOB),1,33) AS TEXT),layer FROM world_object_layers WHERE canvas=?1")?;
+        let mut orows = ostmt.query([canvas.as_str()])?;
+        let mut non_zero_expected = ckpt.strokes.values().filter(|s| s.stroke.layer != 0).count() + ckpt.media.values().filter(|m| m.media.layer != 0).count();
+        let mut ocount = 0usize;
+        while let Some(r) = orows.next()? {
+            let kind: i64 = r.get(0)?;
+            let id_str: String = r.get(1)?;
+            let layer: u8 = r.get(2)?;
+            if layer == 0 || usize::from(layer) >= photocraft_scene::LAYER_COUNT {
+                return Err(Error::Storage);
+            }
+            match kind {
+                patch::OBJECT_KIND_STROKE => {
+                    let sid = photocraft_scene::StrokeId::new(&id_str).map_err(|_| Error::Storage)?;
+                    if ckpt.strokes.get(&sid).map(|s| s.stroke.layer) != Some(layer) {
+                        return Err(Error::Storage);
+                    }
+                }
+                patch::OBJECT_KIND_MEDIA => {
+                    let mid = photocraft_scene::shared::MediaId::new(&id_str).map_err(|_| Error::Storage)?;
+                    if ckpt.media.get(&mid).map(|m| m.media.layer) != Some(layer) {
+                        return Err(Error::Storage);
+                    }
+                }
+                _ => return Err(Error::Storage),
+            }
+            ocount += 1;
+        }
+        if ocount != non_zero_expected {
+            return Err(Error::Storage);
+        }
+        let _ = &mut non_zero_expected;
+
+        // 7. world_patches_idx
+        let mut pstmt = db.prepare(
+            "SELECT CAST(substr(CAST(patch AS BLOB),1,33) AS TEXT),CAST(substr(CAST(owner AS BLOB),1,33) AS TEXT),\
+                    CAST(substr(CAST(device AS BLOB),1,33) AS TEXT),layer,visible,created_revision,changed_revision \
+             FROM world_patches_idx WHERE canvas=?1",
+        )?;
+        let mut prows = pstmt.query([canvas.as_str()])?;
+        let mut pcount = 0usize;
+        while let Some(r) = prows.next()? {
+            let pid = photocraft_scene::shared::PatchId::new(&r.get::<_, String>(0)?).map_err(|_| Error::Storage)?;
+            let owner: String = r.get(1)?;
+            let dev: String = r.get(2)?;
+            let layer: u8 = r.get(3)?;
+            let vis: i64 = r.get(4)?;
+            let created = read_u64(r, 5)?;
+            let changed = read_u64(r, 6)?;
+            let Some(shared) = ckpt.patches.get(&pid) else {
+                return Err(Error::Storage);
+            };
+            if shared.patch.owner.as_str() != owner
+                || shared.device.as_str() != dev
+                || shared.patch.layer != layer
+                || i64::from(shared.visible) != vis
+                || shared.created_revision != created
+                || shared.changed_revision != changed
+            {
+                return Err(Error::Storage);
+            }
+            pcount += 1;
+        }
+        if pcount != ckpt.patches.len() {
+            return Err(Error::Storage);
+        }
     }
     Ok(())
 }

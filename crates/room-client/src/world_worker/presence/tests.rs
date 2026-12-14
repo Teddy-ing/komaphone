@@ -23,6 +23,7 @@ fn sample(canvas: CanvasId, x: f64) -> Action {
             width: 3.0,
             color: photocraft_scene::Srgba { rgba: [0., 0., 0., 1.] },
             erase: false,
+            layer: 0,
             brush: None,
             samples: None,
         }),
@@ -218,6 +219,7 @@ fn all_presence_slots_held_do_not_block_local_durability_and_commit_retains_queu
         width: style.width,
         color: style.color,
         erase: false,
+        layer: style.layer,
         brush: style.brush,
         samples: style.samples,
     };
