@@ -35,7 +35,10 @@ pub(super) fn copy(db: &Connection, profile: OwnerId, device: DeviceId, operatio
         let label = crate::identity::hosted::profile_label(db, source.stroke.owner.as_str())?;
         Credit { profile: source.stroke.owner, label }
     };
-    let expected = source_world
+    if usize::from(stroke.layer) >= photocraft_scene::LAYER_COUNT {
+        return Err(Error::Invalid("stroke copy layer"));
+    }
+    let mut expected = source_world
         .copy_stroke(
             provenance.stroke,
             credit,
@@ -49,6 +52,9 @@ pub(super) fn copy(db: &Connection, profile: OwnerId, device: DeviceId, operatio
             },
         )
         .map_err(scene_error)?;
+    if let Edit::CopyStroke { stroke: expected_stroke, .. } = &mut expected {
+        expected_stroke.layer = stroke.layer;
+    }
     if expected != operation.action {
         return Err(Error::Invalid("stroke copy differs from authorized source"));
     }

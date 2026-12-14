@@ -695,12 +695,6 @@ impl Coordinator {
                 if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
                     return Err(other("Wait for the selected canvas history to finish loading"));
                 }
-                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                };
-                if grant_epoch != replica.info().epoch {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
                 let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
                 let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
                 if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), &action).is_some() {
@@ -708,6 +702,12 @@ impl Coordinator {
                         code: "layer_locked".into(),
                         message: "That layer is locked; unlock it or choose another layer to continue".into(),
                     });
+                }
+                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                };
+                if grant_epoch != replica.info().epoch {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
                 }
                 if let Edit::PlaceMedia { media } = &action {
                     media.validate().map_err(other)?;
@@ -741,12 +741,6 @@ impl Coordinator {
                 if world.import_origin.as_ref().is_some_and(|origin| world.revision < origin.source_revision) {
                     return Err(other("Wait for the selected canvas history to finish loading"));
                 }
-                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                };
-                if grant_epoch != replica.info().epoch {
-                    return Err(other("Wait for the selected canvas history to finish loading"));
-                }
                 let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
                 let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
                 if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), &Edit::AddPatch { patch: patch.clone() }).is_some() {
@@ -754,6 +748,12 @@ impl Coordinator {
                         code: "layer_locked".into(),
                         message: "That layer is locked; unlock it or choose another layer to continue".into(),
                     });
+                }
+                let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
+                };
+                if grant_epoch != replica.info().epoch {
+                    return Err(other("Wait for the selected canvas history to finish loading"));
                 }
                 let operation = self.queue.enqueue_patch(&lease, canvas, *patch, blobs.clone())?;
                 {

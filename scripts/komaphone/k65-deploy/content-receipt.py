@@ -234,16 +234,17 @@ def inspect(path, expectations=None, require_populated=False):
                     "SELECT canvas,kind,id,layer FROM world_object_layers"
                 ):
                     identifier(o_canvas)
-                    require(o_kind in (1, 2, 3), "Invalid Schema 8 world_object_layers kind")
+                    require(o_kind in (0, 1), "Invalid Schema 8 world_object_layers kind")
                     identifier(o_id)
                     require(type(o_layer) is int and 0 <= o_layer < 8, "Invalid Schema 8 object layer index")
-                for p_canvas, p_id, p_owner, p_device, p_vis, p_created, p_changed in database.execute(
-                    "SELECT canvas,patch,owner,device,visible,created_revision,changed_revision FROM world_patches_idx"
+                for p_canvas, p_id, p_owner, p_device, p_layer, p_vis, p_created, p_changed in database.execute(
+                    "SELECT canvas,patch,owner,device,layer,visible,created_revision,changed_revision FROM world_patches_idx"
                 ):
                     identifier(p_canvas)
                     identifier(p_id)
                     identifier(p_owner)
                     identifier(p_device)
+                    require(type(p_layer) is int and 0 <= p_layer < 8, "Invalid Schema 8 patch layer index")
                     require(p_vis in (0, 1), "Invalid Schema 8 patch visible flag")
                     require(type(p_created) is int and p_created > 0 and type(p_changed) is int and p_changed >= p_created,
                             "Invalid Schema 8 patch revision bounds")
@@ -255,7 +256,8 @@ def inspect(path, expectations=None, require_populated=False):
                     require(type(b_len) is int and 0 < b_len <= 4 * 1024 * 1024, "Invalid Schema 8 canvas blob byte_len")
                     require(type(b_w) is int and 1 <= b_w <= 2048 and type(b_h) is int and 1 <= b_h <= 2048,
                             "Invalid Schema 8 canvas blob dimensions")
-                    require(b_color in (1, 2), "Invalid Schema 8 canvas blob color_type")
+                    require(b_color in (0, 1), "Invalid Schema 8 canvas blob color_type")
+                    require(b_color != 1 or b_len <= 2 * 1024 * 1024, "Invalid Schema 8 Gray8 canvas blob byte_len")
                     require(world_blob_sizes.get((b_canvas, b_hash)) == b_len, "Schema 8 world_canvas_blobs missing backing world_blobs entry")
                 for s_canvas, s_device, s_hash, s_prof, s_total, s_recv, s_data in database.execute(
                     "SELECT canvas,device,hash,profile,total_bytes,received_bytes,data FROM world_patch_staging"
