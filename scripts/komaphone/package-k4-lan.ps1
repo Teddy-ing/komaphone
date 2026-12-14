@@ -17,23 +17,13 @@ param(
     [string] $Endpoint,
     [string] $ProfileName,
     [string] $Destination,
-    [switch] $ValidateOnly,
-    [switch] $LibraryOnly
+    [switch] $ValidateOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+. (Join-Path $PSScriptRoot 'lib/KomaphonePackaging.ps1')
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 
-function Get-LanRelativePath([string] $Base, [string] $Child) {
-    if ($PSVersionTable.PSVersion.Major -ge 7) {
-        return [IO.Path]::GetRelativePath($Base, $Child)
-    }
-    $prefix = [IO.Path]::GetFullPath($Base).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    $full = [IO.Path]::GetFullPath($Child)
-    if (-not $full.StartsWith($prefix, [StringComparison]::Ordinal)) { throw "Path escapes root: $Child" }
-    return $full.Substring($prefix.Length)
-}
 $candidateFiles = @(
     'photocraft.exe', 'photocraft-sync.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md',
     'assets/fonts/OFL-Inter.txt', 'assets/fonts/OFL-JetBrainsMono.txt',
@@ -43,31 +33,6 @@ $candidateFiles = @(
     'crates/ui-egui/src/i18n/LICENSE-translations.txt', 'docs/komaphone/k4-service.md',
     'docs/komaphone/k4-party-release.md', 'QUICKSTART.md', 'package-info.json', 'docs/komaphone/status.md', 'SHA256SUMS'
 )
-
-function Assert-LanAncestors([string] $Path) {
-    $cursor = [IO.Path]::GetFullPath($Path)
-    for ($depth = 0; $cursor; $depth++) {
-        if ($depth -gt 64) { throw 'Path exceeds ancestor bound.' }
-        if (Test-Path -LiteralPath $cursor) {
-            $item = Get-Item -LiteralPath $cursor -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point is forbidden: $cursor" }
-        }
-        $cursor = [IO.Path]::GetDirectoryName($cursor)
-    }
-}
-
-function Get-LanFile([string] $Path, [long] $Limit = 209715200) {
-    Assert-LanAncestors $Path
-    $item = Get-Item -LiteralPath $Path -Force
-    if ($item.PSIsContainer -or $item.Length -gt $Limit) { throw "Expected a bounded regular file: $Path" }
-    return $item.FullName
-}
-
-function Assert-LanHash([string] $Path, [string] $Hash, [long] $Limit = 209715200) {
-    if ($Hash -cnotmatch '^[0-9A-F]{64}$') { throw 'Expected an uppercase SHA256 pin.' }
-    $file = Get-LanFile $Path $Limit
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -cne $Hash) { throw "SHA256 mismatch: $file" }
-}
 
 function Get-LanEndpoint([string] $Value) {
     if ($Value -cnotmatch '^https://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)$') { throw 'Endpoint must be private numeric IPv4 HTTPS with an explicit port.' }
@@ -82,6 +47,50 @@ function Get-LanEndpoint([string] $Value) {
     return $address.ToString()
 }
 
+function Test-LanCertificateIpSan([Security.Cryptography.X509Certificates.X509Certificate2] $Certificate, [string] $Address) {
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        return $Certificate.MatchesHostname($Address, $false, $false)
+    }
+    $targetBytes = [Net.IPAddress]::Parse($Address).GetAddressBytes()
+    $sanExt = $Certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
+    if (-not $sanExt) { return $false }
+    $raw = $sanExt.RawData
+    if ($raw.Length -lt 2 -or $raw[0] -ne 0x30) { return $false }
+    $readDerLength = {
+        param([byte[]] $Bytes, [ref] $IndexRef)
+        if ($IndexRef.Value -ge $Bytes.Length) { return -1 }
+        $first = [int]$Bytes[$IndexRef.Value]
+        $IndexRef.Value++
+        if (($first -band 0x80) -eq 0) { return $first }
+        $octets = $first -band 0x7F
+        if ($octets -eq 0 -or $octets -gt 4 -or ($IndexRef.Value + $octets) -gt $Bytes.Length) { return -1 }
+        $len = 0
+        for ($i = 0; $i -lt $octets; $i++) {
+            $len = ($len -shl 8) -bor [int]$Bytes[$IndexRef.Value]
+            $IndexRef.Value++
+        }
+        return $len
+    }
+    $idx = 1
+    $seqLen = & $readDerLength $raw ([ref]$idx)
+    if ($seqLen -lt 0 -or ($idx + $seqLen) -ne $raw.Length) { return $false }
+    while ($idx -lt $raw.Length) {
+        $tag = $raw[$idx]
+        $idx++
+        $itemLen = & $readDerLength $raw ([ref]$idx)
+        if ($itemLen -lt 0 -or ($idx + $itemLen) -gt $raw.Length) { return $false }
+        if ($tag -eq 0x87 -and $itemLen -eq $targetBytes.Length) {
+            $match = $true
+            for ($i = 0; $i -lt $itemLen; $i++) {
+                if ($raw[$idx + $i] -ne $targetBytes[$i]) { $match = $false; break }
+            }
+            if ($match) { return $true }
+        }
+        $idx += $itemLen
+    }
+    return $false
+}
+
 function Get-LanCertificate([string] $Path, [string] $Hash, [string] $Address) {
     $certificate = Get-LanFile $Path 16384
     Assert-LanHash $certificate $Hash 16384
@@ -90,10 +99,14 @@ function Get-LanCertificate([string] $Path, [string] $Hash, [string] $Address) {
     $certificateBytes = [Convert]::FromBase64String($Matches[1])
     $x509 = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificateBytes)
     try {
-        if ($x509.HasPrivateKey -or -not $x509.MatchesHostname($Address, $false, $false)) { throw 'Public certificate SAN does not match the chosen private address.' }
+        if ($x509.HasPrivateKey -or -not (Test-LanCertificateIpSan $x509 $Address)) { throw 'Public certificate SAN does not match the chosen private address.' }
         $now = [DateTime]::UtcNow
         if ($now -lt $x509.NotBefore.ToUniversalTime() -or $now -ge $x509.NotAfter.ToUniversalTime()) { throw 'Public certificate is not currently valid.' }
-        return @{pemSha256=$Hash;derSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($certificateBytes));notBeforeUtc=$x509.NotBefore.ToUniversalTime().ToString('o');notAfterUtc=$x509.NotAfter.ToUniversalTime().ToString('o')}
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $derSha256 = [BitConverter]::ToString($sha.ComputeHash($certificateBytes)).Replace('-', '')
+        } finally { $sha.Dispose() }
+        return @{pemSha256=$Hash;derSha256=$derSha256;notBeforeUtc=$x509.NotBefore.ToUniversalTime().ToString('o');notAfterUtc=$x509.NotAfter.ToUniversalTime().ToString('o')}
     } finally { $x509.Dispose() }
 }
 
@@ -118,7 +131,7 @@ function Get-LanCandidate([string] $Root, [string] $ManifestHash, [string] $AppH
     foreach ($item in $items) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Candidate contains a reparse point.' }
         if (-not $item.PSIsContainer) {
-            $relative = [IO.Path]::GetRelativePath($rootPath, $item.FullName).Replace('\', '/')
+            $relative = (Get-LanRelativePath $rootPath $item.FullName).Replace('\', '/')
             if (-not $hashes.ContainsKey($relative)) { throw "Unexpected candidate file: $relative" }
             Assert-LanHash $item.FullName $hashes[$relative]
         }
@@ -126,63 +139,6 @@ function Get-LanCandidate([string] $Root, [string] $ManifestHash, [string] $AppH
     return @{path=$rootPath;hashes=$hashes}
 }
 
-function Write-LanText([string] $Path, [string] $Text) {
-    Assert-LanAncestors $Path
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try {
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Flush($true)
-    } finally { $stream.Dispose() }
-}
-
-function Copy-LanFile([string] $Source, [string] $Target, [string] $Hash) {
-    Assert-LanHash $Source $Hash
-    Assert-LanAncestors $Target
-    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Target)) | Out-Null
-    [IO.File]::Copy($Source, $Target, $false)
-    Assert-LanHash $Target $Hash
-}
-
-function New-LanZip([string] $SourceDirectory, [string] $ZipPath) {
-    if ($PSVersionTable.PSVersion.Major -ge 7) {
-        [IO.Compression.ZipFile]::CreateFromDirectory($SourceDirectory, $ZipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
-        return
-    }
-    $zipStream = [IO.File]::Open($ZipPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try {
-        $archive = [IO.Compression.ZipArchive]::new($zipStream, [IO.Compression.ZipArchiveMode]::Create, $false)
-        try {
-            foreach ($file in @(Get-ChildItem -LiteralPath $SourceDirectory -Recurse -File | Sort-Object FullName)) {
-                $entryName = (Get-LanRelativePath $SourceDirectory $file.FullName).Replace('\', '/')
-                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entryName, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
-            }
-        } finally { $archive.Dispose() }
-    } finally { $zipStream.Dispose() }
-}
-
-function Assert-LanZip([string] $Path, [Collections.Generic.Dictionary[string,string]] $Expected) {
-    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
-    try {
-        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        if ($archive.Entries.Count -ne $Expected.Count) { throw 'ZIP entry count differs from the exact payload.' }
-        foreach ($entry in $archive.Entries) {
-            if (-not $Expected.ContainsKey($entry.FullName) -or -not $seen.Add($entry.FullName) -or $entry.Length -gt 209715200) { throw "Unexpected/duplicate/oversized ZIP entry: $($entry.FullName)" }
-            $stream = $entry.Open()
-            $sha = [Security.Cryptography.SHA256]::Create()
-            try {
-                $actual = if ($PSVersionTable.PSVersion.Major -ge 7) {
-                    [Convert]::ToHexString($sha.ComputeHash($stream))
-                } else {
-                    [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
-                }
-                if ($actual -cne $Expected[$entry.FullName]) { throw "ZIP bytes differ: $($entry.FullName)" }
-            } finally { $sha.Dispose(); $stream.Dispose() }
-        }
-    } finally { $archive.Dispose() }
-}
-
-if ($LibraryOnly) { return }
 foreach ($argument in @($CandidateDirectory, $ManifestSha256, $AppSha256, $ServiceSha256, $PublicCertificate, $CertificateSha256, $Endpoint, $ProfileName, $Destination)) {
     if ([string]::IsNullOrWhiteSpace($argument)) { throw 'Candidate, all SHA256 pins, certificate, endpoint, profile and fresh destination are required.' }
 }
@@ -310,14 +266,14 @@ $info = [ordered]@{
 Write-LanText (Join-Path $stagePath 'transfer-info.json') ($info | ConvertTo-Json -Depth 5)
 $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $rows = @(Get-ChildItem -LiteralPath $stagePath -Recurse -File | Sort-Object FullName | ForEach-Object {
-    $relative = [IO.Path]::GetRelativePath($stagePath, $_.FullName).Replace('\', '/')
+    $relative = (Get-LanRelativePath $stagePath $_.FullName).Replace('\', '/')
     $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
     $expected.Add($relative, $hash)
     "$hash  $relative"
 })
 Write-LanText (Join-Path $stagePath 'TRANSFER-SHA256SUMS') (($rows -join "`n") + "`n")
 $expected.Add('TRANSFER-SHA256SUMS', (Get-FileHash -LiteralPath (Join-Path $stagePath 'TRANSFER-SHA256SUMS') -Algorithm SHA256).Hash)
-[IO.Compression.ZipFile]::CreateFromDirectory($stagePath, $zipStage, [IO.Compression.CompressionLevel]::Optimal, $false)
+New-LanZip $stagePath $zipStage
 Assert-LanZip $zipStage $expected
 # Both operations fail if another process created a destination. Existing data is never replaced.
 [IO.Directory]::Move($stagePath, $outputPath)

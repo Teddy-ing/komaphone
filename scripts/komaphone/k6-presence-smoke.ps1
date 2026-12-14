@@ -1,6 +1,6 @@
 # Dot-sourced by k6-native-smoke.ps1. Uses its isolated clients, evidence and cleanup.
 function Start-PresenceProxy-K6 {
-    $source=Join-Path $PSScriptRoot 'k6-deploy/LatencyProxy.cs'
+    $source=Join-Path $PSScriptRoot 'k6-smoke/LatencyProxy.cs'
     Add-Type -Path $source
     Copy-Item -LiteralPath $source -Destination (Join-Path $k6Root 'LatencyProxy.cs')
     Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $k6Root 'presence-harness.ps1')

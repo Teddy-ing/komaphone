@@ -3,7 +3,30 @@
 param()
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. (Join-Path $PSScriptRoot '../package-k4-lan.ps1') -LibraryOnly
+. (Join-Path $PSScriptRoot '../lib/KomaphonePackaging.ps1')
+$lanPackagerPath = Join-Path $PSScriptRoot '../package-k4-lan.ps1'
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($lanPackagerPath, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'package-k4-lan.ps1 has PowerShell syntax errors.' }
+$repoRootAst = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.VariablePath.UserPath -eq 'repoRoot' }, $false)
+if (-not $repoRootAst) { throw '$repoRoot is missing from package-k4-lan.ps1.' }
+$candidateFilesAst = $ast.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.VariablePath.UserPath -eq 'candidateFiles' }, $false)
+if (-not $candidateFilesAst) { throw '$candidateFiles is missing from package-k4-lan.ps1.' }
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).Path
+. ([scriptblock]::Create($candidateFilesAst.Extent.Text))
+foreach ($fnName in @('Get-LanEndpoint', 'Test-LanCertificateIpSan', 'Get-LanCertificate', 'Get-LanCandidate')) {
+    $fnAst = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fnName }, $false)
+    if (-not $fnAst) { throw "$fnName is missing from package-k4-lan.ps1." }
+    . ([scriptblock]::Create($fnAst.Extent.Text))
+}
+function Export-TestCertPem([Security.Cryptography.X509Certificates.X509Certificate2] $Cert) {
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        return $Cert.ExportCertificatePem()
+    }
+    $b64 = [Convert]::ToBase64String($Cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert), [Base64FormattingOptions]::InsertLineBreaks)
+    return "-----BEGIN CERTIFICATE-----`n$b64`n-----END CERTIFICATE-----"
+}
 $testRoot = Join-Path $repoRoot ('log/k4/lan-package/policy-tests-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($testRoot) | Out-Null
 $root = Join-Path $testRoot 'candidate'
@@ -53,7 +76,7 @@ Test-Case 'public certificate pins SAN validity and PEM-only transfer' {
         $path = Join-Path $testRoot 'public-fixture.pem'
         $now = [DateTimeOffset]::UtcNow
         $valid = $request.CreateSelfSigned($now.AddHours(-1), $now.AddDays(1))
-        try { $publicPem = $valid.ExportCertificatePem() } finally { $valid.Dispose() }
+        try { $publicPem = Export-TestCertPem $valid } finally { $valid.Dispose() }
         [IO.File]::WriteAllText($path, $publicPem, [Text.UTF8Encoding]::new($false))
         $pin = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         Get-LanCertificate $path $pin '10.0.0.40' | Out-Null
@@ -66,7 +89,7 @@ Test-Case 'public certificate pins SAN validity and PEM-only transfer' {
         }
         foreach ($interval in @(@($now.AddDays(-2),$now.AddDays(-1)), @($now.AddDays(1),$now.AddDays(2)))) {
             $invalid = $request.CreateSelfSigned($interval[0], $interval[1])
-            try { [IO.File]::WriteAllText($path, $invalid.ExportCertificatePem(), [Text.UTF8Encoding]::new($false)) } finally { $invalid.Dispose() }
+            try { [IO.File]::WriteAllText($path, (Export-TestCertPem $invalid), [Text.UTF8Encoding]::new($false)) } finally { $invalid.Dispose() }
             $pin = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
             Assert-Refused { Get-LanCertificate $path $pin '10.0.0.40' }
         }

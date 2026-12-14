@@ -32,5 +32,5 @@ foreach ($package in $metadata.packages | Where-Object { $null -ne $_.source } |
     }
 }
 $output = Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.txt'
-[IO.File]::WriteAllText($output,$text.ToString(),[Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($output,$text.ToString().Replace("`r`n","`n"),[Text.UTF8Encoding]::new($false))
 [pscustomobject]@{output=$output;sha256=(Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash;cargoLockSha256=$lockHash;licenseFiles=$rows.Count;licenses=$rows}

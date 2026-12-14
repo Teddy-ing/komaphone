@@ -121,9 +121,9 @@ def main():
         result["public_plaintext_rejected"] = True
         app = start_service("service-initial")
         config = root / "Caddyfile"
-        template = Path(__file__).with_name("Caddyfile").read_text()
+        template = (Path(__file__).resolve().parent.parent / "k65-deploy" / "Caddyfile").read_text()
         template = template.replace("admin localhost:2019", "admin off\n\tauto_https disable_redirects\n\tskip_install_trust")
-        template = template.replace("{$KOMAPHONE_HOSTNAME} {", f"https://localhost:{proxy_port} {{\n\tbind 127.0.0.1\n\ttls internal")
+        template = template.replace("komaphone.tedsoftware.org {", f"https://localhost:{proxy_port} {{\n\tbind 127.0.0.1\n\ttls internal")
         template = template.replace("127.0.0.1:43127", f"127.0.0.1:{backend_port}")
         config.write_text(template)
         env = os.environ.copy()

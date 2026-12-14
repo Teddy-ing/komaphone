@@ -117,7 +117,7 @@ KOMAPHONE_GOOGLE_CLIENT_ID=981926394354-07f4s3dss4vgp7mteh0qe8e6dhk3s99o.apps.go
 KOMAPHONE_BACKUP_BUCKET=komaphone-k65-backups-20261112
 ```
 
-Install the [bounded journal policy](../../scripts/komaphone/k6-deploy/journald-komaphone.conf) under `/etc/systemd/journald.conf.d/komaphone.conf` after confirming this is the dedicated VM. It bounds the entire VM journal to128 MiB persistent/32 MiB runtime and7 days. Retain the journal long enough to diagnose acceptance, without enabling request/header/body logs.
+Install the [bounded journal policy](../../scripts/komaphone/k65-deploy/journald-komaphone.conf) under `/etc/systemd/journald.conf.d/komaphone.conf` after confirming this is the dedicated VM. It bounds the entire VM journal to128 MiB persistent/32 MiB runtime and7 days. Retain the journal long enough to diagnose acceptance, without enabling request/header/body logs.
 
 Activate the exact verified binary, replacing the two arguments with the retained build artifact path and hash:
 

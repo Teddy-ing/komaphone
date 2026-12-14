@@ -44,34 +44,14 @@ $presentation = Get-KomaphoneCandidatePresentation -Milestone $Milestone
 $scriptRoot = $PSScriptRoot
 $packageScript = $PSCommandPath
 $workspaceRoot = (Resolve-Path -LiteralPath (Join-Path $scriptRoot '../..')).Path
-# Reuse K4's bounded path/hash/copy/ZIP helpers. Its LAN-specific flow is not run.
-$requested = @{AppSha256=$AppSha256;Destination=$Destination;ProfileName=$ProfileName;ValidateOnly=$ValidateOnly}
-. (Join-Path $scriptRoot 'package-k4-lan.ps1') -LibraryOnly
-$AppSha256 = $requested.AppSha256
-$Destination = $requested.Destination
-$ProfileName = $requested.ProfileName
-$ValidateOnly = $requested.ValidateOnly
+. (Join-Path $scriptRoot 'lib/KomaphonePackaging.ps1')
 $AppSha256 = $AppSha256.ToUpperInvariant()
 . (Join-Path $scriptRoot 'k65-launcher/sanitize-google-config.ps1')
 $googleConfiguration = Read-K65GoogleDesktopConfiguration (Get-LanFile $GoogleClientJson)
 $appPath = Get-LanFile $AppExe
 Assert-LanHash $appPath $AppSha256
 if ($env:CRAFT_FONTS_DIR) { throw 'This package allowlist requires a verified build without optional CRAFT_FONTS_DIR fonts.' }
-$stream = [IO.File]::OpenRead($appPath)
-$reader = [IO.BinaryReader]::new($stream)
-try {
-    if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) { throw 'App must be a Windows PE executable.' }
-    $stream.Position = 0x3C
-    $offset = $reader.ReadUInt32()
-    if ($offset -lt 64 -or ([long]$offset + 26) -gt $stream.Length) { throw 'Invalid PE header bounds.' }
-    $stream.Position = $offset
-    if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'App must be Windows x64.' }
-    $stream.Position = $offset + 24
-    if ($reader.ReadUInt16() -ne 0x20B) { throw 'App must be PE32+.' }
-} finally { $reader.Dispose() }
-if ((Get-AuthenticodeSignature -LiteralPath $appPath).Status -ne 'NotSigned') {
-    throw 'This candidate is labeled unsigned; inspect signed or invalid-signature input separately.'
-}
+$null = Test-KomaphonePeExecutable -Path $appPath -RequireUnsigned
 $outputPath = [IO.Path]::GetFullPath($Destination)
 $zipPath = $outputPath + '.zip'
 Assert-LanAncestors $outputPath

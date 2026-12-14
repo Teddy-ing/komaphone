@@ -29,64 +29,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'lib/KomaphonePackaging.ps1')
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$AppSha256 = $AppSha256.ToUpperInvariant()
+$ServiceSha256 = $ServiceSha256.ToUpperInvariant()
 
-function Get-CandidateFile([string] $Path) {
-    $item = Get-Item -LiteralPath $Path
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Expected a regular local file: $Path"
-    }
-    return $item.FullName
-}
-
-function Get-CandidatePe([string] $Path) {
-    $stream = [IO.File]::OpenRead($Path)
-    $reader = [IO.BinaryReader]::new($stream)
-    try {
-        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) { throw "Invalid Windows executable: $Path" }
-        $stream.Position = 0x3C
-        $offset = $reader.ReadUInt32()
-        if ($offset -lt 64 -or ([long]$offset + 94) -gt $stream.Length) { throw "Invalid PE header bounds: $Path" }
-        $stream.Position = $offset
-        if ($reader.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
-        $machine = $reader.ReadUInt16()
-        $stream.Position = $offset + 24
-        $magic = $reader.ReadUInt16()
-        $stream.Position = $offset + 92
-        $subsystem = $reader.ReadUInt16()
-        if ($machine -ne 0x8664 -or $magic -ne 0x20B -or $subsystem -notin @(2, 3)) {
-            throw "Candidate must be a Windows x64 executable: $Path"
-        }
-        return @{ machine = 'x64'; subsystem = $subsystem }
-    } finally {
-        $reader.Dispose()
-    }
-}
-
-function Write-CandidateText([string] $Path, [string] $Text) {
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try {
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Flush($true)
-    } finally {
-        $stream.Dispose()
-    }
-}
-
-$appPath = Get-CandidateFile $AppExe
-$servicePath = Get-CandidateFile $ServiceExe
-$appPe = Get-CandidatePe $appPath
-$servicePe = Get-CandidatePe $servicePath
+$appPath = Get-LanFile $AppExe
+$servicePath = Get-LanFile $ServiceExe
+Assert-LanHash $appPath $AppSha256
+Assert-LanHash $servicePath $ServiceSha256
+$appPe = Test-KomaphonePeExecutable -Path $appPath -RequireUnsigned
+$servicePe = Test-KomaphonePeExecutable -Path $servicePath -RequireUnsigned
 if ($servicePe.subsystem -ne 3) { throw 'The private service must retain its console subsystem.' }
-foreach ($inputFile in @(@{path=$appPath; hash=$AppSha256}, @{path=$servicePath; hash=$ServiceSha256})) {
-    if ((Get-FileHash -LiteralPath $inputFile.path -Algorithm SHA256).Hash -ne $inputFile.hash) {
-        throw "Input differs from its verified SHA256: $($inputFile.path)"
-    }
-    if ((Get-AuthenticodeSignature -LiteralPath $inputFile.path).Status -ne 'NotSigned') {
-        throw 'This script labels the candidate unsigned; inspect this signed or invalid-signature input separately.'
-    }
-}
 
 $outputPath = [IO.Path]::GetFullPath($Destination)
 if (Test-Path -LiteralPath $outputPath) { throw "Destination already exists; nothing replaced: $outputPath" }
@@ -95,11 +49,7 @@ if (-not $parentPath -or -not (Test-Path -LiteralPath $parentPath -PathType Cont
     throw 'Destination must be a new directory within an existing parent directory.'
 }
 $parentPath = (Resolve-Path -LiteralPath $parentPath).Path
-$parentInfo = Get-Item -LiteralPath $parentPath
-while ($null -ne $parentInfo) {
-    if ($parentInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Destination ancestors must not be junctions or symbolic links.' }
-    $parentInfo = $parentInfo.Parent
-}
+Assert-LanAncestors $outputPath
 $outputPath = Join-Path $parentPath ([IO.Path]::GetFileName($outputPath))
 $stagePath = Join-Path $parentPath ('.komaphone-k4-staging-' + [Guid]::NewGuid().ToString('N'))
 # Validate exact sibling targets before the final directory move. No delete occurs.
@@ -123,7 +73,7 @@ $notices = @(
     'docs/komaphone/k4-service.md', 'docs/komaphone/k4-party-release.md'
 )
 foreach ($relative in $notices) {
-    $source = Get-CandidateFile (Join-Path $repoRoot $relative)
+    $source = Get-LanFile (Join-Path $repoRoot $relative)
     $files.Add(@{source=$source; relative=$relative; expected=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash})
 }
 if (-not $CraftFontsDirectory -and $env:CRAFT_FONTS_DIR) {
@@ -133,7 +83,7 @@ $extraFonts = @()
 if ($CraftFontsDirectory) {
     $fontRoot = (Resolve-Path -LiteralPath $CraftFontsDirectory).Path
     $extraFonts = @(Get-ChildItem -LiteralPath (Join-Path $fontRoot 'fonts') -Directory | ForEach-Object {
-        $license = Get-CandidateFile (Join-Path $_.FullName 'OFL.txt')
+        $license = Get-LanFile (Join-Path $_.FullName 'OFL.txt')
         @{source=$license; relative=('OFL-' + $_.Name + '.txt'); expected=(Get-FileHash -LiteralPath $license -Algorithm SHA256).Hash}
     })
     if ($extraFonts.Count -eq 0) { throw 'No craft-fonts license files were found.' }
@@ -224,8 +174,8 @@ $packageInfo = [ordered]@{
     architecture='x64'
     signed=$false
     createdUtc=[DateTime]::UtcNow.ToString('o')
-    app=@{file='photocraft.exe';sha256=$AppSha256.ToUpperInvariant();pe=$appPe}
-    service=@{file='photocraft-sync.exe';sha256=$ServiceSha256.ToUpperInvariant();pe=$servicePe}
+    app=@{file='photocraft.exe';sha256=$AppSha256;pe=$appPe}
+    service=@{file='photocraft-sync.exe';sha256=$ServiceSha256;pe=$servicePe}
     runtime='Microsoft Visual C++ v14 Redistributable x64 >=14.44.35229 and Windows UCRT; graphics driver for wgpu'
     optionalCraftFonts=($extraFonts.Count -gt 0)
     packagingScriptSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
@@ -236,22 +186,17 @@ if (Test-Path -LiteralPath $stagePath) { throw "Unique staging path already exis
 [IO.Directory]::CreateDirectory($stagePath) | Out-Null
 try {
     foreach ($file in $files) {
-        $copyPath = Join-Path $stagePath $file.relative
-        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copyPath)) | Out-Null
-        [IO.File]::Copy($file.source, $copyPath, $false)
-        if ((Get-FileHash -LiteralPath $copyPath -Algorithm SHA256).Hash -ne $file.expected) {
-            throw "Copied file differs from verified input: $($file.relative)"
-        }
+        Copy-LanFile $file.source (Join-Path $stagePath $file.relative) $file.expected
     }
-    Write-CandidateText (Join-Path $stagePath 'QUICKSTART.md') $quickstart
-    Write-CandidateText (Join-Path $stagePath 'package-info.json') ($packageInfo | ConvertTo-Json -Depth 6)
+    Write-LanText (Join-Path $stagePath 'QUICKSTART.md') $quickstart
+    Write-LanText (Join-Path $stagePath 'package-info.json') ($packageInfo | ConvertTo-Json -Depth 6)
     $status = "# Candidate package status`n`nThis is a local-only, unsigned K4 candidate. The separate-machine gate remains pending.`nSee ../../QUICKSTART.md and ../../package-info.json for package scope and exact binaries.`nThe repository coordinator retains full test results and screenshots separately.`n"
-    Write-CandidateText (Join-Path $stagePath 'docs/komaphone/status.md') $status
+    Write-LanText (Join-Path $stagePath 'docs/komaphone/status.md') $status
     $manifest = @(Get-ChildItem -LiteralPath $stagePath -Recurse -File | Sort-Object FullName | ForEach-Object {
-        $relative = $_.FullName.Substring($stagePath.Length + 1).Replace('\', '/')
+        $relative = (Get-LanRelativePath $stagePath $_.FullName).Replace('\', '/')
         '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $relative
     })
-    Write-CandidateText (Join-Path $stagePath 'SHA256SUMS') (($manifest -join "`n") + "`n")
+    Write-LanText (Join-Path $stagePath 'SHA256SUMS') (($manifest -join "`n") + "`n")
     $manifestHash = (Get-FileHash -LiteralPath (Join-Path $stagePath 'SHA256SUMS') -Algorithm SHA256).Hash
     # Directory.Move fails if another process creates Destination; never overwrite it.
     [IO.Directory]::Move($stagePath, $outputPath)
