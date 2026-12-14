@@ -35,10 +35,10 @@ pub(super) fn backup_v1(db: &Connection, path: &Path) -> Result<()> {
         .open(&backup)
         .and_then(|file| file.sync_all())
         .map_err(|_| Error::Storage("Cannot confirm durable pre-sign-in backup; original database is unchanged".into()))?;
-    let restored = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
-    let integrity: String = restored.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(sql)?;
+    let restored = photocraft_sqlite::open_read_only(&backup, None).map_err(|e| Error::Storage(e.to_string()))?;
+    photocraft_sqlite::quick_check(&restored).map_err(|_| Error::Storage("Pre-sign-in backup verification failed; original database is unchanged".into()))?;
     let version: u32 = restored.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(sql)?;
-    if integrity != "ok" || version != 1 {
+    if version != 1 {
         return Err(Error::Storage("Pre-sign-in backup verification failed; original database is unchanged".into()));
     }
     Ok(())

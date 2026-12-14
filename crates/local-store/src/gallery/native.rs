@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
-use std::time::Duration;
 
 use photocraft_party::gallery::{GalleryBundle, GalleryContent, GalleryManifest, MAX_GALLERY_BYTES, MAX_GALLERY_MANIFEST_BYTES};
 use photocraft_party::{AssetHash, AssetRef, AssignmentId, Mode, ProjectId};
@@ -52,6 +51,16 @@ fn invalid(error: impl std::fmt::Display) -> Error {
 }
 fn io(error: impl std::fmt::Display) -> Error {
     Error::Storage(format!("Gallery archive: {error}"))
+}
+fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
+    match error {
+        photocraft_sqlite::Error::Sqlite(err) => sql(err),
+        photocraft_sqlite::Error::QuotaExceeded => Error::Full,
+        photocraft_sqlite::Error::Io(err) => io(err),
+        photocraft_sqlite::Error::Durability(_) => io("durable SQLite settings were not enabled"),
+        photocraft_sqlite::Error::Corrupt(msg) => Error::Corrupt(msg),
+        photocraft_sqlite::Error::Invalid(msg) => invalid(msg),
+    }
 }
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -171,47 +180,18 @@ impl GalleryStore {
         if !(64 * 1024..=MAX_ARCHIVE_BYTES).contains(&options.quota_bytes) {
             return Err(invalid("quota must be 64 KiB through 64 GiB"));
         }
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(io)?;
+        let (mut db, header) = photocraft_sqlite::open_and_harden(path, false, None).map_err(sqlite_err)?;
+        if header.user_version != 0 && header.user_version != GALLERY_STORE_SCHEMA {
+            return Err(Error::Version(header.user_version));
         }
-        let mut db = Connection::open(path).map_err(sql)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(sql)?;
-        let app_id: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0)).map_err(sql)?;
-        if version != 0 && version != GALLERY_STORE_SCHEMA {
-            return Err(Error::Version(version));
-        }
-        if app_id != 0 && app_id != APPLICATION_ID {
+        if header.application_id != 0 && header.application_id != APPLICATION_ID {
             return Err(invalid("database belongs to another application; original preserved"));
         }
-        if version == 0 {
-            let tables: u32 =
-                db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0)).map_err(sql)?;
-            if tables != 0 {
-                return Err(invalid("unversioned nonempty database; original preserved"));
-            }
+        if header.user_version == 0 && header.table_count != 0 {
+            return Err(invalid("unversioned nonempty database; original preserved"));
         }
-        db.pragma_update(None, "journal_mode", "DELETE").map_err(sql)?;
-        db.pragma_update(None, "synchronous", "EXTRA").map_err(sql)?;
-        db.pragma_update(None, "foreign_keys", "ON").map_err(sql)?;
-        db.pragma_update(None, "trusted_schema", "OFF").map_err(sql)?;
-        let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0)).map_err(sql)?;
-        let synchronous: u32 = db.pragma_query_value(None, "synchronous", |row| row.get(0)).map_err(sql)?;
-        let foreign_keys: u32 = db.pragma_query_value(None, "foreign_keys", |row| row.get(0)).map_err(sql)?;
-        if !journal.eq_ignore_ascii_case("delete") || synchronous != 3 || foreign_keys != 1 {
-            return Err(io("durable SQLite settings were not enabled"));
-        }
-        let page_size: u32 = db.pragma_query_value(None, "page_size", |row| row.get(0)).map_err(sql)?;
-        if page_size == 0 {
-            return Err(invalid("zero SQLite page size"));
-        }
-        let pages = options.quota_bytes / u64::from(page_size);
-        db.pragma_update(None, "max_page_count", pages as i64).map_err(sql)?;
-        let actual: u32 = db.pragma_query_value(None, "max_page_count", |row| row.get(0)).map_err(sql)?;
-        if u64::from(actual) > pages {
-            return Err(Error::Full);
-        }
-        if version == 0 {
+        photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true).map_err(sqlite_err)?;
+        if header.user_version == 0 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
             tx.execute_batch(
                 "CREATE TABLE entries(id TEXT PRIMARY KEY, manifest BLOB NOT NULL, manifest_hash TEXT NOT NULL, info BLOB NOT NULL, info_hash TEXT NOT NULL);
@@ -233,12 +213,7 @@ impl GalleryStore {
     }
 
     pub fn usage(&self) -> Result<Usage> {
-        let pages: u32 = self.db.pragma_query_value(None, "page_count", |row| row.get(0)).map_err(sql)?;
-        let size: u32 = self.db.pragma_query_value(None, "page_size", |row| row.get(0)).map_err(sql)?;
-        Ok(Usage {
-            stored_bytes: u64::from(pages).checked_mul(u64::from(size)).ok_or_else(|| invalid("database size overflow"))?,
-            quota_bytes: self.options.quota_bytes,
-        })
+        Ok(Usage { stored_bytes: photocraft_sqlite::database_bytes(&self.db).map_err(sqlite_err)?, quota_bytes: self.options.quota_bytes })
     }
 
     pub fn list(&self, include_trash: bool) -> Result<Vec<GalleryInfo>> {
@@ -1309,4 +1284,16 @@ pub fn write_archive(bundle: &GalleryBundle, path: impl AsRef<Path>) -> Result<(
 
 pub fn read_archive(path: impl AsRef<Path>) -> Result<GalleryBundle> {
     read_bundle(open_archive(path.as_ref())?)
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn gallery_store_open_applies_durability_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GalleryStore::open(dir.path().join("gallery.sqlite3"), StoreOptions::default()).unwrap();
+        photocraft_sqlite::verify_durability_pragmas(&store.db).unwrap();
+    }
 }

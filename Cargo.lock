@@ -5623,6 +5623,7 @@ dependencies = [
  "photocraft-party",
  "photocraft-raster",
  "photocraft-scene",
+ "photocraft-sqlite",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5736,6 +5737,7 @@ dependencies = [
  "open",
  "photocraft-party",
  "photocraft-scene",
+ "photocraft-sqlite",
  "reqwest",
  "rusqlite",
  "serde",
@@ -5760,6 +5762,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "photocraft-sqlite"
+version = "0.22.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "photocraft-sync"
 version = "0.22.0"
 dependencies = [
@@ -5779,6 +5790,7 @@ dependencies = [
  "photocraft-raster",
  "photocraft-room-client",
  "photocraft-scene",
+ "photocraft-sqlite",
  "reqwest",
  "rusqlite",
  "serde",

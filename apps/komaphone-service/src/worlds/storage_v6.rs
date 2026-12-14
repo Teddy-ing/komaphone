@@ -860,8 +860,7 @@ pub(crate) fn build_prepared_checkpoint_from_path(db_path: &std::path::Path, job
 
     // Phase 1: open short-lived read-only connection, copy raw rows, then drop connection immediately.
     let (meta, import_origin, prior_ckpt, raw_events) = {
-        let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        let db = photocraft_sqlite::open_read_only(db_path, Some(2000))?;
         let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM worlds WHERE id=?1)", [job.canvas.as_str()], |r| r.get(0))?;
         if !exists {
             return Ok(None);

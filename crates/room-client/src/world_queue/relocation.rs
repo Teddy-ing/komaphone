@@ -228,11 +228,11 @@ fn verify_backup(db: &Connection, backup: &Path, expected_schema: u32) -> Result
             .and_then(|file| file.sync_all())
             .map_err(|_| invalid("Cannot confirm durable canvas migration backup"))?;
     }
-    let verify = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
-    let check: String = verify.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(sql)?;
+    let verify = photocraft_sqlite::open_read_only(backup, None).map_err(super::sqlite_err)?;
+    let check_ok = photocraft_sqlite::quick_check(&verify).is_ok();
     let app: u32 = verify.pragma_query_value(None, "application_id", |row| row.get(0)).map_err(sql)?;
     let version: u32 = verify.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(sql)?;
-    if check != "ok" || app != APPLICATION_ID || version != expected_schema {
+    if !check_ok || app != APPLICATION_ID || version != expected_schema {
         return Err(invalid("Canvas migration backup verification failed; preserve source"));
     }
     Ok(())

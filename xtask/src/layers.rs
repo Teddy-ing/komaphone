@@ -59,6 +59,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("compose", Class::Layer(3)),
     ("gpu", Class::Layer(3)),
     ("format", Class::Layer(3)),
+    ("sqlite", Class::Layer(3)),
     ("io", Class::Layer(4)),
     ("local-store", Class::Layer(4)),
     ("room-client", Class::Layer(4)),

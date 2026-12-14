@@ -6,7 +6,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::time::Duration;
 
 const APPLICATION_ID: u32 = 0x4b524f4d;
 const SCHEMA: u32 = 2;
@@ -69,6 +68,13 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String> {
 fn sql(error: rusqlite::Error) -> Error {
     Error::Storage(error.to_string())
 }
+fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
+    match error {
+        photocraft_sqlite::Error::Sqlite(err) => sql(err),
+        photocraft_sqlite::Error::Durability(_) => Error::Storage("Required SQLite durability settings were not applied".into()),
+        other => Error::Storage(other.to_string()),
+    }
+}
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -78,37 +84,17 @@ fn request_id() -> Result<RequestId> {
 
 impl Outbox {
     pub fn open(path: impl AsRef<Path>, credentials: Box<dyn CredentialStore>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Storage(e.to_string()))?;
-        }
-        let mut db = Connection::open(path.as_ref()).map_err(sql)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(sql)?;
-        let app: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0)).map_err(sql)?;
-        if (version != 0 && (!matches!(version, 1 | SCHEMA) || app != APPLICATION_ID)) || (app != 0 && app != APPLICATION_ID) {
+        let (mut db, header) = photocraft_sqlite::open_and_harden(path.as_ref(), false, None).map_err(sqlite_err)?;
+        if (header.user_version != 0 && (!matches!(header.user_version, 1 | SCHEMA) || header.application_id != APPLICATION_ID))
+            || (header.application_id != 0 && header.application_id != APPLICATION_ID)
+        {
             return Err(Error::Storage("Unsupported room database; preserve it and upgrade".into()));
         }
-        if version == 0 {
-            let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |row| row.get(0)).map_err(sql)?;
-            if tables != 0 || app != 0 {
-                return Err(Error::Storage("Unrecognized existing database; preserve it and choose a fresh room data root".into()));
-            }
+        if header.user_version == 0 && (header.all_table_count != 0 || header.application_id != 0) {
+            return Err(Error::Storage("Unrecognized existing database; preserve it and choose a fresh room data root".into()));
         }
-        db.pragma_update(None, "journal_mode", "DELETE").map_err(sql)?;
-        db.pragma_update(None, "synchronous", "EXTRA").map_err(sql)?;
-        db.pragma_update(None, "foreign_keys", true).map_err(sql)?;
-        db.pragma_update(None, "trusted_schema", false).map_err(sql)?;
-        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0)).map_err(sql)?;
-        let sync: u32 = db.pragma_query_value(None, "synchronous", |r| r.get(0)).map_err(sql)?;
-        if journal != "delete" || sync != 3 {
-            return Err(Error::Storage("Required SQLite durability settings were not applied".into()));
-        }
-        let page_size: i64 = db.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(sql)?;
-        if page_size <= 0 {
-            return Err(Error::Storage("Invalid database page size".into()));
-        }
-        db.pragma_update(None, "max_page_count", 512 * 1024 * 1024i64 / page_size).map_err(sql)?;
-        if version == 1 {
+        photocraft_sqlite::apply_quota(&db, header.page_size, 512 * 1024 * 1024, false).map_err(sqlite_err)?;
+        if header.user_version == 1 {
             hosted::backup_v1(&db, path.as_ref())?;
         }
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
@@ -987,4 +973,29 @@ fn leave_projection(state: &mut SavedState, room: RoomId) -> Result<()> {
     state.status.invitation_id = None;
     state.last_invitation = None;
     Ok(())
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    struct NoopCredentials;
+    impl CredentialStore for NoopCredentials {
+        fn get(&self, _namespace: &str, _key: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn set(&self, _namespace: &str, _key: &str, _secret: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _namespace: &str, _key: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn outbox_open_applies_durability_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Outbox::open(dir.path().join("room.sqlite3"), Box::new(NoopCredentials)).unwrap();
+        photocraft_sqlite::verify_durability_pragmas(&store.db).unwrap();
+    }
 }

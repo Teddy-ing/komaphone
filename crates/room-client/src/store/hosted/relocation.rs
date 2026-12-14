@@ -219,11 +219,8 @@ fn backup_before_move(db: &Connection, id: RequestId) -> Result<()> {
         .open(&backup)
         .and_then(|file| file.sync_all())
         .map_err(|_| Error::Storage("Cannot confirm durable room migration backup".into()))?;
-    let verify = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
-    let check: String = verify.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(sql)?;
-    if check != "ok" {
-        return Err(Error::Storage("Room migration backup failed integrity verification".into()));
-    }
+    let verify = photocraft_sqlite::open_read_only(&backup, None).map_err(|e| Error::Storage(e.to_string()))?;
+    photocraft_sqlite::quick_check(&verify).map_err(|_| Error::Storage("Room migration backup failed integrity verification".into()))?;
     Ok(())
 }
 

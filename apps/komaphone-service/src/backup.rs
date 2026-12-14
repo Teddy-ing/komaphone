@@ -25,7 +25,7 @@ pub(crate) fn copy(db: &Connection, destination: &Path) -> Result<()> {
     let stage = Staging(stage);
     drop(reserved);
     db.backup("main", &stage.0, None::<fn(rusqlite::backup::Progress)>)?;
-    let verification = Connection::open_with_flags(&stage.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let verification = photocraft_sqlite::open_read_only(&stage.0, None)?;
     crate::store::verify_database(&verification)?;
     drop(verification);
     std::fs::OpenOptions::new().read(true).write(true).open(&stage.0)?.sync_all()?;

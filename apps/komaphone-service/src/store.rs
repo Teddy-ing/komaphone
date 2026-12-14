@@ -9,7 +9,6 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 const APPLICATION_ID: u32 = 0x4b504852;
@@ -57,49 +56,21 @@ impl Store {
             return Err(Error::Invalid("store limits"));
         }
         let path = path.as_ref();
-        let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let app: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        if version > SCHEMA || (version != 0 && app != APPLICATION_ID) {
+        let (mut db, header) = photocraft_sqlite::open_and_harden(path, true, None)?;
+        if header.user_version > SCHEMA || (header.user_version != 0 && header.application_id != APPLICATION_ID) {
             return Err(Error::Schema);
         }
-        if version == 0 {
-            let tables: u64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| read_u64(r, 0))?;
-            if tables != 0 || app != 0 {
-                return Err(Error::Schema);
-            }
+        if header.user_version == 0 && (header.all_table_count != 0 || header.application_id != 0) {
+            return Err(Error::Schema);
         }
-        db.pragma_update(None, "journal_mode", "DELETE")?;
-        db.pragma_update(None, "synchronous", "EXTRA")?;
-        db.pragma_update(None, "foreign_keys", "ON")?;
-        db.pragma_update(None, "trusted_schema", "OFF")?;
-        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        let sync: u32 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
-        let foreign: u32 = db.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
-        if journal != "delete" || sync != 3 || foreign != 1 {
-            return Err(Error::Storage);
-        }
-        if version == 0 {
-            db.pragma_update(None, "page_size", 16384)?;
-            db.pragma_update(None, "auto_vacuum", 1)?;
-        }
-        let page_size: u64 = db.pragma_query_value(None, "page_size", |r| read_u64(r, 0))?;
-        let pages = options.quota_bytes.checked_div(page_size).ok_or(Error::Invalid("page size"))?;
-        db.pragma_update(None, "max_page_count", sql_int(pages)?)?;
-        let actual_pages: u64 = db.pragma_query_value(None, "max_page_count", |r| read_u64(r, 0))?;
-        if actual_pages > pages {
-            return Err(Error::Full);
-        }
+        photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true)?;
+        let version = header.user_version;
         if version == 0 {
             initialize(&mut db)?;
         } else if version == 1 {
             crate::identity::migrate(&mut db, path)?;
         }
-        let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if check != "ok" {
-            return Err(Error::Storage);
-        }
+        photocraft_sqlite::quick_check(&db)?;
         let tx = db.transaction()?;
         crate::identity::verify(&tx)?;
         assets::verify_store(&tx)?;
@@ -316,14 +287,7 @@ impl Store {
     }
 
     pub fn incremental_vacuum(&mut self, pages: u32) -> Result<()> {
-        let mode: i64 = self.db.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
-        if mode == 2 {
-            let free: i64 = self.db.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-            if free > 0 {
-                self.db.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"))?;
-            }
-        }
-        Ok(())
+        Ok(photocraft_sqlite::incremental_vacuum(&self.db, pages)?)
     }
 
     pub(crate) fn queue_pending_checkpoint(&mut self, job: crate::worlds::PendingCheckpointJob) {
@@ -383,7 +347,7 @@ impl Store {
     /// Copy a consistent, verified backup or restore without modifying the source or
     /// replacing a destination. A service restore uses a fresh, stopped data directory.
     pub fn copy_verified(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
-        let db = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = photocraft_sqlite::open_read_only(source, None)?;
         crate::backup::copy(&db, destination.as_ref())
     }
 }
@@ -394,10 +358,7 @@ pub(crate) fn verify_database(db: &Connection) -> Result<()> {
     if !(1..=SCHEMA).contains(&version) || app != APPLICATION_ID {
         return Err(Error::Schema);
     }
-    let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    if check != "ok" {
-        return Err(Error::Storage);
-    }
+    photocraft_sqlite::quick_check(db)?;
     let tx = db.unchecked_transaction()?;
     if version >= 2 {
         crate::identity::verify(&tx)?;
@@ -714,10 +675,19 @@ fn check_archived_ids(tx: &Transaction<'_>, id: RoomId, game: photocraft_party::
     Ok(())
 }
 
-pub(crate) fn read_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
-    let value: i64 = row.get(index)?;
-    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
-}
+pub(crate) use photocraft_sqlite::read_u64;
 pub(crate) fn sql_int(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Error::Invalid("SQLite integer range"))
+    Ok(photocraft_sqlite::sql_int(value)?)
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn service_store_open_applies_durability_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("service.sqlite3"), StoreOptions::default(), 0).unwrap();
+        photocraft_sqlite::verify_durability_pragmas(&store.db).unwrap();
+    }
 }

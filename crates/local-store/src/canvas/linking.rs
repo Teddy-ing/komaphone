@@ -315,10 +315,13 @@ fn backup(db: &Connection, owner: OwnerId, directory: &Path) -> Result<PathBuf> 
     drop(reserved);
     let stage = Stage(stage);
     db.backup("main", &stage.0, None::<fn(rusqlite::backup::Progress)>).map_err(sql)?;
-    let copied = Connection::open_with_flags(&stage.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
-    let check: String = copied.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(sql)?;
+    let copied = photocraft_sqlite::open_read_only(&stage.0, None).map_err(|e| match e {
+        photocraft_sqlite::Error::Sqlite(err) => sql(err),
+        other => Error::Storage(other.to_string()),
+    })?;
+    photocraft_sqlite::quick_check(&copied).map_err(|_| invalid("Local linking backup verification failed"))?;
     let saved_owner: String = copied.query_row("SELECT owner FROM identity WHERE singleton=1", [], |r| r.get(0)).map_err(sql)?;
-    if check != "ok" || saved_owner != owner.as_str() {
+    if saved_owner != owner.as_str() {
         return Err(invalid("Local linking backup verification failed"));
     }
     verify_existing(&copied, owner)?;

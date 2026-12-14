@@ -139,18 +139,6 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
     Ok(())
 }
 
-fn column_exists(db: &Connection, table: &str, column: &str) -> Result<bool> {
-    let mut stmt = db.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn migrate_v7(db: &Connection, path: &std::path::Path, now_ms: u64) -> Result<()> {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let file_name = path.file_name().ok_or(Error::Invalid("canvas migration database path"))?;
@@ -169,13 +157,13 @@ fn migrate_v7(db: &Connection, path: &std::path::Path, now_ms: u64) -> Result<()
 
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(prefs::TABLES)?;
-    if !column_exists(&tx, "world_invites", "short_code_verifier")? {
+    if !photocraft_sqlite::column_exists(&tx, "world_invites", "short_code_verifier")? {
         tx.execute_batch("ALTER TABLE world_invites ADD COLUMN short_code_verifier TEXT;")?;
     }
     tx.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS world_invites_short_code_idx ON world_invites(short_code_verifier) WHERE short_code_verifier IS NOT NULL;",
     )?;
-    if !column_exists(&tx, "world_meta", "updated_ms")? {
+    if !photocraft_sqlite::column_exists(&tx, "world_meta", "updated_ms")? {
         tx.execute_batch("ALTER TABLE world_meta ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;")?;
     }
     tx.execute(
@@ -342,7 +330,8 @@ pub(crate) fn verify(db: &Connection) -> Result<()> {
         return Err(Error::Storage);
     }
     if matches!(versions.as_slice(), [7] | [8]) {
-        if !column_exists(db, "world_invites", "short_code_verifier")? || !column_exists(db, "world_meta", "updated_ms")? {
+        if !photocraft_sqlite::column_exists(db, "world_invites", "short_code_verifier")? || !photocraft_sqlite::column_exists(db, "world_meta", "updated_ms")?
+        {
             return Err(Error::Schema);
         }
         let invalid_short_codes: u64 = db.query_row(

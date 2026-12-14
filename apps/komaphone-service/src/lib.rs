@@ -50,6 +50,17 @@ impl From<rusqlite::Error> for Error {
         Self::Storage
     }
 }
+impl From<photocraft_sqlite::Error> for Error {
+    fn from(value: photocraft_sqlite::Error) -> Self {
+        match value {
+            photocraft_sqlite::Error::Sqlite(err) => err.into(),
+            photocraft_sqlite::Error::Io(err) => Self::Io(err),
+            photocraft_sqlite::Error::QuotaExceeded => Self::Full,
+            photocraft_sqlite::Error::Durability(_) | photocraft_sqlite::Error::Corrupt(_) => Self::Storage,
+            photocraft_sqlite::Error::Invalid(msg) => Self::Invalid(msg),
+        }
+    }
+}
 impl From<serde_json::Error> for Error {
     fn from(_: serde_json::Error) -> Self {
         Self::Invalid("JSON record")

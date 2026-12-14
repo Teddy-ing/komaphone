@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Duration;
 
 use photocraft_scene::{Bookmark, Camera, CanvasId, CanvasInfo, OwnerId, RegionKey, SceneView, Stroke, StrokeId, ViewStats, Viewport};
 use photocraft_scene::{MAX_BOOKMARKS, MAX_CANVASES, MAX_DEPTH, MAX_SPATIAL_CELLS, MAX_STROKES, MAX_SUMMARY_POINTS, MAX_VIEW_POINTS, MAX_VISIBLE_STROKES};
@@ -32,6 +31,16 @@ fn sql(error: rusqlite::Error) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(code, _) if code.extended_code & 0xff == 13 => Error::Full,
         _ => Error::Storage(error.to_string()),
+    }
+}
+fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
+    match error {
+        photocraft_sqlite::Error::Sqlite(err) => sql(err),
+        photocraft_sqlite::Error::QuotaExceeded => Error::Full,
+        photocraft_sqlite::Error::Io(err) => Error::Storage(err.to_string()),
+        photocraft_sqlite::Error::Durability(_) => Error::Storage("Canvas durability settings could not be enabled".into()),
+        photocraft_sqlite::Error::Corrupt(msg) => Error::Corrupt(msg),
+        photocraft_sqlite::Error::Invalid(msg) => Error::Corrupt(msg.into()),
     }
 }
 fn invalid(error: impl std::fmt::Display) -> Error {
@@ -172,49 +181,18 @@ impl CanvasStore {
         if !(64 * 1024..=64 * 1024 * 1024 * 1024).contains(&options.quota_bytes) {
             return Err(invalid("canvas database quota must be 64 KiB through 64 GiB"));
         }
-        let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Storage(e.to_string()))?;
+        let (mut db, header) = photocraft_sqlite::open_and_harden(path, false, Some(-256)).map_err(sqlite_err)?;
+        if header.user_version != 0 && header.user_version != CANVAS_STORE_SCHEMA {
+            return Err(Error::Version(header.user_version));
         }
-        let mut db = Connection::open(path).map_err(sql)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(sql)?;
-        let application: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(sql)?;
-        if version != 0 && version != CANVAS_STORE_SCHEMA {
-            return Err(Error::Version(version));
-        }
-        if application != 0 && application != APPLICATION_ID {
+        if header.application_id != 0 && header.application_id != APPLICATION_ID {
             return Err(corrupt("not a Komaphone canvas database"));
         }
-        if version == 0 {
-            let count: u32 =
-                db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(sql)?;
-            if count != 0 {
-                return Err(corrupt("unversioned nonempty canvas database; original retained"));
-            }
+        if header.user_version == 0 && header.table_count != 0 {
+            return Err(corrupt("unversioned nonempty canvas database; original retained"));
         }
-        db.pragma_update(None, "journal_mode", "DELETE").map_err(sql)?;
-        db.pragma_update(None, "synchronous", "EXTRA").map_err(sql)?;
-        db.pragma_update(None, "foreign_keys", "ON").map_err(sql)?;
-        db.pragma_update(None, "trusted_schema", "OFF").map_err(sql)?;
-        db.pragma_update(None, "cache_size", -256).map_err(sql)?;
-        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0)).map_err(sql)?;
-        let synchronous: u32 = db.pragma_query_value(None, "synchronous", |r| r.get(0)).map_err(sql)?;
-        let foreign: u32 = db.pragma_query_value(None, "foreign_keys", |r| r.get(0)).map_err(sql)?;
-        if journal.to_lowercase() != "delete" || synchronous != 3 || foreign != 1 {
-            return Err(Error::Storage("Canvas durability settings could not be enabled".into()));
-        }
-        let page_size: u32 = db.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(sql)?;
-        if page_size == 0 {
-            return Err(corrupt("zero canvas database page size"));
-        }
-        let pages = options.quota_bytes / u64::from(page_size);
-        db.pragma_update(None, "max_page_count", pages as i64).map_err(sql)?;
-        let actual: u32 = db.pragma_query_value(None, "max_page_count", |r| r.get(0)).map_err(sql)?;
-        if u64::from(actual) > pages {
-            return Err(Error::Full);
-        }
-        if version == 0 {
+        photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true).map_err(sqlite_err)?;
+        if header.user_version == 0 {
             let owner = OwnerId::new(&random_id()?).map_err(invalid)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
             tx.execute_batch("CREATE TABLE canvases(id TEXT PRIMARY KEY,info BLOB NOT NULL,hash TEXT NOT NULL);
@@ -238,12 +216,7 @@ impl CanvasStore {
         self.owner
     }
     pub fn usage(&self) -> Result<Usage> {
-        let pages: u32 = self.db.pragma_query_value(None, "page_count", |r| r.get(0)).map_err(sql)?;
-        let size: u32 = self.db.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(sql)?;
-        Ok(Usage {
-            stored_bytes: u64::from(pages).checked_mul(u64::from(size)).ok_or_else(|| corrupt("canvas database size"))?,
-            quota_bytes: self.options.quota_bytes,
-        })
+        Ok(Usage { stored_bytes: photocraft_sqlite::database_bytes(&self.db).map_err(sqlite_err)?, quota_bytes: self.options.quota_bytes })
     }
     pub fn info(&self, id: CanvasId) -> Result<CanvasInfo> {
         read_info(&self.db, id, self.owner)
@@ -570,4 +543,16 @@ fn load_view(db: &Connection, owner: OwnerId, viewport: &Viewport) -> Result<Sce
         strokes.push(stroke);
     }
     Ok(SceneView { viewport: viewport.clone(), revision: info.revision, strokes, stats })
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn canvas_store_open_applies_durability_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CanvasStore::open(dir.path().join("canvases.sqlite3"), StoreOptions::default()).unwrap();
+        photocraft_sqlite::verify_durability_pragmas(&store.db).unwrap();
+    }
 }

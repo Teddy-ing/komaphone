@@ -10,7 +10,7 @@ use photocraft_scene::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 const APPLICATION_ID: u32 = 0x4b575151;
 const SCHEMA: u32 = 5;
@@ -129,6 +129,16 @@ fn invalid(message: &str) -> Error {
 fn sql(error: rusqlite::Error) -> Error {
     Error::Storage(error.to_string())
 }
+fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
+    match error {
+        photocraft_sqlite::Error::Sqlite(err) => sql(err),
+        photocraft_sqlite::Error::Io(err) => Error::Storage(err.to_string()),
+        photocraft_sqlite::Error::Durability(_) => invalid("Required canvas queue durability is unavailable"),
+        photocraft_sqlite::Error::Corrupt(_) => invalid("Canvas queue integrity failed; preserve its recovery data"),
+        photocraft_sqlite::Error::QuotaExceeded => invalid("Canvas queue storage quota reached"),
+        photocraft_sqlite::Error::Invalid(msg) => invalid(msg),
+    }
+}
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -140,12 +150,9 @@ fn checksum(scope: &str, canvas: CanvasId, body: &[u8]) -> String {
     format!("{digest:x}", digest = digest.finalize())
 }
 fn integer(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| invalid("Canvas sequence or epoch limit"))
+    photocraft_sqlite::sql_int(value).map_err(|_| invalid("Canvas sequence or epoch limit"))
 }
-fn read_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
-    let value: i64 = row.get(index)?;
-    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
-}
+use photocraft_sqlite::read_u64;
 fn active(db: &Connection, lease: &Activation) -> Result<()> {
     let current: (Option<String>, i64) = db.query_row("SELECT scope,generation FROM activation WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql)?;
     if current.0.as_deref() != Some(lease.key.as_str()) || current.1 != lease.generation {
@@ -197,41 +204,18 @@ impl WorldOutbox {
     /// drawings/queues survive; no account resumes network work implicitly.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Storage(e.to_string()))?;
-        }
-        let mut db = Connection::open(path).map_err(sql)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(sql)?;
-        let app: u32 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(sql)?;
-        if (version != 0 && (!matches!(version, 1 | 2 | 3 | 4 | SCHEMA) || app != APPLICATION_ID)) || (version == 0 && app != 0) {
+        let (mut db, header) = photocraft_sqlite::open_and_harden(path, true, None).map_err(sqlite_err)?;
+        if (header.user_version != 0 && (!matches!(header.user_version, 1 | 2 | 3 | 4 | SCHEMA) || header.application_id != APPLICATION_ID))
+            || (header.user_version == 0 && header.application_id != 0)
+        {
             return Err(invalid("Unsupported canvas queue database; preserve it and upgrade"));
         }
-        if version == 0 {
-            let tables: u64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| read_u64(r, 0)).map_err(sql)?;
-            if tables != 0 {
-                return Err(invalid("Existing database is not a canvas queue; choose a fresh path"));
-            }
+        if header.user_version == 0 && header.all_table_count != 0 {
+            return Err(invalid("Existing database is not a canvas queue; choose a fresh path"));
         }
-        db.pragma_update(None, "journal_mode", "DELETE").map_err(sql)?;
-        db.pragma_update(None, "synchronous", "EXTRA").map_err(sql)?;
-        db.pragma_update(None, "trusted_schema", false).map_err(sql)?;
-        let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0)).map_err(sql)?;
-        let sync: u32 = db.pragma_query_value(None, "synchronous", |r| r.get(0)).map_err(sql)?;
-        if mode != "delete" || sync != 3 {
-            return Err(invalid("Required canvas queue durability is unavailable"));
-        }
-        if version == 0 {
-            db.pragma_update(None, "page_size", 16384).map_err(sql)?;
-            db.pragma_update(None, "auto_vacuum", 1).map_err(sql)?;
-        }
-        let size: u64 = db.pragma_query_value(None, "page_size", |r| read_u64(r, 0)).map_err(sql)?;
-        let pages = (512u64 * 1024 * 1024).checked_div(size).ok_or_else(|| invalid("Canvas queue page size"))?;
-        db.pragma_update(None, "max_page_count", integer(pages)?).map_err(sql)?;
-        let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(sql)?;
-        if check != "ok" {
-            return Err(invalid("Canvas queue integrity failed; preserve its recovery data"));
-        }
+        photocraft_sqlite::apply_quota(&db, header.page_size, 512 * 1024 * 1024, false).map_err(sqlite_err)?;
+        photocraft_sqlite::quick_check(&db).map_err(sqlite_err)?;
+        let version = header.user_version;
         if version == 1 {
             relocation::backup_schema_one(&db, path)?;
         } else if version == 2 {
@@ -702,14 +686,7 @@ impl WorldOutbox {
     }
 
     pub fn incremental_vacuum(&mut self, pages: u32) -> Result<()> {
-        let mode: i64 = self.db.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).map_err(sql)?;
-        if mode == 2 {
-            let free: i64 = self.db.pragma_query_value(None, "freelist_count", |r| r.get(0)).map_err(sql)?;
-            if free > 0 {
-                self.db.execute_batch(&format!("PRAGMA incremental_vacuum({pages});")).map_err(sql)?;
-            }
-        }
-        Ok(())
+        photocraft_sqlite::incremental_vacuum(&self.db, pages).map_err(sqlite_err)
     }
 
     /// Phase 1: fast read-only assembly of completely staged checkpoint bytes for off-thread verification.
@@ -850,4 +827,16 @@ fn quarantine(db: &Connection, lease: &Activation, canvas: CanvasId, reason: Rec
     let block = if reason == RecoveryReason::AccessRemoved { 1 } else { 2 };
     db.execute("UPDATE grants SET blocked=?3 WHERE scope=?1 AND canvas=?2", params![lease.key, canvas.as_str(), block]).map_err(sql)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn world_outbox_open_applies_durability_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorldOutbox::open(dir.path().join("world_queue.sqlite3")).unwrap();
+        photocraft_sqlite::verify_durability_pragmas(&store.db).unwrap();
+    }
 }

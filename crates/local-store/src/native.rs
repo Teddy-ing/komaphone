@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use photocraft_doc::Document;
 use photocraft_format::{LoadOptions, PcraftWriter, SaveOptions};
@@ -37,6 +37,17 @@ fn sql_error(error: rusqlite::Error) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(code, _) if code.extended_code & 0xff == 13 => Error::Full,
         _ => Error::Storage(error.to_string()),
+    }
+}
+
+fn sqlite_error(error: photocraft_sqlite::Error) -> Error {
+    match error {
+        photocraft_sqlite::Error::Sqlite(err) => sql_error(err),
+        photocraft_sqlite::Error::QuotaExceeded => Error::Full,
+        photocraft_sqlite::Error::Io(err) => Error::Storage(err.to_string()),
+        photocraft_sqlite::Error::Durability(_) => Error::Storage("SQLite durability settings could not be enabled".into()),
+        photocraft_sqlite::Error::Corrupt(msg) => Error::Corrupt(msg),
+        photocraft_sqlite::Error::Invalid(msg) => Error::Corrupt(msg.into()),
     }
 }
 
@@ -78,49 +89,20 @@ impl Store {
         if options.quota_bytes < 64 * 1024 || options.quota_bytes > 64 * 1024 * 1024 * 1024 {
             return Err(Error::Invalid("database quota must be 64 KiB through 64 GiB".into()));
         }
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Storage(e.to_string()))?;
+        let (mut db, header) = photocraft_sqlite::open_and_harden(path, false, None).map_err(sqlite_error)?;
+        if header.user_version != 0 && header.user_version != SCHEMA_VERSION {
+            return Err(Error::Version(header.user_version));
         }
-        let mut db = Connection::open(path).map_err(sql_error)?;
-        db.busy_timeout(Duration::from_secs(2)).map_err(sql_error)?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(sql_error)?;
-        let app_id: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0)).map_err(sql_error)?;
-        if version != 0 && version != SCHEMA_VERSION {
-            return Err(Error::Version(version));
-        }
-        if app_id != 0 && app_id != APPLICATION_ID {
+        if header.application_id != 0 && header.application_id != APPLICATION_ID {
             return Err(Error::Corrupt("database belongs to another application".into()));
         }
-        if version == 0 {
-            let tables: u32 =
-                db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(sql_error)?;
-            if tables != 0 {
-                return Err(Error::Corrupt("unversioned nonempty database; original preserved".into()));
-            }
+        if header.user_version == 0 && header.table_count != 0 {
+            return Err(Error::Corrupt("unversioned nonempty database; original preserved".into()));
         }
-        db.pragma_update(None, "journal_mode", "DELETE").map_err(sql_error)?;
-        db.pragma_update(None, "synchronous", "EXTRA").map_err(sql_error)?;
-        db.pragma_update(None, "foreign_keys", "ON").map_err(sql_error)?;
-        db.pragma_update(None, "trusted_schema", "OFF").map_err(sql_error)?;
-        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0)).map_err(sql_error)?;
-        let synchronous: u32 = db.pragma_query_value(None, "synchronous", |r| r.get(0)).map_err(sql_error)?;
-        let foreign_keys: u32 = db.pragma_query_value(None, "foreign_keys", |r| r.get(0)).map_err(sql_error)?;
-        if !journal.eq_ignore_ascii_case("delete") || synchronous != 3 || foreign_keys != 1 {
-            return Err(Error::Storage("SQLite durability settings could not be enabled".into()));
-        }
-        if version == 0 {
+        if header.user_version == 0 {
             initialize(&mut db)?;
         }
-        let page_size: u32 = db.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(sql_error)?;
-        if page_size == 0 {
-            return Err(Error::Corrupt("zero SQLite page size".into()));
-        }
-        let requested_pages = options.quota_bytes / u64::from(page_size);
-        db.pragma_update(None, "max_page_count", requested_pages as i64).map_err(sql_error)?;
-        let actual_pages: u32 = db.pragma_query_value(None, "max_page_count", |r| r.get(0)).map_err(sql_error)?;
-        if u64::from(actual_pages) > requested_pages {
-            return Err(Error::Full);
-        }
+        photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true).map_err(sqlite_error)?;
         let mut writer = PcraftWriter::new();
         writer.set_compressed_cache_budget(64 * 1024 * 1024);
         Ok(Self { db, writer, options })
@@ -211,9 +193,7 @@ impl Store {
     }
 
     pub fn usage(&self) -> Result<Usage> {
-        let pages: u32 = self.db.pragma_query_value(None, "page_count", |r| r.get(0)).map_err(sql_error)?;
-        let size: u32 = self.db.pragma_query_value(None, "page_size", |r| r.get(0)).map_err(sql_error)?;
-        let stored_bytes = u64::from(pages).checked_mul(u64::from(size)).ok_or_else(|| Error::Corrupt("database size overflow".into()))?;
+        let stored_bytes = photocraft_sqlite::database_bytes(&self.db).map_err(sqlite_error)?;
         Ok(Usage { stored_bytes, quota_bytes: self.options.quota_bytes })
     }
 
@@ -877,4 +857,16 @@ fn draft_info(id: &str, title: String, revision: i64, updated_at: String, elapse
         return Err(Error::Corrupt("draft revision/time limit".into()));
     }
     Ok(DraftInfo { project: ProjectId::new(id).map_err(|e| Error::Corrupt(e.to_string()))?, title, revision, updated_at, replay_elapsed_ms })
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    #[test]
+    fn store_open_applies_durability_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("drafts.sqlite3"), StoreOptions::default()).unwrap();
+        photocraft_sqlite::verify_durability_pragmas(&store.db).unwrap();
+    }
 }
