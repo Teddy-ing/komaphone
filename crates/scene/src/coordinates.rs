@@ -1,4 +1,5 @@
 //! Exact scene positions and bounded camera-relative transformations.
+pub use crate::Double;
 use crate::{
     CHILD_SCALE, Camera, CanvasId, Error, LOCAL_SUBPIXELS, MAX_DEPTH, MAX_SPATIAL_CELLS, MAX_VIEW_SIDE, Point, REGION_LOCAL_SIZE, ROOT_TILE_LIMIT, RegionKey,
     Result, Viewport, Wide,

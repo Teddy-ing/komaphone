@@ -139,9 +139,7 @@ fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
         photocraft_sqlite::Error::Invalid(msg) => invalid(msg),
     }
 }
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+use photocraft_scene::sha256_hex as hash;
 fn checksum(scope: &str, canvas: CanvasId, body: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(scope.as_bytes());

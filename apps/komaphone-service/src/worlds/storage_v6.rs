@@ -1,9 +1,10 @@
 //! Incremental world storage (`world_schema = 6`): O(1) indexed commits, bounded
 //! per-event `zlib-rs` compression, and immutable pinned derived checkpoints.
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 
 use photocraft_party::Error as Domain;
+use photocraft_scene::is_hex64;
+use photocraft_scene::shared::event_codec::{decode_event_body as codec_decode_event_body, encode_event_body as codec_encode_event_body};
 use photocraft_scene::shared::media::AssetHash;
 use photocraft_scene::shared::{
     AcceptedOp, DeviceId, Edit, Limits as ReducerLimits, MAX_EVENT_PAGE, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, SHARED_SCHEMA_CREATIVE, WorldCheckpoint,
@@ -45,10 +46,6 @@ pub struct PreparedCheckpoint {
     pub uncompressed_bytes: u64,
     pub body_zlib: Vec<u8>,
 }
-/// Self-describing prefix for zlib-compressed event blobs in `world_events.body`.
-/// Canonical JSON always begins with `{`, so `KZ1\0` never collides with raw JSON rows.
-const EVENT_ZLIB_MAGIC: &[u8; 4] = b"KZ1\0";
-const EVENT_COMPRESS_MIN_BYTES: usize = 384;
 const MAX_LIMITS_JSON_BYTES: usize = 4096;
 
 pub(super) const TABLES: &str = "
@@ -117,36 +114,11 @@ CREATE TABLE world_checkpoints(
 pub(super) const TABLE_NAMES: &[&str] = &["world_meta", "world_devices", "world_strokes_idx", "world_media_idx", "world_tours_idx", "world_checkpoints"];
 
 pub(super) fn encode_event_body(json: &[u8]) -> Result<Vec<u8>> {
-    if json.len() <= EVENT_COMPRESS_MIN_BYTES {
-        return Ok(json.to_vec());
-    }
-    let mut out = Vec::with_capacity(json.len().min(4096) + EVENT_ZLIB_MAGIC.len());
-    out.extend_from_slice(EVENT_ZLIB_MAGIC);
-    let mut enc = flate2::write::ZlibEncoder::new(out, flate2::Compression::new(5));
-    enc.write_all(json).map_err(|_| Error::Storage)?;
-    let compressed = enc.finish().map_err(|_| Error::Storage)?;
-    if compressed.len() < json.len() { Ok(compressed) } else { Ok(json.to_vec()) }
+    codec_encode_event_body(json).map_err(|_| Error::Storage)
 }
 
 pub(super) fn decode_event_body(raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.len() > MAX_EVENT_BYTES {
-        return Err(Error::Storage);
-    }
-    if let Some(payload) = raw.strip_prefix(EVENT_ZLIB_MAGIC) {
-        let mut dec = flate2::read::ZlibDecoder::new(payload).take((MAX_EVENT_BYTES as u64).saturating_add(1));
-        let mut json = Vec::new();
-        dec.read_to_end(&mut json).map_err(|_| Error::Storage)?;
-        if json.len() > MAX_EVENT_BYTES {
-            return Err(Error::Storage);
-        }
-        Ok(json)
-    } else {
-        Ok(raw.to_vec())
-    }
-}
-
-fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    codec_decode_event_body(raw, MAX_EVENT_BYTES).map_err(|_| Error::Storage)
 }
 
 struct CanvasMetaRow {

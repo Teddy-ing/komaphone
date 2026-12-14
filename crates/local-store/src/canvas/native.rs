@@ -6,7 +6,6 @@ use photocraft_scene::{MAX_BOOKMARKS, MAX_CANVASES, MAX_DEPTH, MAX_SPATIAL_CELLS
 use photocraft_scene::{coordinates, render};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 
 use super::{CANVAS_STORE_SCHEMA, MAX_CANVAS_INFO_BYTES, MAX_CANVAS_QUERY_ROWS, MAX_CANVAS_STROKE_BYTES, MAX_CANVAS_VIEW_BYTES};
 use crate::{Error, Result, StoreOptions, Usage};
@@ -49,9 +48,7 @@ fn invalid(error: impl std::fmt::Display) -> Error {
 fn corrupt(error: impl std::fmt::Display) -> Error {
     Error::Corrupt(error.to_string())
 }
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+use photocraft_scene::sha256_hex as digest;
 fn index_digest(canvas: CanvasId, id: StrokeId, revision: u64, depth: u8, extent: f64) -> String {
     digest(format!("{}|{}|{revision}|{depth}|{}", canvas.as_str(), id.as_str(), extent.to_bits()).as_bytes())
 }

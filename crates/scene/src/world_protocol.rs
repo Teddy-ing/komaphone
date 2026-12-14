@@ -740,41 +740,25 @@ fn deserialize_b64<'de, D: serde::Deserializer<'de>>(deserializer: D, max_bytes:
     Ok(decoded)
 }
 
-mod serde_b64 {
-    use serde::{Deserializer, Serializer};
+macro_rules! serde_b64_module {
+    ($mod_name:ident, $max_bytes:expr, $label:expr) => {
+        mod $mod_name {
+            use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        super::serialize_b64(bytes, serializer)
-    }
+            pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+                super::serialize_b64(bytes, serializer)
+            }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        super::deserialize_b64(deserializer, super::MAX_CHECKPOINT_CHUNK_BYTES as usize, "checkpoint chunk")
-    }
+            pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+                super::deserialize_b64(deserializer, $max_bytes, $label)
+            }
+        }
+    };
 }
 
-mod serde_import_b64 {
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        super::serialize_b64(bytes, serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        super::deserialize_b64(deserializer, crate::shared::archive_import::MAX_CHUNK_BYTES, "archive import chunk")
-    }
-}
-
-mod serde_media_b64 {
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        super::serialize_b64(bytes, serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        super::deserialize_b64(deserializer, super::MAX_MEDIA_CHUNK_BYTES, "media chunk")
-    }
-}
+serde_b64_module!(serde_b64, super::MAX_CHECKPOINT_CHUNK_BYTES as usize, "checkpoint chunk");
+serde_b64_module!(serde_import_b64, crate::shared::archive_import::MAX_CHUNK_BYTES, "archive import chunk");
+serde_b64_module!(serde_media_b64, super::MAX_MEDIA_CHUNK_BYTES, "media chunk");
 
 #[cfg(test)]
 mod tests {

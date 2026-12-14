@@ -51,9 +51,7 @@ fn sqlite_error(error: photocraft_sqlite::Error) -> Error {
     }
 }
 
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+use photocraft_scene::sha256_hex as hash;
 
 fn random_hex() -> Result<String> {
     let mut bytes = [0_u8; 16];

@@ -4,7 +4,6 @@ use photocraft_party::protocol::{Operation, PROTOCOL_VERSION, RpcRequest, RpcRes
 use photocraft_party::room::{Action, Room};
 use photocraft_party::{Error as DomainError, Participant, ParticipantId, RequestId, RoomId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -389,9 +388,7 @@ fn initialize(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub(crate) use photocraft_scene::sha256_hex as digest;
 fn pair(tx: &Transaction<'_>, participant: &Participant, credential: &str) -> Result<()> {
     participant.validate()?;
     validate_secret(credential)?;

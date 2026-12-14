@@ -4,7 +4,6 @@ use photocraft_party::protocol::{Operation, PROTOCOL_VERSION, RpcRequest, RpcRes
 use photocraft_party::{DeviceId, Participant, ParticipantId, RequestId, RoomId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const APPLICATION_ID: u32 = 0x4b524f4d;
@@ -75,9 +74,7 @@ fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
         other => Error::Storage(other.to_string()),
     }
 }
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+use photocraft_scene::sha256_hex as digest;
 fn request_id() -> Result<RequestId> {
     RequestId::new(&random_hex(16)?).map_err(|e| Error::Invalid(e.to_string()))
 }

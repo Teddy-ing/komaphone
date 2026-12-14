@@ -7,7 +7,6 @@ use photocraft_party::AssetHash;
 use photocraft_scene::{OwnerId, shared::DeviceId};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const LINK_SCHEMA: u32 = 1;
@@ -79,9 +78,7 @@ fn sql(value: rusqlite::Error) -> Error {
         _ => Error::Storage(value.to_string()),
     }
 }
-fn hash(value: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(value))
-}
+use photocraft_scene::sha256_hex as hash;
 fn random_secret() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| Error::Storage("Cannot allocate installation proof".into()))?;

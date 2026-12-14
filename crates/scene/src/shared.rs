@@ -15,6 +15,7 @@ pub use crate::LAYER_COUNT;
 use crate::{CanvasId, OwnerId, RegionKey, Stroke, StrokeId};
 
 pub mod archive_import;
+pub mod event_codec;
 pub mod media;
 pub mod patch;
 pub use archive_import::{ImportOrigin, ImportedActor};

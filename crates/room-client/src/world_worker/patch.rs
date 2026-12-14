@@ -7,7 +7,6 @@ use photocraft_scene::{
     shared::{Edit, MAX_PATCH_RGBA_BYTES, WorldState, media::AssetHash},
     world_protocol as wire,
 };
-use sha2::{Digest, Sha256};
 
 const MAX_PATCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PATCH_CACHE_ITEMS: usize = 4096;
@@ -169,9 +168,7 @@ impl PatchTransferLane {
     }
 }
 
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub(super) use photocraft_scene::sha256_hex;
 
 /// Returns `Some(layer)` if `action` targets an object on a layer that is currently locked in `world`.
 pub(super) fn target_layer_if_locked(world: &WorldState, action: &Edit) -> Option<u8> {

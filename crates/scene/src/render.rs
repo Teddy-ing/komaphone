@@ -1,7 +1,7 @@
 //! Viewport-bounded retained-stroke projection. No scene-wide scan or UI types.
 pub use crate::coordinates::scale_ratio;
 use crate::coordinates::{cells_between, center, local_unit, point, point_to_screen, validate_view};
-use crate::{Error, MAX_SPATIAL_CELLS, Point, ProjectedStroke, RegionKey, Result, Stroke, Viewport, Wide};
+use crate::{Double, Error, MAX_SPATIAL_CELLS, Point, ProjectedStroke, RegionKey, Result, Stroke, Viewport, Wide};
 
 pub fn spatial_cells(stroke: &Stroke, max_cells: usize) -> Result<Vec<RegionKey>> {
     stroke.validate()?;
@@ -186,58 +186,6 @@ fn full_view(poly: &[[f32; 2]], view: &Viewport) -> bool {
         && poly.contains(&[view.width as f32, 0.0])
         && poly.contains(&[view.width as f32, view.height as f32])
         && poly.contains(&[0.0, view.height as f32])
-}
-
-/// Approximately 106 mantissa bits, used only for extreme ancestor edges. Integer
-/// subtraction has already removed the distant canvas origin before conversion.
-#[derive(Clone, Copy)]
-struct Double {
-    hi: f64,
-    lo: f64,
-}
-impl Double {
-    fn scalar(hi: f64) -> Self {
-        Self { hi, lo: 0.0 }
-    }
-    fn integer(n: i128) -> Self {
-        let hi = n as f64;
-        Self { hi, lo: (n - hi as i128) as f64 }
-    }
-    fn normalized(hi: f64, lo: f64) -> Self {
-        let sum = hi + lo;
-        Self { hi: sum, lo: lo - (sum - hi) }
-    }
-    fn add(self, b: Self) -> Self {
-        let sum = self.hi + b.hi;
-        let v = sum - self.hi;
-        let error = (self.hi - (sum - v)) + (b.hi - v) + self.lo + b.lo;
-        Self::normalized(sum, error)
-    }
-    fn neg(self) -> Self {
-        Self { hi: -self.hi, lo: -self.lo }
-    }
-    fn sub(self, b: Self) -> Self {
-        self.add(b.neg())
-    }
-    fn mul(self, b: Self) -> Self {
-        let product = self.hi * b.hi;
-        Self::normalized(product, self.hi.mul_add(b.hi, -product) + self.hi * b.lo + self.lo * b.hi + self.lo * b.lo)
-    }
-    fn div(self, b: Self) -> Self {
-        let q = self.hi / b.hi;
-        let remainder = self.sub(b.mul(Self::scalar(q)));
-        Self::normalized(q, (remainder.hi + remainder.lo) / b.hi)
-    }
-    fn sqrt(self) -> Self {
-        let root = self.hi.max(0.0).sqrt();
-        if root == 0.0 {
-            return Self::scalar(0.0);
-        }
-        Self::scalar(root).add(self.sub(Self::scalar(root).mul(Self::scalar(root))).div(Self::scalar(2.0 * root)))
-    }
-    fn value(self) -> f64 {
-        self.hi + self.lo
-    }
 }
 
 fn clip_segment_precise(a: Point, b: Point, view: &Viewport, bounds: [f64; 4]) -> Result<Option<([f64; 2], [f64; 2])>> {

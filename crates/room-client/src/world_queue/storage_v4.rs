@@ -1,8 +1,8 @@
 //! Incremental client world storage (`WorldOutbox SCHEMA = 4`):
 //! O(1) incremental accepted-event persistence, fast local checkpoints,
 //! O(rows) offline directory summaries, and pinned resumable checkpoint transfers.
-use std::io::{Read, Write};
-
+use photocraft_scene::is_hex64;
+use photocraft_scene::shared::event_codec::{CodecError, decode_event_body as codec_decode_event_body, encode_event_body as codec_encode_event_body};
 use photocraft_scene::shared::media::AssetHash;
 use photocraft_scene::shared::{
     AcceptedOp, Edit, ImportOrigin, Limits as ReducerLimits, MAX_EVENT_PAGE, MAX_PATCH_RGBA_BYTES, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, SHARED_SCHEMA_CREATIVE,
@@ -17,8 +17,6 @@ use super::{Activation, CachedCanvasPage, MAX_DIRECTORY, MAX_PAGE_BYTES, MAX_SNA
 use crate::Result;
 
 pub(super) const LOCAL_CHECKPOINT_STRIDE: u64 = 512;
-const EVENT_ZLIB_MAGIC: &[u8; 4] = b"KZ1\0";
-const EVENT_COMPRESS_MIN_BYTES: usize = 384;
 const MAX_EVENT_BYTES: usize = wire::MAX_REQUEST_BYTES + 1024;
 const MAX_LIMITS_JSON_BYTES: usize = 4096;
 const MAX_IMPORT_ORIGIN_BYTES: usize = 65_536;
@@ -96,37 +94,15 @@ CREATE TABLE IF NOT EXISTS patch_blobs(
 );
 ";
 
-fn is_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn encode_event_body(json: &[u8]) -> Result<Vec<u8>> {
-    if json.len() <= EVENT_COMPRESS_MIN_BYTES {
-        return Ok(json.to_vec());
-    }
-    let mut out = Vec::with_capacity(json.len().min(4096) + EVENT_ZLIB_MAGIC.len());
-    out.extend_from_slice(EVENT_ZLIB_MAGIC);
-    let mut enc = flate2::write::ZlibEncoder::new(out, flate2::Compression::new(5));
-    enc.write_all(json).map_err(|_| invalid("Canvas event compression failed"))?;
-    let compressed = enc.finish().map_err(|_| invalid("Canvas event compression failed"))?;
-    if compressed.len() < json.len() { Ok(compressed) } else { Ok(json.to_vec()) }
+    codec_encode_event_body(json).map_err(|_| invalid("Canvas event compression failed"))
 }
 
 fn decode_event_body(raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.len() > MAX_EVENT_BYTES {
-        return Err(invalid("Saved canvas event exceeds limit; preserve recovery data"));
-    }
-    if let Some(payload) = raw.strip_prefix(EVENT_ZLIB_MAGIC) {
-        let mut dec = flate2::read::ZlibDecoder::new(payload).take((MAX_EVENT_BYTES as u64).saturating_add(1));
-        let mut json = Vec::new();
-        dec.read_to_end(&mut json).map_err(|_| invalid("Saved canvas event decompression failed; preserve recovery data"))?;
-        if json.len() > MAX_EVENT_BYTES {
-            return Err(invalid("Saved canvas event exceeds limit; preserve recovery data"));
-        }
-        Ok(json)
-    } else {
-        Ok(raw.to_vec())
-    }
+    codec_decode_event_body(raw, MAX_EVENT_BYTES).map_err(|error| match error {
+        CodecError::TooLarge => invalid("Saved canvas event exceeds limit; preserve recovery data"),
+        CodecError::CompressionFailed | CodecError::DecompressionFailed => invalid("Saved canvas event decompression failed; preserve recovery data"),
+    })
 }
 
 #[derive(Clone, Debug)]

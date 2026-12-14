@@ -62,9 +62,7 @@ fn sqlite_err(error: photocraft_sqlite::Error) -> Error {
         photocraft_sqlite::Error::Invalid(msg) => invalid(msg),
     }
 }
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+use photocraft_scene::sha256_hex as digest;
 fn timestamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }

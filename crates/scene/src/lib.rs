@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod brush;
 pub mod coordinates;
+pub mod double;
+pub use double::Double;
 pub mod render;
 pub mod round;
 pub mod shared;
@@ -247,6 +249,15 @@ pub fn validate_name(name: &str) -> Result<()> {
         return Err(Error::Invalid("name (1–96 UTF-8 bytes)"));
     }
     Ok(())
+}
+
+pub fn is_hex64(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 impl Stroke {
