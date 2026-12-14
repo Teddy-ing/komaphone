@@ -7,6 +7,7 @@ mod corpus;
 mod corpus_pins;
 mod i18n_coverage;
 mod ico;
+mod komaphone_guard;
 mod layers;
 mod perf;
 mod pinned;
@@ -23,12 +24,13 @@ usage: cargo xtask <command>
 
 commands:
   layers          enforce the crate dependency layering (docs/architecture.md §3)
+  komaphone-guard enforce Komaphone architectural SSoT, LF, never-panic, and env-var rules
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (one call, plus
                   one per optional web feature)
   test            workspace tests (cargo nextest when installed, else cargo test), then doctests
-  ci              the CI gate: fmt --check, clippy -D warnings, layers, scorecard --check, tests
-                  (nextest --profile ci), panic_hunt, doctests and wasm, with --locked --features heif
-                  (stops at first failure), then the i18n-coverage report
+  ci              the CI gate: fmt --check, clippy -D warnings, layers, scorecard --check,
+                  komaphone-guard, tests (nextest --profile ci), panic_hunt, doctests and wasm,
+                  with --locked --features heif (stops at first failure), then i18n-coverage
   corpus [--all | --pngsuite | --psd | --psd-tools | --pixls | --atn | --photoshop | --gimp] [--local] [--update-manifest]
                   show where test corpora live and their pins (xtask/src/corpus_pins.rs), or fetch
                   them into corpus/ (pinned commits, sha256-verified; --all = every corpus but pixls,
@@ -58,6 +60,7 @@ fn main() -> ExitCode {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
         Some("layers") => cmd_layers(),
+        Some("komaphone-guard") => komaphone_guard::run(&root()),
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctest()),
         Some("ci") => cmd_ci(),
@@ -276,6 +279,7 @@ fn cmd_ci() -> Result<(), String> {
         ),
         ("layers", Box::new(cmd_layers)),
         ("scorecard", Box::new(|| scorecard::run(&root(), &["--check"]))),
+        ("komaphone-guard", Box::new(|| komaphone_guard::run(&root()))),
         ("test", Box::new(|| cmd_gate_tests(false))),
         ("panic_hunt", Box::new(|| cmd_gate_tests(true))),
         (
