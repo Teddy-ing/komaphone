@@ -25,6 +25,7 @@ fn add(world: &mut WorldState, writer: u32, author: u32, id: u32) {
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     apply(world, writer, author, Edit::AddStroke { stroke });
 }
@@ -46,7 +47,7 @@ fn apply(world: &mut WorldState, writer: u32, author: u32, action: Edit) {
 }
 fn target(world: &WorldState, redo: bool) -> Option<StrokeId> {
     match history_target(world, profile(10), device(20), redo) {
-        Some(Target::Stroke(id)) => Some(id),
+        Some(Target::Stroke(id, _)) => Some(id),
         _ => None,
     }
 }
@@ -114,7 +115,13 @@ fn tour_cancel_survives_concurrent_deletion_of_the_playing_route() {
         display: world.clone(),
         pending: 0,
         notice: None,
-        viewer: crate::worlds::Viewer { camera: photocraft_scene::coordinates::home(world.canvas), bookmarks: vec![], review: None },
+        viewer: crate::worlds::Viewer {
+            camera: photocraft_scene::coordinates::home(world.canvas),
+            bookmarks: vec![],
+            review: None,
+            hidden_layers: 0,
+            active_layer: 0,
+        },
     });
     session.worlds.tour_playback = Some(TourPlayback::new(&tour).unwrap());
     // The route has already disappeared from the active scene. Cancellation is
@@ -149,7 +156,13 @@ fn imported_stroke_copy_keeps_archive_credit_without_live_people_lookup() {
         display: world.clone(),
         pending: 0,
         notice: None,
-        viewer: crate::worlds::Viewer { camera: photocraft_scene::coordinates::home(world.canvas), bookmarks: vec![], review: None },
+        viewer: crate::worlds::Viewer {
+            camera: photocraft_scene::coordinates::home(world.canvas),
+            bookmarks: vec![],
+            review: None,
+            hidden_layers: 0,
+            active_layer: 0,
+        },
     });
     assert!(session.worlds.people.is_empty());
     let copy = stroke_copy::specs().into_iter().find(|spec| spec.id == "komaphone.world.stroke.copy").unwrap();
@@ -206,7 +219,13 @@ fn undo_redo_enabled_reflects_history_target_and_rapid_clicks_target_distinct_st
         display: world_arc,
         pending: 0,
         notice: None,
-        viewer: crate::worlds::Viewer { camera: photocraft_scene::coordinates::home(world_canvas), bookmarks: vec![], review: None },
+        viewer: crate::worlds::Viewer {
+            camera: photocraft_scene::coordinates::home(world_canvas),
+            bookmarks: vec![],
+            review: None,
+            hidden_layers: 0,
+            active_layer: 0,
+        },
     });
 
     let specs = specs();

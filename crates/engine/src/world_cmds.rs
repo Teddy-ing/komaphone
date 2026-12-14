@@ -1,6 +1,6 @@
 //! Stable shared-world commands. Identity comes exclusively from the active
 //! authenticated worker; invitations and artwork never enter the editor journal.
-use photocraft_scene::shared::{DeviceId, Edit, MediaId, OpId, WorldState};
+use photocraft_scene::shared::{DeviceId, Edit, MediaId, OpId, PatchId, WorldState};
 use photocraft_scene::world_protocol as wire;
 use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId};
 use serde::Deserialize;
@@ -10,6 +10,7 @@ use crate::commands::{CommandSpec, always};
 use crate::{EngineError, Result, Session};
 
 mod assets;
+mod layers;
 mod lifecycle;
 mod navigation;
 mod playback;
@@ -42,8 +43,11 @@ fn can_history(s: &Session, redo: bool) -> std::result::Result<(), String> {
         return Err("Exit catch-up playback before editing the current canvas".into());
     }
     let account = s.worlds.account.as_ref().ok_or_else(|| "Connect your profile first".to_owned())?;
-    if history_target(&active.display, account.profile, account.device, redo).is_none() {
+    let Some(target) = history_target(&active.display, account.profile, account.device, redo) else {
         return Err(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }.into());
+    };
+    if active.display.layers.get(usize::from(target.layer())).is_some_and(|layer| layer.locked) {
+        return Err("Layer is locked — unlock it to undo or redo edits on this layer".into());
     }
     Ok(())
 }
@@ -68,6 +72,19 @@ fn owner(s: &Session) -> Result<()> {
 fn same(s: &Session, canvas: CanvasId) -> Result<()> {
     if active(s)?.info.canvas != canvas {
         return Err(error("This request belongs to another canvas"));
+    }
+    Ok(())
+}
+pub(super) fn check_layer_writable(s: &Session, layer: u8) -> Result<()> {
+    let active = active(s)?;
+    let Some(meta) = active.display.layers.get(usize::from(layer)) else {
+        return Err(error("Layer index must be between 0 and 7"));
+    };
+    if meta.locked {
+        return Err(error("Layer is locked"));
+    }
+    if (active.viewer.hidden_layers & (1u8 << layer)) != 0 {
+        return Err(error("This layer is hidden in your view"));
     }
     Ok(())
 }
@@ -217,6 +234,8 @@ struct Draw {
     brush: Option<Box<photocraft_scene::brush::StrokeBrush>>,
     #[serde(default)]
     samples: Option<Vec<photocraft_scene::brush::StrokeSample>>,
+    #[serde(default)]
+    layer: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,21 +248,34 @@ struct Presence {
 
 #[derive(Clone, Copy)]
 enum Target {
-    Stroke(StrokeId),
-    Media(MediaId),
+    Stroke(StrokeId, u8),
+    Media(MediaId, u8),
+    Patch(PatchId, u8),
+}
+impl Target {
+    fn layer(self) -> u8 {
+        match self {
+            Self::Stroke(_, layer) | Self::Media(_, layer) | Self::Patch(_, layer) => layer,
+        }
+    }
 }
 fn history_target(world: &WorldState, profile: OwnerId, device: DeviceId, redo: bool) -> Option<Target> {
     let strokes = world
         .strokes
         .values()
         .filter(|s| s.device == device && s.stroke.owner == profile)
-        .map(|s| (Target::Stroke(s.stroke.id), s.visible, s.created_revision, s.changed_revision));
+        .map(|s| (Target::Stroke(s.stroke.id, s.stroke.layer), s.visible, s.created_revision, s.changed_revision));
     let media = world
         .media
         .values()
         .filter(|m| m.device == device && m.media.owner == profile)
-        .map(|m| (Target::Media(m.media.id), m.visible, m.created_revision, m.changed_revision));
-    let own: Vec<_> = strokes.chain(media).collect();
+        .map(|m| (Target::Media(m.media.id, m.media.layer), m.visible, m.created_revision, m.changed_revision));
+    let patches = world
+        .patches
+        .values()
+        .filter(|p| p.device == device && p.patch.owner == profile)
+        .map(|p| (Target::Patch(p.patch.id, p.patch.layer), p.visible, p.created_revision, p.changed_revision));
+    let own: Vec<_> = strokes.chain(media).chain(patches).collect();
     let latest_created = own.iter().map(|(_, _, created, _)| *created).max().unwrap_or(0);
     own.into_iter()
         .filter(|(_, visible, _, changed)| *visible != redo && (!redo || *changed > latest_created))
@@ -255,11 +287,15 @@ fn undo_redo(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {
     let (profile, device) = identity(s)?;
     let target = history_target(&active(s)?.display, profile, device, redo)
         .ok_or_else(|| error(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }))?;
+    if active(s)?.display.layers.get(usize::from(target.layer())).is_some_and(|layer| layer.locked) {
+        return Err(error("Layer is locked — unlock it to undo or redo edits on this layer"));
+    }
     edit(
         s,
         match target {
-            Target::Stroke(stroke) => Edit::SetStrokeVisible { stroke, visible: redo },
-            Target::Media(media) => Edit::SetMediaVisible { media, visible: redo },
+            Target::Stroke(stroke, _) => Edit::SetStrokeVisible { stroke, visible: redo },
+            Target::Media(media, _) => Edit::SetMediaVisible { media, visible: redo },
+            Target::Patch(patch, _) => Edit::SetPatchVisible { patch, visible: redo },
         },
     )
 }
@@ -272,6 +308,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let canvas = s.worlds.active.as_ref().map(|a| {
                 json!({"info":a.info,"pending":a.pending,"canonical_revision":a.canonical.revision,
                 "display_revision":a.display.revision,"stroke_count":a.display.strokes.len(),"media_count":a.display.media.len(),
+                "patch_count":a.display.patches.len(),"layers":a.display.layers,"layer_order":a.display.layer_order,"layers_revision":a.display.layers_revision,
                 "tours":a.display.tours.values().map(|tour|json!({"id":tour.id,"name":tour.name,"revision":tour.revision,"stops":tour.stops.len()})).collect::<Vec<_>>(),"viewer":a.viewer,"notice":a.notice})
             });
             Ok(json!({"available":s.worlds.available(),"connected":s.worlds.connected(),"busy":s.worlds.busy(),"account":s.worlds.account,
@@ -381,7 +418,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.stroke",
             "Draw on shared canvas",
-            r#"{"canvas":id,"id":stroke_id?,"anchor":region,"points":[[x,y]],"width":diameter,"color":{"rgba":[r,g,b,a]},"erase":false,"brush":stroke_brush?,"samples":[stroke_sample]?}"#,
+            r#"{"canvas":id,"id":stroke_id?,"anchor":region,"points":[[x,y]],"width":diameter,"color":{"rgba":[r,g,b,a]},"erase":false,"brush":stroke_brush?,"samples":[stroke_sample]?,"layer":integer?}"#,
             opened,
             |s, p| {
                 if p.get("points").and_then(Value::as_array).is_none_or(|p| p.is_empty() || p.len() > photocraft_scene::MAX_POINTS) {
@@ -389,6 +426,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let p: Draw = parse(p)?;
                 same(s, p.canvas)?;
+                let layer = p.layer.unwrap_or(active(s)?.viewer.active_layer);
+                check_layer_writable(s, layer)?;
                 let stroke = Stroke {
                     id: match p.id {
                         Some(id) => id,
@@ -404,6 +443,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     erase: p.erase,
                     brush: p.brush,
                     samples: p.samples,
+                    layer,
                 };
                 stroke.validate().map_err(error)?;
                 if let Some(brush) = stroke.brush.as_deref() {
@@ -457,6 +497,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         erase: style.erase,
                         brush: style.brush.clone(),
                         samples,
+                        layer: style.layer,
                     };
                     stroke.validate_preview().map_err(error)?;
                     if let Some(brush) = style.brush.as_deref() {
@@ -482,6 +523,7 @@ pub fn specs() -> Vec<CommandSpec> {
     specs.extend(assets::specs());
     specs.extend(lifecycle::specs());
     specs.extend(stroke_copy::specs());
+    specs.extend(layers::specs());
     specs
 }
 

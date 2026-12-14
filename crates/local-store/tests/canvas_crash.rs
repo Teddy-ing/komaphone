@@ -45,6 +45,7 @@ fn canvas_crash_child() {
             canvas: info.id,
             owner: info.owner,
             revision: 0,
+            layer: 0,
             anchor: info.camera.region,
             points: (0..8192).map(|n| [480.0 + f64::from(n) / 100.12345, 500.0 + (f64::from(n) / 7.54321).sin()]).collect(),
             width: 5.0,

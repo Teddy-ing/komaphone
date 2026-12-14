@@ -49,6 +49,7 @@ fn draw(world: &mut WorldState, key: &Key, depth: u8, lateral: i128) {
                         erase: false,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },
@@ -107,6 +108,7 @@ fn thumbnail_includes_verified_remix_pixels_without_altering_source_history() {
             artifact_hash: hash,
             authors: vec![Credit { profile: scene.owner, label: "Fixture credit".into() }],
         },
+        layer: 0,
     };
     scene
         .apply(&AcceptedOp {

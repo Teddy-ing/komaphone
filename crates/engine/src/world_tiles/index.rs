@@ -1,14 +1,15 @@
-//! Octave-bucketed world spatial index and bounded sparse `8×8` micro-summary tree.
+//! Octave-bucketed world spatial index and bounded sparse `8×8` per-layer micro-summary tree.
 //!
 //! Eliminates the legacy `MAX_VISIBLE_STROKES = 4,096` depth-0 overview ceiling and
 //! supports O(1) incremental event apply/undo (powering live edits and catch-up
-//! playback) while preserving exact global chronological shared-paper ordering
-//! between direct objects and sub-pixel deep summaries.
+//! playback) while preserving exact per-layer chronological shared-paper ordering
+//! across all 8 layers between direct objects (strokes, media, raster patches) and
+//! sub-pixel deep summaries.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, MediaId, SharedMedia, SharedStroke, WorldState};
-use photocraft_scene::spatial::{TILE_LOGICAL, TileKey, WorldRect, media_world_rect, pixel_ticks, stroke_world_rect};
-use photocraft_scene::{StrokeId, coordinates};
+use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, MediaId, PatchId, PatchKind, SharedMedia, SharedPatch, SharedStroke, WorldLayer, WorldState};
+use photocraft_scene::spatial::{TILE_LOGICAL, TileKey, WorldRect, media_world_rect, patch_world_rect, pixel_ticks, stroke_world_rect};
+use photocraft_scene::{LAYER_COUNT, StrokeId, coordinates};
 
 use crate::{EngineError, Result};
 
@@ -17,22 +18,36 @@ pub const MAX_SUMMARY_LEVEL: u8 = 32;
 /// Hard bound on summary nodes visited per tile during cold overview rendering.
 pub const MAX_SUMMARY_NODES_PER_TILE: usize = 512;
 /// Maximum interleaved sub-pixel objects expanded when a coarse direct stroke
-/// from any device straddles a summary epoch.
+/// from any device straddles a summary epoch on the same layer.
 pub const MAX_INTERLEAVED_EXPAND: usize = 256;
 
 fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
 }
 
+fn full_world_rect() -> Result<WorldRect> {
+    let limit = coordinates::extent().map_err(|e| err(e.to_string()))?;
+    Ok(WorldRect { min_x: -limit, min_y: -limit, max_x: limit - 1, max_y: limit - 1 })
+}
+
+fn validate_layer(layer: u8) -> Result<u8> {
+    if usize::from(layer) >= LAYER_COUNT {
+        return Err(err("Scene object layer out of bounds"));
+    }
+    Ok(layer)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SceneObject {
     Stroke(StrokeId),
     Media(MediaId),
+    Patch(PatchId),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct IndexedEntry {
     pub object: SceneObject,
+    pub layer: u8,
     pub rect: WorldRect,
     pub device: DeviceId,
     pub created_rev: u64,
@@ -44,9 +59,9 @@ pub struct IndexedEntry {
     pub visible: bool,
 }
 
-/// Deterministic global chronological ordering key across all visible items on a shared paper:
+/// Deterministic chronological ordering key within a shared-canvas layer:
 /// `(created_rev, kind_rank, device, object_id)`.
-/// `kind_rank`: `0 = Summary`, `1 = Media`, `2 = Stroke`, `3 = LivePreview`.
+/// `kind_rank`: `0 = Summary`, `1 = Media`, `2 = Stroke`, `3 = Patch`, `4 = LivePreview`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChronologicalKey {
     pub created_rev: u64,
@@ -100,22 +115,28 @@ impl ChronologicalKey {
         Self { created_rev, kind_rank: 2, device: Some(device), object_id: hex16(id.as_str()) }
     }
 
-    pub fn preview(created_rev: u64, device: DeviceId, id: StrokeId) -> Self {
+    pub fn patch(created_rev: u64, device: DeviceId, id: PatchId) -> Self {
         Self { created_rev, kind_rank: 3, device: Some(device), object_id: hex16(id.as_str()) }
+    }
+
+    pub fn preview(created_rev: u64, device: DeviceId, id: StrokeId) -> Self {
+        Self { created_rev, kind_rank: 4, device: Some(device), object_id: hex16(id.as_str()) }
     }
 
     pub fn entry(entry: &IndexedEntry) -> Self {
         match entry.object {
             SceneObject::Media(id) => Self::media(entry.created_rev, entry.device, id),
             SceneObject::Stroke(id) => Self::stroke(entry.created_rev, entry.device, id),
+            SceneObject::Patch(id) => Self::patch(entry.created_rev, entry.device, id),
         }
     }
 }
 
-/// Sparse `8×8` premultiplied RGBA `[f32; 4]` micro-summary for shared-paper objects over a
-/// contiguous revision interval `[min_rev, max_rev]`.
+/// Sparse `8×8` premultiplied RGBA `[f32; 4]` micro-summary for objects on one layer
+/// over a contiguous revision interval `[min_rev, max_rev]`.
 #[derive(Clone, Debug)]
 pub struct SummaryEpoch {
+    pub layer: u8,
     pub min_rev: u64,
     pub max_rev: u64,
     pub object_count: u32,
@@ -192,21 +213,52 @@ impl SummaryKey {
 }
 
 #[derive(Clone, Default)]
-struct SummaryNode {
-    /// Visible objects whose `leaf_level == this node's level`.
+struct LayerSummarySlot {
+    /// Visible objects on this layer whose `leaf_level == this node's level`.
     leaves: BTreeSet<SceneObject>,
-    /// Bit `sy * 8 + sx` is set iff child `(level - 1, cx*8+sx, cy*8+sy)` exists and is non-empty.
+    /// Bit `sy * 8 + sx` is set iff child `(level - 1, cx*8+sx, cy*8+sy)` has a non-empty slot for this layer.
     child_mask: u64,
-    /// Cached `8×8` shared-paper summary of ONLY the strictly deeper subtree (`level - 1` children,
-    /// i.e., objects with `leaf_level < self.level`). Disjoint from `leaves` by construction.
+    /// Cached `8×8` summary of ONLY the strictly deeper subtree (`level - 1` children) on this layer.
     children_summary: Option<SummaryEpoch>,
-    /// Cached 1-pixel total average of `children_summary` + `leaves` across all authors,
-    /// fed upward into `parent.children_summary`.
+    /// Cached 1-pixel total average of `children_summary` + `leaves` on this layer,
+    /// fed upward into `parent.layers[L].children_summary`.
     total_pixel: Option<(u64, u64, u32, [f32; 4])>,
-    dirty: bool,
 }
 
-/// Resolved direct objects and sub-pixel summary items intersecting one world tile.
+#[derive(Clone, Default)]
+struct SummaryNode {
+    /// Sparse per-layer `8×8` summary slots: allocated ONLY for populated layers (`0..8`).
+    layers: [Option<Box<LayerSummarySlot>>; LAYER_COUNT],
+}
+
+impl SummaryNode {
+    fn slot(&self, layer: u8) -> Option<&LayerSummarySlot> {
+        self.layers.get(usize::from(layer)).and_then(Option::as_deref)
+    }
+
+    fn slot_mut(&mut self, layer: u8) -> Option<&mut LayerSummarySlot> {
+        self.layers.get_mut(usize::from(layer)).and_then(Option::as_deref_mut)
+    }
+
+    fn ensure_slot(&mut self, layer: u8) -> Option<&mut LayerSummarySlot> {
+        let entry = self.layers.get_mut(usize::from(layer))?;
+        Some(entry.get_or_insert_with(|| Box::new(LayerSummarySlot::default())))
+    }
+
+    fn union_child_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for slot in self.layers.iter().flatten() {
+            mask |= slot.child_mask;
+        }
+        mask
+    }
+
+    fn is_empty(&self) -> bool {
+        self.layers.iter().all(Option::is_none)
+    }
+}
+
+/// Resolved direct objects and sub-pixel per-layer summary items intersecting one world tile.
 pub struct TileQuery {
     pub direct: Vec<SceneObject>,
     pub summaries: Vec<(SummaryKey, SummaryEpoch)>,
@@ -241,7 +293,7 @@ fn summary_cell_for_rect(rect: WorldRect, level: u8) -> SummaryKey {
 }
 
 /// Immutable-friendly world scene index with O(1) incremental updates and
-/// bounded sparse micro-summaries for cold-cache deep-zoom overviews.
+/// bounded sparse per-layer micro-summaries for cold-cache deep-zoom overviews.
 #[derive(Clone)]
 pub struct WorldSceneIndex {
     world: WorldState,
@@ -250,10 +302,10 @@ pub struct WorldSceneIndex {
     direct_grid: BTreeMap<(u8, i128, i128), Vec<SceneObject>>,
     /// Bit `b` set iff `direct_grid` has any visible object at `extent_bit == b`.
     populated_bits: u128,
-    /// Sparse `8×8` micro-summary tree across levels `0..=MAX_SUMMARY_LEVEL`.
+    /// Sparse `8×8` per-layer micro-summary tree across levels `0..=MAX_SUMMARY_LEVEL`.
     summary_nodes: BTreeMap<SummaryKey, SummaryNode>,
-    /// Dirty summary nodes pending bottom-up refresh (always flushed before sharing).
-    dirty_summary: BTreeSet<SummaryKey>,
+    /// Dirty summary nodes pending bottom-up refresh: `key -> dirty layer bitmask`.
+    dirty_summary: BTreeMap<SummaryKey, u8>,
     total_references: usize,
 }
 
@@ -266,7 +318,7 @@ impl WorldSceneIndex {
             direct_grid: BTreeMap::new(),
             populated_bits: 0,
             summary_nodes: BTreeMap::new(),
-            dirty_summary: BTreeSet::new(),
+            dirty_summary: BTreeMap::new(),
             total_references: 0,
         };
         for (&id, shared) in &world.strokes {
@@ -275,12 +327,44 @@ impl WorldSceneIndex {
         for (&id, shared) in &world.media {
             idx.index_media(id, shared)?;
         }
+        for (&id, shared) in &world.patches {
+            idx.index_patch(id, shared)?;
+        }
         idx.rebuild_dirty_summaries();
         Ok(idx)
     }
 
     pub fn world(&self) -> &WorldState {
         &self.world
+    }
+
+    pub fn layers(&self) -> &[WorldLayer; LAYER_COUNT] {
+        &self.world.layers
+    }
+
+    pub fn layer(&self, layer: u8) -> Option<&WorldLayer> {
+        self.world.layers.get(usize::from(layer))
+    }
+
+    pub fn layer_order(&self) -> &[u8; LAYER_COUNT] {
+        &self.world.layer_order
+    }
+
+    pub fn layers_revision(&self) -> u64 {
+        self.world.layers_revision
+    }
+
+    /// Stable hash of shared layer order, all 8 layer opacities, and personal `hidden_layers`.
+    pub fn layers_fingerprint(&self, hidden_layers: u8) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"komaphone-layers-fp-v1:");
+        h.update(&[hidden_layers]);
+        h.update(&self.world.layer_order);
+        for layer in &self.world.layers {
+            h.update(&[layer.id]);
+            h.update(&layer.opacity.to_bits().to_le_bytes());
+        }
+        *h.finalize().as_bytes()
     }
 
     pub fn indexed_references(&self) -> usize {
@@ -307,8 +391,14 @@ impl WorldSceneIndex {
     }
 
     /// Incrementally apply one `AcceptedOp` in O(1), updating direct cells and
-    /// dirtying only `<= 33` summary ancestor cells. Returns the dirty world rect if visible art changed.
+    /// dirtying only `<= 33` summary ancestor cells on the affected layer.
+    /// Returns the dirty world rect if visible art or layer presentation changed.
     pub fn apply_accepted(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
+        let old_layer_opacity = match &event.op.action {
+            Edit::UpdateLayer { layer, .. } => self.world.layers.get(usize::from(*layer)).map(|l| l.opacity),
+            _ => None,
+        };
+        let old_order = self.world.layer_order;
         self.world.apply(event).map_err(|e| err(e.to_string()))?;
         let dirty = match &event.op.action {
             Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
@@ -329,9 +419,32 @@ impl WorldSceneIndex {
                 }
             }
             Edit::SetMediaVisible { media, visible } => self.set_object_visible(SceneObject::Media(*media), *visible, event.revision),
+            Edit::AddPatch { patch } => {
+                if let Some(shared) = self.world.patches.get(&patch.id).cloned() {
+                    let rect = self.index_patch(patch.id, &shared)?;
+                    Some(rect)
+                } else {
+                    None
+                }
+            }
+            Edit::SetPatchVisible { patch, visible } => self.set_object_visible(SceneObject::Patch(*patch), *visible, event.revision),
+            Edit::UpdateLayer { opacity, .. } => {
+                if old_layer_opacity.is_none_or(|prev| prev.to_bits() != opacity.to_bits()) {
+                    Some(full_world_rect()?)
+                } else {
+                    None
+                }
+            }
+            Edit::ReorderLayers { order, .. } => {
+                if old_order != *order {
+                    Some(full_world_rect()?)
+                } else {
+                    None
+                }
+            }
             Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => None,
         };
-        if dirty.is_some() {
+        if !self.dirty_summary.is_empty() {
             self.rebuild_dirty_summaries();
         }
         Ok(dirty)
@@ -363,14 +476,15 @@ impl WorldSceneIndex {
         if steps > 1024 {
             let replayed = canonical.replay_to(target_rev).map_err(|e| err(e.to_string()))?;
             *self = Self::new(&replayed)?;
-            let limit = coordinates::extent().map_err(|e| err(e.to_string()))?;
-            dirty.push(WorldRect { min_x: -limit, min_y: -limit, max_x: limit - 1, max_y: limit - 1 });
+            dirty.push(full_world_rect()?);
             return Ok(dirty);
         }
         let replayed = canonical.replay_to(target_rev).map_err(|e| err(e.to_string()))?;
         let undone = canonical.events_after(target_rev, steps as usize).map_err(|e| err(e.to_string()))?;
         let mut touched_strokes = BTreeSet::new();
         let mut touched_media = BTreeSet::new();
+        let mut touched_patches = BTreeSet::new();
+        let mut layers_changed = false;
         for event in undone {
             match &event.op.action {
                 Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
@@ -384,6 +498,15 @@ impl WorldSceneIndex {
                 }
                 Edit::SetMediaVisible { media, .. } => {
                     touched_media.insert(*media);
+                }
+                Edit::AddPatch { patch } => {
+                    touched_patches.insert(patch.id);
+                }
+                Edit::SetPatchVisible { patch, .. } => {
+                    touched_patches.insert(*patch);
+                }
+                Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
+                    layers_changed = true;
                 }
                 Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
             }
@@ -411,17 +534,33 @@ impl WorldSceneIndex {
                 dirty.push(rect);
             }
         }
+        for id in touched_patches {
+            let obj = SceneObject::Patch(id);
+            if let Some(old) = self.entries.get(&obj).copied() {
+                dirty.push(old.rect);
+                self.remove_entry(obj);
+            }
+            if let Some(shared) = self.world.patches.get(&id).cloned() {
+                let rect = self.index_patch(id, &shared)?;
+                dirty.push(rect);
+            }
+        }
+        if layers_changed {
+            dirty.push(full_world_rect()?);
+        }
         self.rebuild_dirty_summaries();
         Ok(dirty)
     }
 
     fn index_stroke(&mut self, id: StrokeId, shared: &SharedStroke) -> Result<WorldRect> {
+        let layer = validate_layer(shared.stroke.layer)?;
         let rect = stroke_world_rect(&shared.stroke).map_err(|e| err(e.to_string()))?;
         let obj = SceneObject::Stroke(id);
         let extent_bit = floor_log2_u128(rect.max_extent_ticks());
         let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
         let entry = IndexedEntry {
             object: obj,
+            layer,
             rect,
             device: shared.device,
             created_rev: shared.created_revision,
@@ -435,12 +574,35 @@ impl WorldSceneIndex {
     }
 
     fn index_media(&mut self, id: MediaId, shared: &SharedMedia) -> Result<WorldRect> {
+        let layer = validate_layer(shared.media.layer)?;
         let rect = media_world_rect(&shared.media).map_err(|e| err(e.to_string()))?;
         let obj = SceneObject::Media(id);
         let extent_bit = floor_log2_u128(rect.max_extent_ticks());
         let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
         let entry = IndexedEntry {
             object: obj,
+            layer,
+            rect,
+            device: shared.device,
+            created_rev: shared.created_revision,
+            changed_rev: shared.changed_revision,
+            extent_bit,
+            leaf_level,
+            visible: shared.visible,
+        };
+        self.insert_entry(entry);
+        Ok(rect)
+    }
+
+    fn index_patch(&mut self, id: PatchId, shared: &SharedPatch) -> Result<WorldRect> {
+        let layer = validate_layer(shared.patch.layer)?;
+        let rect = patch_world_rect(&shared.patch).map_err(|e| err(e.to_string()))?;
+        let obj = SceneObject::Patch(id);
+        let extent_bit = floor_log2_u128(rect.max_extent_ticks());
+        let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
+        let entry = IndexedEntry {
+            object: obj,
+            layer,
             rect,
             device: shared.device,
             created_rev: shared.created_revision,
@@ -499,8 +661,10 @@ impl WorldSceneIndex {
             self.populated_bits |= 1_u128 << entry.extent_bit;
         }
         let leaf_key = summary_cell_for_rect(entry.rect, entry.leaf_level);
-        self.summary_nodes.entry(leaf_key).or_default().leaves.insert(entry.object);
-        self.mark_summary_chain_dirty(leaf_key, true);
+        if let Some(slot) = self.summary_nodes.entry(leaf_key).or_default().ensure_slot(entry.layer) {
+            slot.leaves.insert(entry.object);
+        }
+        self.mark_summary_chain_dirty(leaf_key, entry.layer, true);
     }
 
     fn remove_from_grids(&mut self, entry: &IndexedEntry) {
@@ -520,23 +684,30 @@ impl WorldSceneIndex {
             }
         }
         let leaf_key = summary_cell_for_rect(entry.rect, entry.leaf_level);
-        if let Some(node) = self.summary_nodes.get_mut(&leaf_key) {
-            node.leaves.remove(&entry.object);
+        if let Some(node) = self.summary_nodes.get_mut(&leaf_key)
+            && let Some(slot) = node.slot_mut(entry.layer)
+        {
+            slot.leaves.remove(&entry.object);
         }
-        self.mark_summary_chain_dirty(leaf_key, false);
+        self.mark_summary_chain_dirty(leaf_key, entry.layer, false);
     }
 
-    fn mark_summary_chain_dirty(&mut self, leaf: SummaryKey, adding: bool) {
+    fn mark_summary_chain_dirty(&mut self, leaf: SummaryKey, layer: u8, adding: bool) {
+        if usize::from(layer) >= LAYER_COUNT {
+            return;
+        }
+        let bit = 1u8 << layer;
         let mut cur = leaf;
         loop {
-            let node = self.summary_nodes.entry(cur).or_default();
-            node.dirty = true;
-            self.dirty_summary.insert(cur);
+            if adding {
+                self.summary_nodes.entry(cur).or_default().ensure_slot(layer);
+            }
+            *self.dirty_summary.entry(cur).or_insert(0) |= bit;
             let Some((parent_key, sub_idx)) = cur.parent() else {
                 break;
             };
-            if adding {
-                self.summary_nodes.entry(parent_key).or_default().child_mask |= 1_u64 << sub_idx;
+            if adding && let Some(pslot) = self.summary_nodes.entry(parent_key).or_default().ensure_slot(layer) {
+                pslot.child_mask |= 1_u64 << sub_idx;
             }
             cur = parent_key;
         }
@@ -546,19 +717,28 @@ impl WorldSceneIndex {
         if self.dirty_summary.is_empty() {
             return;
         }
-        // `SummaryKey` orders by `level` ascending, so draining a `BTreeSet` processes strictly bottom-up!
-        let dirty: Vec<SummaryKey> = std::mem::take(&mut self.dirty_summary).into_iter().collect();
-        for key in dirty {
-            self.recompute_summary_node(key);
+        // `SummaryKey` orders by `level` ascending, so draining a `BTreeMap` processes strictly bottom-up!
+        let dirty: Vec<(SummaryKey, u8)> = std::mem::take(&mut self.dirty_summary).into_iter().collect();
+        for (key, layer_mask) in dirty {
+            let mut m = layer_mask;
+            while m != 0 {
+                let layer = m.trailing_zeros() as u8;
+                m &= m - 1;
+                self.recompute_summary_node_layer(key, layer);
+            }
         }
     }
 
-    fn recompute_summary_node(&mut self, key: SummaryKey) {
-        let Some(existing) = self.summary_nodes.get(&key) else {
+    fn recompute_summary_node_layer(&mut self, key: SummaryKey, layer: u8) {
+        if usize::from(layer) >= LAYER_COUNT {
+            return;
+        }
+        let Some((leaves, old_mask)) =
+            self.summary_nodes.get(&key).and_then(|node| node.slot(layer)).map(|slot| (slot.leaves.iter().copied().collect::<Vec<_>>(), slot.child_mask))
+        else {
             return;
         };
-        let leaves: Vec<SceneObject> = existing.leaves.iter().copied().collect();
-        let old_mask = existing.child_mask;
+
         let mut new_mask = 0u64;
         let mut child_min_rev = u64::MAX;
         let mut child_max_rev = 0u64;
@@ -572,8 +752,10 @@ impl WorldSceneIndex {
                 let sub = m.trailing_zeros() as u8;
                 m &= m - 1;
                 let Some(ckey) = key.child(sub) else { continue };
-                let Some(cnode) = self.summary_nodes.get(&ckey) else { continue };
-                let Some((min_r, max_r, count, px)) = cnode.total_pixel else {
+                let Some(cslot) = self.summary_nodes.get(&ckey).and_then(|n| n.slot(layer)) else {
+                    continue;
+                };
+                let Some((min_r, max_r, count, px)) = cslot.total_pixel else {
                     continue;
                 };
                 new_mask |= 1_u64 << sub;
@@ -588,13 +770,13 @@ impl WorldSceneIndex {
         }
 
         let children_summary =
-            (child_count > 0).then_some(SummaryEpoch { min_rev: child_min_rev, max_rev: child_max_rev, object_count: child_count, cells: child_cells });
+            (child_count > 0).then_some(SummaryEpoch { layer, min_rev: child_min_rev, max_rev: child_max_rev, object_count: child_count, cells: child_cells });
 
-        // Compute total 1-pixel shared-paper summary combining `children_summary` + `leaves` in chronological order.
         let mut leaf_items: Vec<(ChronologicalKey, SceneObject)> = Vec::with_capacity(leaves.len());
         for obj in &leaves {
             if let Some(e) = self.entries.get(obj)
                 && e.visible
+                && e.layer == layer
             {
                 leaf_items.push((ChronologicalKey::entry(e), *obj));
             }
@@ -611,9 +793,6 @@ impl WorldSceneIndex {
                 min_rev = min_rev.min(ckey.created_rev);
                 max_rev = max_rev.max(ckey.created_rev);
             }
-            // Merge child sub-quadrants and node leaves chronologically so an older leaf
-            // underneath a newer child sub-quadrant or a newer eraser above an older child
-            // aggregates accurately.
             child_ordered.sort_unstable_by_key(|&(rev, sub, _)| (rev, sub));
             let mut c_idx = 0usize;
             let mut l_idx = 0usize;
@@ -651,18 +830,29 @@ impl WorldSceneIndex {
             }
         }
 
+        let mut remove_node = false;
         if leaves.is_empty() && new_mask == 0 {
-            self.summary_nodes.remove(&key);
+            if let Some(node) = self.summary_nodes.get_mut(&key) {
+                if let Some(slot_opt) = node.layers.get_mut(usize::from(layer)) {
+                    *slot_opt = None;
+                }
+                remove_node = node.is_empty();
+            }
             if let Some((pkey, sub)) = key.parent()
                 && let Some(pnode) = self.summary_nodes.get_mut(&pkey)
+                && let Some(pslot) = pnode.slot_mut(layer)
             {
-                pnode.child_mask &= !(1_u64 << sub);
+                pslot.child_mask &= !(1_u64 << sub);
             }
-        } else if let Some(node) = self.summary_nodes.get_mut(&key) {
-            node.child_mask = new_mask;
-            node.children_summary = children_summary;
-            node.total_pixel = total_pixel;
-            node.dirty = false;
+        } else if let Some(node) = self.summary_nodes.get_mut(&key)
+            && let Some(slot) = node.slot_mut(layer)
+        {
+            slot.child_mask = new_mask;
+            slot.children_summary = children_summary;
+            slot.total_pixel = total_pixel;
+        }
+        if remove_node {
+            self.summary_nodes.remove(&key);
         }
     }
 
@@ -729,16 +919,40 @@ impl WorldSceneIndex {
                     }
                 }
             }
+            SceneObject::Patch(id) => {
+                let Some(shared) = self.world.patches.get(&id) else {
+                    return;
+                };
+                match &shared.patch.kind {
+                    PatchKind::Fill { color, .. } => {
+                        let k = (color.rgba[3] * coverage_ratio).clamp(0.0, 1.0);
+                        let inv = 1.0 - k;
+                        for sy in sy0..=sy1 {
+                            for sx in sx0..=sx1 {
+                                let Some(dst) = grid.get_mut(sy * 8 + sx) else { continue };
+                                dst[0] = color.rgba[0] * k + dst[0] * inv;
+                                dst[1] = color.rgba[1] * k + dst[1] * inv;
+                                dst[2] = color.rgba[2] * k + dst[2] * inv;
+                                dst[3] = k + dst[3] * inv;
+                            }
+                        }
+                    }
+                    PatchKind::Blend { .. } => {
+                        // Blend patches smudge existing layer paint without an inline flat color;
+                        // avoid stamping synthetic gray onto uninked overview sub-cells.
+                    }
+                }
+            }
         }
     }
 
-    /// Query all direct objects AND bounded sub-pixel micro-summaries intersecting `tile.physical_rect()`.
+    /// Query all direct objects AND bounded sub-pixel per-layer micro-summaries intersecting `tile.physical_rect()`.
     /// Direct and summary sets are strictly disjoint (`extent_bit >= cut_level * 3` vs `< cut_level * 3`).
     pub fn query_tile(&self, tile: TileKey) -> TileQuery {
         self.query_rect_at_pitch(tile.physical_rect(), pixel_ticks(tile.lod))
     }
 
-    /// Query all direct objects AND bounded sub-pixel micro-summaries intersecting `rect`
+    /// Query all direct objects AND bounded sub-pixel per-layer micro-summaries intersecting `rect`
     /// at pixel pitch `pixel_pitch_ticks` (used by both world tiles and lifted-ceiling CPU exports).
     pub fn query_rect_at_pitch(&self, rect: WorldRect, pixel_pitch_ticks: i128) -> TileQuery {
         let tile_bit = floor_log2_u128(pixel_pitch_ticks.max(1) as u128);
@@ -774,7 +988,7 @@ impl WorldSceneIndex {
             bit = bit.saturating_add(1);
         }
 
-        // 2. Bounded sparse walk for sub-pixel objects (`leaf_level < cut_level`).
+        // 2. Bounded sparse walk for sub-pixel objects (`leaf_level < cut_level`), emitting per-layer summaries.
         let mut summaries = Vec::new();
         let mut summary_nodes_visited = 0usize;
         if cut_level > 0 {
@@ -798,17 +1012,19 @@ impl WorldSceneIndex {
                 summary_nodes_visited += 1;
                 if key.level == cut_level || summary_nodes_visited + frontier.len() >= MAX_SUMMARY_NODES_PER_TILE {
                     if key.level == cut_level {
-                        if let Some(epoch) = &node.children_summary
-                            && !epoch.cells.is_empty()
-                        {
-                            summaries.push((key, epoch.clone()));
+                        for slot in node.layers.iter().flatten() {
+                            if let Some(epoch) = &slot.children_summary
+                                && !epoch.cells.is_empty()
+                            {
+                                summaries.push((key, epoch.clone()));
+                            }
                         }
                     } else {
                         self.collect_capped_subpixel_summary(key, cut_level, &mut summaries);
                     }
                     continue;
                 }
-                let mut m = node.child_mask;
+                let mut m = node.union_child_mask();
                 while m != 0 {
                     let sub = m.trailing_zeros() as u8;
                     m &= m - 1;
@@ -826,52 +1042,64 @@ impl WorldSceneIndex {
     }
 
     fn collect_capped_subpixel_summary(&self, key: SummaryKey, cut_level: u8, out: &mut Vec<(SummaryKey, SummaryEpoch)>) {
-        // When the tile has > 512 populated cells at `cut_level`, emit `key`'s cached
-        // `children_summary` only if `key.level == cut_level` or aggregate down safely without
-        // including objects at `leaf_level >= cut_level`.
         let Some(node) = self.summary_nodes.get(&key) else {
             return;
         };
         if key.level <= cut_level {
-            if let Some(epoch) = &node.children_summary
-                && !epoch.cells.is_empty()
-            {
-                out.push((key, epoch.clone()));
+            for slot in node.layers.iter().flatten() {
+                if let Some(epoch) = &slot.children_summary
+                    && !epoch.cells.is_empty()
+                {
+                    out.push((key, epoch.clone()));
+                }
             }
             return;
         }
-        // Build an 8×8 summary over `key` using only children whose subtree contains `< cut_level` objects.
-        let mut min_rev = u64::MAX;
-        let mut max_rev = 0u64;
-        let mut object_count = 0u32;
-        let mut cells = Vec::new();
-        let mut m = node.child_mask;
-        while m != 0 {
-            let sub = m.trailing_zeros() as u8;
-            m &= m - 1;
-            let Some(child) = key.child(sub) else { continue };
-            let Some(cnode) = self.summary_nodes.get(&child) else { continue };
-            if let Some(epoch) = &cnode.children_summary {
-                let px = epoch.average_pixel();
-                if px[3] > 0.0 {
-                    min_rev = min_rev.min(epoch.min_rev);
-                    max_rev = max_rev.max(epoch.max_rev);
-                    object_count = object_count.saturating_add(epoch.object_count);
-                    cells.push((sub, px));
+        // Build sparse per-layer 8×8 summaries over `key` using only children whose subtree contains `< cut_level` objects.
+        for (layer_idx, slot_opt) in node.layers.iter().enumerate() {
+            let Some(slot) = slot_opt.as_deref() else { continue };
+            let layer = layer_idx as u8;
+            let mut min_rev = u64::MAX;
+            let mut max_rev = 0u64;
+            let mut object_count = 0u32;
+            let mut cells = Vec::new();
+            let mut m = slot.child_mask;
+            while m != 0 {
+                let sub = m.trailing_zeros() as u8;
+                m &= m - 1;
+                let Some(child) = key.child(sub) else { continue };
+                let Some(cslot) = self.summary_nodes.get(&child).and_then(|n| n.slot(layer)) else {
+                    continue;
+                };
+                if let Some(epoch) = &cslot.children_summary {
+                    let px = epoch.average_pixel();
+                    if px[3] > 0.0 {
+                        min_rev = min_rev.min(epoch.min_rev);
+                        max_rev = max_rev.max(epoch.max_rev);
+                        object_count = object_count.saturating_add(epoch.object_count);
+                        cells.push((sub, px));
+                    }
                 }
             }
-        }
-        if !cells.is_empty() {
-            out.push((key, SummaryEpoch { min_rev, max_rev, object_count, cells }));
+            if !cells.is_empty() {
+                out.push((key, SummaryEpoch { layer, min_rev, max_rev, object_count, cells }));
+            }
         }
     }
 
-    /// Split a summary cell's sub-pixel objects across ALL devices around `split_revs` when one
-    /// or more direct objects from any device straddle `(epoch.min_rev, epoch.max_rev)`
-    /// (preserving exact global chronological shared-paper order for interleaved strokes & erases).
+    /// Split a layer-0 summary cell's sub-pixel objects around `split_revs`.
     pub fn split_summary_epochs(&self, key: SummaryKey, split_revs: &[u64]) -> Vec<SummaryEpoch> {
+        self.split_summary_epochs_for_layer(key, 0, split_revs)
+    }
+
+    /// Split a summary cell's sub-pixel objects on `layer` around `split_revs` when one
+    /// or more direct objects on the SAME `layer` straddle `(epoch.min_rev, epoch.max_rev)`.
+    pub fn split_summary_epochs_for_layer(&self, key: SummaryKey, layer: u8, split_revs: &[u64]) -> Vec<SummaryEpoch> {
+        if usize::from(layer) >= LAYER_COUNT {
+            return Vec::new();
+        }
         let mut objs = Vec::new();
-        self.collect_subtree_objects(key, &mut objs, MAX_INTERLEAVED_EXPAND);
+        self.collect_subtree_objects(key, layer, &mut objs, MAX_INTERLEAVED_EXPAND);
         objs.sort_unstable_by_key(|&(k, _)| k);
         let num_buckets = split_revs.len() + 1;
         let mut buckets: Vec<Vec<(ChronologicalKey, SceneObject)>> = vec![Vec::new(); num_buckets];
@@ -894,16 +1122,16 @@ impl WorldSceneIndex {
             }
             let cells: Vec<(u8, [f32; 4])> = grid.iter().enumerate().filter(|(_, px)| px[3] > 0.0).map(|(i, &px)| (i as u8, px)).collect();
             if !cells.is_empty() {
-                out.push(SummaryEpoch { min_rev, max_rev, object_count: bucket.len() as u32, cells });
+                out.push(SummaryEpoch { layer, min_rev, max_rev, object_count: bucket.len() as u32, cells });
             }
         }
         out
     }
 
-    fn collect_subtree_objects(&self, root: SummaryKey, out: &mut Vec<(ChronologicalKey, SceneObject)>, limit: usize) {
+    fn collect_subtree_objects(&self, root: SummaryKey, layer: u8, out: &mut Vec<(ChronologicalKey, SceneObject)>, limit: usize) {
         let mut stack = Vec::new();
-        if let Some(node) = self.summary_nodes.get(&root) {
-            let mut m = node.child_mask;
+        if let Some(slot) = self.summary_nodes.get(&root).and_then(|n| n.slot(layer)) {
+            let mut m = slot.child_mask;
             while m != 0 {
                 let sub = m.trailing_zeros() as u8;
                 m &= m - 1;
@@ -916,10 +1144,13 @@ impl WorldSceneIndex {
             if out.len() >= limit {
                 return;
             }
-            let Some(node) = self.summary_nodes.get(&k) else { continue };
-            for &obj in &node.leaves {
+            let Some(slot) = self.summary_nodes.get(&k).and_then(|n| n.slot(layer)) else {
+                continue;
+            };
+            for &obj in &slot.leaves {
                 if let Some(e) = self.entries.get(&obj)
                     && e.visible
+                    && e.layer == layer
                 {
                     out.push((ChronologicalKey::entry(e), obj));
                     if out.len() >= limit {
@@ -927,7 +1158,7 @@ impl WorldSceneIndex {
                     }
                 }
             }
-            let mut m = node.child_mask;
+            let mut m = slot.child_mask;
             while m != 0 {
                 let sub = m.trailing_zeros() as u8;
                 m &= m - 1;
@@ -938,7 +1169,7 @@ impl WorldSceneIndex {
         }
     }
 
-    /// Query all visible objects intersecting a viewport world rect (used for media frame discovery).
+    /// Query all visible media intersecting a viewport world rect (used for media frame discovery).
     pub fn query_world_rect_media(&self, rect: WorldRect) -> Vec<MediaId> {
         let mut out = Vec::new();
         for (&obj, entry) in &self.entries {
@@ -952,24 +1183,52 @@ impl WorldSceneIndex {
         out
     }
 
-    /// Compute a stable content fingerprint for one world tile (used to key the optional local disk tile cache).
+    /// Query all visible raster patches intersecting a viewport world rect (used for patch blob discovery).
+    pub fn query_world_rect_patches(&self, rect: WorldRect) -> Vec<PatchId> {
+        let mut out = Vec::new();
+        for (&obj, entry) in &self.entries {
+            if let SceneObject::Patch(id) = obj
+                && entry.visible
+                && entry.rect.intersects(&rect)
+            {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Compute a stable content fingerprint for one world tile with canonical layer visibility (`hidden_layers = 0`).
     pub fn tile_content_hash(&self, tile: TileKey, query: &TileQuery) -> [u8; 32] {
+        self.tile_content_hash_for_view(tile, query, 0)
+    }
+
+    /// Compute a stable content fingerprint for one world tile including shared layer order/opacities
+    /// and personal `hidden_layers` (used to key the optional local disk tile cache).
+    pub fn tile_content_hash_for_view(&self, tile: TileKey, query: &TileQuery, hidden_layers: u8) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"komaphone-world-tile-v2:");
+        h.update(b"komaphone-world-tile-v3:");
         h.update(self.world.canvas.as_str().as_bytes());
         h.update(&[tile.lod]);
         h.update(&tile.tx.to_le_bytes());
         h.update(&tile.ty.to_le_bytes());
         h.update(&(TILE_LOGICAL).to_le_bytes());
+        h.update(&self.layers_fingerprint(hidden_layers));
         for &obj in &query.direct {
             if let Some(e) = self.entries.get(&obj) {
+                if (hidden_layers & (1u8 << e.layer)) != 0 {
+                    continue;
+                }
                 match obj {
                     SceneObject::Stroke(id) => {
-                        h.update(&[1u8]);
+                        h.update(&[1u8, e.layer]);
                         h.update(id.as_str().as_bytes());
                     }
                     SceneObject::Media(id) => {
-                        h.update(&[2u8]);
+                        h.update(&[2u8, e.layer]);
+                        h.update(id.as_str().as_bytes());
+                    }
+                    SceneObject::Patch(id) => {
+                        h.update(&[4u8, e.layer]);
                         h.update(id.as_str().as_bytes());
                     }
                 }
@@ -977,7 +1236,10 @@ impl WorldSceneIndex {
             }
         }
         for (skey, epoch) in &query.summaries {
-            h.update(&[3u8, skey.level]);
+            if usize::from(epoch.layer) >= LAYER_COUNT || (hidden_layers & (1u8 << epoch.layer)) != 0 {
+                continue;
+            }
+            h.update(&[3u8, epoch.layer, skey.level]);
             h.update(&skey.cx.to_le_bytes());
             h.update(&skey.cy.to_le_bytes());
             h.update(&epoch.min_rev.to_le_bytes());
@@ -1044,6 +1306,7 @@ mod tests {
                 canvas: cid(),
                 owner: owner(2),
                 revision: 0,
+                layer: 0,
                 anchor: RegionKey { depth: 1, ..Default::default() },
                 points: vec![[3200.0, 3200.0], [3204.0, 3200.0]],
                 width: 4.0,
@@ -1062,6 +1325,7 @@ mod tests {
                 canvas: cid(),
                 owner: owner(1),
                 revision: 0,
+                layer: 0,
                 anchor: RegionKey { depth: 0, ..Default::default() },
                 points: vec![[32.0, 32.0]],
                 width: 48.0,
@@ -1080,6 +1344,7 @@ mod tests {
                 canvas: cid(),
                 owner: owner(2),
                 revision: 0,
+                layer: 0,
                 anchor: RegionKey { depth: 1, ..Default::default() },
                 points: vec![[3200.0, 3200.0], [3204.0, 3200.0]],
                 width: 4.0,
@@ -1096,6 +1361,7 @@ mod tests {
         let q = index.query_tile(TileKey::new(lod, 0, 0).unwrap());
         assert_eq!(q.summaries.len(), 1, "single shared-paper summary node");
         let (skey, epoch) = &q.summaries[0];
+        assert_eq!(epoch.layer, 0);
         assert_eq!((epoch.min_rev, epoch.max_rev), (1, 3));
         // Splitting around dev 1's rev-2 direct eraser yields two sub-epochs: [rev 1..1] and [rev 3..3].
         let sub = index.split_summary_epochs(*skey, &[2]);
@@ -1107,11 +1373,68 @@ mod tests {
         let k_sum0 = ChronologicalKey::summary(1, *skey);
         let k_erase = ChronologicalKey::stroke(2, dev(1), StrokeId::new(&hex(2)).unwrap());
         let k_sum1 = ChronologicalKey::summary(3, *skey);
+        let k_patch = ChronologicalKey::patch(3, dev(1), PatchId::new(&hex(8)).unwrap());
         let k_prev_lo = ChronologicalKey::preview(4, dev(1), StrokeId::new(&hex(10)).unwrap());
         let k_prev_hi = ChronologicalKey::preview(4, dev(2), StrokeId::new(&hex(9)).unwrap());
         assert!(k_sum0 < k_erase);
         assert!(k_erase < k_sum1);
-        assert!(k_sum1 < k_prev_lo);
+        assert!(k_sum1 < k_patch);
+        assert!(k_patch < k_prev_lo);
         assert!(k_prev_lo < k_prev_hi);
+    }
+
+    #[test]
+    fn sparse_per_layer_summaries_allocate_only_populated_layers_and_isolate_revisions() {
+        let mut world = WorldState::new(cid(), owner(0), "Sparse Layers".into()).unwrap();
+        // Tiny depth-1 red mark on layer 0, tiny depth-1 blue mark on layer 5.
+        append_stroke(
+            &mut world,
+            1,
+            Stroke {
+                id: StrokeId::new(&hex(1)).unwrap(),
+                canvas: cid(),
+                owner: owner(1),
+                revision: 0,
+                layer: 0,
+                anchor: RegionKey { depth: 1, ..Default::default() },
+                points: vec![[3200.0, 3200.0], [3204.0, 3200.0]],
+                width: 4.0,
+                color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+            },
+        );
+        append_stroke(
+            &mut world,
+            2,
+            Stroke {
+                id: StrokeId::new(&hex(2)).unwrap(),
+                canvas: cid(),
+                owner: owner(2),
+                revision: 0,
+                layer: 5,
+                anchor: RegionKey { depth: 1, ..Default::default() },
+                points: vec![[3200.0, 3200.0], [3204.0, 3200.0]],
+                width: 4.0,
+                color: Srgba { rgba: [0.0, 0.0, 1.0, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+            },
+        );
+
+        let index = WorldSceneIndex::new(&world).unwrap();
+        let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+        let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+        let q = index.query_tile(TileKey::new(lod, 0, 0).unwrap());
+        let layers: Vec<u8> = q.summaries.iter().map(|(_, ep)| ep.layer).collect();
+        assert_eq!(layers, vec![0, 5], "only populated layers 0 and 5 should emit summary epochs");
+        // Verify sparse node slots: layers 1..=4, 6, 7 remain None!
+        for node in index.summary_nodes.values() {
+            for empty_layer in [1usize, 2, 3, 4, 6, 7] {
+                assert!(node.layers[empty_layer].is_none(), "unpopulated layer {empty_layer} must stay None");
+            }
+        }
     }
 }

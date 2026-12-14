@@ -5,6 +5,7 @@ use photocraft_scene::{
     shared::{
         WorldState,
         media::{AssetHash, MediaFrame, MediaPlacement},
+        patch::PatchAssetRole,
         tours::{ExportSettings, FrozenTour},
     },
     world_protocol as wire,
@@ -44,6 +45,7 @@ impl Scope {
 struct Ticket {
     scope: Scope,
     frame: MediaFrame,
+    role: PatchAssetRole,
     offset: u64,
 }
 struct Cached {
@@ -165,7 +167,7 @@ pub(super) fn request_frame(session: &mut Session, frame: &MediaFrame) -> Result
         return Err(error("This frame is not part of the current authorized canvas"));
     }
     let assets = &mut session.worlds.assets.inner;
-    assets.send(Command::Load(Ticket { scope, frame: frame.clone(), offset: 0 }))?;
+    assets.send(Command::Load(Ticket { scope, frame: frame.clone(), role: PatchAssetRole::Rgba8, offset: 0 }))?;
     assets.waiting.insert(frame.hash);
     Ok(None)
 }
@@ -245,6 +247,7 @@ pub(super) fn response(session: &mut Session, sequence: u64, request: Option<&wi
             frames: media.frames.clone(),
             looping: media.looping,
             provenance: media.provenance.clone(),
+            layer: 0,
         };
         placement.validate().map_err(error)?;
         session.worlds.assets.prepared = Some((**media).clone());
@@ -389,6 +392,7 @@ struct Download {
 struct PendingJob {
     job: Job,
     frames: Vec<MediaFrame>,
+    roles: BTreeMap<AssetHash, PatchAssetRole>,
     next: usize,
 }
 
@@ -492,7 +496,7 @@ fn alive(job: &Job, generation: &AtomicU64) -> bool {
 fn cache_path(root: &Path, scope: &Scope, frame: &MediaFrame) -> Result<PathBuf> {
     Ok(root.join(scope.key()?).join(format!("{}.png", frame.hash.as_str())))
 }
-fn read(path: &Path, frame: &MediaFrame) -> Result<Option<Vec<u8>>> {
+fn read_with_role(path: &Path, frame: &MediaFrame, role: PatchAssetRole) -> Result<Option<Vec<u8>>> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -500,8 +504,12 @@ fn read(path: &Path, frame: &MediaFrame) -> Result<Option<Vec<u8>>> {
     };
     let mut bytes = Vec::new();
     file.take(frame.byte_len.saturating_add(1)).read_to_end(&mut bytes).map_err(error)?;
-    world_media::decode_frame(frame, &bytes)?;
+    world_media::decode_asset_png(frame, &bytes, role)?;
     Ok(Some(bytes))
+}
+#[cfg(test)]
+fn read(path: &Path, frame: &MediaFrame) -> Result<Option<Vec<u8>>> {
+    read_with_role(path, frame, PatchAssetRole::Rgba8)
 }
 fn cache_size(root: &Path) -> Result<(usize, u64)> {
     let mut count = 0usize;
@@ -533,9 +541,9 @@ fn cache_size(root: &Path) -> Result<(usize, u64)> {
     }
     Ok((count, bytes))
 }
-fn save(root: &Path, scope: &Scope, frame: &MediaFrame, bytes: &[u8]) -> Result<()> {
+fn save_with_role(root: &Path, scope: &Scope, frame: &MediaFrame, role: PatchAssetRole, bytes: &[u8]) -> Result<()> {
     let path = cache_path(root, scope, frame)?;
-    if let Some(existing) = read(&path, frame)? {
+    if let Some(existing) = read_with_role(&path, frame, role)? {
         return if existing == bytes { Ok(()) } else { Err(error("Conflicting cached media")) };
     }
     let (count, used) = cache_size(root)?;
@@ -556,21 +564,25 @@ fn save(root: &Path, scope: &Scope, frame: &MediaFrame, bytes: &[u8]) -> Result<
     match temporary.persist_noclobber(&path) {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            read(&path, frame)?.ok_or_else(|| error("Missing concurrent cache publication"))?;
+            read_with_role(&path, frame, role)?.ok_or_else(|| error("Missing concurrent cache publication"))?;
             Ok(())
         }
         Err(e) => Err(error(format!("Cannot publish verified media cache file: {}", e.error))),
     }
 }
+#[cfg(test)]
+fn save(root: &Path, scope: &Scope, frame: &MediaFrame, bytes: &[u8]) -> Result<()> {
+    save_with_role(root, scope, frame, PatchAssetRole::Rgba8, bytes)
+}
 fn load(root: &Path, ticket: Ticket, display: bool, downloads: &mut BTreeMap<AssetHash, Download>, events: &SyncSender<Event>) -> Result<()> {
     if let Some(download) = downloads.get_mut(&ticket.frame.hash) {
-        if download.ticket.scope != ticket.scope || !same_frame(&download.ticket.frame, &ticket.frame) {
+        if download.ticket.scope != ticket.scope || download.ticket.role != ticket.role || !same_frame(&download.ticket.frame, &ticket.frame) {
             return Err(error("Conflicting active media request"));
         }
         download.display |= display;
         return Ok(());
     }
-    if let Some(bytes) = read(&cache_path(root, &ticket.scope, &ticket.frame)?, &ticket.frame)? {
+    if let Some(bytes) = read_with_role(&cache_path(root, &ticket.scope, &ticket.frame)?, &ticket.frame, ticket.role)? {
         if display {
             events.send(Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(bytes) }).map_err(error)?;
         }
@@ -586,6 +598,7 @@ fn load(root: &Path, ticket: Ticket, display: bool, downloads: &mut BTreeMap<Ass
 fn chunk(root: &Path, ticket: Ticket, bytes: Vec<u8>, total: u64, downloads: &mut BTreeMap<AssetHash, Download>, events: &SyncSender<Event>) -> Result<()> {
     let download = downloads.get_mut(&ticket.frame.hash).ok_or_else(|| error("Unsolicited media chunk"))?;
     if download.ticket.scope != ticket.scope
+        || download.ticket.role != ticket.role
         || !same_frame(&download.ticket.frame, &ticket.frame)
         || ticket.offset != download.bytes.len() as u64
         || total != ticket.frame.byte_len
@@ -598,8 +611,8 @@ fn chunk(root: &Path, ticket: Ticket, bytes: Vec<u8>, total: u64, downloads: &mu
     download.bytes.extend_from_slice(&bytes);
     if download.bytes.len() as u64 == total {
         let download = downloads.remove(&ticket.frame.hash).ok_or_else(|| error("Missing completed media download"))?;
-        world_media::decode_frame(&ticket.frame, &download.bytes)?;
-        save(root, &ticket.scope, &ticket.frame, &download.bytes)?;
+        world_media::decode_asset_png(&ticket.frame, &download.bytes, ticket.role)?;
+        save_with_role(root, &ticket.scope, &ticket.frame, ticket.role, &download.bytes)?;
         if download.display {
             events.send(Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(download.bytes) }).map_err(error)?;
         }
@@ -635,33 +648,58 @@ fn prepare_job(mut job: Job) -> Result<PendingJob> {
         WorldExport::Restore { .. } => return Err(error("Restore requires the independent archive upload worker")),
     }
     let mut frames = BTreeMap::<AssetHash, MediaFrame>::new();
+    let mut roles = BTreeMap::<AssetHash, PatchAssetRole>::new();
     let mut total = 0u64;
-    let selected = if let WorldExport::View { width, height, elapsed_ms, .. } = &job.action {
-        let mut renderer = world_media::WorldRenderer::new(&job.world)?;
-        let view = Viewport { camera: job.camera.clone(), width: *width, height: *height };
-        let mut frames = Vec::new();
-        for object in renderer.visible_content(&view)? {
-            if let world_media::VisibleObject::Media(media) = object {
-                frames.push(media.media.frame_at(*elapsed_ms).map_err(error)?.1.clone());
+    let candidates: Vec<(MediaFrame, PatchAssetRole)> = match &job.action {
+        WorldExport::View { width, height, elapsed_ms, .. } => {
+            let mut renderer = world_media::WorldRenderer::new(&job.world)?;
+            let view = Viewport { camera: job.camera.clone(), width: *width, height: *height };
+            let mut items = Vec::new();
+            for object in renderer.visible_content(&view)? {
+                match object {
+                    world_media::VisibleObject::Media(media) => {
+                        items.push((media.media.frame_at(*elapsed_ms).map_err(error)?.1.clone(), PatchAssetRole::Rgba8));
+                    }
+                    world_media::VisibleObject::Patch(shared) => {
+                        for (hash, byte_len, role) in shared.patch.typed_assets() {
+                            items.push((world_media::patch_asset_frame(hash, byte_len, shared.patch.pixel_w, shared.patch.pixel_h), role));
+                        }
+                    }
+                    world_media::VisibleObject::Stroke(_) => {}
+                }
             }
+            items
         }
-        Some(frames)
-    } else {
-        None
+        WorldExport::Archive { .. } => job
+            .world
+            .archive_asset_inventory()
+            .map_err(error)?
+            .into_iter()
+            .map(|(hash, (byte_len, width, height, role))| (world_media::patch_asset_frame(hash, byte_len, width, height), role))
+            .collect(),
+        WorldExport::TourGif { .. } | WorldExport::TourSequence { .. } => {
+            let mut items = Vec::new();
+            for media in job.world.media.values() {
+                if media.visible && job.world.layers.get(usize::from(media.media.layer)).is_some_and(|l| l.opacity > 0.0) {
+                    for frame in &media.media.frames {
+                        items.push((frame.clone(), PatchAssetRole::Rgba8));
+                    }
+                }
+            }
+            for shared in job.world.patches.values() {
+                if shared.visible && job.world.layers.get(usize::from(shared.patch.layer)).is_some_and(|l| l.opacity > 0.0) {
+                    for (hash, byte_len, role) in shared.patch.typed_assets() {
+                        items.push((world_media::patch_asset_frame(hash, byte_len, shared.patch.pixel_w, shared.patch.pixel_h), role));
+                    }
+                }
+            }
+            items
+        }
+        WorldExport::Restore { .. } => return Err(error("Restore requires the independent archive upload worker")),
     };
-    let candidates: Vec<_> = if let Some(selected) = selected {
-        selected
-    } else {
-        job.world
-            .media
-            .values()
-            .filter(|media| media.visible || matches!(job.action, WorldExport::Archive { .. }))
-            .flat_map(|media| media.media.frames.iter().cloned())
-            .collect()
-    };
-    for frame in &candidates {
+    for (frame, role) in &candidates {
         if let Some(old) = frames.get(&frame.hash) {
-            if !same_frame(old, frame) {
+            if !same_frame(old, frame) || roles.get(&frame.hash) != Some(role) {
                 return Err(error("Conflicting accepted media descriptors"));
             }
         } else {
@@ -670,9 +708,10 @@ fn prepare_job(mut job: Job) -> Result<PendingJob> {
                 return Err(error("Export media exceeds the bounded cache capacity"));
             }
             frames.insert(frame.hash, frame.clone());
+            roles.insert(frame.hash, *role);
         }
     }
-    Ok(PendingJob { job, frames: frames.into_values().collect(), next: 0 })
+    Ok(PendingJob { job, frames: frames.into_values().collect(), roles, next: 0 })
 }
 fn advance(
     root: &Path,
@@ -686,8 +725,9 @@ fn advance(
         return Err(error("Export cancelled; saved artwork is unchanged"));
     }
     while let Some(frame) = pending.frames.get(pending.next) {
-        if read(&cache_path(root, &job.scope, frame)?, frame)?.is_none() {
-            load(root, Ticket { scope: job.scope.clone(), frame: frame.clone(), offset: 0 }, false, downloads, events)?;
+        let role = pending.roles.get(&frame.hash).copied().unwrap_or(PatchAssetRole::Rgba8);
+        if read_with_role(&cache_path(root, &job.scope, frame)?, frame, role)?.is_none() {
+            load(root, Ticket { scope: job.scope.clone(), frame: frame.clone(), role, offset: 0 }, false, downloads, events)?;
             events
                 .send(Event::Progress {
                     scope: job.scope.clone(),
@@ -711,11 +751,13 @@ fn advance(
     if action.clone().with_path(PathBuf::new()) != job.action.clone().with_path(PathBuf::new()) {
         return Err(error("File capability adapter changed the requested export"));
     }
+    let roles = &pending.roles;
     let mut resolve = |frame: &MediaFrame| {
         if !alive(job, generation) {
             return Err(error("Export cancelled"));
         }
-        read(&cache_path(root, &job.scope, frame)?, frame)?.ok_or_else(|| error("Export media is not downloaded"))
+        let role = roles.get(&frame.hash).copied().unwrap_or(PatchAssetRole::Rgba8);
+        read_with_role(&cache_path(root, &job.scope, frame)?, frame, role)?.ok_or_else(|| error("Export media is not downloaded"))
     };
     let mut progress = |completed, total| {
         alive(job, generation)

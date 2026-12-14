@@ -49,6 +49,8 @@ fn fixture() -> Session {
             camera: scene::coordinates::home(canvas),
             bookmarks: vec![],
             review: Some(scene::shared::ReviewState::first_visit(canvas, owner, 0).unwrap()),
+            hidden_layers: 0,
+            active_layer: 0,
         },
         notice: None,
     });

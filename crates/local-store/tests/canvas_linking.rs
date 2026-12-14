@@ -68,6 +68,7 @@ fn fixture(path: &Path) -> CanvasStore {
                         canvas: info.id,
                         owner: info.owner,
                         revision: 0,
+                        layer: 0,
                         anchor: RegionKey::default(),
                         points: vec![[500., 500.], [520., 520.]],
                         width: 3.,

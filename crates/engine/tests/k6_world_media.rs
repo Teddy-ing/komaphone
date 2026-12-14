@@ -58,6 +58,7 @@ fn stroke(id: u128, writer: u128, points: Vec<[f64; 2]>, color: [f32; 4], width:
         erase,
         brush: None,
         samples: None,
+        layer: 0,
     }
 }
 fn pixel(image: &WorldImage, x: u32, y: u32) -> [f32; 4] {
@@ -156,6 +157,7 @@ fn media_fixture() -> (MediaPlacement, BTreeMap<photocraft_scene::shared::media:
             artifact_hash: hashes[0],
             authors: vec![Credit { profile: owner(1), label: "Synthetic artist".into() }],
         },
+        layer: 0,
     };
     (placement, BTreeMap::from([(hashes[0], red), (hashes[1], green)]))
 }

@@ -29,7 +29,7 @@ fn png() -> (MediaFrame, Vec<u8>) {
     (frame, bytes)
 }
 fn ticket(scope: Scope, frame: &MediaFrame) -> Ticket {
-    Ticket { scope, frame: frame.clone(), offset: 0 }
+    Ticket { scope, frame: frame.clone(), role: PatchAssetRole::Rgba8, offset: 0 }
 }
 fn next(events: &Receiver<Event>) -> Event {
     events.recv_timeout(Duration::from_secs(5)).expect("background event")
@@ -188,6 +188,7 @@ fn selected_png_pins_review_cursor_offthread_and_preserves_latest_scene_for_arch
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     for (index, action) in [Edit::AddStroke { stroke }, Edit::SetStrokeVisible { stroke: id, visible: false }].into_iter().enumerate() {
         let revision = index as u64 + 1;
@@ -227,7 +228,7 @@ fn selected_png_pins_review_cursor_offthread_and_preserves_latest_scene_for_arch
         display: Arc::new(latest.clone()),
         pending: 0,
         notice: None,
-        viewer: crate::worlds::Viewer { camera: job.camera, bookmarks: vec![], review: Some(review) },
+        viewer: crate::worlds::Viewer { camera: job.camera, bookmarks: vec![], review: Some(review), hidden_layers: 0, active_layer: 0 },
     });
     session.enable_world_assets(root.path().join("cache")).unwrap();
     session.world_export(job.action).unwrap();
@@ -361,6 +362,7 @@ fn media_job(origin: Scope, path: PathBuf) -> Job {
                 artifact_hash: frame.hash,
                 authors: vec![Credit { profile: world.owner, label: "Synthetic".into() }],
             },
+            layer: 0,
         };
         world
             .apply(&AcceptedOp {

@@ -5,7 +5,10 @@ pub mod compose;
 pub mod index;
 pub mod manager;
 
-pub use compose::{DynamicSplitCache, RgbaFrame, TileComposeParams, TileComposeResult, compose_world_tile};
+pub use compose::{
+    DecodedPatchAsset, DynamicSplitCache, GrayFrame, LiveBlendPreview, PatchAssetResolver, RgbaFrame, TileComposeParams, TileComposeResult, TileSubsetParams,
+    compose_world_tile, compose_world_tile_subset, decode_patch_asset_png, decode_patch_gray8_png, decode_patch_rgba8_png,
+};
 pub use index::{
     ChronologicalKey, MAX_INTERLEAVED_EXPAND, MAX_SUMMARY_LEVEL, MAX_SUMMARY_NODES_PER_TILE, SceneObject, SummaryEpoch, SummaryKey, TileQuery, WorldSceneIndex,
 };
@@ -81,6 +84,7 @@ mod tests {
             erase: b.erase,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         }
     }
 
@@ -132,6 +136,9 @@ mod tests {
                 elapsed_ms: 0,
                 previews: &[],
                 live_brush: None,
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             };
@@ -194,6 +201,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             },
         );
         // Device 1, rev 2: tiny sub-pixel red marks (depth 1, 0.4 px wide at depth 0) at (32, 32) — BEFORE coarse erase!
@@ -214,6 +222,7 @@ mod tests {
                     erase: false,
                     brush: None,
                     samples: None,
+                    layer: 0,
                 },
             );
         }
@@ -233,6 +242,7 @@ mod tests {
                 erase: true,
                 brush: None,
                 samples: None,
+                layer: 0,
             },
         );
         // Device 1, rev 11..18: tiny sub-pixel blue marks at (32, 32) — AFTER coarse erase, MUST survive!
@@ -253,6 +263,7 @@ mod tests {
                     erase: false,
                     brush: None,
                     samples: None,
+                    layer: 0,
                 },
             );
         }
@@ -273,6 +284,9 @@ mod tests {
             elapsed_ms: 0,
             previews: &[],
             live_brush: None,
+            live_blend: None,
+            hidden_layers: 0,
+            patch_assets: None,
             allow_parallel_brush: false,
             cancel: None,
         };
@@ -339,6 +353,7 @@ mod tests {
                 artifact_hash: f1_hash,
                 authors: vec![Credit { profile: owner(writer), label: "Synth".into() }],
             },
+            layer: 0,
         };
         let rev = world.revision + 1;
         let seq = world.next_sequence(dev(1)).unwrap();
@@ -431,6 +446,9 @@ mod tests {
                 elapsed_ms,
                 previews: &previews,
                 live_brush: None,
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             };
@@ -444,6 +462,9 @@ mod tests {
                 elapsed_ms,
                 previews: &previews,
                 live_brush: Some((local_erase.id, live_raster.1)),
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             };
@@ -601,6 +622,7 @@ mod tests {
                     artifact_hash: AssetHash::new(&format!("{:064x}", 900 + idx as u128)).unwrap(),
                     authors: vec![Credit { profile: owner(writer), label: format!("A{writer}") }],
                 },
+                layer: 0,
             };
             world
                 .apply(&AcceptedOp {
@@ -676,6 +698,9 @@ mod tests {
                 elapsed_ms: 150,
                 previews: std::slice::from_ref(&peer_preview),
                 live_brush: None,
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             },
@@ -769,6 +794,9 @@ mod tests {
                 elapsed_ms: 0,
                 previews: std::slice::from_ref(&green_preview),
                 live_brush: Some((live_green.id, green_raster)),
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             },
@@ -811,6 +839,9 @@ mod tests {
                 elapsed_ms: 0,
                 previews: std::slice::from_ref(&erase_preview),
                 live_brush: Some((live_erase.id, erase_raster)),
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             },
@@ -880,6 +911,9 @@ mod tests {
                 elapsed_ms: 0,
                 previews: std::slice::from_ref(&mul_preview),
                 live_brush: Some((live_mul.id, mul_raster)),
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             },

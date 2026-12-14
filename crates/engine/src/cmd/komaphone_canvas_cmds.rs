@@ -240,6 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     canvas: p.canvas,
                     owner,
                     revision: 0,
+                    layer: 0,
                     anchor: p.anchor,
                     points: p.points,
                     width: p.width,

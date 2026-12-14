@@ -138,6 +138,7 @@ fn simple_stroke(canvas: CanvasId, owner_id: OwnerId, stroke_id: StrokeId, point
         erase,
         brush: None,
         samples: None,
+        layer: 0,
     }
 }
 
@@ -412,6 +413,7 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                     erase: false,
                     brush: None,
                     samples: None,
+                    layer: 0,
                 }),
             })
             .expect("presence flood must never return Busy");
@@ -450,6 +452,7 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                     erase: false,
                     brush: None,
                     samples: None,
+                    layer: 0,
                 }),
             })
             .unwrap();
@@ -701,7 +704,7 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
         canonical: empty_world.clone(),
         display: empty_world,
         pending: 0,
-        viewer: Viewer { camera: coordinates::home(canvas), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
         notice: None,
     });
 
@@ -722,6 +725,7 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
                 erase: false,
                 brush: None,
                 samples: None,
+                layer: 0,
             }),
         })
         .unwrap();
@@ -828,6 +832,7 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
                 erase,
                 brush: Some(Box::new(sb)),
                 samples: None,
+                layer: 0,
             }
         };
 
@@ -924,6 +929,9 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
                 elapsed_ms: 0,
                 previews: &[],
                 live_brush: None,
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
                 allow_parallel_brush: false,
                 cancel: None,
             };
@@ -991,6 +999,9 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
                     elapsed_ms: 0,
                     previews: std::slice::from_ref(&preview),
                     live_brush: None,
+                    live_blend: None,
+                    hidden_layers: 0,
+                    patch_assets: None,
                     allow_parallel_brush: false,
                     cancel: None,
                 },
@@ -1040,6 +1051,7 @@ fn probe_2b_benchmark_fast_path_a_lower_vs_higher_device_id() {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         };
         let rev = world.revision + 1;
         let seq = world.next_sequence(dev(100 + writer)).unwrap();
@@ -1087,6 +1099,7 @@ fn probe_2b_benchmark_fast_path_a_lower_vs_higher_device_id() {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            layer: 0,
         };
         let mut lb = LiveTileBrush::new(&live_stroke, lod).unwrap();
         let mut times_ms = Vec::with_capacity(50);
@@ -1162,6 +1175,7 @@ fn probe_3a_wide_brush_over_35_tiles_live_handoff_no_eviction_seam_mismatch() {
         erase: false,
         brush: Some(Box::new(sb)),
         samples: None,
+        layer: 0,
     };
     let p2 = SharedStroke { stroke: s2.clone(), device: dev(1), provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
     let items: Vec<_> = tiles.iter().map(|&t| (t, 0u64, false, None)).collect();
@@ -1223,6 +1237,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
         erase: false,
         brush: Some(Box::new(sb)),
         samples: None,
+        layer: 0,
     };
     let rev = world.revision + 1;
     let seq = world.next_sequence(dev(1)).unwrap();
@@ -1263,7 +1278,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
         canonical: Arc::clone(&world_arc),
         display: Arc::clone(&world_arc),
         pending: 0,
-        viewer: Viewer { camera: coordinates::home(world.canvas), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: coordinates::home(world.canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
         notice: None,
     });
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1320,6 +1335,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
                 artifact_hash: AssetHash::new(&"a".repeat(64)).unwrap(),
                 authors: vec![],
             },
+            layer: 0,
         },
     );
 }
@@ -1359,6 +1375,7 @@ fn probe_3c_eraser_over_live_handoff_before_commit_must_erase_handoff_ink() {
         erase: true,
         brush: Some(Box::new(sb)),
         samples: None,
+        layer: 0,
     };
     let p2 = SharedStroke { stroke: s2.clone(), device: dev(1), provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
     let mut lb = LiveTileBrush::new(&s2, lod).unwrap();

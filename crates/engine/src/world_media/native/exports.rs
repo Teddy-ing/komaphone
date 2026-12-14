@@ -17,7 +17,7 @@ use photocraft_scene::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{WorldRenderer, decode_frame, encode_png, error, other, rgba8};
+use super::{WorldRenderer, decode_asset_png, encode_png, error, other, patch_asset_frame, rgba8};
 use crate::Result;
 
 const MAX_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
@@ -189,36 +189,35 @@ pub fn export_archive(
 ) -> Result<()> {
     world.validate().map_err(other)?;
     world.validate_complete_import().map_err(other)?;
-    let mut assets = BTreeMap::<AssetHash, MediaFrame>::new();
-    for media in world.media.values() {
-        for frame in &media.media.frames {
-            if let Some(previous) = assets.get(&frame.hash) {
-                if previous.byte_len != frame.byte_len || previous.width != frame.width || previous.height != frame.height {
-                    return Err(error("Conflicting references to one immutable asset"));
-                }
-            } else {
-                assets.insert(frame.hash, frame.clone());
-            }
-        }
+    let inventory = world.archive_asset_inventory().map_err(other)?;
+    let mut assets = Vec::with_capacity(inventory.len());
+    for (hash, (byte_len, width, height, role)) in inventory {
+        assets.push((patch_asset_frame(hash, byte_len, width, height), role));
     }
     let staging = tempfile::tempdir_in(parent(path)?).map_err(other)?;
     let total = u32::try_from(assets.len()).map_err(other)?;
     let mut bytes = 0_u64;
-    for (index, frame) in assets.values().enumerate() {
+    for (index, (frame, role)) in assets.iter().enumerate() {
         check_progress(&mut progress, index as u32, total)?;
         let data = resolve(frame)?;
-        decode_frame(frame, &data)?;
+        decode_asset_png(frame, &data, *role)?;
         bytes = bytes.saturating_add(data.len() as u64);
         if bytes > MAX_EXPORT_BYTES {
             return Err(error("World archive exceeds 512 MiB; saved world is unchanged"));
         }
         crate::gallery_media::write_new_file(&staging.path().join(format!("{}.png", frame.hash.as_str())), &data)?;
     }
-    let asset_list: Vec<MediaFrame> = assets.into_values().collect();
+    let asset_list: Vec<MediaFrame> = assets.into_iter().map(|(frame, _)| frame).collect();
     let manifest = if world.revision >= 256 {
         photocraft_scene::shared::archive_import::ArchiveManifest { schema: 3, world: world.clone(), assets: asset_list }.encode_v3().map_err(other)?
     } else {
-        let schema = if world.schema >= photocraft_scene::shared::SHARED_SCHEMA_BRUSH { 2 } else { 1 };
+        let schema = if world.schema >= photocraft_scene::shared::SHARED_SCHEMA_CREATIVE {
+            3
+        } else if world.schema >= photocraft_scene::shared::SHARED_SCHEMA_BRUSH {
+            2
+        } else {
+            1
+        };
         serde_json::to_vec(&ArchiveManifest { schema, world: world.clone(), assets: asset_list }).map_err(other)?
     };
     if manifest.len() as u64 > MAX_ARCHIVE_MANIFEST || bytes.saturating_add(manifest.len() as u64) > MAX_EXPORT_BYTES {
@@ -303,11 +302,13 @@ pub fn inspect_archive_for_upload(path: &Path, proceed: &mut dyn FnMut() -> bool
     let manifest_hash = AssetHash::new(&format!("{:x}", Sha256::digest(&bytes))).map_err(other)?;
     let mut total_bytes = manifest_bytes;
     let mut expected = std::collections::BTreeSet::from(["world.json".to_owned()]);
+    let inventory = manifest.world.archive_asset_inventory().map_err(other)?;
     for frame in &manifest.assets {
+        let role = inventory.get(&frame.hash).map(|(_, _, _, role)| *role).ok_or_else(|| error("Missing archive asset role"))?;
         let name = format!("{}.png", frame.hash.as_str());
         expected.insert(name.clone());
         let bytes = archive_read(&path.join(name), frame.byte_len, proceed)?;
-        decode_frame(frame, &bytes)?;
+        decode_asset_png(frame, &bytes, role)?;
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         if total_bytes > MAX_TOTAL_BYTES {
             return Err(error("World archive exceeds its import budget"));
@@ -335,16 +336,18 @@ fn read_archive_impl(path: &Path, retain_assets: bool) -> Result<(WorldState, BT
         return Err(error("World archive manifest exceeds 32 MiB"));
     }
     let manifest = photocraft_scene::shared::archive_import::ArchiveManifest::decode(&bytes).map_err(other)?;
+    let inventory = manifest.world.archive_asset_inventory().map_err(other)?;
     let mut assets = BTreeMap::new();
     let mut total = bytes.len() as u64;
     for frame in manifest.assets {
+        let role = inventory.get(&frame.hash).map(|(_, _, _, role)| *role).ok_or_else(|| error("Missing archive asset role"))?;
         let mut data = Vec::new();
         File::open(path.join(format!("{}.png", frame.hash.as_str()))).map_err(other)?.take(frame.byte_len + 1).read_to_end(&mut data).map_err(other)?;
         total = total.saturating_add(data.len() as u64);
         if total > MAX_EXPORT_BYTES {
             return Err(error("World archive exceeds 512 MiB"));
         }
-        decode_frame(&frame, &data)?;
+        decode_asset_png(&frame, &data, role)?;
         if retain_assets {
             assets.insert(frame.hash, data);
         }

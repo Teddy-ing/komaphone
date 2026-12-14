@@ -5,16 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{DeviceId, SharedStroke};
+use photocraft_scene::shared::{DeviceId, PatchAssetRole, SharedStroke};
 use photocraft_scene::spatial::{
     GPU_LAYERS_CONSERVATIVE, GPU_LAYERS_DESKTOP, MAX_TILE_LOD, MAX_VISIBLE_TILES_CONSERVATIVE, MAX_VISIBLE_TILES_DESKTOP, TILE_APRON, TILE_PHYSICAL, TileKey,
     WorldRect, fallback_quads, pixel_ticks, tile_bounds_for_rect, tile_span, viewport_world_rect,
 };
-use photocraft_scene::{CanvasId, StrokeId, Viewport};
+use photocraft_scene::{CanvasId, LAYER_COUNT, StrokeId, Viewport};
 
 use super::compose::{
-    DynamicSplitCache, LiveColdBase, RgbaFrame, TileComposeParams, TileComposeResult, compose_world_tile, compose_world_tile_nonblocking_live,
-    compose_world_tile_shared, compose_world_tile_shared_prefer_cached_anim, warm_dynamic_split_bands,
+    DecodedPatchAsset, DynamicSplitCache, LiveBlendPreview, LiveColdBase, RgbaFrame, TileComposeParams, TileComposeResult, compose_world_tile,
+    compose_world_tile_nonblocking_live, compose_world_tile_shared, compose_world_tile_shared_prefer_cached_anim, decode_patch_asset_png,
+    warm_dynamic_split_bands,
 };
 use super::index::WorldSceneIndex;
 use crate::world_brush::RasterizedBrushStroke;
@@ -280,11 +281,68 @@ impl DecodedMediaStore {
     }
 }
 
+/// Decoded `RasterPatch` blob LRU shared with background tile workers.
+#[inline]
+fn patch_role_key(role: PatchAssetRole) -> u8 {
+    match role {
+        PatchAssetRole::Rgba8 => 0,
+        PatchAssetRole::Gray8 => 1,
+    }
+}
+
+struct DecodedPatchStore {
+    max_bytes: usize,
+    used_bytes: usize,
+    entries: BTreeMap<(AssetHash, u8), (DecodedPatchAsset, usize)>,
+    order: VecDeque<(AssetHash, u8)>,
+}
+
+impl DecodedPatchStore {
+    fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, used_bytes: 0, entries: BTreeMap::new(), order: VecDeque::new() }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
+    fn get(&self, hash: &AssetHash, role: PatchAssetRole) -> Option<DecodedPatchAsset> {
+        self.entries.get(&(*hash, patch_role_key(role))).map(|(a, _)| a.clone())
+    }
+
+    fn insert(&mut self, hash: AssetHash, role: PatchAssetRole, asset: DecodedPatchAsset) {
+        let bytes = match &asset {
+            DecodedPatchAsset::Rgba(f) => f.rgba.len(),
+            DecodedPatchAsset::Gray(f) => f.gray.len(),
+        };
+        if bytes > self.max_bytes {
+            return;
+        }
+        let key = (hash, patch_role_key(role));
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old_b)) = self.entries.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(old_b);
+            }
+        }
+        self.entries.insert(key, (asset, bytes));
+        self.order.push_back(key);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod pool {
     use super::{
-        Arc, AtomicBool, AtomicU64, BTreeMap, BTreeSet, DecodedMediaStore, DeviceId, DirtyLog, DynamicSplitCache, MAX_QUEUED_DYNAMIC_JOBS, MAX_QUEUED_JOBS,
-        Ordering, SharedStroke, TILE_RGBA_BYTES, TileComposeParams, TileKey, VecDeque, WorldRect, WorldSceneIndex, compose_world_tile,
+        Arc, AtomicBool, AtomicU64, BTreeMap, BTreeSet, DecodedMediaStore, DecodedPatchStore, DirtyLog, DynamicSplitCache, MAX_QUEUED_DYNAMIC_JOBS,
+        MAX_QUEUED_JOBS, Ordering, SharedStroke, TILE_RGBA_BYTES, TileComposeParams, TileKey, VecDeque, WorldRect, WorldSceneIndex, compose_world_tile,
         compose_world_tile_shared, warm_dynamic_split_bands,
     };
     use std::io::Read;
@@ -309,7 +367,7 @@ mod pool {
     pub(super) enum JobKind {
         Static,
         Dynamic { elapsed_ms: u64, dynamic_sig: u64, request_gen: u64, previews: Arc<[SharedStroke]> },
-        WarmSplitBands { elapsed_ms: u64, warm_sig: u64, split_devices: Arc<[DeviceId]> },
+        WarmSplitBands { elapsed_ms: u64, warm_sig: u64, active_layer: u8 },
     }
 
     pub(super) struct TileJob {
@@ -318,6 +376,7 @@ mod pool {
         pub scope_gen: u64,
         pub view_gen: u64,
         pub validated_seq: u64,
+        pub hidden_layers: u8,
         pub scene: Arc<WorldSceneIndex>,
         pub cancel: Arc<AtomicBool>,
         pub kind: JobKind,
@@ -374,6 +433,7 @@ mod pool {
         scope_gen: Arc<AtomicU64>,
         view_gen: Arc<AtomicU64>,
         media: Arc<Mutex<DecodedMediaStore>>,
+        patches: Arc<Mutex<DecodedPatchStore>>,
         split_cache: Arc<Mutex<DynamicSplitCache>>,
         disk_dir: Option<PathBuf>,
         disk_max_bytes: u64,
@@ -387,6 +447,7 @@ mod pool {
         pub scope_gen: Arc<AtomicU64>,
         pub view_gen: Arc<AtomicU64>,
         pub media: Arc<Mutex<DecodedMediaStore>>,
+        pub patches: Arc<Mutex<DecodedPatchStore>>,
         pub split_cache: Arc<Mutex<DynamicSplitCache>>,
         pub disk_dir: Option<PathBuf>,
         pub disk_max_bytes: u64,
@@ -396,6 +457,7 @@ mod pool {
     pub(super) struct WorkerPool {
         state: Arc<(Mutex<SharedState>, Condvar)>,
         media: Arc<Mutex<DecodedMediaStore>>,
+        patches: Arc<Mutex<DecodedPatchStore>>,
         disk_dir: Option<PathBuf>,
         disk_max_bytes: u64,
         prune_state: Arc<Mutex<DiskPruneState>>,
@@ -404,7 +466,7 @@ mod pool {
 
     impl WorkerPool {
         pub(super) fn start(cfg: WorkerPoolConfig) -> Self {
-            let WorkerPoolConfig { threads, scope_gen, view_gen, media, split_cache, disk_dir, disk_max_bytes, compose_errors } = cfg;
+            let WorkerPoolConfig { threads, scope_gen, view_gen, media, patches, split_cache, disk_dir, disk_max_bytes, compose_errors } = cfg;
             let mut init_prune_runs = 0u64;
             if let Some(dir) = disk_dir.as_deref()
                 && disk_max_bytes > 0
@@ -443,6 +505,7 @@ mod pool {
                     scope_gen: Arc::clone(&scope_gen),
                     view_gen: Arc::clone(&view_gen),
                     media: Arc::clone(&media),
+                    patches: Arc::clone(&patches),
                     split_cache: Arc::clone(&split_cache),
                     disk_dir: disk_dir.clone(),
                     disk_max_bytes,
@@ -454,7 +517,7 @@ mod pool {
                     handles.push(handle);
                 }
             }
-            Self { state, media, disk_dir, disk_max_bytes, prune_state, handles }
+            Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, handles }
         }
 
         pub(super) fn set_active_tiles(&self, active: BTreeSet<TileKey>) {
@@ -681,6 +744,10 @@ mod pool {
             &self.media
         }
 
+        pub(super) fn patch_store(&self) -> &Arc<Mutex<DecodedPatchStore>> {
+            &self.patches
+        }
+
         pub(super) fn disk_dir(&self) -> Option<&Path> {
             self.disk_dir.as_deref()
         }
@@ -722,7 +789,8 @@ mod pool {
                 Condvar::new(),
             ));
             let _ = (scope_gen, view_gen, compose_errors);
-            Self { state, media, disk_dir, disk_max_bytes, prune_state, handles: Vec::new() }
+            let patches = Arc::new(Mutex::new(DecodedPatchStore::new(1024 * 1024)));
+            Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, handles: Vec::new() }
         }
 
         #[cfg(test)]
@@ -841,8 +909,8 @@ mod pool {
                 JobKind::Dynamic { elapsed_ms, dynamic_sig, request_gen, previews } => {
                     run_dynamic_job(&ctx, &job, *elapsed_ms, *dynamic_sig, *request_gen, previews);
                 }
-                JobKind::WarmSplitBands { elapsed_ms, split_devices, .. } => {
-                    run_warm_split_job(&ctx, &job, *elapsed_ms, split_devices);
+                JobKind::WarmSplitBands { elapsed_ms, active_layer, .. } => {
+                    run_warm_split_job(&ctx, &job, *elapsed_ms, *active_layer);
                 }
             }
         }
@@ -863,7 +931,7 @@ mod pool {
         }
 
         let query = job.scene.query_tile(job.tile);
-        let content_hash = job.scene.tile_content_hash(job.tile, &query);
+        let content_hash = job.scene.tile_content_hash_for_view(job.tile, &query, job.hidden_layers);
         if let Some(dir) = ctx.disk_dir.as_deref()
             && let Some(rgba8) = read_disk_tile(dir, &content_hash)
         {
@@ -887,14 +955,21 @@ mod pool {
             return;
         }
 
+        let patch_lookup = |hash: super::AssetHash, role: super::PatchAssetRole| {
+            let store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(store.get(&hash, role))
+        };
         let params = TileComposeParams {
             index: &job.scene,
             tile: job.tile,
             scope_gen: job.scope_gen,
             validated_seq: job.validated_seq,
             elapsed_ms: 0,
+            hidden_layers: job.hidden_layers,
             previews: &[],
             live_brush: None,
+            live_blend: None,
+            patch_assets: Some(&patch_lookup),
             allow_parallel_brush: false,
             cancel: Some(&job.cancel),
         };
@@ -949,14 +1024,21 @@ mod pool {
                 return;
             }
         }
+        let patch_lookup = |hash: super::AssetHash, role: super::PatchAssetRole| {
+            let store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(store.get(&hash, role))
+        };
         let params = TileComposeParams {
             index: &job.scene,
             tile: job.tile,
             scope_gen: job.scope_gen,
             validated_seq: job.validated_seq,
             elapsed_ms,
+            hidden_layers: job.hidden_layers,
             previews,
             live_brush: None,
+            live_blend: None,
+            patch_assets: Some(&patch_lookup),
             allow_parallel_brush: false,
             cancel: Some(&job.cancel),
         };
@@ -990,25 +1072,32 @@ mod pool {
         }
     }
 
-    fn run_warm_split_job(ctx: &WorkerCtx, job: &TileJob, elapsed_ms: u64, split_devices: &[DeviceId]) {
+    fn run_warm_split_job(ctx: &WorkerCtx, job: &TileJob, elapsed_ms: u64, active_layer: u8) {
         {
             let guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.active_warm_tiles.contains(&job.tile) {
                 return;
             }
         }
+        let patch_lookup = |hash: super::AssetHash, role: super::PatchAssetRole| {
+            let store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(store.get(&hash, role))
+        };
         let params = TileComposeParams {
             index: &job.scene,
             tile: job.tile,
             scope_gen: job.scope_gen,
             validated_seq: job.validated_seq,
             elapsed_ms,
+            hidden_layers: job.hidden_layers,
             previews: &[],
             live_brush: None,
+            live_blend: None,
+            patch_assets: Some(&patch_lookup),
             allow_parallel_brush: false,
             cancel: Some(&job.cancel),
         };
-        let ok = match warm_dynamic_split_bands(&params, split_devices, &ctx.split_cache, &mut |frame| {
+        let ok = match warm_dynamic_split_bands(&params, active_layer, &ctx.split_cache, &mut |frame| {
             let store = ctx.media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Ok(store.get(&frame.hash))
         }) {
@@ -1160,6 +1249,8 @@ pub struct WorldTileManager {
     dynamic_req_gen: u64,
     split_warm_gen: u64,
     scene: Option<Arc<WorldSceneIndex>>,
+    hidden_layers: u8,
+    layers_fp: Option<[u8; 32]>,
     dirty_log: DirtyLog,
     cpu_cache: BTreeMap<TileKey, CachedCpuTile>,
     cpu_lru: VecDeque<TileKey>,
@@ -1184,6 +1275,8 @@ pub struct WorldTileManager {
     pool: pool::WorkerPool,
     #[cfg(target_arch = "wasm32")]
     media_wasm: DecodedMediaStore,
+    #[cfg(target_arch = "wasm32")]
+    patches_wasm: DecodedPatchStore,
     stats: TileManagerStats,
 }
 
@@ -1208,11 +1301,13 @@ impl WorldTileManager {
         #[cfg(not(target_arch = "wasm32"))]
         let pool = {
             let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(budget.decoded_media_bytes)));
+            let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(budget.decoded_media_bytes)));
             pool::WorkerPool::start(pool::WorkerPoolConfig {
                 threads: budget.worker_threads,
                 scope_gen: Arc::clone(&scope_gen),
                 view_gen: Arc::clone(&view_gen),
                 media,
+                patches,
                 split_cache: Arc::clone(&split_cache),
                 disk_dir: disk_cache_dir,
                 disk_max_bytes: budget.disk_cache_bytes,
@@ -1229,6 +1324,8 @@ impl WorldTileManager {
             dynamic_req_gen: 1,
             split_warm_gen: 0,
             scene: None,
+            hidden_layers: 0,
+            layers_fp: None,
             dirty_log: DirtyLog::default(),
             cpu_cache: BTreeMap::new(),
             cpu_lru: VecDeque::new(),
@@ -1249,6 +1346,8 @@ impl WorldTileManager {
             pool,
             #[cfg(target_arch = "wasm32")]
             media_wasm: DecodedMediaStore::new(budget.decoded_media_bytes),
+            #[cfg(target_arch = "wasm32")]
+            patches_wasm: DecodedPatchStore::new(budget.decoded_media_bytes),
             stats: TileManagerStats::default(),
         }
     }
@@ -1293,6 +1392,34 @@ impl WorldTileManager {
         self.scene.as_ref()
     }
 
+    pub fn hidden_layers(&self) -> u8 {
+        self.hidden_layers
+    }
+
+    /// Update the personal local hidden-layers bitmask (bit `L` set = layer `L` hidden).
+    /// Immediately invalidates cached tiles when the bitmask changes so toggling the Eye
+    /// icon never serves stale pixels.
+    pub fn set_hidden_layers(&mut self, hidden_layers: u8) {
+        if self.hidden_layers == hidden_layers {
+            return;
+        }
+        self.hidden_layers = hidden_layers;
+        self.layers_fp = self.scene.as_ref().map(|s| s.layers_fingerprint(hidden_layers));
+        self.dirty_log.invalidate_all();
+        self.cpu_cache.clear();
+        self.cpu_lru.clear();
+        self.cpu_bytes = 0;
+        self.dynamic_cache.clear();
+        self.dynamic_lru.clear();
+        self.dynamic_bytes = 0;
+        self.live_handoff.clear();
+        self.live_handoff_world_rev.clear();
+        self.live_handoff_lru.clear();
+        self.provisional_live_tiles.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pool.sync_dirty_log(&self.dirty_log, None);
+    }
+
     pub fn stats(&self) -> TileManagerStats {
         #[cfg(not(target_arch = "wasm32"))]
         let (pending_jobs, pending_dynamic_jobs) = (self.pool.pending_count(), self.pool.pending_dynamic_count());
@@ -1317,6 +1444,7 @@ impl WorldTileManager {
         if self.scope.as_ref() != Some(&scope) {
             self.purge_scope();
             self.scope = Some(scope);
+            self.layers_fp = Some(scene.layers_fingerprint(self.hidden_layers));
             self.scene = Some(scene);
         } else {
             self.update_scene(scene, None);
@@ -1332,11 +1460,16 @@ impl WorldTileManager {
         {
             self.pool.cancel_all();
             self.pool.media_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
         #[cfg(target_arch = "wasm32")]
-        self.media_wasm.clear();
+        {
+            self.media_wasm.clear();
+            self.patches_wasm.clear();
+        }
         self.scope = None;
         self.scene = None;
+        self.layers_fp = None;
         self.dirty_log.reset();
         #[cfg(not(target_arch = "wasm32"))]
         self.pool.sync_dirty_log(&self.dirty_log, None);
@@ -1357,11 +1490,16 @@ impl WorldTileManager {
     }
 
     /// Update the scene snapshot within the SAME `ScopeKey`.
-    /// Passing `Some(dirty_rects)` preserves 100% of unaffected cached tiles!
+    /// Passing `Some(dirty_rects)` preserves 100% of unaffected cached tiles unless shared
+    /// layer order or layer opacities changed (which forces clean full invalidation).
     /// Passing `None` marks a full content invalidation without changing the scope identity.
     pub fn update_scene(&mut self, scene: Arc<WorldSceneIndex>, dirty_rects: Option<&[WorldRect]>) {
+        let new_fp = scene.layers_fingerprint(self.hidden_layers);
+        let layers_changed = self.layers_fp.is_some_and(|old| old != new_fp);
+        self.layers_fp = Some(new_fp);
         self.scene = Some(Arc::clone(&scene));
-        match dirty_rects {
+        let effective_dirty = if layers_changed { None } else { dirty_rects };
+        match effective_dirty {
             Some(rects) => {
                 for &rect in rects {
                     self.dirty_log.push_rect(rect);
@@ -1434,6 +1572,80 @@ impl WorldTileManager {
         }
         #[cfg(target_arch = "wasm32")]
         self.media_wasm.get(hash).is_some()
+    }
+
+    /// Register a decoded `RasterPatch` blob so background tile workers and live composition can
+    /// render it lock-free, and invalidate any cached tiles that previously had pending assets.
+    pub fn register_patch_asset(&mut self, hash: AssetHash, role: PatchAssetRole, asset: DecodedPatchAsset) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash, role, asset);
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.patches_wasm.insert(hash, role, asset);
+        self.evict_pending_tiles();
+    }
+
+    /// Decode and register a `RasterPatch` PNG blob (`Rgba8` or `Gray8`) in one step.
+    pub fn register_patch_png(&mut self, hash: AssetHash, expected_w: u32, expected_h: u32, role: PatchAssetRole, png_bytes: &[u8]) -> Result<()> {
+        let decoded = decode_patch_asset_png(png_bytes, expected_w, expected_h, role)?;
+        self.register_patch_asset(hash, role, decoded);
+        Ok(())
+    }
+
+    pub fn has_patch_asset(&self, hash: &AssetHash, role: PatchAssetRole) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash, role).is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.patches_wasm.get(hash, role).is_some()
+    }
+
+    /// List all uncached `(hash, byte_len, pixel_w, pixel_h, role)` blobs referenced by visible
+    /// raster patches intersecting `rect` (skipping locally hidden or zero-opacity layers).
+    pub fn missing_patch_assets_in_rect(&self, rect: WorldRect) -> Vec<(AssetHash, u64, u32, u32, PatchAssetRole)> {
+        let Some(scene) = self.scene.as_ref() else {
+            return Vec::new();
+        };
+        let world = scene.world();
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for patch_id in scene.query_world_rect_patches(rect) {
+            let Some(shared) = world.patches.get(&patch_id) else { continue };
+            let layer = shared.patch.layer;
+            if usize::from(layer) >= LAYER_COUNT
+                || (self.hidden_layers & (1u8 << layer)) != 0
+                || world.layers.get(usize::from(layer)).is_none_or(|l| l.opacity <= 0.0)
+            {
+                continue;
+            }
+            for (hash, byte_len, role) in shared.patch.typed_assets() {
+                if !self.has_patch_asset(&hash, role) && seen.insert((hash, patch_role_key(role))) {
+                    out.push((hash, byte_len, shared.patch.pixel_w, shared.patch.pixel_h, role));
+                }
+            }
+        }
+        out
+    }
+
+    fn evict_pending_tiles(&mut self) {
+        let pending_cpu: Vec<TileKey> = self.cpu_cache.iter().filter(|(_, c)| c.pending_assets > 0).map(|(&k, _)| k).collect();
+        for key in pending_cpu {
+            if self.cpu_cache.remove(&key).is_some() {
+                self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
+                self.cpu_lru.retain(|t| *t != key);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.pool.remove_cpu_validated_seq(key);
+            }
+        }
+        let pending_dyn: Vec<TileKey> = self.dynamic_cache.iter().filter(|(_, c)| c.pending_assets > 0).map(|(&k, _)| k).collect();
+        for key in pending_dyn {
+            if self.dynamic_cache.remove(&key).is_some() {
+                self.dynamic_bytes = self.dynamic_bytes.saturating_sub(TILE_RGBA_BYTES);
+                self.dynamic_lru.retain(|t| *t != key);
+            }
+        }
     }
 
     /// Check whether a tile is valid in the CPU cache, lazily advancing `validated_seq`
@@ -1614,7 +1826,7 @@ impl WorldTileManager {
         let mut found = Vec::with_capacity(quads.len());
         for (fkey, _, _) in &quads {
             let query = scene.query_tile(*fkey);
-            let hash = scene.tile_content_hash(*fkey, &query);
+            let hash = scene.tile_content_hash_for_view(*fkey, &query, self.hidden_layers);
             if let Some(rgba8) = pool::read_disk_tile(dir, &hash)
                 && rgba8.len() == TILE_RGBA_BYTES
             {
@@ -1839,6 +2051,7 @@ impl WorldTileManager {
                     scope_gen: sg,
                     view_gen: vg,
                     validated_seq: cur_seq,
+                    hidden_layers: self.hidden_layers,
                     scene: Arc::clone(&scene),
                     cancel: Arc::new(AtomicBool::new(false)),
                     kind: pool::JobKind::Dynamic { elapsed_ms, dynamic_sig, request_gen: rgen, previews: Arc::clone(&shared_previews) },
@@ -1861,14 +2074,18 @@ impl WorldTileManager {
                 if self.get_valid_dynamic_tile(tile, dynamic_sig).is_some_and(|c| c.pending_assets == 0) {
                     continue;
                 }
+                let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
                 let params = TileComposeParams {
                     index: &scene,
                     tile,
                     scope_gen: sg,
                     validated_seq: cur_seq,
                     elapsed_ms,
+                    hidden_layers: self.hidden_layers,
                     previews,
                     live_brush: None,
+                    live_blend: None,
+                    patch_assets: Some(&patch_lookup),
                     allow_parallel_brush: false,
                     cancel: None,
                 };
@@ -2013,6 +2230,7 @@ impl WorldTileManager {
                     scope_gen: sg,
                     view_gen: vg,
                     validated_seq: cur_seq,
+                    hidden_layers: self.hidden_layers,
                     scene: Arc::clone(&scene),
                     cancel: Arc::new(AtomicBool::new(false)),
                     kind: pool::JobKind::Static,
@@ -2029,6 +2247,7 @@ impl WorldTileManager {
                     scope_gen: sg,
                     view_gen: vg,
                     validated_seq: cur_seq,
+                    hidden_layers: self.hidden_layers,
                     scene: Arc::clone(&scene),
                     cancel: Arc::new(AtomicBool::new(false)),
                     kind: pool::JobKind::Static,
@@ -2045,6 +2264,7 @@ impl WorldTileManager {
                         scope_gen: sg,
                         view_gen: vg,
                         validated_seq: cur_seq,
+                        hidden_layers: self.hidden_layers,
                         scene: Arc::clone(&scene),
                         cancel: Arc::new(AtomicBool::new(false)),
                         kind: pool::JobKind::Static,
@@ -2065,14 +2285,18 @@ impl WorldTileManager {
                 if self.get_valid_cpu_tile(tkey).is_some() {
                     continue;
                 }
+                let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
                 let params = TileComposeParams {
                     index: &scene,
                     tile: tkey,
                     scope_gen: sg,
                     validated_seq: cur_seq,
                     elapsed_ms: 0,
+                    hidden_layers: self.hidden_layers,
                     previews: &[],
                     live_brush: None,
+                    live_blend: None,
+                    patch_assets: Some(&patch_lookup),
                     allow_parallel_brush: false,
                     cancel: None,
                 };
@@ -2119,7 +2343,7 @@ impl WorldTileManager {
         #[cfg(not(target_arch = "wasm32"))]
         let query_hash = if elapsed_ms == 0 {
             let query = scene.query_tile(tile);
-            let h = scene.tile_content_hash(tile, &query);
+            let h = scene.tile_content_hash_for_view(tile, &query, self.hidden_layers);
             if let Some(dir) = self.pool.disk_dir()
                 && let Some(rgba8) = pool::read_disk_tile(dir, &h)
             {
@@ -2133,14 +2357,24 @@ impl WorldTileManager {
             None
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let patch_store = self.pool.patch_store();
+        #[cfg(not(target_arch = "wasm32"))]
+        let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+        #[cfg(target_arch = "wasm32")]
+        let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+
         let params = TileComposeParams {
             index: &scene,
             tile,
             scope_gen: sg,
             validated_seq: cur_seq,
             elapsed_ms,
+            hidden_layers: self.hidden_layers,
             previews: &[],
             live_brush: None,
+            live_blend: None,
+            patch_assets: Some(&patch_lookup),
             allow_parallel_brush: true,
             cancel: None,
         };
@@ -2178,14 +2412,23 @@ impl WorldTileManager {
         let scene = self.scene.as_ref().map(Arc::clone).ok_or_else(|| err("No active world scene in tile manager"))?;
         let sg = self.scope_gen.load(Ordering::Acquire);
         let cur_seq = self.dirty_log.current_seq();
+        #[cfg(not(target_arch = "wasm32"))]
+        let patch_store = self.pool.patch_store();
+        #[cfg(not(target_arch = "wasm32"))]
+        let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+        #[cfg(target_arch = "wasm32")]
+        let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
         let params = TileComposeParams {
             index: &scene,
             tile,
             scope_gen: sg,
             validated_seq: cur_seq,
             elapsed_ms,
+            hidden_layers: self.hidden_layers,
             previews,
             live_brush,
+            live_blend: None,
+            patch_assets: Some(&patch_lookup),
             allow_parallel_brush: false,
             cancel: None,
         };
@@ -2197,9 +2440,21 @@ impl WorldTileManager {
     }
 
     /// Schedule bounded off-thread `DynamicSplitCache` warming (`LiveSplitWarm` for currently touched
-    /// cold tiles and `LiveSplitPrefetch` for immediate neighbor tiles) so active live drawing never
-    /// rasterizes thousands of committed strokes on the UI/input thread.
+    /// cold tiles and `LiveSplitPrefetch` for immediate neighbor tiles) for active layer `0`.
     pub fn schedule_split_warm_tiles(&mut self, active_tiles: BTreeSet<TileKey>, urgent: &[SplitWarmJob], prefetch: &[SplitWarmJob]) {
+        self.schedule_split_warm_tiles_for_layer(active_tiles, urgent, prefetch, 0);
+    }
+
+    /// Schedule bounded off-thread `DynamicSplitCache` warming (Below-L, Layer-L prefix, Above-L)
+    /// for a specific `active_layer` (`0..8`).
+    pub fn schedule_split_warm_tiles_for_layer(
+        &mut self,
+        active_tiles: BTreeSet<TileKey>,
+        urgent: &[SplitWarmJob],
+        prefetch: &[SplitWarmJob],
+        active_layer: u8,
+    ) {
+        let active_layer = active_layer.min((LAYER_COUNT - 1) as u8);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pool.set_active_warm_tiles(active_tiles);
@@ -2222,9 +2477,10 @@ impl WorldTileManager {
                     scope_gen: sg,
                     view_gen: vg,
                     validated_seq: cur_seq,
+                    hidden_layers: self.hidden_layers,
                     scene: Arc::clone(&scene),
                     cancel: Arc::new(AtomicBool::new(false)),
-                    kind: pool::JobKind::WarmSplitBands { elapsed_ms: *elapsed_ms, warm_sig: *warm_sig, split_devices: Arc::clone(split_devices) },
+                    kind: pool::JobKind::WarmSplitBands { elapsed_ms: *elapsed_ms, warm_sig: *warm_sig, active_layer },
                 });
             }
             for (rank, (tile, warm_sig, elapsed_ms, split_devices)) in prefetch.iter().enumerate() {
@@ -2237,9 +2493,10 @@ impl WorldTileManager {
                     scope_gen: sg,
                     view_gen: vg,
                     validated_seq: cur_seq,
+                    hidden_layers: self.hidden_layers,
                     scene: Arc::clone(&scene),
                     cancel: Arc::new(AtomicBool::new(false)),
-                    kind: pool::JobKind::WarmSplitBands { elapsed_ms: *elapsed_ms, warm_sig: *warm_sig, split_devices: Arc::clone(split_devices) },
+                    kind: pool::JobKind::WarmSplitBands { elapsed_ms: *elapsed_ms, warm_sig: *warm_sig, active_layer },
                 });
             }
         }
@@ -2254,22 +2511,122 @@ impl WorldTileManager {
             if let Some((tile, _, elapsed_ms, split_devices)) = urgent.first()
                 && !split_devices.is_empty()
             {
+                let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
                 let params = TileComposeParams {
                     index: &scene,
                     tile: *tile,
                     scope_gen: sg,
                     validated_seq: cur_seq,
                     elapsed_ms: *elapsed_ms,
+                    hidden_layers: self.hidden_layers,
                     previews: &[],
                     live_brush: None,
+                    live_blend: None,
+                    patch_assets: Some(&patch_lookup),
                     allow_parallel_brush: false,
                     cancel: None,
                 };
-                if warm_dynamic_split_bands(&params, split_devices, &self.split_cache, &mut |frame| Ok(self.media_wasm.get(&frame.hash))).unwrap_or(false) {
+                if warm_dynamic_split_bands(&params, active_layer, &self.split_cache, &mut |frame| Ok(self.media_wasm.get(&frame.hash))).unwrap_or(false) {
                     self.split_warm_gen = self.split_warm_gen.saturating_add(1);
                 }
             }
         }
+    }
+
+    /// Compose tiles covered by an active live color-smudge / blender preview using the
+    /// 3-band `DynamicSplitCache` (Below-L, Layer-L prefix, Above-L) for 60 fps zero-seam
+    /// rendering inside the exact layer stack.
+    pub fn render_live_blend_tiles(
+        &mut self,
+        tiles: &[TileKey],
+        elapsed_ms: u64,
+        previews: &[SharedStroke],
+        live_blend: LiveBlendPreview<'_>,
+        resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
+    ) -> Result<Vec<(TileKey, TileComposeResult)>> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scene = self.scene.as_ref().map(Arc::clone).ok_or_else(|| err("No active world scene in tile manager"))?;
+        let sg = self.scope_gen.load(Ordering::Acquire);
+        let cur_seq = self.dirty_log.current_seq();
+        let hidden_layers = self.hidden_layers;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if tiles.len() >= 2 {
+            use rayon::prelude::*;
+            for &tile in tiles {
+                for id in scene.query_world_rect_media(tile.physical_rect()) {
+                    if let Some(shared) = scene.world().media.get(&id)
+                        && let Ok((_, frame)) = shared.media.frame_at(elapsed_ms)
+                        && !self.has_media_frame(&frame.hash)
+                        && let Some(decoded) = resolve_media(frame)?
+                    {
+                        self.register_media_frame(frame.hash, decoded);
+                    }
+                }
+            }
+            let media_store = self.pool.media_store();
+            let patch_store = self.pool.patch_store();
+            let split_cache = &self.split_cache;
+            let results: Vec<Result<(TileKey, TileComposeResult)>> = tiles
+                .par_iter()
+                .map(|&tile| {
+                    let patch_lookup =
+                        |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+                    let params = TileComposeParams {
+                        index: &scene,
+                        tile,
+                        scope_gen: sg,
+                        validated_seq: cur_seq,
+                        elapsed_ms,
+                        hidden_layers,
+                        previews,
+                        live_brush: None,
+                        live_blend: Some(live_blend),
+                        patch_assets: Some(&patch_lookup),
+                        allow_parallel_brush: false,
+                        cancel: None,
+                    };
+                    let mut resolver = |mf: &MediaFrame| Ok(media_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&mf.hash));
+                    let res = compose_world_tile_shared_prefer_cached_anim(&params, Some(split_cache), &mut resolver)?;
+                    Ok((tile, res))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(results.len());
+            for r in results {
+                out.push(r?);
+            }
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(tiles.len());
+        for &tile in tiles {
+            #[cfg(not(target_arch = "wasm32"))]
+            let patch_store = self.pool.patch_store();
+            #[cfg(not(target_arch = "wasm32"))]
+            let patch_lookup =
+                |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+            #[cfg(target_arch = "wasm32")]
+            let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+            let params = TileComposeParams {
+                index: &scene,
+                tile,
+                scope_gen: sg,
+                validated_seq: cur_seq,
+                elapsed_ms,
+                hidden_layers,
+                previews,
+                live_brush: None,
+                live_blend: Some(live_blend),
+                patch_assets: Some(&patch_lookup),
+                allow_parallel_brush: false,
+                cancel: None,
+            };
+            let res = compose_world_tile_shared_prefer_cached_anim(&params, Some(&self.split_cache), resolve_media)?;
+            out.push((tile, res));
+        }
+        Ok(out)
     }
 
     /// Non-blocking UI-thread composition for active local live-brush tiles.
@@ -2325,18 +2682,25 @@ impl WorldTileManager {
                 }
             }
             let media_store = self.pool.media_store();
+            let patch_store = self.pool.patch_store();
             let split_cache = &self.split_cache;
+            let hidden_layers = self.hidden_layers;
             let results: Vec<Result<(TileKey, bool, TileComposeResult)>> = prepared
                 .par_iter()
                 .map(|(tile, base_arc, exact_anim, exact_static, live_brush)| {
+                    let patch_lookup =
+                        |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
                     let params = TileComposeParams {
                         index: &scene,
                         tile: *tile,
                         scope_gen: sg,
                         validated_seq: cur_seq,
                         elapsed_ms,
+                        hidden_layers,
                         previews,
                         live_brush: *live_brush,
+                        live_blend: None,
+                        patch_assets: Some(&patch_lookup),
                         allow_parallel_brush: false,
                         cancel: None,
                     };
@@ -2356,15 +2720,26 @@ impl WorldTileManager {
         }
 
         let mut out = Vec::with_capacity(prepared.len());
+        let hidden_layers = self.hidden_layers;
         for (tile, base_arc, exact_anim, exact_static, live_brush) in prepared {
+            #[cfg(not(target_arch = "wasm32"))]
+            let patch_store = self.pool.patch_store();
+            #[cfg(not(target_arch = "wasm32"))]
+            let patch_lookup =
+                |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+            #[cfg(target_arch = "wasm32")]
+            let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
             let params = TileComposeParams {
                 index: &scene,
                 tile,
                 scope_gen: sg,
                 validated_seq: cur_seq,
                 elapsed_ms,
+                hidden_layers,
                 previews,
                 live_brush,
+                live_blend: None,
+                patch_assets: Some(&patch_lookup),
                 allow_parallel_brush: false,
                 cancel: None,
             };
@@ -2431,7 +2806,7 @@ impl WorldTileManager {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = self.pool.disk_dir() {
             let query = scene.query_tile(tile);
-            let h = scene.tile_content_hash(tile, &query);
+            let h = scene.tile_content_hash_for_view(tile, &query, self.hidden_layers);
             if let Some(rgba8) = pool::read_disk_tile(dir, &h) {
                 self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
                 let cached = CachedCpuTile { rgba8: Arc::new(rgba8), validated_seq: cur_seq, pending_assets: 0, device_layers: 0, rendered_objects: 0 };
@@ -2490,18 +2865,25 @@ impl WorldTileManager {
                 }
             }
             let media_store = self.pool.media_store();
+            let patch_store = self.pool.patch_store();
             let split_cache = &self.split_cache;
+            let hidden_layers = self.hidden_layers;
             let results: Vec<Result<(TileKey, TileComposeResult)>> = items
                 .par_iter()
                 .map(|&(tile, live_brush)| {
+                    let patch_lookup =
+                        |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
                     let params = TileComposeParams {
                         index: &scene,
                         tile,
                         scope_gen: sg,
                         validated_seq: cur_seq,
                         elapsed_ms,
+                        hidden_layers,
                         previews,
                         live_brush,
+                        live_blend: None,
+                        patch_assets: Some(&patch_lookup),
                         allow_parallel_brush: false,
                         cancel: None,
                     };
@@ -2562,6 +2944,7 @@ mod tests {
             canvas: cid(),
             owner: owner(writer),
             revision: 0,
+            layer: 0,
             anchor: RegionKey { depth, ..Default::default() },
             points: pts,
             width: f64::from(b.size),
@@ -2722,6 +3105,7 @@ mod tests {
             scope_gen: 1,
             view_gen: 1,
             validated_seq: seq,
+            hidden_layers: 0,
             scene: Arc::clone(&idx),
             cancel: Arc::new(AtomicBool::new(false)),
             kind: pool::JobKind::Static,

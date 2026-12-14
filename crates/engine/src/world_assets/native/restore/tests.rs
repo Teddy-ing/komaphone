@@ -38,6 +38,7 @@ fn fixture(root: &Path) -> (Job, WorldState, Vec<u8>) {
                         erase: false,
                         brush: None,
                         samples: None,
+                        layer: 0,
                     },
                 },
             },

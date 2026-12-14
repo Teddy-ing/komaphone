@@ -185,6 +185,8 @@ fn builtin_procedural_catalog() -> &'static [ProceduralEntry] {
             (ProceduralTipStyle::Star, 64, 0, 0),
             (ProceduralTipStyle::Sponge, 64, 19, 0),
             (ProceduralTipStyle::Spatter, 48, 23, 20),
+            (ProceduralTipStyle::Chalk, 64, 17, 0),
+            (ProceduralTipStyle::Rake, 64, 23, 5),
         ];
         specs
             .iter()
@@ -3658,6 +3660,7 @@ mod cp2_tests {
                 erase: false,
                 brush: Some(Box::new(brush)),
                 samples: with_samples.then(|| samples.clone()),
+                layer: 0,
             };
             let view = make_view(canvas, zoom, 0, [140.0, 60.0]);
             let mut work = 0u64;
@@ -3727,6 +3730,7 @@ mod cp2_tests {
                 erase: false,
                 brush: Some(Box::new(sb)),
                 samples: None,
+                layer: 0,
             }
         };
 
@@ -3778,6 +3782,7 @@ mod cp2_tests {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: Some(samples.clone()),
+            layer: 0,
         };
         let view = make_view(canvas, 1.0, 0, [140.0, 40.0]);
         let mut init = full_stroke.clone();
@@ -3847,6 +3852,7 @@ mod cp2_tests {
                 erase: false,
                 brush: Some(Box::new(sb)),
                 samples: Some(samples.clone()),
+                layer: 0,
             };
             let view = make_view(canvas, 1.0, depth, center_local);
             let mut work = 0u64;
@@ -3894,6 +3900,7 @@ mod cp2_tests {
             erase: false,
             brush: Some(Box::new(paint_sb)),
             samples: None,
+            layer: 0,
         };
         let mut work = 0u64;
         let paint_raster = rasterize_world_stroke_in_tile(&paint_stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap().unwrap();
@@ -3926,6 +3933,7 @@ mod cp2_tests {
             erase: true,
             brush: Some(Box::new(erase_sb)),
             samples: None,
+            layer: 0,
         };
         let mut live_tile_brush = LiveTileBrush::new(&erase_stroke, tile.lod).unwrap();
         live_tile_brush.prepare_tiles(&[tile]).unwrap();

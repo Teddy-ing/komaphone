@@ -75,6 +75,7 @@ fn make_stroke(id: u128, writer: u128, depth: u8, brush: &BrushSettings, pts: &[
         erase: brush.erase,
         brush: Some(Box::new(sb)),
         samples,
+        layer: 0,
     }
 }
 
@@ -497,6 +498,7 @@ fn archive_v3_ten_thousand_five_hundred_revisions_roundtrip_and_size_bound() {
             erase: false,
             brush: Some(Box::new(photocraft_scene::brush::StrokeBrush { authored_size: 12.0, hardness: 0.5, opacity: 0.8, seed: rev, ..Default::default() })),
             samples: Some(samples),
+            layer: 0,
         };
         append(&mut world, author, stroke);
     }

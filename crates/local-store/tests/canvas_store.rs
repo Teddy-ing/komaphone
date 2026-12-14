@@ -10,6 +10,7 @@ fn stroke(info: &CanvasInfo, n: u64) -> Stroke {
         canvas: info.id,
         owner: info.owner,
         revision: 0,
+        layer: 0,
         anchor: RegionKey::default(),
         points: vec![[480.0, 500.0], [540.0, 520.0]],
         width: 8.0,

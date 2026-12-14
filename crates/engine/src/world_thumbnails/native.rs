@@ -14,7 +14,7 @@ use std::{
 
 const WIDTH: u32 = 160;
 const HEIGHT: u32 = 100;
-const CACHE_SCHEMA: u32 = 2;
+const CACHE_SCHEMA: u32 = 3;
 const MEMORY_ITEMS: usize = 32;
 const JOBS: usize = 8;
 const DISK_ITEMS: usize = 256;
@@ -445,25 +445,36 @@ fn stroke_is_visible_on_white(stroke: &photocraft_scene::Stroke) -> bool {
     max_channel_dist * alpha.clamp(0.0, 1.0) > 0.02
 }
 
+fn layer_is_visible(source: &WorldState, layer: u8) -> bool {
+    source.layers.get(usize::from(layer)).is_some_and(|l| l.opacity > 0.0)
+}
+
 fn collect_visible_bounds(source: &WorldState) -> Result<Vec<(photocraft_scene::spatial::WorldRect, u64)>> {
-    let total = source.strokes.len().saturating_add(source.media.len());
+    let total = source.strokes.len().saturating_add(source.media.len()).saturating_add(source.patches.len());
     let stride = (total / MAX_FRAME_SCAN).max(1);
     let mut bounds = Vec::with_capacity(total.min(MAX_FRAME_SCAN));
     for (idx, shared) in source.strokes.values().enumerate() {
         if idx % stride != 0 {
             continue;
         }
-        if !shared.visible || !stroke_is_visible_on_white(&shared.stroke) {
+        if !shared.visible || !layer_is_visible(source, shared.stroke.layer) || !stroke_is_visible_on_white(&shared.stroke) {
             continue;
         }
         let rect = photocraft_scene::spatial::stroke_world_rect(&shared.stroke).map_err(error)?;
         bounds.push((rect, shared.changed_revision.max(shared.created_revision)));
     }
     for (idx, shared) in source.media.values().enumerate() {
-        if idx % stride != 0 || !shared.visible {
+        if idx % stride != 0 || !shared.visible || !layer_is_visible(source, shared.media.layer) {
             continue;
         }
         let rect = photocraft_scene::spatial::media_world_rect(&shared.media).map_err(error)?;
+        bounds.push((rect, shared.changed_revision.max(shared.created_revision)));
+    }
+    for (idx, shared) in source.patches.values().enumerate() {
+        if idx % stride != 0 || !shared.visible || !layer_is_visible(source, shared.patch.layer) {
+            continue;
+        }
+        let rect = photocraft_scene::spatial::patch_world_rect(&shared.patch).map_err(error)?;
         bounds.push((rect, shared.changed_revision.max(shared.created_revision)));
     }
     Ok(bounds)
@@ -581,6 +592,20 @@ fn visible_at_thumbnail_scale(renderer: &mut world_media::WorldRenderer, view: &
                 let end = photocraft_scene::coordinates::point_to_screen(
                     view,
                     photocraft_scene::coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(error)?,
+                )
+                .map_err(error)?;
+                if thumbnail_footprint(start, end, 0.0, view) {
+                    return Ok(true);
+                }
+            }
+            world_media::VisibleObject::Patch(shared) => {
+                let patch = &shared.patch;
+                let start =
+                    photocraft_scene::coordinates::point_to_screen(view, photocraft_scene::coordinates::point(&patch.anchor, patch.offset).map_err(error)?)
+                        .map_err(error)?;
+                let end = photocraft_scene::coordinates::point_to_screen(
+                    view,
+                    photocraft_scene::coordinates::point(&patch.anchor, [patch.offset[0] + patch.width, patch.offset[1] + patch.height]).map_err(error)?,
                 )
                 .map_err(error)?;
                 if thumbnail_footprint(start, end, 0.0, view) {
@@ -755,6 +780,7 @@ mod wave1_tests {
             erase,
             brush: None,
             samples: None,
+            layer: 0,
         }
     }
 

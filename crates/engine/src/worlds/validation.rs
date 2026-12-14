@@ -75,6 +75,7 @@ fn peers(canvas: Option<photocraft_scene::CanvasId>, peers: &[wire::Peer]) -> Re
                     erase: style.erase,
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
+                    layer: style.layer,
                 }
                 .validate_preview()
                 .map_err(error)?;
@@ -226,7 +227,7 @@ mod tests {
             canonical: world.clone(),
             display: world.clone(),
             pending: 0,
-            viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: Some(review) },
+            viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: Some(review), hidden_layers: 0, active_layer: 0 },
             notice: None,
         });
         for action in [

@@ -119,7 +119,7 @@ fn stopped_worker_surfaces_error_clears_busy_state_and_preserves_active_canvas()
         canonical: world.clone(),
         display: world,
         pending: 1,
-        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
         notice: None,
     });
     session.worlds.pending.insert(42);
@@ -180,7 +180,7 @@ fn retained_peer_previews_bridge_commit_drop_until_durable_stroke_or_ttl() {
         canonical: world_arc.clone(),
         display: world_arc,
         pending: 0,
-        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
         notice: None,
     });
 
@@ -198,6 +198,7 @@ fn retained_peer_previews_bridge_commit_drop_until_durable_stroke_or_ttl() {
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         }),
         expires_at_ms: 5000,
     };
@@ -226,6 +227,7 @@ fn retained_peer_previews_bridge_commit_drop_until_durable_stroke_or_ttl() {
         erase: false,
         brush: None,
         samples: None,
+        layer: 0,
     };
     world
         .apply(&AcceptedOp {
@@ -263,7 +265,7 @@ fn has_pending_edits_ignores_view_pending_checkpoints() {
     let mut worlds = Worlds::default();
     let canvas = CanvasId::new("00000000000000000000000000000002").unwrap();
     let owner = OwnerId::new("00000000000000000000000000000003").unwrap();
-    let viewer = Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None };
+    let viewer = Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 };
 
     assert!(!worlds.busy());
     assert!(!worlds.has_pending_edits());
@@ -314,7 +316,7 @@ fn unsolicited_ws_peers_sequence_zero_updates_peers_while_untracked_nonzero_erro
         canonical: world.clone(),
         display: world,
         pending: 0,
-        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
         notice: None,
     });
 
@@ -332,6 +334,7 @@ fn unsolicited_ws_peers_sequence_zero_updates_peers_while_untracked_nonzero_erro
             erase: false,
             brush: None,
             samples: None,
+            layer: 0,
         }),
         expires_at_ms: 5000,
     };
@@ -407,7 +410,7 @@ fn status_pluralization_error_dedup_autoclear_and_canvas_sorting() {
         canonical: world.clone(),
         display: world.clone(),
         pending: 1,
-        viewer: Viewer { camera: photocraft_scene::coordinates::home(c1), bookmarks: vec![], review: None },
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(c1), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
         notice: None,
     });
 
@@ -489,6 +492,8 @@ fn live_members_changed_and_prefs_sync_behave_monotonically() {
             camera: photocraft_scene::coordinates::home(canvas),
             bookmarks: vec![],
             review: Some(ReviewState::first_visit(canvas, owner, 2).unwrap()),
+            hidden_layers: 0,
+            active_layer: 0,
         },
         notice: None,
     });

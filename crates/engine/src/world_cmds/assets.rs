@@ -1,6 +1,6 @@
 use super::{
-    CanvasId, CommandSpec, Deserialize, Edit, MediaId, RegionKey, Result, Session, Value, active, available, edit, empty, error, fresh, identity, json, opened,
-    parse, pending, spec, wire,
+    CanvasId, CommandSpec, Deserialize, Edit, MediaId, RegionKey, Result, Session, Value, active, available, check_layer_writable, edit, empty, error, fresh,
+    identity, json, opened, parse, pending, spec, wire,
 };
 use crate::world_assets::WorldExport;
 use photocraft_scene::shared::media::{MediaSource, Provenance};
@@ -37,6 +37,8 @@ struct Place {
     offset: [f64; 2],
     width: f64,
     height: f64,
+    #[serde(default)]
+    layer: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +102,8 @@ pub fn parse_export(params: &Value) -> Result<WorldExport> {
 }
 fn place(s: &mut Session, p: &Value, prepared: wire::PreparedMedia) -> Result<Value> {
     let p: Place = parse(p)?;
+    let layer = p.layer.unwrap_or(active(s)?.viewer.active_layer);
+    check_layer_writable(s, layer)?;
     let media = MediaPlacement {
         id: match p.id {
             Some(id) => id,
@@ -114,6 +118,7 @@ fn place(s: &mut Session, p: &Value, prepared: wire::PreparedMedia) -> Result<Va
         frames: prepared.frames,
         looping: prepared.looping,
         provenance: prepared.provenance,
+        layer,
     };
     media.validate().map_err(error)?;
     edit(s, Edit::PlaceMedia { media: Box::new(media) })
@@ -177,7 +182,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.remix.place",
             "Place prepared animated media",
-            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number}"#,
+            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number,"layer":integer?}"#,
             opened,
             |s, p| {
                 let prepared = s.worlds.assets.prepared().cloned().ok_or_else(|| error("Prepare authorized media for this canvas first"))?;
@@ -195,7 +200,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.remix.paste",
             "Paste an independent shared media copy",
-            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number}"#,
+            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number,"layer":integer?}"#,
             opened,
             |s, p| {
                 let (canvas, source) = s.worlds.copy_source.as_ref().ok_or_else(|| error("Copy shared media first"))?;
