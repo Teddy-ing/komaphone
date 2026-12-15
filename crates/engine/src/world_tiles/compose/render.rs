@@ -143,10 +143,13 @@ fn sample_gray8_bilinear(gray: &[u8], w: u32, h: u32, fx: f64, fy: f64) -> f32 {
     (top + (bot - top) * ty).clamp(0.0, 1.0)
 }
 
+/// Mask-weighted bilinear sample of a premultiplied RGBA8 blend patch paired with its Gray8 mask.
+/// Returns `Some((premul_rgba, mask))` with `premul = sum(w_i * m_i * p_i) / sum(w_i * m_i)` so
+/// untouched `[0, 0, 0, 0]` neighbors (`m_i == 0`) never darken fringes at non-1:1 zoom.
 #[inline]
-fn sample_premul_rgba8_bilinear(rgba: &[u8], w: u32, h: u32, fx: f64, fy: f64) -> [f32; 4] {
+fn sample_blend_rgba8_bilinear(rgba: &[u8], mask: &[u8], w: u32, h: u32, fx: f64, fy: f64) -> Option<([f32; 4], f32)> {
     if w == 0 || h == 0 {
-        return [0.0; 4];
+        return None;
     }
     let max_x = (w - 1) as f64;
     let max_y = (h - 1) as f64;
@@ -159,23 +162,46 @@ fn sample_premul_rgba8_bilinear(rgba: &[u8], w: u32, h: u32, fx: f64, fy: f64) -
     let tx = (cx - x0 as f64) as f32;
     let ty = (cy - y0 as f64) as f32;
     let ws = w as usize;
-    let px = |x: usize, y: usize| -> [f32; 4] {
-        let off = y.saturating_mul(ws).saturating_add(x).saturating_mul(4);
-        match rgba.get(off..off + 4) {
+    let taps = [(x0, y0, (1.0 - tx) * (1.0 - ty)), (x1, y0, tx * (1.0 - ty)), (x0, y1, (1.0 - tx) * ty), (x1, y1, tx * ty)];
+    let mut sum_wm = 0.0f32;
+    let mut acc = [0.0f32; 4];
+    for (x, y, wt) in taps {
+        if wt <= 0.0 {
+            continue;
+        }
+        let idx = y.saturating_mul(ws).saturating_add(x);
+        let m = mask.get(idx).copied().map_or(0.0, |v| f32::from(v) / 255.0);
+        let wm = wt * m;
+        if wm <= 0.0 {
+            continue;
+        }
+        let off = idx.saturating_mul(4);
+        let p = match rgba.get(off..off + 4) {
             Some(c) => {
                 let a = f32::from(c[3]) / 255.0;
                 [(f32::from(c[0]) / 255.0).min(a), (f32::from(c[1]) / 255.0).min(a), (f32::from(c[2]) / 255.0).min(a), a]
             }
             None => [0.0; 4],
+        };
+        sum_wm += wm;
+        for c in 0..4 {
+            acc[c] += wm * p[c];
         }
-    };
-    bilerp4(px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1), tx, ty)
+    }
+    let m = sum_wm.clamp(0.0, 1.0);
+    if sum_wm <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / sum_wm;
+    let a = (acc[3] * inv).clamp(0.0, 1.0);
+    Some(([(acc[0] * inv).clamp(0.0, a), (acc[1] * inv).clamp(0.0, a), (acc[2] * inv).clamp(0.0, a), a], m))
 }
 
+/// Mask-weighted bilinear sample of a live premultiplied `[f32; 4]` blend buffer + `f32` mask.
 #[inline]
-fn sample_f32_bilinear(buf: &[f32], w: u32, h: u32, fx: f64, fy: f64) -> f32 {
+fn sample_blend_f32_bilinear(buf: &[[f32; 4]], mask: &[f32], w: u32, h: u32, fx: f64, fy: f64) -> Option<([f32; 4], f32)> {
     if w == 0 || h == 0 {
-        return 0.0;
+        return None;
     }
     let max_x = (w - 1) as f64;
     let max_y = (h - 1) as f64;
@@ -188,55 +214,39 @@ fn sample_f32_bilinear(buf: &[f32], w: u32, h: u32, fx: f64, fy: f64) -> f32 {
     let tx = (cx - x0 as f64) as f32;
     let ty = (cy - y0 as f64) as f32;
     let ws = w as usize;
-    let g = |x: usize, y: usize| -> f32 { buf.get(y.saturating_mul(ws).saturating_add(x)).copied().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0) };
-    let v00 = g(x0, y0);
-    let v10 = g(x1, y0);
-    let v01 = g(x0, y1);
-    let v11 = g(x1, y1);
-    let top = v00 + (v10 - v00) * tx;
-    let bot = v01 + (v11 - v01) * tx;
-    (top + (bot - top) * ty).clamp(0.0, 1.0)
-}
-
-#[inline]
-fn sample_premul_f32_bilinear(buf: &[[f32; 4]], w: u32, h: u32, fx: f64, fy: f64) -> [f32; 4] {
-    if w == 0 || h == 0 {
-        return [0.0; 4];
-    }
-    let max_x = (w - 1) as f64;
-    let max_y = (h - 1) as f64;
-    let cx = fx.clamp(0.0, max_x);
-    let cy = fy.clamp(0.0, max_y);
-    let x0 = cx.floor() as usize;
-    let y0 = cy.floor() as usize;
-    let x1 = (x0 + 1).min((w - 1) as usize);
-    let y1 = (y0 + 1).min((h - 1) as usize);
-    let tx = (cx - x0 as f64) as f32;
-    let ty = (cy - y0 as f64) as f32;
-    let ws = w as usize;
-    let px = |x: usize, y: usize| -> [f32; 4] {
-        match buf.get(y.saturating_mul(ws).saturating_add(x)) {
+    let taps = [(x0, y0, (1.0 - tx) * (1.0 - ty)), (x1, y0, tx * (1.0 - ty)), (x0, y1, (1.0 - tx) * ty), (x1, y1, tx * ty)];
+    let mut sum_wm = 0.0f32;
+    let mut acc = [0.0f32; 4];
+    for (x, y, wt) in taps {
+        if wt <= 0.0 {
+            continue;
+        }
+        let idx = y.saturating_mul(ws).saturating_add(x);
+        let m = mask.get(idx).copied().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+        let wm = wt * m;
+        if wm <= 0.0 {
+            continue;
+        }
+        let p = match buf.get(idx) {
             Some(p) => {
                 let a = if p[3].is_finite() { p[3].clamp(0.0, 1.0) } else { 0.0 };
                 let ch = |v: f32| if v.is_finite() { v.clamp(0.0, a) } else { 0.0 };
                 [ch(p[0]), ch(p[1]), ch(p[2]), a]
             }
             None => [0.0; 4],
+        };
+        sum_wm += wm;
+        for c in 0..4 {
+            acc[c] += wm * p[c];
         }
-    };
-    bilerp4(px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1), tx, ty)
-}
-
-#[inline]
-fn bilerp4(p00: [f32; 4], p10: [f32; 4], p01: [f32; 4], p11: [f32; 4], tx: f32, ty: f32) -> [f32; 4] {
-    let mut out = [0.0f32; 4];
-    for c in 0..4 {
-        let top = p00[c] + (p10[c] - p00[c]) * tx;
-        let bot = p01[c] + (p11[c] - p01[c]) * tx;
-        out[c] = top + (bot - top) * ty;
     }
-    let a = out[3].clamp(0.0, 1.0);
-    [out[0].clamp(0.0, a), out[1].clamp(0.0, a), out[2].clamp(0.0, a), a]
+    let m = sum_wm.clamp(0.0, 1.0);
+    if sum_wm <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / sum_wm;
+    let a = (acc[3] * inv).clamp(0.0, 1.0);
+    Some(([(acc[0] * inv).clamp(0.0, a), (acc[1] * inv).clamp(0.0, a), (acc[2] * inv).clamp(0.0, a), a], m))
 }
 
 struct PatchTileBounds {
@@ -372,11 +382,9 @@ fn composite_patch_in_tile(
                         continue;
                     }
                     let fx = u * pw_f - 0.5;
-                    let m = sample_gray8_bilinear(&mask.gray, mask.width, mask.height, fx, fy);
-                    if m <= 0.0 {
+                    let Some((p, m)) = sample_blend_rgba8_bilinear(&rgba.rgba, &mask.gray, rgba.width, rgba.height, fx, fy) else {
                         continue;
-                    }
-                    let p = sample_premul_rgba8_bilinear(&rgba.rgba, rgba.width, rgba.height, fx, fy);
+                    };
                     if let Some(dst) = layer.get_mut(row_base + px) {
                         blend_replace_lerp(dst, p, m);
                     }
@@ -460,11 +468,9 @@ pub(super) fn composite_live_blend_in_tile(live: &LiveBlendPreview<'_>, tile: Ti
                 continue;
             }
             let fx = u * pw_f - 0.5;
-            let m = sample_f32_bilinear(live.mask, live.pixel_w, live.pixel_h, fx, fy);
-            if m <= 0.0 {
+            let Some((p, m)) = sample_blend_f32_bilinear(live.premul_rgba, live.mask, live.pixel_w, live.pixel_h, fx, fy) else {
                 continue;
-            }
-            let p = sample_premul_f32_bilinear(live.premul_rgba, live.pixel_w, live.pixel_h, fx, fy);
+            };
             if let Some(dst) = layer.get_mut(row_base + px) {
                 blend_replace_lerp(dst, p, m);
             }

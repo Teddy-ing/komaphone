@@ -675,3 +675,56 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
     }
     assert_eq!(compute_diverged_dirty_rects(&old_state, &big), None, ">256 diverged items must coalesce to None");
 }
+
+#[test]
+fn optimistic_add_patch_with_pre_minted_op_id_satisfies_same_history_prefix() {
+    use photocraft_engine::scene::shared::media::AssetHash;
+    use photocraft_engine::scene::shared::{AcceptedOp, DeviceId, Edit, PatchId, PatchKind, RasterPatch, WorldOp};
+    use photocraft_engine::scene::{CanvasId, OwnerId, Srgba};
+
+    let canvas = CanvasId::new(&format!("{:032x}", 9101u128)).unwrap();
+    let author = OwnerId::new(&format!("{:032x}", 9102u128)).unwrap();
+    let local_dev = DeviceId::new(&format!("{:032x}", 9103u128)).unwrap();
+    let base = Arc::new(WorldState::new(canvas, author, "CST-02 Prefix".into()).unwrap());
+    let pre_minted = photocraft_engine::worlds::new_op_id().unwrap();
+    let patch = RasterPatch {
+        id: PatchId::new(&format!("{:032x}", 9001u128)).unwrap(),
+        canvas: base.canvas,
+        owner: base.owner,
+        layer: 0,
+        anchor: Default::default(),
+        offset: [0.0, 0.0],
+        width: 64.0,
+        height: 64.0,
+        pixel_w: 64,
+        pixel_h: 64,
+        kind: PatchKind::Fill {
+            color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+            mask_asset: AssetHash::new(&format!("{:064x}", 9002u128)).unwrap(),
+            mask_byte_len: 128,
+        },
+    };
+
+    // Optimistic display applies the pre-minted `OpId` (`old_pending = 1`).
+    let mut optimistic = (*base).clone();
+    let seq = optimistic.next_sequence(local_dev).unwrap();
+    let op = WorldOp {
+        id: pre_minted,
+        canvas: base.canvas,
+        author: base.owner,
+        device: local_dev,
+        sequence: seq,
+        authority_epoch: 1,
+        action: Edit::AddPatch { patch: Box::new(patch) },
+    };
+    optimistic.apply(&AcceptedOp { revision: 1, op: op.clone() }).unwrap();
+
+    // Worker/server `Event::State` commits with the exact same pre-minted `OpId` (`pending = 0`).
+    let mut committed = (*base).clone();
+    committed.apply(&AcceptedOp { revision: 1, op }).unwrap();
+
+    assert!(
+        same_history_prefix(&optimistic, &committed, 1, 1),
+        "matching pre-minted OpId between optimistic display and worker Event::State must take incremental path instead of WorldRenderer::new rebuild"
+    );
+}

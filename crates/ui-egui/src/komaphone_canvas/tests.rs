@@ -641,3 +641,23 @@ fn release_at_sample_limit_preserves_warning_after_committing_prefix() {
     assert_eq!(app.session.canvases.active.as_ref().unwrap().stroke_count, 1);
     assert!(app.session.canvases.error.is_none());
 }
+
+#[test]
+fn oversized_stroke_banner_branches_on_lock_width_in_local_canvas() {
+    let canvas = CanvasId::new("11111111111111111111111111111111").unwrap();
+    let mut camera = coordinates::home(canvas);
+    camera.zoom = 0.5;
+    let viewport = Viewport { camera, width: 800, height: 600 };
+
+    // Unlocked (`lock_width == false`): brush_width=1500 at zoom=0.5 -> width=3000 > 2048.
+    let unlocked_state = CanvasUi { brush_width: 1500.0, lock_width: false, ..CanvasUi::default() };
+    let unlocked_err = input::begin_draft(&unlocked_state, &viewport, [400.0, 300.0]).unwrap_err();
+    assert!(unlocked_err.contains("zoom in"), "unlocked banner must advise zooming in: {unlocked_err}");
+    assert!(!unlocked_err.contains("Unlock thickness"), "unlocked banner must not say Unlock thickness: {unlocked_err}");
+    assert!(!unlocked_err.contains("zoom out"), "unlocked banner must not advise zooming out: {unlocked_err}");
+
+    // Locked (`lock_width == true`): keeps Unlock thickness advice.
+    let locked_state = CanvasUi { brush_width: 1500.0, lock_width: true, ..CanvasUi::default() };
+    let locked_err = input::begin_draft(&locked_state, &viewport, [400.0, 300.0]).unwrap_err();
+    assert!(locked_err.contains("Unlock thickness"), "locked banner must retain Unlock thickness: {locked_err}");
+}

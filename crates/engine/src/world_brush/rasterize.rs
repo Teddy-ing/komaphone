@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 // ---------------------------------------------------------------------------
@@ -1213,7 +1213,7 @@ fn accum_round_wet_or_color(tile: &mut AccumTile, ctx: &StrokeRenderCtx, span: &
 /// Equivalence-preserving fast Round accumulation on a single 64×64 tile:
 /// uses isotropic circle-AABB cull, exact 4-corner convex interior `core` fill,
 /// and strict `0/255`-equivalent saturation early-out (`!wet && !per_dab_color`).
-fn accumulate_fast_round_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u32, ty: u32, pd: &PreparedDab) {
+fn accumulate_fast_round_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u32, ty: u32, pd: &PreparedDab) -> u64 {
     let tile_x0 = tx * WORLD_BRUSH_TILE;
     let tile_y0 = ty * WORLD_BRUSH_TILE;
     let tile_w = ctx.xf.phys_w.saturating_sub(tile_x0).min(WORLD_BRUSH_TILE);
@@ -1223,11 +1223,11 @@ fn accumulate_fast_round_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
     let py0 = tile_y0.max(pd.y0);
     let py1 = (tile_y0 + tile_h).min(pd.y1);
     if px0 >= px1 || py0 >= py1 {
-        return;
+        return 0;
     }
     let can_early_out = !pd.wet && !ctx.per_dab_color;
     if can_early_out && tile.min_cov >= pd.opacity {
-        return;
+        return 1;
     }
 
     let half_w = f64::from(ctx.xf.phys_w) * 0.5;
@@ -1253,10 +1253,11 @@ fn accumulate_fast_round_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
             0.0
         };
         if (near_x * near_x + near_y * near_y) as f32 >= pd.reach2 + 1e-3 * pd.reach2.max(1.0) {
-            return;
+            return 1;
         }
     }
 
+    let samples = u64::from(px1 - px0).saturating_mul(u64::from(py1 - py0));
     let span = TileSpan {
         tile_y0,
         lx0: (px0 - tile_x0) as usize,
@@ -1276,7 +1277,7 @@ fn accumulate_fast_round_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
         let max_d2 = corner_d2(dx0, dy0).max(corner_d2(dx1, dy0)).max(corner_d2(dx0, dy1)).max(corner_d2(dx1, dy1));
         if max_d2 <= pd.core2 {
             fill_core_tile(tile, &span, pd.opacity, pd.alpha);
-            return;
+            return samples;
         }
     }
 
@@ -1285,6 +1286,7 @@ fn accumulate_fast_round_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
     } else {
         accum_round_wet_or_color(tile, ctx, &span, pd);
     }
+    samples
 }
 
 /// Evaluate whether `pd` is mathematically constant across the entire `tile_w × tile_h` sub-tile
@@ -1320,49 +1322,61 @@ fn try_accumulate_uniform_dab(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
     let dbx = ctx.xf.brush_per_phys_x;
     let dby = ctx.xf.brush_per_phys_y;
     let span_b = (f64::from(tile_w) * dbx).max(f64::from(tile_h) * dby);
-    let rm = f64::from(pd.rm.max(0.5));
-    if span_b > rm * 1e-5 {
-        return false;
-    }
-    if pd.tex_tip && span_b > f64::from(pd.tex_scale.max(0.01)) * 1e-5 {
-        return false;
-    }
-
-    let hash_origin = (pd.noise || pd.aliased).then(|| ctx.xf.tile_hash_origin(tile_x0, tile_y0));
-    if let Some((hx0, fx0, hy0, fy0)) = hash_origin {
-        let hx1 = ctx.xf.hash_cell_x(hx0, fx0, tile_w - 1, tile_x0 + tile_w - 1);
-        let hy1 = ctx.xf.hash_cell_y(hy0, fy0, tile_h - 1, tile_y0 + tile_h - 1);
-        if hx0 != hx1 || hy0 != hy1 {
-            return false;
-        }
-    }
-
     let half_w = f64::from(ctx.xf.phys_w) * 0.5;
     let half_h = f64::from(ctx.xf.phys_h) * 0.5;
     let dx0 = pd.dab_off_x + (f64::from(tile_x0) + 0.5 - half_w) * dbx;
     let dx1 = pd.dab_off_x + (f64::from(tile_x0 + tile_w - 1) + 0.5 - half_w) * dbx;
     let dy0 = pd.dab_off_y + (f64::from(tile_y0) + 0.5 - half_h) * dby;
     let dy1 = pd.dab_off_y + (f64::from(tile_y0 + tile_h - 1) + 0.5 - half_h) * dby;
-
     let mips = if pd.dual { ctx.assets.dual_tip.as_deref() } else { ctx.assets.tip.as_deref() };
     let sampler = DabSampler { pd, dbx, dby, mips };
-    if mips.is_some() {
-        // Sampled tip: ensure entire sub-tile spans < 1e-4 of a single tip texel.
-        if span_b * f64::from(pd.inv_scale) > 1e-4 {
-            return false;
-        }
-    } else if !pd.aliased {
-        // Round tip: guarantee we are NOT straddling a razor-sharp hard AA rim (`shoulder` tiny).
-        // Distance to origin in tip-ellipse space is convex, so max distance is at one of the 4 corners.
+
+    // Exact convex solid-core shortcut: for un-textured, non-wet, non-noise round tips,
+    // any sub-tile whose 4 corners lie inside `profile.core` has mathematically uniform
+    // coverage `1.0` across all 4,096 pixels at ANY zoom (including 81.45× captures).
+    let round_solid_core = mips.is_none() && !pd.aliased && !pd.wet && !pd.tex_tip && !pd.noise && pd.subpixel_att >= 1.0 && pd.profile.core > 0.0 && {
         let corner_d2 = |dx: f64, dy: f64| -> f32 {
             let (u, v) = sampler.to_tip(dx as f32, dy as f32);
             (u * pd.ro).powi(2) + v * v
         };
         let max_d2 = corner_d2(dx0, dy0).max(corner_d2(dx1, dy0)).max(corner_d2(dx0, dy1)).max(corner_d2(dx1, dy1));
-        let in_solid_core = pd.profile.core > 0.0 && max_d2 <= pd.profile.core * pd.profile.core;
-        let smooth_shoulder = pd.profile.shoulder > 0.0 && span_b <= f64::from(pd.profile.shoulder) * 1e-4;
-        if !in_solid_core && !smooth_shoulder {
+        max_d2 <= pd.profile.core * pd.profile.core
+    };
+
+    let hash_origin = (!round_solid_core && (pd.noise || pd.aliased)).then(|| ctx.xf.tile_hash_origin(tile_x0, tile_y0));
+    if !round_solid_core {
+        let rm = f64::from(pd.rm.max(0.5));
+        if span_b > rm * 1e-5 {
             return false;
+        }
+        if pd.tex_tip && span_b > f64::from(pd.tex_scale.max(0.01)) * 1e-5 {
+            return false;
+        }
+        if let Some((hx0, fx0, hy0, fy0)) = hash_origin {
+            let hx1 = ctx.xf.hash_cell_x(hx0, fx0, tile_w - 1, tile_x0 + tile_w - 1);
+            let hy1 = ctx.xf.hash_cell_y(hy0, fy0, tile_h - 1, tile_y0 + tile_h - 1);
+            if hx0 != hx1 || hy0 != hy1 {
+                return false;
+            }
+        }
+        if mips.is_some() {
+            // Sampled tip: ensure entire sub-tile spans < 1e-4 of a single tip texel.
+            if span_b * f64::from(pd.inv_scale) > 1e-4 {
+                return false;
+            }
+        } else if !pd.aliased {
+            // Round tip: guarantee we are NOT straddling a razor-sharp hard AA rim (`shoulder` tiny).
+            // Distance to origin in tip-ellipse space is convex, so max distance is at one of the 4 corners.
+            let corner_d2 = |dx: f64, dy: f64| -> f32 {
+                let (u, v) = sampler.to_tip(dx as f32, dy as f32);
+                (u * pd.ro).powi(2) + v * v
+            };
+            let max_d2 = corner_d2(dx0, dy0).max(corner_d2(dx1, dy0)).max(corner_d2(dx0, dy1)).max(corner_d2(dx1, dy1));
+            let in_solid_core = pd.profile.core > 0.0 && max_d2 <= pd.profile.core * pd.profile.core;
+            let smooth_shoulder = pd.profile.shoulder > 0.0 && span_b <= f64::from(pd.profile.shoulder) * 1e-4;
+            if !in_solid_core && !smooth_shoulder {
+                return false;
+            }
         }
     }
 
@@ -1424,16 +1438,9 @@ fn try_accumulate_uniform_dab(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
     true
 }
 
-pub(super) fn accumulate_dab_on_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u32, ty: u32, pd: &PreparedDab) {
+pub(super) fn accumulate_dab_on_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u32, ty: u32, pd: &PreparedDab) -> u64 {
     if tile.uniform && try_accumulate_uniform_dab(tile, ctx, tx, ty, pd) {
-        return;
-    }
-    if tile.uniform {
-        tile.materialize_dense(ctx.wet, ctx.per_dab_color, ctx.has_dual);
-    }
-    if pd.fast_round {
-        accumulate_fast_round_tile(tile, ctx, tx, ty, pd);
-        return;
+        return 1;
     }
     let tile_x0 = tx * WORLD_BRUSH_TILE;
     let tile_y0 = ty * WORLD_BRUSH_TILE;
@@ -1444,11 +1451,17 @@ pub(super) fn accumulate_dab_on_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx
     let py0 = tile_y0.max(pd.y0);
     let py1 = (tile_y0 + tile_h).min(pd.y1);
     if px0 >= px1 || py0 >= py1 {
-        return;
+        return 0;
     }
     let can_early_out = !pd.dual && !pd.wet && !ctx.per_dab_color;
     if can_early_out && tile.min_cov >= pd.opacity {
-        return;
+        return 1;
+    }
+    if tile.uniform {
+        tile.materialize_dense(ctx.wet, ctx.per_dab_color, ctx.has_dual);
+    }
+    if pd.fast_round {
+        return accumulate_fast_round_tile(tile, ctx, tx, ty, pd);
     }
 
     let mips = if pd.dual { ctx.assets.dual_tip.as_deref() } else { ctx.assets.tip.as_deref() };
@@ -1503,6 +1516,7 @@ pub(super) fn accumulate_dab_on_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx
     if can_early_out && px0 == tile_x0 && px1 == tile_x0 + tile_w && py0 == tile_y0 && py1 == tile_y0 + tile_h && pd.opacity > tile.min_cov {
         tile.min_cov = tile.min_cov.max(tile_active_min_cov(tile, tile_w as usize, tile_h as usize));
     }
+    u64::from(px1 - px0).saturating_mul(u64::from(py1 - py0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1700,10 +1714,6 @@ impl Accumulator {
         let Some(pd) = self.ctx.prepare_dab(d, dual) else {
             return Ok(());
         };
-        *work = work.saturating_add(pd.samples());
-        if *work > max_work {
-            return Err(err("World brush render budget reached; choose a closer view or smaller output"));
-        }
         let t0x = pd.x0 / WORLD_BRUSH_TILE;
         let t1x = (pd.x1 - 1) / WORLD_BRUSH_TILE;
         let t0y = pd.y0 / WORLD_BRUSH_TILE;
@@ -1715,7 +1725,11 @@ impl Accumulator {
         for ty in t0y..=t1y {
             for tx in t0x..=t1x {
                 let tile = self.tiles.entry((tx, ty)).or_insert_with(|| AccumTile::new(wet, per_dab_color, has_dual));
-                accumulate_dab_on_tile(tile, &self.ctx, tx, ty, &pd);
+                let charged = accumulate_dab_on_tile(tile, &self.ctx, tx, ty, &pd);
+                *work = work.saturating_add(charged);
+                if *work > max_work {
+                    return Err(err("World brush render budget reached; choose a closer view or smaller output"));
+                }
                 if let Some(set) = dirty.as_deref_mut() {
                     set.insert((tx, ty));
                 }
@@ -1847,6 +1861,8 @@ fn rasterize_with_transform(
     let ctx = StrokeRenderCtx::new(stroke, brush, assets, xf);
     let mut prepared = Vec::with_capacity(dabs.len().saturating_add(duals.len()).min(MAX_STROKE_DABS));
     let mut stroke_samples = 0u64;
+    let mut bucket_entries = 0u64;
+    const MAX_BUCKET_ENTRIES: u64 = 16_777_216;
     let mut min_tx = u32::MAX;
     let mut max_tx = 0u32;
     let mut min_ty = u32::MAX;
@@ -1859,16 +1875,20 @@ fn rasterize_with_transform(
         let Some(pd) = ctx.prepare_dab(d, dual) else {
             continue;
         };
-        let samples = pd.samples();
-        *work = work.saturating_add(samples);
-        if *work > max_work {
+        let t0x = pd.x0 / WORLD_BRUSH_TILE;
+        let t1x = (pd.x1 - 1) / WORLD_BRUSH_TILE;
+        let t0y = pd.y0 / WORLD_BRUSH_TILE;
+        let t1y = (pd.y1 - 1) / WORLD_BRUSH_TILE;
+        let tile_count = u64::from(t1x - t0x + 1).saturating_mul(u64::from(t1y - t0y + 1));
+        bucket_entries = bucket_entries.saturating_add(tile_count);
+        if work.saturating_add(bucket_entries) > max_work || bucket_entries > MAX_BUCKET_ENTRIES {
             return Err(err("World brush render budget reached; choose a closer view or smaller output"));
         }
-        stroke_samples = stroke_samples.saturating_add(samples);
-        min_tx = min_tx.min(pd.x0 / WORLD_BRUSH_TILE);
-        max_tx = max_tx.max((pd.x1 - 1) / WORLD_BRUSH_TILE);
-        min_ty = min_ty.min(pd.y0 / WORLD_BRUSH_TILE);
-        max_ty = max_ty.max((pd.y1 - 1) / WORLD_BRUSH_TILE);
+        stroke_samples = stroke_samples.saturating_add(pd.samples());
+        min_tx = min_tx.min(t0x);
+        max_tx = max_tx.max(t1x);
+        min_ty = min_ty.min(t0y);
+        max_ty = max_ty.max(t1y);
         prepared.push(pd);
     }
 
@@ -1910,14 +1930,38 @@ fn rasterize_with_transform(
         })
         .collect();
 
+    let shared_work = AtomicU64::new(*work);
+    let budget_exceeded = AtomicBool::new(false);
+
     let run_tile = |(tx, ty, list): &(u32, u32, Vec<u32>)| -> Option<BrushTile> {
         let mut tile = AccumTile::new(ctx.wet, ctx.per_dab_color, ctx.has_dual);
+        let mut local_work = 0u64;
         for (step, &idx) in list.iter().enumerate() {
+            if budget_exceeded.load(Ordering::Relaxed) {
+                return None;
+            }
             if (step & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return None;
             }
             if let Some(pd) = prepared.get(idx as usize) {
-                accumulate_dab_on_tile(&mut tile, &ctx, *tx, *ty, pd);
+                let charged = accumulate_dab_on_tile(&mut tile, &ctx, *tx, *ty, pd);
+                local_work = local_work.saturating_add(charged);
+                if local_work >= 4096 {
+                    let prev = shared_work.fetch_add(local_work, Ordering::Relaxed);
+                    let total = prev.saturating_add(local_work);
+                    local_work = 0;
+                    if total > max_work {
+                        budget_exceeded.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+        }
+        if local_work > 0 {
+            let prev = shared_work.fetch_add(local_work, Ordering::Relaxed);
+            if prev.saturating_add(local_work) > max_work {
+                budget_exceeded.store(true, Ordering::Relaxed);
+                return None;
             }
         }
         finalize_single_tile(&ctx, *tx, *ty, &tile)
@@ -1934,6 +1978,11 @@ fn rasterize_with_transform(
         let _ = allow_parallel;
         jobs.iter().filter_map(run_tile).collect()
     };
+
+    *work = shared_work.load(Ordering::Relaxed);
+    if budget_exceeded.load(Ordering::Relaxed) || *work > max_work {
+        return Err(err("World brush render budget reached; choose a closer view or smaller output"));
+    }
 
     if tiles.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(None);

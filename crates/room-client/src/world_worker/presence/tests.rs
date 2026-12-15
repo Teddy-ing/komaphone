@@ -319,3 +319,49 @@ fn malformed_snapshot_does_not_advance_observation_or_emit_unvalidated_peers() {
     assert_eq!(state.presence.stream.as_ref().unwrap().observation, 0);
     assert!(!state.outbound.iter().any(|e| matches!(e, Event::Response { .. })));
 }
+
+#[test]
+fn ws_presence_enforces_cadence_and_broadcasts_sequence_zero() {
+    let (_root, mut state, canvas) = fixture();
+    let now = Instant::now();
+    let (senders, _receivers) = channels();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.ws = Some(super::super::WsSlot::TestSubscribed { canvas, epoch: 1, sent: std::sync::Arc::clone(&sent) });
+
+    // Send first WS presence at t=0 -> dispatches immediately.
+    state.presence_enqueue(41, sample(canvas, 1.0));
+    state.schedule_presence(&senders, now).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Enqueue another WS presence within CADENCE (52 ms) -> must be held until CADENCE elapses.
+    state.presence_enqueue(42, sample(canvas, 2.0));
+    state.schedule_presence(&senders, now + Duration::from_millis(20)).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 1, "WS presence send must respect 52 ms CADENCE");
+
+    // Once CADENCE elapses, the queued WS presence dispatches.
+    state.schedule_presence(&senders, now + CADENCE).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 2, "WS presence should dispatch after CADENCE elapses");
+
+    // Server-pushed CanvasPresence must emit sequence 0 (never tagged with outbound ws_presence_seq)
+    // so Session's evicted_presence_seq watermark cannot silently drop live remote peers.
+    let peer = wire::Peer {
+        profile: state.access.as_ref().unwrap().scope.profile,
+        device: photocraft_scene::shared::DeviceId::new(&"e".repeat(32)).unwrap(),
+        camera: photocraft_scene::coordinates::home(canvas),
+        preview: vec![],
+        cursor: None,
+        stroke: None,
+        expires_at_ms: 5000,
+    };
+    state.outbound.clear();
+    state.ws_presence_received(canvas, vec![peer]);
+    let seqs: Vec<u64> = state
+        .outbound
+        .iter()
+        .filter_map(|ev| match ev {
+            Event::Response { sequence, response: Response::Peers { peers } } if peers.len() == 1 => Some(*sequence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs, vec![0], "WS CanvasPresence broadcasts must emit sequence 0");
+}

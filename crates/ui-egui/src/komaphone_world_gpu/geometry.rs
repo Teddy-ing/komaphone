@@ -25,6 +25,9 @@ pub(super) struct SlotMeta {
     pub dynamic: bool,
     pub validated_seq: u64,
     pub scope_gen: u64,
+    pub layers_vis_gen: u64,
+    pub pending_assets: usize,
+    pub assets_gen: u64,
     pub last_frame: u64,
     pub kind: SlotKind,
     pub dynamic_sig: u64,
@@ -86,19 +89,49 @@ impl TileAtlas {
         }
     }
 
+    pub fn set_pending_assets(&mut self, layer: u32, pending_assets: usize, assets_gen: u64) {
+        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
+            meta.pending_assets = pending_assets;
+            meta.assets_gen = assets_gen;
+        }
+    }
+
     /// Allocate or reuse a GPU texture array layer for `(tile, dynamic)`.
     /// Never evicts a layer touched during `frame`; protects reserved fallback and dynamic quotas.
-    pub fn allocate(&mut self, tile: TileKey, dynamic: bool, kind: SlotKind, validated_seq: u64, scope_gen: u64, frame: u64) -> Option<u32> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate(
+        &mut self,
+        tile: TileKey,
+        dynamic: bool,
+        kind: SlotKind,
+        validated_seq: u64,
+        scope_gen: u64,
+        layers_vis_gen: u64,
+        frame: u64,
+    ) -> Option<u32> {
+        let meta = SlotMeta {
+            tile,
+            dynamic,
+            validated_seq,
+            scope_gen,
+            layers_vis_gen,
+            pending_assets: 0,
+            assets_gen: 0,
+            last_frame: frame,
+            kind,
+            dynamic_sig: 0,
+            provisional: false,
+        };
         if let Some(&existing) = self.lookup.get(&(tile, dynamic)) {
             if let Some(slot) = self.slots.get_mut(existing as usize) {
-                *slot = Some(SlotMeta { tile, dynamic, validated_seq, scope_gen, last_frame: frame, kind, dynamic_sig: 0, provisional: false });
+                *slot = Some(meta);
             }
             return Some(existing);
         }
         // 1. Prefer any completely free slot.
         if let Some(idx) = self.slots.iter().position(Option::is_none) {
             let layer = idx as u32;
-            self.slots[idx] = Some(SlotMeta { tile, dynamic, validated_seq, scope_gen, last_frame: frame, kind, dynamic_sig: 0, provisional: false });
+            self.slots[idx] = Some(meta);
             self.lookup.insert((tile, dynamic), layer);
             return Some(layer);
         }
@@ -118,7 +151,7 @@ impl TileAtlas {
         }
         let layer = victim as u32;
         if let Some(slot) = self.slots.get_mut(victim) {
-            *slot = Some(SlotMeta { tile, dynamic, validated_seq, scope_gen, last_frame: frame, kind, dynamic_sig: 0, provisional: false });
+            *slot = Some(meta);
         }
         self.lookup.insert((tile, dynamic), layer);
         Some(layer)

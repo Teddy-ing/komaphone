@@ -31,7 +31,7 @@ mod patch_cache;
 mod prefs;
 mod previews;
 
-pub use patch_cache::{new_patch_id, new_stroke_id};
+pub use patch_cache::{new_op_id, new_patch_id, new_stroke_id};
 use prefs::{CanvasPrefsSync, PendingRemotePrefs};
 pub use previews::{InvitePreview, RetainedPreview};
 
@@ -105,7 +105,7 @@ pub struct Worlds {
     worker_stopped: bool,
     local_mru_ms: BTreeMap<CanvasId, u64>,
     prefs_sync: BTreeMap<CanvasId, CanvasPrefsSync>,
-    optimistic_edits: VecDeque<(u64, CanvasId, photocraft_scene::shared::Edit)>,
+    optimistic_edits: VecDeque<(u64, CanvasId, photocraft_scene::shared::OpId, photocraft_scene::shared::Edit)>,
     patch_blobs: BTreeMap<(CanvasId, photocraft_scene::shared::media::AssetHash), Arc<Vec<u8>>>,
     patch_blobs_order: VecDeque<(CanvasId, photocraft_scene::shared::media::AssetHash)>,
     patch_blobs_bytes: usize,
@@ -168,7 +168,14 @@ impl Worlds {
                 let edits = if canvas.pending == 1 { "1 edit".to_owned() } else { format!("{} edits", canvas.pending) };
                 format!("Saved locally · {edits} waiting to sync")
             }
-            Some(canvas) => format!("Saved locally · Synced revision {}", canvas.info.revision),
+            Some(canvas) => {
+                let server_rev = self.items.iter().find(|item| item.canvas == canvas.info.canvas).map_or(canvas.info.revision, |item| item.revision);
+                if server_rev > canvas.info.revision {
+                    format!("Syncing updates ({} → {server_rev})…", canvas.info.revision)
+                } else {
+                    format!("Saved locally · Synced revision {}", canvas.info.revision)
+                }
+            }
             None if self.connected() => "Private service connected".into(),
             None => "Connect to your private service to open shared canvases; local canvases remain available".into(),
         }
@@ -231,12 +238,13 @@ pub(crate) fn now_utc_ms() -> u64 {
         0
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_optimistic_edit(
     display: &mut Arc<WorldState>,
     profile: OwnerId,
     device: DeviceId,
     epoch: u64,
-    sequence: u64,
+    op_id: photocraft_scene::shared::OpId,
     action: &photocraft_scene::shared::Edit,
 ) {
     if !matches!(
@@ -253,8 +261,6 @@ fn apply_optimistic_edit(
     }
     let Ok(seq) = display.next_sequence(device) else { return };
     let Some(rev) = display.revision.checked_add(1) else { return };
-    let synthetic_num = (1_u128 << 127) | u128::from(sequence);
-    let Ok(op_id) = photocraft_scene::shared::OpId::new(&format!("{synthetic_num:032x}")) else { return };
     let accepted = photocraft_scene::shared::AcceptedOp {
         revision: rev,
         op: photocraft_scene::shared::WorldOp {
@@ -404,12 +410,13 @@ impl Session {
             self.worlds.flight = None;
             self.worlds.invitation = None;
             self.worlds.invite_preview = None;
-            self.worlds.optimistic_edits.retain(|(_, c, _)| *c != canvas);
+            self.worlds.optimistic_edits.retain(|(_, c, _, _)| *c != canvas);
             self.worlds.assets.reset();
             for (evicted_seq, _) in self.worlds.presence_requests.drain(..) {
                 self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
             }
             self.worlds.peers.clear();
+            self.worlds.peers_received = None;
             self.worlds.members.clear();
             self.worlds.error = None;
             self.worlds.activation = self.worlds.activation.saturating_add(1);
@@ -437,22 +444,27 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
-            let sequence = worker.send(photocraft_room_client::world_worker::Command::Edit { canvas, action: action.clone() }).map_err(error)?;
-            self.worlds.pending.insert(sequence);
-            if matches!(
+            let optimistic = matches!(
                 action,
                 photocraft_scene::shared::Edit::SetStrokeVisible { .. }
                     | photocraft_scene::shared::Edit::SetMediaVisible { .. }
                     | photocraft_scene::shared::Edit::SetPatchVisible { .. }
                     | photocraft_scene::shared::Edit::UpdateLayer { .. }
                     | photocraft_scene::shared::Edit::ReorderLayers { .. }
-            ) {
-                self.worlds.optimistic_edits.push_back((sequence, canvas, action.clone()));
+            );
+            if optimistic {
+                let op_id = new_op_id()?;
+                let sequence = worker.edit_with_id(canvas, op_id, action.clone()).map_err(error)?;
+                self.worlds.pending.insert(sequence);
+                self.worlds.optimistic_edits.push_back((sequence, canvas, op_id, action.clone()));
                 if let (Some(account), Some(active)) = (self.worlds.account.as_ref(), self.worlds.active.as_mut())
                     && active.info.canvas == canvas
                 {
-                    apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, sequence, &action);
+                    apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, op_id, &action);
                 }
+            } else {
+                let sequence = worker.send(photocraft_room_client::world_worker::Command::Edit { canvas, action: action.clone() }).map_err(error)?;
+                self.worlds.pending.insert(sequence);
             }
             self.worlds.record_local_mru(canvas);
             Ok(())
@@ -487,14 +499,15 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
-            let sequence = worker.add_patch(canvas, patch.clone(), blobs).map_err(error)?;
+            let op_id = new_op_id()?;
+            let sequence = worker.add_patch_with_id(canvas, op_id, patch.clone(), blobs).map_err(error)?;
             self.worlds.pending.insert(sequence);
             let action = photocraft_scene::shared::Edit::AddPatch { patch: Box::new(patch) };
-            self.worlds.optimistic_edits.push_back((sequence, canvas, action.clone()));
+            self.worlds.optimistic_edits.push_back((sequence, canvas, op_id, action.clone()));
             if let (Some(account), Some(active)) = (self.worlds.account.as_ref(), self.worlds.active.as_mut())
                 && active.info.canvas == canvas
             {
-                apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, sequence, &action);
+                apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, op_id, &action);
             }
             self.worlds.record_local_mru(canvas);
             Ok(())
@@ -537,6 +550,7 @@ impl Session {
                 self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
             }
             self.worlds.peers.clear();
+            self.worlds.peers_received = None;
         }
         self.worlds.prune_retained_peer_previews();
     }
@@ -597,7 +611,7 @@ impl Session {
                 self.worlds.dropped_previews = self.worlds.dropped_previews.saturating_add(1);
             }
             Event::Saved { sequence, operation } => {
-                self.worlds.optimistic_edits.retain(|(seq, _, _)| *seq != sequence);
+                self.worlds.optimistic_edits.retain(|(seq, _, _, _)| *seq != sequence);
                 if !self.worlds.pending.remove(&sequence) {
                     return;
                 }
@@ -623,7 +637,7 @@ impl Session {
                 self.worlds.items.retain(|item| item.canvas != canvas);
                 self.worlds.local_mru_ms.remove(&canvas);
                 self.worlds.prefs_sync.remove(&canvas);
-                self.worlds.optimistic_edits.retain(|(_, c, _)| *c != canvas);
+                self.worlds.optimistic_edits.retain(|(_, c, _, _)| *c != canvas);
                 self.worlds.retained_peer_previews.retain(|(c, _, _), _| *c != canvas);
                 self.worlds.patch_blobs.retain(|(c, _), _| *c != canvas);
                 self.worlds.patch_blobs_order.retain(|(c, _)| *c != canvas);
@@ -638,6 +652,7 @@ impl Session {
                         self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
                     }
                     self.worlds.peers.clear();
+                    self.worlds.peers_received = None;
                     self.worlds.members.clear();
                     self.worlds.tour_playback = None;
                     self.worlds.assets.reset();
@@ -690,7 +705,7 @@ impl Session {
         self.world_asset_error(sequence, &message);
         self.worlds.pending.remove(&sequence);
         self.worlds.view_pending.remove(&sequence);
-        self.worlds.optimistic_edits.retain(|(seq, _, _)| *seq != sequence);
+        self.worlds.optimistic_edits.retain(|(seq, _, _, _)| *seq != sequence);
         if let Some(key) = self.worlds.patch_blob_requests.remove(&sequence) {
             self.worlds.pending_patch_blobs.remove(&key);
         }
@@ -751,9 +766,9 @@ impl Session {
         }
         if let Some(account) = self.worlds.account.as_ref() {
             let epoch = info.epoch;
-            for (seq, opt_canvas, action) in &self.worlds.optimistic_edits {
+            for (_, opt_canvas, op_id, action) in &self.worlds.optimistic_edits {
                 if *opt_canvas == canvas_id {
-                    apply_optimistic_edit(&mut display, account.profile, account.device, epoch, *seq, action);
+                    apply_optimistic_edit(&mut display, account.profile, account.device, epoch, *op_id, action);
                 }
             }
         }

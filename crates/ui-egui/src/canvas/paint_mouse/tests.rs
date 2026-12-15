@@ -875,3 +875,79 @@ fn behind_and_clear_are_greyed_on_the_background_layer() {
     h.state_mut().session.active_mut().unwrap().active_layer = Some(top);
     assert!(enabled(h.state(), Item::Behind) && enabled(h.state(), Item::Clear));
 }
+
+#[test]
+fn brush_picker_resize_stays_between_toolbar_and_status_bar_on_1920x1080() {
+    let toolbar_h = 92.0_f32;
+    let status_h = 26.0_f32;
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.ui.tool = Tool::Brush;
+    app.ui.world.open = true;
+    app.ui.brush_picker = Some([200.0, toolbar_h]);
+    let mut h = Harness::builder().with_size(vec2(1920.0, 1080.0)).build_ui_state(
+        move |ui, app: &mut PhotocraftApp| {
+            let ctx = ui.ctx().clone();
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            let screen = ctx.content_rect();
+            app.last_canvas_rect = egui::Rect::from_min_max(egui::pos2(screen.left(), toolbar_h), egui::pos2(screen.right(), screen.bottom() - status_h));
+            show_picker(app, &ctx);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::default());
+    h.run_steps(4);
+
+    let id = crate::brush_picker::picker_id();
+    let initial = h.ctx.memory(|m| m.area_rect(id)).expect("picker shown");
+    assert!(initial.top() >= toolbar_h - 0.5, "initial top {} must stay below toolbar {toolbar_h}", initial.top());
+
+    // Drag the bottom-right resize grip far past the bottom edge of the 1920x1080 window.
+    let grip = initial.right_bottom() - vec2(4.0, 4.0);
+    let past_bottom = egui::pos2(grip.x + 120.0, 1400.0);
+    h.event(egui::Event::PointerMoved(grip));
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: grip, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.event(egui::Event::PointerMoved(past_bottom));
+    h.run_steps(3);
+    h.event(egui::Event::PointerButton { pos: past_bottom, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+
+    let resized = h.ctx.memory(|m| m.area_rect(id)).expect("picker stays shown after resize");
+    let screen = h.ctx.content_rect();
+    assert!(resized.top() >= toolbar_h - 0.5, "resizing must never jump top edge {} above toolbar {toolbar_h}", resized.top());
+    assert!(
+        resized.bottom() <= screen.bottom() - status_h + 0.5,
+        "resizing must never overflow status bar: bottom {} > {}",
+        resized.bottom(),
+        screen.bottom() - status_h
+    );
+}
+
+#[test]
+fn tool_switch_preserves_per_tool_preset_name_without_leaking_across_tools() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.ui.tool = Tool::Smudge;
+    sync_tool_brush(&mut app);
+    app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
+    assert_eq!(app.session.tools.current_preset.as_deref(), Some("Blender Basic"));
+
+    // Switch Smudge -> Brush: Brush must NOT inherit Smudge's preset.
+    app.ui.tool = Tool::Brush;
+    sync_tool_brush(&mut app);
+    assert_eq!(app.session.tools.current_preset, None, "Brush must not inherit Smudge's preset");
+    app.run("tools.setBrush", json!({"preset": "Hard Round"})).unwrap();
+    assert_eq!(app.session.tools.current_preset.as_deref(), Some("Hard Round"));
+
+    // Switch Brush -> Smudge: Smudge restores "Blender Basic".
+    app.ui.tool = Tool::Smudge;
+    sync_tool_brush(&mut app);
+    assert_eq!(app.session.tools.current_preset.as_deref(), Some("Blender Basic"), "Smudge must restore its remembered preset");
+
+    // Switch Smudge -> Brush: Brush restores "Hard Round".
+    app.ui.tool = Tool::Brush;
+    sync_tool_brush(&mut app);
+    assert_eq!(app.session.tools.current_preset.as_deref(), Some("Hard Round"));
+}

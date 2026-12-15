@@ -358,7 +358,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
     assert!(push_start.elapsed() < Duration::from_millis(400), "WS revision wakeup too slow: {:?}", push_start.elapsed());
 
     // 3. Send presence over WS and verify CanvasPresence arrives with committed-stroke dedup.
-    let pres_seq = worker
+    let _ = worker
         .presence(Action::Presence {
             canvas,
             epoch: 1,
@@ -393,7 +393,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
         })
         .unwrap();
     wait_world(&worker, Duration::from_secs(2), |ev| match ev {
-        Event::Response { sequence, response: Response::Peers { peers } } if sequence == pres_seq && peers.len() == 1 => {
+        Event::Response { sequence: 0, response: Response::Peers { peers } } if peers.len() == 1 => {
             assert!(peers[0].stroke.is_none(), "committed stroke must be stripped from WS presence");
             assert!(peers[0].preview.is_empty());
             true

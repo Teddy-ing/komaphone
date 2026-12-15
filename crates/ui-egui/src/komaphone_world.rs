@@ -1133,12 +1133,12 @@ fn percent_slider_control(ui: &mut egui::Ui, value: &mut f32, label: &str, name:
     changed
 }
 
-const BLENDER_PRESET_BUTTONS: [(&str, &str); 5] = [
-    ("Blender Blur", "world.blender.preset.blur"),
-    ("Blender Basic", "world.blender.preset.basic"),
-    ("Blender Knife Edge", "world.blender.preset.knifeEdge"),
-    ("Blender Textured Soft", "world.blender.preset.texturedSoft"),
-    ("Blender Rake", "world.blender.preset.rake"),
+pub(crate) const BLENDER_PRESET_BUTTONS: [(&str, &str, &str); 5] = [
+    ("Blender Blur", "world.blender.preset.blur", "Blur mode — soft round tip that softens edges without pulling color"),
+    ("Blender Basic", "world.blender.preset.basic", "Dulling mode — medium-soft round tip that mixes and softens neighboring colors"),
+    ("Blender Knife Edge", "world.blender.preset.knifeEdge", "Smearing mode — crisp directional flat blade that pulls sharp paint ridges"),
+    ("Blender Textured Soft", "world.blender.preset.texturedSoft", "Smearing mode — chalky paper-textured tip for soft organic blending"),
+    ("Blender Rake", "world.blender.preset.rake", "Smearing mode — 5-bristle directional rake that streaks paint across strokes"),
 ];
 
 fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -1430,11 +1430,9 @@ fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                             ui.set_min_height(24.0);
                             ui.add(egui::Label::new(egui::RichText::new("Blenders:").color(tokens.text_dim)).selectable(false));
                             let current = app.session.tools.current_preset.clone();
-                            for (preset_name, control_id) in BLENDER_PRESET_BUTTONS {
+                            for (preset_name, control_id, tooltip) in BLENDER_PRESET_BUTTONS {
                                 let selected = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(preset_name));
-                                let resp = ui
-                                    .add_enabled(visual_editing, egui::Button::new(preset_name).selected(selected))
-                                    .on_hover_text(format!("Apply Krita-style blender preset: {preset_name}"));
+                                let resp = ui.add_enabled(visual_editing, egui::Button::new(preset_name).selected(selected)).on_hover_text(tooltip);
                                 remember(ui, control_id, &resp);
                                 if resp.clicked() && idle {
                                     app.ui.world.message = None;
@@ -1472,7 +1470,7 @@ fn brush_presets_and_settings_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui
     };
     let presets_resp = ui
         .scope(|ui| {
-            ui.set_max_width(140.0);
+            ui.set_max_width(220.0);
             ui.add_enabled(visual_editing, egui::Button::new(presets_label).selected(app.ui.brush_picker.is_some()).truncate())
         })
         .inner

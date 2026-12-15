@@ -49,6 +49,7 @@ pub struct TileBudget {
     pub dynamic_split_bytes: usize,
     pub dynamic_tile_cache_bytes: usize,
     pub decoded_media_bytes: usize,
+    pub decoded_patch_bytes: usize,
     pub disk_cache_bytes: u64,
     pub worker_threads: usize,
 }
@@ -67,6 +68,7 @@ impl TileBudget {
             dynamic_split_bytes: 64 * 1024 * 1024,
             dynamic_tile_cache_bytes: 16 * 1024 * 1024,
             decoded_media_bytes: 32 * 1024 * 1024,
+            decoded_patch_bytes: 128 * 1024 * 1024,
             disk_cache_bytes: 256 * 1024 * 1024,
             worker_threads: cores.saturating_sub(2).clamp(1, 6),
         }
@@ -85,6 +87,7 @@ impl TileBudget {
             dynamic_split_bytes: 44 * 1024 * 1024,
             dynamic_tile_cache_bytes: 12 * 1024 * 1024,
             decoded_media_bytes: 16 * 1024 * 1024,
+            decoded_patch_bytes: 64 * 1024 * 1024,
             disk_cache_bytes: 128 * 1024 * 1024,
             worker_threads: cores.saturating_sub(2).clamp(1, 4),
         }
@@ -308,8 +311,22 @@ impl DecodedPatchStore {
         self.used_bytes = 0;
     }
 
-    fn get(&self, hash: &AssetHash, role: PatchAssetRole) -> Option<DecodedPatchAsset> {
-        self.entries.get(&(*hash, patch_role_key(role))).map(|(a, _)| a.clone())
+    fn contains(&self, hash: &AssetHash, role: PatchAssetRole) -> bool {
+        self.entries.contains_key(&(*hash, patch_role_key(role)))
+    }
+
+    fn touch(&mut self, key: (AssetHash, u8)) {
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    fn get(&mut self, hash: &AssetHash, role: PatchAssetRole) -> Option<DecodedPatchAsset> {
+        let key = (*hash, patch_role_key(role));
+        let asset = self.entries.get(&key).map(|(a, _)| a.clone())?;
+        self.touch(key);
+        Some(asset)
     }
 
     fn insert(&mut self, hash: AssetHash, role: PatchAssetRole, asset: DecodedPatchAsset) {
@@ -322,6 +339,7 @@ impl DecodedPatchStore {
         }
         let key = (hash, patch_role_key(role));
         if self.entries.contains_key(&key) {
+            self.touch(key);
             return;
         }
         while self.used_bytes.saturating_add(bytes) > self.max_bytes {
@@ -341,6 +359,17 @@ impl DecodedPatchStore {
 #[cfg(not(target_arch = "wasm32"))]
 mod pool;
 
+const MAX_CHAINED_HANDOFF_STROKES: usize = 64;
+
+struct LiveHandoffEntry {
+    base_world_rev: u64,
+    strokes: BTreeSet<StrokeId>,
+    last_stroke: StrokeId,
+    seq: u64,
+    rgba8: Arc<Vec<u8>>,
+    pre_last: Option<(BTreeSet<StrokeId>, u64, Arc<Vec<u8>>)>,
+}
+
 /// Manages world-space LOD tiles across scope boundaries, dirty-rect edits,
 /// background workers, CPU LRU cache, async dynamic tile cache, dynamic split cache,
 /// and optional disk cache.
@@ -349,6 +378,8 @@ pub struct WorldTileManager {
     scope: Option<ScopeKey>,
     scope_gen: Arc<AtomicU64>,
     view_gen: Arc<AtomicU64>,
+    layers_vis_gen: u64,
+    patch_assets_gen: u64,
     dynamic_req_gen: u64,
     split_warm_gen: u64,
     scene: Option<Arc<WorldSceneIndex>>,
@@ -362,11 +393,9 @@ pub struct WorldTileManager {
     dynamic_lru: VecDeque<TileKey>,
     dynamic_bytes: usize,
     /// Bounded handoff of the most recent non-provisional local live-brush RGBA8 per tile,
-    /// keyed with the stroke ID that produced it so rapid consecutive strokes paint onto
-    /// the just-finished artwork while the static worker finishes off-thread (never double-applying
-    /// the same `StrokeId`).
-    live_handoff: BTreeMap<TileKey, (StrokeId, u64, Arc<Vec<u8>>)>,
-    live_handoff_world_rev: BTreeMap<TileKey, u64>,
+    /// tracking chained local `StrokeId`s so rapid consecutive strokes paint onto the just-finished
+    /// artwork as non-provisional exact tiles while static workers finish off-thread.
+    live_handoff: BTreeMap<TileKey, LiveHandoffEntry>,
     live_handoff_lru: VecDeque<TileKey>,
     active_stroke_tiles: BTreeSet<TileKey>,
     active_local_stroke: Option<StrokeId>,
@@ -379,7 +408,7 @@ pub struct WorldTileManager {
     #[cfg(target_arch = "wasm32")]
     media_wasm: DecodedMediaStore,
     #[cfg(target_arch = "wasm32")]
-    patches_wasm: DecodedPatchStore,
+    patches_wasm: std::sync::Mutex<DecodedPatchStore>,
     stats: TileManagerStats,
 }
 
@@ -404,7 +433,7 @@ impl WorldTileManager {
         #[cfg(not(target_arch = "wasm32"))]
         let pool = {
             let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(budget.decoded_media_bytes)));
-            let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(budget.decoded_media_bytes)));
+            let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(budget.decoded_patch_bytes)));
             pool::WorkerPool::start(pool::WorkerPoolConfig {
                 threads: budget.worker_threads,
                 scope_gen: Arc::clone(&scope_gen),
@@ -424,6 +453,8 @@ impl WorldTileManager {
             scope: None,
             scope_gen,
             view_gen,
+            layers_vis_gen: 1,
+            patch_assets_gen: 1,
             dynamic_req_gen: 1,
             split_warm_gen: 0,
             scene: None,
@@ -437,7 +468,6 @@ impl WorldTileManager {
             dynamic_lru: VecDeque::new(),
             dynamic_bytes: 0,
             live_handoff: BTreeMap::new(),
-            live_handoff_world_rev: BTreeMap::new(),
             live_handoff_lru: VecDeque::new(),
             active_stroke_tiles: BTreeSet::new(),
             active_local_stroke: None,
@@ -450,7 +480,7 @@ impl WorldTileManager {
             #[cfg(target_arch = "wasm32")]
             media_wasm: DecodedMediaStore::new(budget.decoded_media_bytes),
             #[cfg(target_arch = "wasm32")]
-            patches_wasm: DecodedPatchStore::new(budget.decoded_media_bytes),
+            patches_wasm: std::sync::Mutex::new(DecodedPatchStore::new(budget.decoded_patch_bytes)),
             stats: TileManagerStats::default(),
         }
     }
@@ -461,6 +491,14 @@ impl WorldTileManager {
 
     pub fn scope_gen(&self) -> u64 {
         self.scope_gen.load(Ordering::Acquire)
+    }
+
+    pub fn layers_vis_gen(&self) -> u64 {
+        self.layers_vis_gen
+    }
+
+    pub fn patch_assets_gen(&self) -> u64 {
+        self.patch_assets_gen
     }
 
     pub fn edit_seq(&self) -> u64 {
@@ -507,6 +545,7 @@ impl WorldTileManager {
             return;
         }
         self.hidden_layers = hidden_layers;
+        self.layers_vis_gen = self.layers_vis_gen.saturating_add(1);
         self.layers_fp = self.scene.as_ref().map(|s| s.layers_fingerprint(hidden_layers));
         self.dirty_log.invalidate_all();
         self.cpu_cache.clear();
@@ -516,9 +555,9 @@ impl WorldTileManager {
         self.dynamic_lru.clear();
         self.dynamic_bytes = 0;
         self.live_handoff.clear();
-        self.live_handoff_world_rev.clear();
         self.live_handoff_lru.clear();
         self.provisional_live_tiles.clear();
+        self.split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         #[cfg(not(target_arch = "wasm32"))]
         self.pool.sync_dirty_log(&self.dirty_log, None);
     }
@@ -558,6 +597,7 @@ impl WorldTileManager {
     pub fn purge_scope(&mut self) {
         self.scope_gen.store(NEXT_SCOPE_GEN.fetch_add(1, Ordering::AcqRel), Ordering::Release);
         self.view_gen.fetch_add(1, Ordering::AcqRel);
+        self.layers_vis_gen = self.layers_vis_gen.saturating_add(1);
         self.dynamic_req_gen = self.dynamic_req_gen.saturating_add(1);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -568,7 +608,7 @@ impl WorldTileManager {
         #[cfg(target_arch = "wasm32")]
         {
             self.media_wasm.clear();
-            self.patches_wasm.clear();
+            self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
         self.scope = None;
         self.scene = None;
@@ -583,7 +623,6 @@ impl WorldTileManager {
         self.dynamic_lru.clear();
         self.dynamic_bytes = 0;
         self.live_handoff.clear();
-        self.live_handoff_world_rev.clear();
         self.live_handoff_lru.clear();
         self.active_stroke_tiles.clear();
         self.active_local_stroke = None;
@@ -599,6 +638,9 @@ impl WorldTileManager {
     pub fn update_scene(&mut self, scene: Arc<WorldSceneIndex>, dirty_rects: Option<&[WorldRect]>) {
         let new_fp = scene.layers_fingerprint(self.hidden_layers);
         let layers_changed = self.layers_fp.is_some_and(|old| old != new_fp);
+        if layers_changed {
+            self.layers_vis_gen = self.layers_vis_gen.saturating_add(1);
+        }
         self.layers_fp = Some(new_fp);
         self.scene = Some(Arc::clone(&scene));
         let effective_dirty = if layers_changed { None } else { dirty_rects };
@@ -614,7 +656,6 @@ impl WorldTileManager {
             None => {
                 self.dirty_log.invalidate_all();
                 self.live_handoff.clear();
-                self.live_handoff_world_rev.clear();
                 self.live_handoff_lru.clear();
                 self.provisional_live_tiles.clear();
                 self.split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
@@ -629,33 +670,36 @@ impl WorldTileManager {
             return;
         }
         let mut drop_tiles = Vec::new();
-        for (&tile, (sid, _, _)) in &self.live_handoff {
+        for (&tile, entry) in &self.live_handoff {
             let phys = tile.physical_rect();
             if !rects.iter().any(|r| r.intersects(&phys)) {
                 continue;
             }
-            let stroke_still_visible = scene.world().strokes.get(sid).is_some_and(|s| s.visible);
-            if !stroke_still_visible {
-                drop_tiles.push(tile);
-                continue;
-            }
-            let handoff_rev = self.live_handoff_world_rev.get(&tile).copied().unwrap_or(0);
-            let query = scene.query_tile(tile);
-            let other_changed = query.direct.iter().any(|&obj| {
-                let Some(entry) = scene.entry(obj) else { return false };
-                entry.changed_rev > handoff_rev && obj != super::index::SceneObject::Stroke(*sid)
-            });
-            if other_changed {
+            if !self.is_handoff_chain_exact(tile, scene, entry.base_world_rev, &entry.strokes) {
                 drop_tiles.push(tile);
             }
         }
         for tile in drop_tiles {
             self.live_handoff.remove(&tile);
-            self.live_handoff_world_rev.remove(&tile);
             if let Some(pos) = self.live_handoff_lru.iter().position(|t| *t == tile) {
                 self.live_handoff_lru.remove(pos);
             }
         }
+    }
+
+    fn is_handoff_chain_exact(&self, tile: TileKey, scene: &WorldSceneIndex, base_world_rev: u64, strokes: &BTreeSet<StrokeId>) -> bool {
+        if strokes.is_empty() {
+            return false;
+        }
+        let world = scene.world();
+        if !strokes.iter().all(|sid| world.strokes.get(sid).is_some_and(|s| s.visible)) {
+            return false;
+        }
+        let query = scene.query_tile(tile);
+        !query.direct.iter().any(|&obj| {
+            let Some(entry) = scene.entry(obj) else { return false };
+            entry.changed_rev > base_world_rev && !matches!(obj, super::index::SceneObject::Stroke(sid) if strokes.contains(&sid))
+        })
     }
 
     /// Register a decoded media frame so background tile workers can composite it lock-free.
@@ -685,7 +729,8 @@ impl WorldTileManager {
             self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash, role, asset);
         }
         #[cfg(target_arch = "wasm32")]
-        self.patches_wasm.insert(hash, role, asset);
+        self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash, role, asset);
+        self.patch_assets_gen = self.patch_assets_gen.saturating_add(1);
         self.evict_pending_tiles();
     }
 
@@ -699,10 +744,10 @@ impl WorldTileManager {
     pub fn has_patch_asset(&self, hash: &AssetHash, role: PatchAssetRole) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash, role).is_some()
+            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(hash, role)
         }
         #[cfg(target_arch = "wasm32")]
-        self.patches_wasm.get(hash, role).is_some()
+        self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(hash, role)
     }
 
     /// List all uncached `(hash, byte_len, pixel_w, pixel_h, role)` blobs referenced by visible
@@ -800,11 +845,10 @@ impl WorldTileManager {
         {
             return;
         }
-        if let Some((_, handoff_seq, _)) = self.live_handoff.get(&tile)
-            && entry.validated_seq > *handoff_seq
+        if let Some(handoff) = self.live_handoff.get(&tile)
+            && entry.validated_seq > handoff.seq
         {
             self.live_handoff.remove(&tile);
-            self.live_handoff_world_rev.remove(&tile);
             if let Some(pos) = self.live_handoff_lru.iter().position(|t| *t == tile) {
                 self.live_handoff_lru.remove(pos);
             }
@@ -848,8 +892,28 @@ impl WorldTileManager {
             return;
         }
         let max_entries = if self.budget.gpu_layers >= GPU_LAYERS_DESKTOP { 128usize } else { 64usize };
-        let already = self.live_handoff.contains_key(&tile);
-        if !already {
+        let world_rev = self.scene.as_ref().map_or(0, |s| s.world().revision);
+        if let Some(existing) = self.live_handoff.get_mut(&tile) {
+            if existing.last_stroke == stroke_id {
+                existing.seq = base_seq;
+                existing.rgba8 = rgba8;
+            } else if existing.seq >= self.dirty_log.full_invalidation_seq && existing.strokes.len() < MAX_CHAINED_HANDOFF_STROKES {
+                existing.pre_last = Some((existing.strokes.clone(), existing.seq, Arc::clone(&existing.rgba8)));
+                existing.strokes.insert(stroke_id);
+                existing.last_stroke = stroke_id;
+                existing.seq = base_seq;
+                existing.rgba8 = rgba8;
+            } else {
+                *existing = LiveHandoffEntry {
+                    base_world_rev: world_rev,
+                    strokes: BTreeSet::from([stroke_id]),
+                    last_stroke: stroke_id,
+                    seq: base_seq,
+                    rgba8,
+                    pre_last: None,
+                };
+            }
+        } else {
             let mut scanned = 0usize;
             let len = self.live_handoff_lru.len();
             while self.live_handoff.len() >= max_entries && scanned < len {
@@ -862,24 +926,52 @@ impl WorldTileManager {
                     continue;
                 }
                 self.live_handoff.remove(&oldest);
-                self.live_handoff_world_rev.remove(&oldest);
             }
+            self.live_handoff.insert(
+                tile,
+                LiveHandoffEntry {
+                    base_world_rev: world_rev,
+                    strokes: BTreeSet::from([stroke_id]),
+                    last_stroke: stroke_id,
+                    seq: base_seq,
+                    rgba8,
+                    pre_last: None,
+                },
+            );
         }
-        let world_rev = self.scene.as_ref().map_or(0, |s| s.world().revision);
-        self.live_handoff.insert(tile, (stroke_id, base_seq, rgba8));
-        self.live_handoff_world_rev.insert(tile, world_rev);
         if let Some(pos) = self.live_handoff_lru.iter().position(|t| *t == tile) {
             self.live_handoff_lru.remove(pos);
         }
         self.live_handoff_lru.push_back(tile);
     }
 
+    #[cfg(test)]
     fn get_live_handoff_for_next_stroke(&self, tile: TileKey, current_stroke_id: StrokeId) -> Option<(u64, Arc<Vec<u8>>)> {
-        let (sid, base_seq, rgba8) = self.live_handoff.get(&tile)?;
-        if *sid == current_stroke_id || *base_seq < self.dirty_log.full_invalidation_seq {
+        let entry = self.live_handoff.get(&tile)?;
+        if entry.strokes.contains(&current_stroke_id) || entry.seq < self.dirty_log.full_invalidation_seq {
             return None;
         }
-        Some((*base_seq, Arc::clone(rgba8)))
+        Some((entry.seq, Arc::clone(&entry.rgba8)))
+    }
+
+    fn get_live_handoff_for_stroke(&self, tile: TileKey, current_stroke_id: StrokeId, scene: &WorldSceneIndex) -> Option<(u64, Arc<Vec<u8>>, bool)> {
+        let entry = self.live_handoff.get(&tile)?;
+        if entry.seq < self.dirty_log.full_invalidation_seq {
+            return None;
+        }
+        if entry.last_stroke == current_stroke_id {
+            let (pre_strokes, pre_seq, pre_rgba8) = entry.pre_last.as_ref()?;
+            if *pre_seq < self.dirty_log.full_invalidation_seq {
+                return None;
+            }
+            let exact = self.is_handoff_chain_exact(tile, scene, entry.base_world_rev, pre_strokes);
+            return Some((*pre_seq, Arc::clone(pre_rgba8), exact));
+        }
+        if entry.strokes.contains(&current_stroke_id) {
+            return None;
+        }
+        let exact = self.is_handoff_chain_exact(tile, scene, entry.base_world_rev, &entry.strokes);
+        Some((entry.seq, Arc::clone(&entry.rgba8), exact))
     }
 
     fn cpu_cache_has_lod(&self, lod: u8) -> bool {
@@ -969,6 +1061,10 @@ impl WorldTileManager {
                 let Some(cand) = self.collect_cpu_fallback_for_lod(tile, child_lod, max_q) else {
                     continue;
                 };
+                // Never prefer an incomplete child set over a complete coarse ancestor or white cutout.
+                if !cand.full {
+                    continue;
+                }
                 let take_children = best_sources.as_ref().is_none_or(|b| (cand.valid, cand.full, cand.min_seq) > (b.valid, b.full, b.min_seq));
                 if take_children {
                     best_sources = Some(cand);
@@ -979,21 +1075,41 @@ impl WorldTileManager {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if best_sources.is_none()
+        if best_sources.as_ref().is_none_or(|b| !b.full)
             && let Some(dir) = self.pool.disk_dir()
             && std::fs::read_dir(dir).ok().is_some_and(|mut entries| entries.next().is_some())
         {
             for f_lod in (tile.lod + 1)..=MAX_TILE_LOD {
-                if let Some(cand) = self.collect_disk_fallback_for_lod(tile, f_lod, 4) {
-                    return Some(cand);
+                let Some(cand) = self.collect_disk_fallback_for_lod(tile, f_lod, 4) else {
+                    continue;
+                };
+                let cand_rank = (cand.valid, cand.full, cand.min_seq);
+                let better =
+                    best_sources.as_ref().is_none_or(|b| (cand_rank, std::cmp::Reverse(f_lod)) > ((b.valid, b.full, b.min_seq), std::cmp::Reverse(b.lod)));
+                if better {
+                    let is_valid = cand.valid;
+                    best_sources = Some(cand);
+                    if is_valid {
+                        return best_sources;
+                    }
                 }
             }
             for (delta, max_q) in [(1u8, 16usize), (2u8, 64usize)] {
                 let Some(child_lod) = tile.lod.checked_sub(delta) else {
                     break;
                 };
-                if let Some(cand) = self.collect_disk_fallback_for_lod(tile, child_lod, max_q) {
-                    return Some(cand);
+                let Some(cand) = self.collect_disk_fallback_for_lod(tile, child_lod, max_q) else {
+                    continue;
+                };
+                if !cand.full {
+                    continue;
+                }
+                let take_children = best_sources.as_ref().is_none_or(|b| (cand.valid, cand.full, cand.min_seq) > (b.valid, b.full, b.min_seq));
+                if take_children {
+                    best_sources = Some(cand);
+                    if best_sources.as_ref().is_some_and(|b| b.valid) {
+                        return best_sources;
+                    }
                 }
             }
         }
@@ -1006,6 +1122,9 @@ impl WorldTileManager {
     /// Prevents live drawing from ever flashing blank white when entering a freshly zoomed tile.
     pub fn synthesize_fallback_rgba8(&self, tile: TileKey) -> Option<Arc<Vec<u8>>> {
         let FallbackCandidate { lod: src_lod, sources, .. } = self.find_fallback_candidate(tile)?;
+        if sources.is_empty() {
+            return None;
+        }
         let side = TILE_PHYSICAL as usize;
         let pt = pixel_ticks(tile.lod);
         let span = tile_span(tile.lod);
@@ -1021,7 +1140,9 @@ impl WorldTileManager {
         }
         let mut out = vec![255u8; TILE_RGBA_BYTES];
         let mut sampled_any = false;
-        let max_idx = i128::from(TILE_PHYSICAL.saturating_sub(1));
+        let max_coord = f64::from(TILE_PHYSICAL.saturating_sub(1));
+        let pt_f = pt as f64;
+        let src_pt_f = src_pt as f64;
 
         for py in 0..side {
             let wy = oy.saturating_add((py as i128).saturating_mul(pt)).saturating_add(half_pt);
@@ -1030,18 +1151,46 @@ impl WorldTileManager {
             for px in 0..side {
                 let wx = ox.saturating_add((px as i128).saturating_mul(pt)).saturating_add(half_pt);
                 let ftx = wx.div_euclid(src_span);
-                let key = TileKey { lod: src_lod, tx: ftx, ty: fty };
-                let Some((_, src_rgba)) = sources.iter().find(|(k, _)| *k == key) else {
+                let exact_key = TileKey { lod: src_lod, tx: ftx, ty: fty };
+                let chosen = sources
+                    .iter()
+                    .find(|(k, _)| *k == exact_key)
+                    .or_else(|| sources.iter().min_by_key(|(k, _)| k.tx.abs_diff(ftx).saturating_add(k.ty.abs_diff(fty))));
+                let Some((src_key, src_rgba)) = chosen else {
                     continue;
                 };
-                let f_ox = ftx.saturating_mul(src_span).saturating_sub(src_apron);
-                let f_oy = fty.saturating_mul(src_span).saturating_sub(src_apron);
-                let sx = wx.saturating_sub(f_ox).div_euclid(src_pt).clamp(0, max_idx) as usize;
-                let sy = wy.saturating_sub(f_oy).div_euclid(src_pt).clamp(0, max_idx) as usize;
-                let src_off = (sy * side + sx) * 4;
+                let f_ox = src_key.tx.saturating_mul(src_span).saturating_sub(src_apron);
+                let f_oy = src_key.ty.saturating_mul(src_span).saturating_sub(src_apron);
+                let fx = (((ox.saturating_sub(f_ox)) as f64 + (px as f64 + 0.5) * pt_f) / src_pt_f - 0.5).clamp(0.0, max_coord);
+                let fy = (((oy.saturating_sub(f_oy)) as f64 + (py as f64 + 0.5) * pt_f) / src_pt_f - 0.5).clamp(0.0, max_coord);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(side - 1);
+                let y1 = (y0 + 1).min(side - 1);
+                let tx_w = (fx - x0 as f64) as f32;
+                let ty_w = (fy - y0 as f64) as f32;
+                let w00 = (1.0 - tx_w) * (1.0 - ty_w);
+                let w10 = tx_w * (1.0 - ty_w);
+                let w01 = (1.0 - tx_w) * ty_w;
+                let w11 = tx_w * ty_w;
+                let sample = |sx: usize, sy: usize| -> [f32; 4] {
+                    let off = (sy * side + sx) * 4;
+                    match src_rgba.get(off..off + 4) {
+                        Some(p) => [f32::from(p[0]), f32::from(p[1]), f32::from(p[2]), f32::from(p[3])],
+                        None => [255.0; 4],
+                    }
+                };
+                let p00 = sample(x0, y0);
+                let p10 = sample(x1, y0);
+                let p01 = sample(x0, y1);
+                let p11 = sample(x1, y1);
+                let a = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11).round().clamp(0.0, 255.0) as u8;
+                let r = ((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11).round().clamp(0.0, 255.0) as u8).min(a);
+                let g = ((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11).round().clamp(0.0, 255.0) as u8).min(a);
+                let b = ((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11).round().clamp(0.0, 255.0) as u8).min(a);
                 let dst_off = row_off + px * 4;
-                if let (Some(src), Some(dst)) = (src_rgba.get(src_off..src_off + 4), out.get_mut(dst_off..dst_off + 4)) {
-                    dst.copy_from_slice(src);
+                if let Some(dst) = out.get_mut(dst_off..dst_off + 4) {
+                    dst.copy_from_slice(&[r, g, b, a]);
                     sampled_any = true;
                 }
             }
@@ -1177,7 +1326,8 @@ impl WorldTileManager {
                 if self.get_valid_dynamic_tile(tile, dynamic_sig).is_some_and(|c| c.pending_assets == 0) {
                     continue;
                 }
-                let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+                let patch_lookup =
+                    |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
                 let params = TileComposeParams {
                     index: &scene,
                     tile,
@@ -1388,7 +1538,8 @@ impl WorldTileManager {
                 if self.get_valid_cpu_tile(tkey).is_some() {
                     continue;
                 }
-                let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+                let patch_lookup =
+                    |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
                 let params = TileComposeParams {
                     index: &scene,
                     tile: tkey,
@@ -1465,7 +1616,8 @@ impl WorldTileManager {
         #[cfg(not(target_arch = "wasm32"))]
         let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
         #[cfg(target_arch = "wasm32")]
-        let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+        let patch_lookup =
+            |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
 
         let params = TileComposeParams {
             index: &scene,
@@ -1520,7 +1672,8 @@ impl WorldTileManager {
         #[cfg(not(target_arch = "wasm32"))]
         let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
         #[cfg(target_arch = "wasm32")]
-        let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+        let patch_lookup =
+            |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
         let params = TileComposeParams {
             index: &scene,
             tile,
@@ -1614,7 +1767,8 @@ impl WorldTileManager {
             if let Some((tile, _, elapsed_ms, split_devices)) = urgent.first()
                 && !split_devices.is_empty()
             {
-                let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+                let patch_lookup =
+                    |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
                 let params = TileComposeParams {
                     index: &scene,
                     tile: *tile,
@@ -1711,7 +1865,8 @@ impl WorldTileManager {
             let patch_lookup =
                 |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
             #[cfg(target_arch = "wasm32")]
-            let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+            let patch_lookup =
+                |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
             let params = TileComposeParams {
                 index: &scene,
                 tile,
@@ -1831,7 +1986,8 @@ impl WorldTileManager {
             let patch_lookup =
                 |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
             #[cfg(target_arch = "wasm32")]
-            let patch_lookup = |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.get(&hash, role));
+            let patch_lookup =
+                |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
             let params = TileComposeParams {
                 index: &scene,
                 tile,
@@ -1881,11 +2037,10 @@ impl WorldTileManager {
             if let Some(disk_cpu) = self.try_load_exact_disk_tile(scene, cur_seq, tile) {
                 return (tile, Some(disk_cpu.rgba8), false, true, live_brush);
             }
-            let fallback = self
-                .get_live_handoff_for_next_stroke(tile, local_stroke_id)
-                .map(|(_, b)| b)
-                .or_else(|| self.get_any_cpu_tile(tile).map(|c| c.rgba8))
-                .or_else(|| self.synthesize_fallback_rgba8(tile));
+            if let Some((_, handoff_rgba8, exact)) = self.get_live_handoff_for_stroke(tile, local_stroke_id, scene) {
+                return (tile, Some(handoff_rgba8), false, exact, live_brush);
+            }
+            let fallback = self.get_any_cpu_tile(tile).map(|c| c.rgba8).or_else(|| self.synthesize_fallback_rgba8(tile));
             return (tile, fallback, false, false, live_brush);
         }
         if let Some(cpu) = self.get_valid_cpu_tile(tile) {
@@ -1896,12 +2051,10 @@ impl WorldTileManager {
         }
         let stale_cpu = self.get_any_cpu_tile(tile);
         let cpu_seq = stale_cpu.as_ref().map_or(0, |c| c.validated_seq);
-        let fallback = self
-            .get_live_handoff_for_next_stroke(tile, local_stroke_id)
-            .filter(|(h_seq, _)| *h_seq >= cpu_seq)
-            .map(|(_, b)| b)
-            .or_else(|| stale_cpu.map(|c| c.rgba8))
-            .or_else(|| self.synthesize_fallback_rgba8(tile));
+        if let Some((_, handoff_rgba8, exact)) = self.get_live_handoff_for_stroke(tile, local_stroke_id, scene).filter(|(h_seq, _, _)| *h_seq >= cpu_seq) {
+            return (tile, Some(handoff_rgba8), true, exact, live_brush);
+        }
+        let fallback = stale_cpu.map(|c| c.rgba8).or_else(|| self.synthesize_fallback_rgba8(tile));
         (tile, fallback, true, false, live_brush)
     }
 

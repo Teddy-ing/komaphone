@@ -485,6 +485,12 @@ impl SmudgeSession {
         &self.touched_mask
     }
 
+    /// Per-pixel accumulated patch premultiplied RGBA (row-major over `canvas.rect()`).
+    #[inline]
+    pub fn patch_accum(&self) -> &[[f32; 4]] {
+        &self.patch_accum
+    }
+
     /// Union of all canvas rectangles touched by dabs so far (`Rect::EMPTY` if none).
     #[inline]
     pub fn dirty_bounds(&self) -> Rect {

@@ -436,3 +436,29 @@ fn preview_scale_is_clamped_to_its_range() {
     assert_eq!(grid_cell_width(52.0, 0.0), 26.0);
     assert_eq!(grid_cell_width(52.0, f32::INFINITY), 52.0);
 }
+
+#[test]
+fn brush_search_zero_matches_shows_empty_state_and_clear_button_resets_filter() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.ui.tool = crate::state::Tool::Brush;
+    app.ui.brush_picker = Some([120.0, 120.0]);
+    app.ui.brush_picker_list.filter = "zzzz-nonexistent-brush".into();
+    let mut h = Harness::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            let ctx = ui.ctx().clone();
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            crate::paint_mouse::show_picker(app, &ctx);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+
+    assert!(h.query_by_label("No matching brushes").is_some(), "empty state label must render on zero search matches");
+    h.get_by_role_and_label(Role::Button, "Clear Brush Search").click();
+    h.run_steps(3);
+    assert!(h.state().ui.brush_picker_list.filter.is_empty(), "clicking clear button must reset filter");
+    assert!(h.query_by_label("No matching brushes").is_none(), "clearing filter hides empty-state label");
+}

@@ -31,14 +31,6 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let section = egui::CollapsingHeader::new("Layers").id_salt("world-layers-section").default_open(true).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
 
-        let active_locked = layers.get(usize::from(active_layer)).is_some_and(|l| l.locked);
-        let active_hidden = (hidden_mask & (1u8 << active_layer)) != 0;
-        if active_locked {
-            ui.add(egui::Label::new(egui::RichText::new("Layer is locked").color(tokens.warning).size(11.5)).selectable(false));
-        } else if active_hidden {
-            ui.add(egui::Label::new(egui::RichText::new("This layer is hidden in your view").color(tokens.warning).size(11.5)).selectable(false));
-        }
-
         // Selected-layer shared opacity slider + inline rename trigger.
         if let Some(selected_layer) = layers.get(usize::from(active_layer)) {
             let committed_opacity = selected_layer.opacity.clamp(0.0, 1.0);
@@ -234,6 +226,18 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                     }
                 });
             });
+        }
+
+        // Render active-layer lock/hidden notices below the fixed 8-layer stack so toggling
+        // visibility never shifts layer rows vertically underneath the pointer.
+        let active_locked = layers.get(usize::from(active_layer)).is_some_and(|l| l.locked);
+        let active_hidden = (hidden_mask & (1u8 << active_layer)) != 0;
+        if active_locked {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(egui::RichText::new("Layer is locked").color(tokens.warning).size(11.5)).selectable(false));
+        } else if active_hidden {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(egui::RichText::new("This layer is hidden in your view").color(tokens.warning).size(11.5)).selectable(false));
         }
 
         if let Some(act) = action {

@@ -412,6 +412,10 @@ impl WorldOutbox {
 
     pub fn enqueue(&mut self, lease: &Activation, canvas: CanvasId, action: Edit) -> Result<WorldOp> {
         let id = OpId::new(&crate::store::random_hex(16)?).map_err(|e| invalid(&e.to_string()))?;
+        self.enqueue_with_id(lease, canvas, id, action)
+    }
+
+    pub fn enqueue_with_id(&mut self, lease: &Activation, canvas: CanvasId, id: OpId, action: Edit) -> Result<WorldOp> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
         let grant: Option<(u64, u64, i64)> = tx

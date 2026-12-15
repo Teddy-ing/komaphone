@@ -113,6 +113,7 @@ pub struct WorldGpu {
     quads: TileQuadBatch,
     pub(super) targets: Option<Targets>,
     pub(super) last_scope_gen: u64,
+    pub(super) last_layers_vis_gen: u64,
     pub(super) last_lod: Option<u8>,
     pub(super) last_zoom_sample: Option<(u8, f64)>,
     pub(super) rapid_zoom_prefetch_frames: u8,
@@ -166,6 +167,7 @@ impl WorldGpu {
 
     pub fn purge_slots(&mut self) {
         self.atlas.clear();
+        self.last_layers_vis_gen = 0;
         self.last_lod = None;
         self.last_zoom_sample = None;
         self.rapid_zoom_prefetch_frames = 0;
@@ -217,6 +219,7 @@ impl WorldGpu {
         if self.last_scope_gen != scope_gen {
             self.atlas.clear();
             self.last_scope_gen = scope_gen;
+            self.last_layers_vis_gen = 0;
             self.last_lod = None;
             self.last_zoom_sample = None;
             self.rapid_zoom_prefetch_frames = 0;
@@ -308,14 +311,18 @@ impl WorldGpu {
         let mut missing_no_fallback = Vec::new();
         let mut async_jobs_to_schedule: Vec<(TileKey, u64, u64)> = Vec::new();
         let edit_seq = mgr.edit_seq();
+        let layers_vis_gen = mgr.layers_vis_gen();
+        let patch_assets_gen = mgr.patch_assets_gen();
+        let layers_vis_changed = self.last_layers_vis_gen != 0 && self.last_layers_vis_gen != layers_vis_gen;
         if let Some(scene) = mgr.scene() {
             let world = scene.world();
             let vis_count = visible_object_count(world);
             let total_count = world.strokes.len().saturating_add(world.media.len()).saturating_add(world.patches.len());
             if !retain_stale_for_review
-                && self.last_edit_seq != 0
-                && edit_seq != self.last_edit_seq
-                && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)
+                && (layers_vis_changed
+                    || (self.last_edit_seq != 0
+                        && edit_seq != self.last_edit_seq
+                        && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)))
             {
                 self.begin_undo_barrier(edit_seq);
             }
@@ -323,7 +330,10 @@ impl WorldGpu {
             self.last_world_rev = world.revision;
             self.last_visible_objects = vis_count;
             self.last_total_objects = total_count;
+        } else if !retain_stale_for_review && layers_vis_changed {
+            self.begin_undo_barrier(edit_seq);
         }
+        self.last_layers_vis_gen = layers_vis_gen;
         if retain_stale_for_review {
             self.undo_barrier_target_seq = None;
             self.held_undo_frames = 0;
@@ -338,6 +348,7 @@ impl WorldGpu {
                 mgr,
                 view,
                 scope_gen,
+                layers_vis_gen,
                 edit_seq,
                 frame,
                 elapsed_ms,
@@ -355,6 +366,7 @@ impl WorldGpu {
             mgr,
             view,
             scope_gen,
+            layers_vis_gen,
             edit_seq,
             frame,
             elapsed_ms,
@@ -380,6 +392,7 @@ impl WorldGpu {
             mgr,
             view,
             scope_gen,
+            layers_vis_gen,
             edit_seq,
             frame,
             elapsed_ms,
@@ -411,9 +424,11 @@ impl WorldGpu {
 
         // 3. Static tiles (non-dynamic visible tiles).
         for &tile in &static_visible {
-            // 3a. Check resident GPU static slot.
+            // 3a. Check resident GPU static slot (refuse incomplete pending_assets > 0 or mismatched layers_vis_gen).
             if let Some((layer, meta)) = self.atlas.get_slot(tile, false, frame)
                 && meta.scope_gen == scope_gen
+                && meta.layers_vis_gen == layers_vis_gen
+                && meta.pending_assets == 0
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
                 self.atlas.update_validated_seq(layer, mgr.edit_seq());
@@ -422,11 +437,24 @@ impl WorldGpu {
             }
 
             // 3b. Check ready CPU cache (respecting per-frame upload cap).
-            if static_uploads_used < self.budget.max_uploads_per_frame
-                && let Some(cpu_tile) = mgr.get_valid_cpu_tile(tile)
-            {
+            if let Some(cpu_tile) = mgr.get_valid_cpu_tile(tile) {
                 pending_assets = pending_assets.saturating_add(cpu_tile.pending_assets);
-                if let Some(layer) = self.atlas.allocate(tile, false, SlotKind::Static, cpu_tile.validated_seq, scope_gen, frame) {
+                if cpu_tile.pending_assets > 0
+                    && let Some((_, meta)) = self.atlas.peek_slot(tile, false)
+                    && meta.scope_gen == scope_gen
+                    && meta.layers_vis_gen == layers_vis_gen
+                    && meta.validated_seq == cpu_tile.validated_seq
+                    && meta.pending_assets == cpu_tile.pending_assets
+                    && meta.assets_gen == patch_assets_gen
+                    && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
+                {
+                    self.quads.push_tile(tile, layer, view)?;
+                    continue;
+                }
+                if static_uploads_used < self.budget.max_uploads_per_frame
+                    && let Some(layer) = self.atlas.allocate(tile, false, SlotKind::Static, cpu_tile.validated_seq, scope_gen, layers_vis_gen, frame)
+                {
+                    self.atlas.set_pending_assets(layer, cpu_tile.pending_assets, patch_assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: cpu_tile.rgba8 });
                     static_uploads_used += 1;
                     self.quads.push_tile(tile, layer, view)?;
@@ -443,6 +471,7 @@ impl WorldGpu {
                 tile,
                 view,
                 scope_gen,
+                layers_vis_gen,
                 frame,
                 undo_barrier_active,
                 &mut uploads,
@@ -537,6 +566,7 @@ impl WorldGpu {
         mgr: &mut WorldTileManager,
         view: &Viewport,
         scope_gen: u64,
+        layers_vis_gen: u64,
         edit_seq: u64,
         frame: u64,
         elapsed_ms: u64,
@@ -556,6 +586,7 @@ impl WorldGpu {
             if dyn_sig != 0
                 && let Some((layer, meta)) = self.atlas.get_slot(tile, true, frame)
                 && meta.scope_gen == scope_gen
+                && meta.layers_vis_gen == layers_vis_gen
                 && meta.dynamic_sig == dyn_sig
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
@@ -571,7 +602,7 @@ impl WorldGpu {
                 pending_assets = pending_assets.saturating_add(composed.pending_assets.len());
                 let rgba8 = Arc::new(composed.rgba8);
                 let cached_sig = if composed.pending_assets.is_empty() { dyn_sig } else { 0 };
-                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, edit_seq, scope_gen, frame) {
+                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, edit_seq, scope_gen, layers_vis_gen, frame) {
                     self.atlas.set_dynamic_sig(layer, cached_sig);
                     self.atlas.set_provisional(layer, false);
                     uploads.push(PendingUpload { layer, rgba8 });
@@ -588,6 +619,7 @@ impl WorldGpu {
         mgr: &mut WorldTileManager,
         view: &Viewport,
         scope_gen: u64,
+        layers_vis_gen: u64,
         edit_seq: u64,
         frame: u64,
         elapsed_ms: u64,
@@ -619,6 +651,7 @@ impl WorldGpu {
             if dyn_sig != 0
                 && let Some((layer, meta)) = self.atlas.get_slot(tile, true, frame)
                 && meta.scope_gen == scope_gen
+                && meta.layers_vis_gen == layers_vis_gen
                 && meta.dynamic_sig == dyn_sig
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
@@ -670,7 +703,20 @@ impl WorldGpu {
                 if !is_provisional && composed.pending_assets.is_empty() && !composed.used_stale_anim_cache {
                     mgr.record_live_handoff(tile, lsid, edit_seq, Arc::clone(&rgba8));
                 }
-                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, edit_seq, scope_gen, frame) {
+                // Avoid overwriting a resident non-blank GPU slot with a missing-base white
+                // dynamic tile while static workers reload the cold CPU base.
+                if mgr.is_live_tile_provisional(tile) {
+                    let resident_dyn =
+                        self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen && !m.provisional);
+                    let resident_stat = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
+                    if let Some((_, meta)) = resident_dyn.or(resident_stat)
+                        && let Some((layer, _)) = self.atlas.get_slot(tile, meta.dynamic, frame)
+                    {
+                        self.quads.push_tile(tile, layer, view)?;
+                        continue;
+                    }
+                }
+                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, edit_seq, scope_gen, layers_vis_gen, frame) {
                     self.atlas.set_dynamic_sig(layer, cached_sig);
                     self.atlas.set_provisional(layer, is_provisional);
                     uploads.push(PendingUpload { layer, rgba8 });
@@ -731,21 +777,22 @@ impl WorldGpu {
         tile: TileKey,
         view: &Viewport,
         scope_gen: u64,
+        layers_vis_gen: u64,
         frame: u64,
         undo_barrier_active: bool,
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
         fallback_child_quads_remaining: &mut usize,
     ) -> Result<FallbackResult> {
-        let stat_peek = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen);
-        let dyn_peek = self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen);
+        let stat_peek = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
+        let dyn_peek = self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
         let dyn_fresher_than_stat =
             dyn_peek.is_some_and(|(_, dmeta)| !dmeta.provisional && stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq));
         if dyn_fresher_than_stat
             && let Some((_, dmeta)) = dyn_peek
             && (undo_barrier_active
                 || mgr.is_tile_valid_at(tile, dmeta.validated_seq)
-                || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, dmeta.validated_seq))
+                || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, layers_vis_gen, dmeta.validated_seq))
             && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
         {
             self.quads.push_tile(tile, layer, view)?;
@@ -754,14 +801,14 @@ impl WorldGpu {
         if let Some((_, smeta)) = stat_peek
             && (undo_barrier_active
                 || mgr.is_tile_valid_at(tile, smeta.validated_seq)
-                || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, smeta.validated_seq))
+                || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, layers_vis_gen, smeta.validated_seq))
             && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
         {
             // Hold the tile's own previous resident VRAM pixels instead of flashing white!
             self.quads.push_tile(tile, layer, view)?;
             return Ok(FallbackResult { drew_any: true, fully_covered: true });
         }
-        let fb = self.try_draw_fallback(mgr, tile, view, scope_gen, frame, uploads, static_uploads_used, fallback_child_quads_remaining)?;
+        let fb = self.try_draw_fallback(mgr, tile, view, scope_gen, layers_vis_gen, frame, uploads, static_uploads_used, fallback_child_quads_remaining)?;
         if fb.drew_any {
             return Ok(fb);
         }
@@ -786,6 +833,7 @@ impl WorldGpu {
         mgr: &mut WorldTileManager,
         view: &Viewport,
         scope_gen: u64,
+        layers_vis_gen: u64,
         edit_seq: u64,
         frame: u64,
         elapsed_ms: u64,
@@ -800,6 +848,7 @@ impl WorldGpu {
         fallback_child_quads_remaining: &mut usize,
     ) -> Result<AsyncDynCounts> {
         let mut counts = AsyncDynCounts::default();
+        let patch_assets_gen = mgr.patch_assets_gen();
         for &tile in async_dynamic_tiles {
             let phys = tile.physical_rect();
             let dyn_sig = compute_dynamic_tile_sig(scope_gen, edit_seq, None, 0, phys, dynamic_items);
@@ -808,6 +857,8 @@ impl WorldGpu {
             if dyn_sig != 0
                 && let Some((layer, meta)) = self.atlas.get_slot(tile, true, frame)
                 && meta.scope_gen == scope_gen
+                && meta.layers_vis_gen == layers_vis_gen
+                && meta.pending_assets == 0
                 && meta.dynamic_sig == dyn_sig
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
@@ -821,9 +872,10 @@ impl WorldGpu {
                 && let Some(dyn_cpu) = mgr.get_valid_dynamic_tile(tile, dyn_sig)
             {
                 counts.pending_assets = counts.pending_assets.saturating_add(dyn_cpu.pending_assets);
-                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, dyn_cpu.validated_seq, scope_gen, frame) {
+                if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, dyn_cpu.validated_seq, scope_gen, layers_vis_gen, frame) {
                     let cached_sig = if dyn_cpu.pending_assets == 0 { dyn_sig } else { 0 };
                     self.atlas.set_dynamic_sig(layer, cached_sig);
+                    self.atlas.set_pending_assets(layer, dyn_cpu.pending_assets, patch_assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: dyn_cpu.rgba8 });
                     *async_dyn_uploads_used += 1;
                     self.quads.push_tile(tile, layer, view)?;
@@ -838,6 +890,7 @@ impl WorldGpu {
             // Prefer the last valid GPU dynamic slot for this scope & edit_seq (seamless animation tick).
             if let Some((layer, meta)) = self.atlas.get_slot(tile, true, frame)
                 && meta.scope_gen == scope_gen
+                && meta.layers_vis_gen == layers_vis_gen
                 && !meta.provisional
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
@@ -847,9 +900,10 @@ impl WorldGpu {
             // Next prefer any valid-edit_seq previous dynamic frame still in CPU cache.
             if *async_dyn_uploads_used < self.budget.max_uploads_per_frame
                 && let Some(prev_dyn) = mgr.get_any_valid_dynamic_tile(tile)
-                && let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, prev_dyn.validated_seq, scope_gen, frame)
+                && let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, prev_dyn.validated_seq, scope_gen, layers_vis_gen, frame)
             {
                 self.atlas.set_dynamic_sig(layer, prev_dyn.dynamic_sig);
+                self.atlas.set_pending_assets(layer, prev_dyn.pending_assets, patch_assets_gen);
                 uploads.push(PendingUpload { layer, rgba8: prev_dyn.rgba8 });
                 *async_dyn_uploads_used += 1;
                 self.quads.push_tile(tile, layer, view)?;
@@ -863,6 +917,7 @@ impl WorldGpu {
                 tile,
                 view,
                 scope_gen,
+                layers_vis_gen,
                 frame,
                 undo_barrier_active,
                 uploads,
@@ -994,7 +1049,7 @@ impl WorldGpu {
             })
             .map_err(|e| e.to_string())?;
             pending_assets.extend(composed.pending_assets);
-            let layer = self.atlas.allocate(tile, false, SlotKind::Static, frame, frame, frame).ok_or("GPU tile array exhausted for visible viewport")?;
+            let layer = self.atlas.allocate(tile, false, SlotKind::Static, frame, frame, 0, frame).ok_or("GPU tile array exhausted for visible viewport")?;
             uploads.push(PendingUpload { layer, rgba8: Arc::new(composed.rgba8) });
             self.quads.push_tile(tile, layer, view)?;
         }

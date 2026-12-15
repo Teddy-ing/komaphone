@@ -18,6 +18,20 @@ impl WorldOutbox {
     /// Atomically persist all referenced local patch PNG blobs (`uploaded = 0` when new) and enqueue
     /// `Edit::AddPatch` in ONE `Immediate` SQLite transaction so offline Blend/Fill edits survive restart.
     pub fn enqueue_patch(&mut self, lease: &Activation, canvas: CanvasId, patch: RasterPatch, blobs: Vec<(AssetHash, Vec<u8>)>) -> Result<WorldOp> {
+        let id = OpId::new(&crate::store::random_hex(16)?).map_err(|e| invalid(&e.to_string()))?;
+        self.enqueue_patch_with_id(lease, canvas, id, patch, blobs)
+    }
+
+    /// Same as [`Self::enqueue_patch`], using a caller-minted [`OpId`] so optimistic client display
+    /// state and durable outbox operations share identical operation identities.
+    pub fn enqueue_patch_with_id(
+        &mut self,
+        lease: &Activation,
+        canvas: CanvasId,
+        id: OpId,
+        patch: RasterPatch,
+        blobs: Vec<(AssetHash, Vec<u8>)>,
+    ) -> Result<WorldOp> {
         patch.validate().map_err(|e| invalid(&e.to_string()))?;
         if patch.canvas != canvas || patch.owner != lease.scope.profile {
             return Err(invalid("Raster patch belongs to another canvas or account"));
@@ -51,7 +65,6 @@ impl WorldOutbox {
             }
         }
 
-        let id = OpId::new(&crate::store::random_hex(16)?).map_err(|e| invalid(&e.to_string()))?;
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         active(&tx, lease)?;
         let grant: Option<(u64, u64, i64)> = tx

@@ -153,3 +153,151 @@ fn multi_author_chronological_order_and_shared_eraser_undo_restore() {
         assert_eq!(restored.rgba8, before.rgba8);
     }
 }
+
+#[test]
+fn blend_patch_mask_weighted_bilinear_avoids_dark_fringe_at_non_unit_zoom() {
+    use photocraft_scene::shared::PatchId;
+    use photocraft_scene::shared::media::AssetHash;
+    use photocraft_scene::shared::patch::{PatchAssetRole, PatchKind, RasterPatch};
+
+    let mut world = WorldState::new(cid(), owner(0), "BlendFringe".into()).unwrap();
+    // Draw a uniform bright yellow opaque stroke covering the tile, then apply a uniform bright yellow
+    // Blend patch whose left half has mask=255 and right half has mask=0 (untouched [0,0,0,0]) at 1.11x scale.
+    let bg = brush_stroke(1, 0, 0, [1.0, 1.0, 0.0, 1.0], false, BlendMode::Normal, vec![[0.0, 50.0], [200.0, 50.0]], 200.0);
+    append(&mut world, 0, Edit::AddStroke { stroke: bg });
+
+    let (pw, ph) = (64u32, 64u32);
+    let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+    let mut mask = vec![0u8; (pw * ph) as usize];
+    for y in 0..ph {
+        for x in 0..32 {
+            let i = (y * pw + x) as usize;
+            mask[i] = 255;
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[255, 255, 0, 255]);
+        }
+    }
+    let rgba_hash = AssetHash::new(&format!("{:064x}", 11u128)).unwrap();
+    let mask_hash = AssetHash::new(&format!("{:064x}", 12u128)).unwrap();
+    // Place patch at 1.11x scale (`width = 64 * 1.11 = 71.04`) so the mask edge lands mid-texel!
+    let patch = RasterPatch {
+        id: PatchId::new(&hex(55)).unwrap(),
+        canvas: cid(),
+        owner: owner(0),
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [10.0, 10.0],
+        width: 71.04,
+        height: 71.04,
+        pixel_w: pw,
+        pixel_h: ph,
+        kind: PatchKind::Blend { asset: rgba_hash, byte_len: 100, mask_asset: mask_hash, mask_byte_len: 100 },
+    };
+    append(&mut world, 0, Edit::AddPatch { patch: Box::new(patch) });
+
+    let idx = WorldSceneIndex::new(&world).unwrap();
+    let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+    let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+    let tile = TileKey::new(lod, 0, 0).unwrap();
+    let rgba_frame = Arc::new(RgbaFrame { width: pw, height: ph, rgba });
+    let gray_frame = Arc::new(GrayFrame { width: pw, height: ph, gray: mask });
+    let lookup = |hash: AssetHash, role: PatchAssetRole| -> crate::Result<Option<DecodedPatchAsset>> {
+        if hash == rgba_hash && role == PatchAssetRole::Rgba8 {
+            Ok(Some(DecodedPatchAsset::Rgba(Arc::clone(&rgba_frame))))
+        } else if hash == mask_hash && role == PatchAssetRole::Gray8 {
+            Ok(Some(DecodedPatchAsset::Gray(Arc::clone(&gray_frame))))
+        } else {
+            Ok(None)
+        }
+    };
+    let composed = compose_world_tile(
+        &TileComposeParams {
+            index: &idx,
+            tile,
+            scope_gen: 1,
+            validated_seq: 1,
+            elapsed_ms: 0,
+            hidden_layers: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: Some(&lookup),
+            allow_parallel_brush: false,
+            cancel: None,
+        },
+        None,
+        &mut |_| Ok(None),
+    )
+    .unwrap();
+
+    // Scan horizontally right across the mask edge (around x = 10 + 32*1.11 ≈ 45.5): zero dark drop!
+    for x in 15..75 {
+        let p = tile_px(&composed.rgba8, x, 45);
+        assert!(p[0] >= 253 && p[1] >= 253 && p[2] <= 2 && p[3] == 255, "dark fringe at x={x}: {p:?}");
+    }
+}
+
+#[test]
+fn world_blender_sync_live_rect_matches_extract_blend_patch_at_low_alpha() {
+    use crate::world_blender::WorldBlenderSession;
+    use photocraft_paint::{BrushSettings, SmudgeMode, SmudgeSettings, StrokePoint};
+    use photocraft_scene::shared::PatchId;
+
+    let view = Viewport { camera: coordinates::home(cid()), width: 64, height: 64 };
+    // Start with a colored gradient buffer so un-lerp vs patch_accum would diverge on low-alpha dabs.
+    let mut initial = vec![[0.0f32; 4]; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            let t = x as f32 / 63.0;
+            initial[y * 64 + x] = [0.2 + 0.6 * t, 0.7 - 0.5 * t, 0.4, 1.0];
+        }
+    }
+    let mut brush = BrushSettings { size: 24.0, hardness: 0.0, spacing: 0.15, opacity: 0.6, flow: 0.08, ..Default::default() };
+    brush.smoothing.enabled = false;
+    let smudge = SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.85, smudge_radius: 0.25, color_rate: 0.1, sample_all_layers: false };
+    let mut blender = WorldBlenderSession::new(0, view.clone(), [0, 0], 64, 64, initial, &brush, smudge, [0.9, 0.2, 0.3, 1.0]).unwrap();
+    blender.push_capture_points(&[StrokePoint::new(16.0, 32.0, 1.0), StrokePoint::new(48.0, 32.0, 1.0)]);
+
+    let live = blender.live_preview();
+    let live_premul = live.premul_rgba.to_vec();
+    let live_mask = live.mask.to_vec();
+
+    let (patch, blobs) = blender.finish(PatchId::new(&hex(77)).unwrap(), cid(), owner(0)).unwrap().expect("extracted patch");
+    let (_, rgba_png) = &blobs[0];
+    let (_, mask_png) = &blobs[1];
+    let DecodedPatchAsset::Rgba(rgba_f) =
+        decode_patch_asset_png(rgba_png, patch.pixel_w, patch.pixel_h, photocraft_scene::shared::PatchAssetRole::Rgba8).unwrap()
+    else {
+        panic!("expected rgba");
+    };
+    let DecodedPatchAsset::Gray(mask_f) =
+        decode_patch_asset_png(mask_png, patch.pixel_w, patch.pixel_h, photocraft_scene::shared::PatchAssetRole::Gray8).unwrap()
+    else {
+        panic!("expected gray");
+    };
+
+    // Map patch crop back to capture coordinates via `coordinates::point_to_screen`.
+    let origin_pt = photocraft_scene::coordinates::point(&patch.anchor, patch.offset).unwrap();
+    let [sx0, sy0] = photocraft_scene::coordinates::point_to_screen(&view, origin_pt).unwrap();
+    let x0 = sx0.round() as usize;
+    let y0 = sy0.round() as usize;
+    let mut checked_low_alpha = 0usize;
+    for py in 0..patch.pixel_h as usize {
+        for px in 0..patch.pixel_w as usize {
+            let pi = py * patch.pixel_w as usize + px;
+            let ci = (y0 + py) * 64 + (x0 + px);
+            let m_live_u8 = (live_mask[ci].clamp(0.0, 1.0) * 255.0).round() as u8;
+            assert!(m_live_u8.abs_diff(mask_f.gray[pi]) <= 1, "mask diverged at ({px},{py}): live={m_live_u8} vs extracted={}", mask_f.gray[pi]);
+            if mask_f.gray[pi] > 0 {
+                if mask_f.gray[pi] <= 12 {
+                    checked_low_alpha += 1;
+                }
+                for ch in 0..4 {
+                    let live_u8 = (live_premul[ci][ch].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let ext_u8 = rgba_f.rgba[pi * 4 + ch];
+                    assert!(live_u8.abs_diff(ext_u8) <= 2, "premul ch {ch} diverged at ({px},{py}) mask={}: live={live_u8} vs ext={ext_u8}", mask_f.gray[pi]);
+                }
+            }
+        }
+    }
+    assert!(checked_low_alpha > 0, "test must exercise low-alpha soft dab fringe pixels");
+}

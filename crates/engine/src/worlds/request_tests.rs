@@ -531,3 +531,251 @@ fn live_members_changed_and_prefs_sync_behave_monotonically() {
             .any(|a| matches!(a, wire::Action::PutPrefs { canvas: c, reviewed_revision: 5, bookmarks: Some(_), .. } if *c == canvas))
     );
 }
+
+#[test]
+fn poll_worlds_resets_expired_peers_received_and_avoids_blackout_deadlock() {
+    let root = tempfile::tempdir().unwrap();
+    let canvas = CanvasId::new("00000000000000000000000000000070").unwrap();
+    let owner = OwnerId::new("00000000000000000000000000000071").unwrap();
+    let local_dev = DeviceId::new("00000000000000000000000000000072").unwrap();
+    let peer_dev = DeviceId::new("00000000000000000000000000000073").unwrap();
+
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(Account { endpoint: "http://127.0.0.1:1".into(), profile: owner, device: local_dev });
+    session.worlds.selected = Some(canvas);
+
+    let peer = wire::Peer {
+        profile: owner,
+        device: peer_dev,
+        camera: photocraft_scene::coordinates::home(canvas),
+        preview: vec![],
+        cursor: None,
+        stroke: None,
+        expires_at_ms: 5000,
+    };
+    session.worlds.peers = vec![peer.clone()];
+    session.worlds.peers_received = Some(web_time::Instant::now() - std::time::Duration::from_secs(5));
+
+    // Expiry runs once, clears peers AND resets peers_received = None so subsequent frames don't keep evicting!
+    session.poll_worlds();
+    assert!(session.worlds.peers.is_empty());
+    assert!(session.worlds.peers_received.is_none(), "poll_worlds must reset peers_received = None after >2s expiry");
+
+    // Sending local presence after expiry must NOT be evicted on the next poll_worlds() frame.
+    let seq = session
+        .set_presence(wire::Action::Presence {
+            canvas,
+            epoch: 1,
+            camera: photocraft_scene::coordinates::home(canvas),
+            preview: vec![],
+            cursor: None,
+            stroke: None,
+        })
+        .unwrap();
+    session.poll_worlds();
+    assert!(session.worlds.evicted_presence_seq < seq, "new presence request must not be evicted once peers_received was reset");
+
+    // Delivering WS CanvasPresence (sequence: 0) repopulates peers cleanly!
+    session.world_event(photocraft_room_client::world_worker::Event::Response { sequence: 0, response: wire::Response::Peers { peers: vec![peer] } });
+    assert_eq!(session.worlds.peers.len(), 1);
+    assert_eq!(session.worlds.peers[0].device, peer_dev);
+    assert!(session.worlds.peers_received.is_some());
+
+    // Opening another canvas also resets peers_received = None.
+    let other = CanvasId::new("00000000000000000000000000000074").unwrap();
+    session.world_open(other).unwrap();
+    assert!(session.worlds.peers_received.is_none(), "world_open must reset peers_received = None");
+}
+
+#[test]
+fn worlds_status_reports_inbound_catchup_when_catalog_revision_exceeds_active() {
+    let canvas = CanvasId::new("00000000000000000000000000000080").unwrap();
+    let owner = OwnerId::new("00000000000000000000000000000081").unwrap();
+    let world = Arc::new(WorldState::new(canvas, owner, "SyncStatus".into()).unwrap());
+
+    let mut worlds = Worlds::default();
+    worlds.items.push(wire::CanvasSummary {
+        canvas,
+        owner,
+        name: "SyncStatus".into(),
+        import_origin: None,
+        initial_name: "SyncStatus".into(),
+        revision: 15,
+        epoch: 1,
+        updated_ms: 100,
+    });
+    worlds.active = Some(Canvas {
+        info: wire::CanvasSummary {
+            canvas,
+            owner,
+            name: "SyncStatus".into(),
+            import_origin: None,
+            initial_name: "SyncStatus".into(),
+            revision: 10,
+            epoch: 1,
+            updated_ms: 50,
+        },
+        canonical: world.clone(),
+        display: world,
+        pending: 0,
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
+        notice: None,
+    });
+
+    let status = worlds.status();
+    assert!(status.contains("10") && status.contains("15") && !status.contains("Synced revision 10"), "unexpected status: {status}");
+}
+
+#[test]
+fn paint_bucket_downscaled_viewport_aligns_world_bbox_with_scaled_zoom() {
+    let root = tempfile::tempdir().unwrap();
+    let canvas = CanvasId::new("00000000000000000000000000000090").unwrap();
+    let owner = OwnerId::new("00000000000000000000000000000091").unwrap();
+    let dev = DeviceId::new("00000000000000000000000000000092").unwrap();
+
+    // Draw a closed 200x200 world-space square centered around world (+400, +200) (off-center so unscaled zoom shifts it!).
+    let mut world = WorldState::new(canvas, owner, "WideFill".into()).unwrap();
+    let square = Stroke {
+        id: StrokeId::new("00000000000000000000000000000093").unwrap(),
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[300.0, 100.0], [500.0, 100.0], [500.0, 300.0], [300.0, 300.0], [300.0, 100.0]],
+        width: 12.0,
+        color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+        erase: false,
+        layer: 0,
+        brush: None,
+        samples: None,
+    };
+    world
+        .apply(&AcceptedOp {
+            revision: 1,
+            op: WorldOp {
+                id: OpId::new("00000000000000000000000000000094").unwrap(),
+                canvas,
+                author: owner,
+                device: dev,
+                sequence: 1,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: square },
+            },
+        })
+        .unwrap();
+    let world = Arc::new(world);
+
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(Account { endpoint: "http://127.0.0.1:1".into(), profile: owner, device: dev });
+    session.worlds.selected = Some(canvas);
+    session.worlds.active = Some(Canvas {
+        info: wire::CanvasSummary {
+            canvas,
+            owner,
+            name: world.name.clone(),
+            import_origin: None,
+            initial_name: world.name.clone(),
+            revision: 1,
+            epoch: 1,
+            updated_ms: 0,
+        },
+        canonical: world.clone(),
+        display: world,
+        pending: 0,
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
+        notice: None,
+    });
+
+    // Logical viewport is 2560x1440 at zoom=1.0 -> downscaled by scale=0.8 to 2048x1152.
+    // World point (+400, +200) sits at logical screen (1280 + 400, 720 + 200) = (1680, 920),
+    // which maps to scaled pixel (1680 * 0.8, 920 * 0.8) = (1344, 736).
+    let cmd = crate::world_cmds::specs().into_iter().find(|s| s.id == "komaphone.world.paintBucket").unwrap();
+    let res = (cmd.run)(
+        &mut session,
+        &serde_json::json!({
+            "x": 1344,
+            "y": 736,
+            "width": 2048,
+            "height": 1152,
+            "scale": 0.8,
+            "color": { "rgba": [1.0, 0.0, 0.0, 1.0] }
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["filled"], true);
+    let patch_id = photocraft_scene::shared::PatchId::new(res["patch"].as_str().unwrap()).unwrap();
+    let active = session.worlds.active.as_ref().unwrap();
+    let patch = &active.display.patches[&patch_id].patch;
+    // The fill's world bounding box must lie inside [300..500, 100..300] centered near (400, 200)!
+    let p0 = photocraft_scene::coordinates::point(&patch.anchor, patch.offset).unwrap();
+    let p1 = photocraft_scene::coordinates::point(&patch.anchor, [patch.offset[0] + patch.width, patch.offset[1] + patch.height]).unwrap();
+    let unit = photocraft_scene::coordinates::local_unit(0).unwrap() as f64;
+    let min_x = p0.x.0 as f64 / unit;
+    let max_x = p1.x.0 as f64 / unit;
+    let min_y = p0.y.0 as f64 / unit;
+    let max_y = p1.y.0 as f64 / unit;
+    assert!((min_x - 306.0).abs() < 15.0 && (max_x - 494.0).abs() < 15.0, "X bbox misaligned: [{min_x}, {max_x}]");
+    assert!((min_y - 106.0).abs() < 15.0 && (max_y - 294.0).abs() < 15.0, "Y bbox misaligned: [{min_y}, {max_y}]");
+}
+
+#[test]
+fn optimistic_add_patch_pre_mints_real_op_id_matching_outbox_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let canvas = CanvasId::new("000000000000000000000000000000a0").unwrap();
+    let owner = OwnerId::new("000000000000000000000000000000a1").unwrap();
+    let dev = DeviceId::new("000000000000000000000000000000a2").unwrap();
+
+    let world = Arc::new(WorldState::new(canvas, owner, "PatchOpId".into()).unwrap());
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(Account { endpoint: "http://127.0.0.1:1".into(), profile: owner, device: dev });
+    session.worlds.selected = Some(canvas);
+    session.worlds.active = Some(Canvas {
+        info: wire::CanvasSummary {
+            canvas,
+            owner,
+            name: world.name.clone(),
+            import_origin: None,
+            initial_name: world.name.clone(),
+            revision: 0,
+            epoch: 1,
+            updated_ms: 0,
+        },
+        canonical: world.clone(),
+        display: world,
+        pending: 0,
+        viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
+        notice: None,
+    });
+
+    let (mask_png, mask_hash) = crate::world_flood_fill::encode_gray8_png(&[255u8; 4], 2, 2).unwrap();
+    let patch = photocraft_scene::shared::RasterPatch {
+        id: new_patch_id().unwrap(),
+        canvas,
+        owner,
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [0.0, 0.0],
+        width: 2.0,
+        height: 2.0,
+        pixel_w: 2,
+        pixel_h: 2,
+        kind: photocraft_scene::shared::PatchKind::Fill {
+            color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+            mask_asset: mask_hash,
+            mask_byte_len: mask_png.len() as u64,
+        },
+    };
+    session.world_add_patch(canvas, patch.clone(), vec![(mask_hash, mask_png)]).unwrap();
+
+    // The pre-minted OpId stored in optimistic_edits must match the OpId applied to active.display
+    // and must NOT be the old synthetic `(1 << 127) | sequence` pattern.
+    let (_, _, minted_op_id, _) = session.worlds.optimistic_edits.back().expect("optimistic edit tracked");
+    let display_tail = session.worlds.active.as_ref().unwrap().display.events_after(0, 1).unwrap();
+    assert_eq!(display_tail.len(), 1);
+    assert_eq!(display_tail[0].op.id, *minted_op_id, "optimistic display must carry the pre-minted OpId");
+    let parsed = u128::from_str_radix(minted_op_id.as_str(), 16).unwrap();
+    assert_ne!(parsed & !(0xFFFF_FFFF_FFFF_FFFF_u128), 1_u128 << 127, "OpId must be a real random ID, not bit-127 synthetic");
+}

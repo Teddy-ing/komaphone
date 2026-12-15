@@ -260,7 +260,11 @@ pub fn body(
     ui.horizontal(|ui| {
         icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
         ui.add_space(20.0);
-        widgets::text_field(ui, ui.scope_id().with("brush-picker-search"), &mut st.filter, tl!("Search Brushes"), (size.x - 118.0).max(60.0), false);
+        let clear_w = if st.filter.is_empty() { 0.0 } else { 24.0 };
+        widgets::text_field(ui, ui.scope_id().with("brush-picker-search"), &mut st.filter, tl!("Search Brushes"), (size.x - 118.0 - clear_w).max(60.0), false);
+        if !st.filter.is_empty() && named(icons::button(ui, "x", 20.0, false, tl!("Clear")), "Clear Brush Search").clicked() {
+            st.filter.clear();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             gear_menu(ui, current, presets, st, &mut picks);
             let new_tip = "Create new brush preset from the current settings";
@@ -311,23 +315,24 @@ fn dismiss_popup(resp: &egui::Response) {
     }
 }
 
-/// A remembered picker size, clamped for `screen` (a corrupt or wildly stale value falls back to
-/// [`DEFAULT_SIZE`]).
-pub fn clamp_size(size: [f32; 2], screen: egui::Vec2) -> egui::Vec2 {
-    if !size[0].is_finite() || !size[1].is_finite() {
-        return egui::vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]);
-    }
+/// A remembered picker size, clamped to `max_content` (a corrupt or wildly stale value falls back
+/// to [`DEFAULT_SIZE`], still clamped to `max_content`).
+pub fn clamp_size(size: [f32; 2], max_content: egui::Vec2) -> egui::Vec2 {
     let min = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]);
-    let max = (screen - vec2(40.0, 40.0)).max(min);
+    let max = max_content.max(min);
+    if !size[0].is_finite() || !size[1].is_finite() {
+        return egui::vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]).clamp(min, max);
+    }
     egui::vec2(size[0], size[1]).clamp(min, max)
 }
 
 /// The picker's resize grip, in its frame's bottom-right corner: three ticks, dragging gives the
-/// new content size (clamped to [`MIN_SIZE`] and the screen). Returns the size while dragged. The
-/// corner tracks the pointer's travel since the drag began, not each frame's movement: held past
-/// a limit (the minimum, the screen), the overshoot isn't banked, so coming back the picker grows
+/// new content size (clamped to [`MIN_SIZE`] and the remaining space inside `bounds` past the
+/// picker's top-left corner). Returns the size while dragged. The corner tracks the pointer's
+/// travel since the drag began, not each frame's movement: held past a limit (the minimum, the
+/// bottom status bar or screen edge), the overshoot isn't banked, so coming back the picker grows
 /// only once the pointer reaches the corner again — it waits for the pointer.
-pub fn resize_grip(ui: &mut egui::Ui, frame: egui::Rect, content: egui::Vec2) -> Option<egui::Vec2> {
+pub fn resize_grip(ui: &mut egui::Ui, frame: egui::Rect, content: egui::Vec2, bounds: egui::Rect, chrome_pad: egui::Vec2) -> Option<egui::Vec2> {
     let t = Tokens::get(ui.ctx());
     let grip = egui::Rect::from_min_size(frame.right_bottom() - vec2(16.0, 16.0), vec2(16.0, 16.0));
     let resp = ui.interact(grip, ui.scope_id().with("brush-picker-resize"), egui::Sense::drag());
@@ -347,7 +352,8 @@ pub fn resize_grip(ui: &mut egui::Ui, frame: egui::Rect, content: egui::Vec2) ->
     }
     resp.dragged().then(|| {
         let min = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]);
-        let max = (ui.ctx().content_rect().size() - vec2(40.0, 40.0)).max(min);
+        let overhead = (frame.size() - content).max(chrome_pad);
+        let max = egui::vec2((bounds.right() - frame.left() - overhead.x).max(min.x), (bounds.bottom() - frame.top() - overhead.y).max(min.y));
         let start: egui::Vec2 = ui.ctx().data_mut(|d| d.get_temp(start_id)).unwrap_or(content);
         (start + resp.total_drag_delta().unwrap_or_default()).clamp(min, max)
     })

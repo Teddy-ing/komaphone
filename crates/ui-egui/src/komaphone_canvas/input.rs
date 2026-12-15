@@ -157,6 +157,14 @@ pub(super) fn wheel(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, viewport
     }
 }
 
+pub(crate) fn oversized_stroke_message(lock_width: bool) -> &'static str {
+    if lock_width {
+        "This thickness exceeds the canvas stroke limit at this scale. Unlock thickness, reduce the brush size, or zoom out."
+    } else {
+        "This thickness exceeds the canvas stroke limit at this scale. Reduce the brush size or zoom in."
+    }
+}
+
 pub(crate) fn begin_draft(state: &CanvasUi, viewport: &Viewport, screen: [f64; 2]) -> Result<DraftStroke, String> {
     let width = if state.lock_width {
         state.locked_width.as_ref().map_or(state.brush_width / viewport.camera.zoom, |lock| {
@@ -166,7 +174,7 @@ pub(crate) fn begin_draft(state: &CanvasUi, viewport: &Viewport, screen: [f64; 2
         state.brush_width / viewport.camera.zoom
     };
     if !width.is_finite() || width <= 0.0 || width > 2048.0 {
-        return Err("This thickness exceeds the canvas stroke limit at this scale. Unlock thickness, reduce the brush size, or zoom out.".into());
+        return Err(oversized_stroke_message(state.lock_width).into());
     }
     // Pick the pointer's region automatically; the camera may be several regions
     // away from a screen edge when zoomed out. A visible starting point must not

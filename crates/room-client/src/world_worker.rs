@@ -118,7 +118,9 @@ pub enum Command {
     Request(Action),
     Open(CanvasId),
     Edit { canvas: CanvasId, action: Edit },
+    EditWithId { canvas: CanvasId, id: OpId, action: Edit },
     AddPatch { canvas: CanvasId, patch: Box<RasterPatch>, blobs: Vec<(AssetHash, Vec<u8>)> },
+    AddPatchWithId { canvas: CanvasId, id: OpId, patch: Box<RasterPatch>, blobs: Vec<(AssetHash, Vec<u8>)> },
     ReadPatchBlob { canvas: CanvasId, hash: AssetHash },
     SaveView { canvas: CanvasId, state: ViewerState },
     RecoveryPage { after: Option<OpId>, limit: usize },
@@ -314,6 +316,12 @@ impl WorldWorker {
     pub fn add_patch(&self, canvas: CanvasId, patch: RasterPatch, blobs: Vec<(AssetHash, Vec<u8>)>) -> Result<u64> {
         self.send(Command::AddPatch { canvas, patch: Box::new(patch), blobs })
     }
+    pub fn add_patch_with_id(&self, canvas: CanvasId, id: OpId, patch: RasterPatch, blobs: Vec<(AssetHash, Vec<u8>)>) -> Result<u64> {
+        self.send(Command::AddPatchWithId { canvas, id, patch: Box::new(patch), blobs })
+    }
+    pub fn edit_with_id(&self, canvas: CanvasId, id: OpId, action: Edit) -> Result<u64> {
+        self.send(Command::EditWithId { canvas, id, action })
+    }
     pub fn set_patch_visible(&self, canvas: CanvasId, patch: PatchId, visible: bool) -> Result<u64> {
         self.send(Command::Edit { canvas, action: Edit::SetPatchVisible { patch, visible } })
     }
@@ -507,7 +515,16 @@ struct CheckpointTransfer {
 
 enum WsSlot {
     Active(crate::world_ws::WsClient),
-    KickedCanvas { canvas: CanvasId, epoch: u64 },
+    KickedCanvas {
+        canvas: CanvasId,
+        epoch: u64,
+    },
+    #[cfg(test)]
+    TestSubscribed {
+        canvas: CanvasId,
+        epoch: u64,
+        sent: Arc<Mutex<Vec<wire::WsClientFrame>>>,
+    },
 }
 
 impl WsSlot {
@@ -515,12 +532,19 @@ impl WsSlot {
         match self {
             Self::Active(ws) => ws.is_canvas_subscribed(canvas, epoch),
             Self::KickedCanvas { .. } => false,
+            #[cfg(test)]
+            Self::TestSubscribed { canvas: c, epoch: e, .. } => *c == canvas && *e == epoch,
         }
     }
 
     fn send_presence(&self, frame: wire::WsClientFrame) {
-        if let Self::Active(ws) = self {
-            ws.send_presence(frame);
+        match self {
+            Self::Active(ws) => ws.send_presence(frame),
+            Self::KickedCanvas { .. } => {}
+            #[cfg(test)]
+            Self::TestSubscribed { sent, .. } => {
+                sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(frame);
+            }
         }
     }
 }
@@ -665,6 +689,55 @@ impl Coordinator {
         self.publish(canvas)
     }
 
+    fn handle_edit_command(
+        &mut self,
+        canvas: CanvasId,
+        id: Option<OpId>,
+        action: Edit,
+        sequence: u64,
+        events: Option<&SyncSender<Stamped<Event>>>,
+    ) -> Result<()> {
+        if matches!(action, Edit::AddPatch { .. }) {
+            return Err(other("Use add_patch to enqueue raster patches with their local PNG assets"));
+        }
+        let action_check = action.clone();
+        self.preflight_and_commit_world_op(canvas, sequence, &action_check, events, |queue, lease, _| {
+            if let Edit::PlaceMedia { media } = &action {
+                media.validate().map_err(other)?;
+                if matches!(media.provenance.source, photocraft_scene::shared::media::MediaSource::Gallery { room: None, .. }) {
+                    return Err(other("Prepare the authorized gallery source before placing media"));
+                }
+            }
+            match id {
+                Some(op_id) => queue.enqueue_with_id(lease, canvas, op_id, action),
+                None => queue.enqueue(lease, canvas, action),
+            }
+        })
+    }
+
+    fn handle_add_patch_command(
+        &mut self,
+        canvas: CanvasId,
+        id: Option<OpId>,
+        patch: Box<RasterPatch>,
+        blobs: Vec<(AssetHash, Vec<u8>)>,
+        sequence: u64,
+        events: Option<&SyncSender<Stamped<Event>>>,
+    ) -> Result<()> {
+        let action_check = Edit::AddPatch { patch: patch.clone() };
+        self.preflight_and_commit_world_op(canvas, sequence, &action_check, events, |queue, lease, patch_cache| {
+            let operation = match id {
+                Some(op_id) => queue.enqueue_patch_with_id(lease, canvas, op_id, *patch, blobs.clone())?,
+                None => queue.enqueue_patch(lease, canvas, *patch, blobs.clone())?,
+            };
+            let mut cache = patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (asset_hash, bytes) in blobs {
+                cache.insert(canvas, asset_hash, Arc::new(bytes));
+            }
+            Ok(operation)
+        })
+    }
+
     #[cfg(test)]
     fn command(&mut self, sequence: u64, command: Command) -> Result<()> {
         self.command_with_events(sequence, command, None)
@@ -724,32 +797,10 @@ impl Coordinator {
                 self.requests.push_front((sequence, Action::Info { canvas }));
                 Ok(())
             }
-            Command::Edit { canvas, action } => {
-                if matches!(action, Edit::AddPatch { .. }) {
-                    return Err(other("Use add_patch to enqueue raster patches with their local PNG assets"));
-                }
-                let action_check = action.clone();
-                self.preflight_and_commit_world_op(canvas, sequence, &action_check, events, |queue, lease, _| {
-                    if let Edit::PlaceMedia { media } = &action {
-                        media.validate().map_err(other)?;
-                        if matches!(media.provenance.source, photocraft_scene::shared::media::MediaSource::Gallery { room: None, .. }) {
-                            return Err(other("Prepare the authorized gallery source before placing media"));
-                        }
-                    }
-                    queue.enqueue(lease, canvas, action)
-                })
-            }
-            Command::AddPatch { canvas, patch, blobs } => {
-                let action_check = Edit::AddPatch { patch: patch.clone() };
-                self.preflight_and_commit_world_op(canvas, sequence, &action_check, events, |queue, lease, patch_cache| {
-                    let operation = queue.enqueue_patch(lease, canvas, *patch, blobs.clone())?;
-                    let mut cache = patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for (asset_hash, bytes) in blobs {
-                        cache.insert(canvas, asset_hash, Arc::new(bytes));
-                    }
-                    Ok(operation)
-                })
-            }
+            Command::Edit { canvas, action } => self.handle_edit_command(canvas, None, action, sequence, events),
+            Command::EditWithId { canvas, id, action } => self.handle_edit_command(canvas, Some(id), action, sequence, events),
+            Command::AddPatch { canvas, patch, blobs } => self.handle_add_patch_command(canvas, None, patch, blobs, sequence, events),
+            Command::AddPatchWithId { canvas, id, patch, blobs } => self.handle_add_patch_command(canvas, Some(id), patch, blobs, sequence, events),
             Command::ReadPatchBlob { canvas, hash } => {
                 let lease = self.lease()?.clone();
                 self.patch_lane.failed_downloads.remove(&(canvas, hash));

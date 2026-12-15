@@ -512,3 +512,91 @@ fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition(
     let center_off = (62 * side + 82) * 4;
     assert!(fast_rgba8[center_off] > base_rgba8[center_off], "eraser must lighten stroke toward white paper");
 }
+
+#[test]
+fn dense_300px_stroke_at_81_45x_capture_and_deep_zoom_rake_succeed_while_hostile_budget_rejects() {
+    let canvas = CanvasId::new("00000000000000000000000000000001").unwrap();
+    let owner = OwnerId::new("00000000000000000000000000000002").unwrap();
+    let id = StrokeId::new("55555555555555555555555555555555").unwrap();
+
+    // 1. Reproduce 17-03 Paint Bucket catch-22: dense 300px Hard Round stroke at 1.00x,
+    //    captured at 81.45x zoom over a 2048x1080 viewport.
+    let mut b = BrushSettings { size: 300.0, hardness: 1.0, spacing: 0.03, opacity: 1.0, color: [0.2, 0.4, 0.8, 1.0], ..Default::default() };
+    b.smoothing.enabled = false;
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let mut pts = Vec::new();
+    for pass in 0..6 {
+        let y = if pass % 2 == 0 { 0.0 } else { 10.0 };
+        pts.push([-120.0, y]);
+        pts.push([120.0, y]);
+    }
+    let big_stroke = Stroke {
+        id,
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 300.0,
+        color: Srgba { rgba: b.color },
+        erase: false,
+        brush: Some(Box::new(sb)),
+        samples: None,
+        layer: 0,
+    };
+    let mut cam = coordinates::home(canvas);
+    cam.zoom = 81.45;
+    let capture_view = Viewport { camera: cam, width: 2048, height: 1080 };
+    let mut work = 0u64;
+    let res = rasterize_world_stroke(&big_stroke, &capture_view, 1.0, &mut work, MAX_BRUSH_WORK_SAMPLES).unwrap();
+    assert!(res.is_some(), "dense 300px stroke captured at 81.45x must rasterize without tripping upfront budget");
+    assert!(work < MAX_BRUSH_WORK_SAMPLES / 10, "O(1) uniform collapse should keep actual work tiny, got {work}");
+
+    // 2. Deep-zoom Rake tile (uniform sub-tile collapse on sampled procedural tip).
+    let presets = photocraft_paint::presets::builtin();
+    let mut rake_b = photocraft_paint::presets::find(&presets, "Rake").unwrap().brush.clone();
+    rake_b.size = 200.0;
+    rake_b.spacing = 0.03;
+    rake_b.smoothing.enabled = false;
+    let rake_sb = to_stroke_brush(&rake_b, 1.0, false).unwrap();
+    let rake_stroke = Stroke {
+        id: StrokeId::new("66666666666666666666666666666666").unwrap(),
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[-100.0, 0.0], [100.0, 0.0], [-100.0, 5.0], [100.0, 5.0]],
+        width: 200.0,
+        color: Srgba { rgba: [0.1, 0.1, 0.1, 1.0] },
+        erase: false,
+        brush: Some(Box::new(rake_sb)),
+        samples: None,
+        layer: 0,
+    };
+    let deep_tile = photocraft_scene::spatial::TileKey::new(45, 0, 0).unwrap();
+    let mut rake_work = 0u64;
+    let _ = rasterize_world_stroke_in_tile(&rake_stroke, deep_tile, &mut rake_work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap();
+
+    // 3. Truly hostile uncollapsed workload (wet + noise + low budget) must still reject with Err!
+    let mut hostile_b = BrushSettings { size: 120.0, hardness: 0.2, spacing: 0.05, wet_edges: true, noise: true, opacity: 1.0, ..Default::default() };
+    hostile_b.smoothing.enabled = false;
+    let hostile_sb = to_stroke_brush(&hostile_b, 1.0, false).unwrap();
+    let hostile_stroke = Stroke {
+        id: StrokeId::new("77777777777777777777777777777777").unwrap(),
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[0.0, 0.0], [200.0, 200.0]],
+        width: 120.0,
+        color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+        erase: false,
+        brush: Some(Box::new(hostile_sb)),
+        samples: None,
+        layer: 0,
+    };
+    let normal_view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let mut hostile_work = 0u64;
+    let err = rasterize_world_stroke(&hostile_stroke, &normal_view, 1.0, &mut hostile_work, 10_000);
+    assert!(err.is_err(), "uncollapsed workload exceeding max_work must still be rejected");
+}

@@ -918,12 +918,14 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
             ui.ctx().request_repaint();
         }
         ui.spacing_mut().item_spacing.y = 1.0;
+        let mut matched = 0usize;
         for (label, items) in grouped_presets(presets) {
             let items: Vec<&BrushPreset> =
                 items.into_iter().filter_map(|i| presets.get(i)).filter(|p| filter.is_empty() || p.name.to_lowercase().contains(&filter)).collect();
             if items.is_empty() {
                 continue;
             }
+            matched += items.len();
             let key = group_key(presets, &label);
             let open = !filter.is_empty() || !collapsed.contains(&label);
             group_header(ui, &label, &key, &[], open, items.len(), &mut acts);
@@ -936,6 +938,8 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
         }
         if presets.is_empty() {
             ui.label(RichText::new(tl!("No brush presets")).color(Tokens::get(ui.ctx()).text_faint));
+        } else if matched == 0 && !filter.is_empty() {
+            ui.label(RichText::new("No matching brushes").color(Tokens::get(ui.ctx()).text_faint));
         }
     });
     // The dragged preset or group follows the pointer.
@@ -1013,8 +1017,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
         ui.add_space(20.0);
-        let search_w = (inner_w - 112.0).clamp(90.0, inner_w - 40.0);
+        let clear_w = if app.ui.brushes_panel.filter.is_empty() { 0.0 } else { 24.0 };
+        let search_w = (inner_w - 112.0 - clear_w).clamp(70.0, (inner_w - 40.0 - clear_w).max(70.0));
         widgets::text_field(ui, ui.scope_id().with("brush-search"), &mut app.ui.brushes_panel.filter, tl!("Search Brushes"), search_w, false);
+        if !app.ui.brushes_panel.filter.is_empty() && icons::button(ui, "x", 20.0, false, tl!("Clear")).clicked() {
+            app.ui.brushes_panel.filter.clear();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let view = &mut app.ui.brushes_panel.view;
             let grid_tip = "Grid view";

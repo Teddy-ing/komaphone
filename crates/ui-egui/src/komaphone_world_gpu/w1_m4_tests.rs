@@ -252,3 +252,198 @@ fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
     }
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn step_3a_refuses_pending_assets_static_reuse_and_hydrates_on_register_patch_asset() {
+    use photocraft_engine::scene::shared::media::AssetHash;
+    use photocraft_engine::scene::shared::{PatchAssetRole, PatchId, PatchKind, RasterPatch};
+    use photocraft_engine::world_tiles::{DecodedPatchAsset, GrayFrame};
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(701)).unwrap();
+    let author = OwnerId::new(&hex(702)).unwrap();
+    let device = DeviceId::new(&hex(703)).unwrap();
+    let mut world = WorldState::new(canvas, author, "TL-01 Pending Patch".into()).unwrap();
+    let asset_hash = AssetHash::new(&format!("{:064x}", 0x701_u128)).unwrap();
+    let patch = RasterPatch {
+        id: PatchId::new(&hex(704)).unwrap(),
+        canvas,
+        owner: author,
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [-128.0, -128.0],
+        width: 256.0,
+        height: 256.0,
+        pixel_w: 16,
+        pixel_h: 16,
+        kind: PatchKind::Fill { color: Srgba { rgba: [0.04, 0.16, 0.92, 1.0] }, mask_asset: asset_hash, mask_byte_len: 512 },
+    };
+    let _ = apply_op(&mut world, author, device, 705, Edit::AddPatch { patch: Box::new(patch) });
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://tl01.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let view94 = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    // 1. Settle BEFORE the patch blob is registered: tiles complete with `pending_assets > 0` (white canvas).
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let before = readback(&gpu)[128 * 256 + 128];
+    assert_eq!(before, [255, 255, 255, 255], "missing patch blob renders white initially");
+    // Verify at least one visible static slot carries `pending_assets > 0`.
+    let lod94 = gpu.target_lod(&view94, 1.0).unwrap();
+    let vis94 = visible_tiles(&view94, lod94, gpu.budget().max_visible_tiles).unwrap();
+    assert!(
+        vis94.iter().any(|&t| gpu.atlas.peek_slot(t, false).is_some_and(|(_, m)| m.pending_assets > 0)),
+        "incomplete GPU static slots must record pending_assets > 0"
+    );
+
+    // 2. Hydrate the missing patch blob via `register_patch_asset`: Step 3a must refuse stale incomplete reuse
+    //    and re-render solid blue pixels cleanly!
+    mgr.register_patch_asset(
+        asset_hash,
+        PatchAssetRole::Gray8,
+        DecodedPatchAsset::Gray(Arc::new(GrayFrame { width: 16, height: 16, gray: vec![255; 16 * 16] })),
+    );
+
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        let px = readback(&gpu)[128 * 256 + 128];
+        if px[2] > 200 && px[0] < 40 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let after = readback(&gpu)[128 * 256 + 128];
+    assert!(after[2] > 200 && after[0] < 40, "hydrated patch must replace incomplete static slot: {after:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn set_hidden_layers_invalidates_vram_slots_across_zoom_tiers_and_triggers_atomic_hold() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(721)).unwrap();
+    let author = OwnerId::new(&hex(722)).unwrap();
+    let device = DeviceId::new(&hex(723)).unwrap();
+    let mut world = WorldState::new(canvas, author, "TL-06 Layer Hide".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 724, vec![[-220.0, 0.0], [220.0, 0.0]], 500.0, [0.95, 0.05, 0.05, 1.0]);
+    let _ = apply_op(&mut world, author, device, 725, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://tl06.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Settle BOTH coarse `lod 95` (`zoom: 0.5`) and `lod 94` (`zoom: 1.0`) in VRAM with solid red stroke.
+    let view95 = Viewport { camera: coordinates::target(canvas, Default::default(), 0, 0.5).unwrap(), width: 256, height: 256 };
+    let view94 = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    for view in [&view95, &view94] {
+        for _ in 0..80 {
+            gpu.present_interactive(&mut mgr, view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    let before = readback(&gpu)[128 * 256 + 128];
+    assert!(before[0] > 200 && before[1] < 50 && before[2] < 50, "settled red before hide: {before:?}");
+
+    // 2. Hide layer 0 locally: stationary atomic hold must trigger, and zooming to `lod 95` must NEVER serve
+    //    pre-hide red VRAM slots from either `present_cold_or_stale_tile` or `fallback.rs` Layer A/B!
+    mgr.set_hidden_layers(1u8 << 0);
+    gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    // Wait for `view94` to finish re-rendering hidden white.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining && gpu.held_undo_frames() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let hidden_94 = readback(&gpu)[128 * 256 + 128];
+    assert_eq!(hidden_94, [255, 255, 255, 255], "hidden layer 0 must render white at lod 94");
+
+    // 3. Immediately zoom out to `view95` (whose VRAM still holds pre-hide red slots at old `layers_vis_gen`!):
+    //    Frame 1 must NOT flash the pre-hide red VRAM slot.
+    gpu.present_interactive(&mut mgr, &view95, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    let frame1_95 = readback(&gpu)[128 * 256 + 128];
+    assert!(
+        !(frame1_95[0] > 200 && frame1_95[1] < 50 && frame1_95[2] < 50),
+        "zooming out after set_hidden_layers must NEVER serve pre-hide red VRAM slot: {frame1_95:?}"
+    );
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn live_brush_on_resident_gpu_slot_with_cold_cpu_base_never_uploads_pure_white() {
+    use photocraft_engine::scene::shared::SharedStroke;
+    use photocraft_engine::scene::spatial::TILE_PHYSICAL;
+    const TILE_RGBA_BYTES: usize = (TILE_PHYSICAL as usize) * (TILE_PHYSICAL as usize) * 4;
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(741)).unwrap();
+    let author = OwnerId::new(&hex(742)).unwrap();
+    let device = DeviceId::new(&hex(743)).unwrap();
+    let mut world = WorldState::new(canvas, author, "TL-02 Cold CPU Base".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 744, vec![[-220.0, 0.0], [220.0, 0.0]], 500.0, [0.95, 0.05, 0.05, 1.0]);
+    let _ = apply_op(&mut world, author, device, 745, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    // Small CPU tile cache (2 tiles) while GPU atlas holds 128 layers, reproducing VRAM-resident / CPU-evicted state.
+    let small_cpu_budget = TileBudget { cpu_cache_bytes: 2 * TILE_RGBA_BYTES, ..TileBudget::conservative() };
+    let mut mgr = WorldTileManager::new(small_cpu_budget, None);
+    mgr.set_scope(ScopeKey::new(1, "https://tl02.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Settle red static tiles into GPU VRAM at lod 94.
+    let view94 = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    let settled = readback(&gpu)[128 * 256 + 128];
+    assert!(settled[0] > 200 && settled[1] < 50 && settled[2] < 50, "expected settled red: {settled:?}");
+
+    // 2. Evict visible tiles from `mgr.cpu_cache` by rendering far-offscreen tiles while GPU VRAM stays hot.
+    let lod94 = gpu.target_lod(&view94, 1.0).unwrap();
+    for tx in 200..206 {
+        let far = TileKey::new(lod94, tx, 200).unwrap();
+        mgr.render_static_tile_blocking(far, 0, &mut resolve).unwrap();
+    }
+    let vis94 = visible_tiles(&view94, lod94, gpu.budget().max_visible_tiles).unwrap();
+    assert!(vis94.iter().all(|&t| mgr.get_valid_cpu_tile(t).is_none()), "visible tiles must be cold in CPU cache");
+    assert!(vis94.iter().all(|&t| gpu.atlas.peek_slot(t, false).is_some()), "visible tiles must remain resident in GPU VRAM");
+
+    // 3. Present a live brush stroke across the viewport while CPU base is cold:
+    //    `present_local_brush_tiles` must NOT overwrite the resident red GPU static slot with a white `#FFFFFF` dynamic tile!
+    let live = SharedStroke {
+        stroke: make_brush_stroke(canvas, author, 746, vec![[-80.0, -80.0], [80.0, 80.0]], 16.0, [0.05, 0.9, 0.05, 1.0]),
+        device,
+        provenance: None,
+        visible: true,
+        created_revision: 2,
+        changed_revision: 2,
+    };
+    gpu.present_interactive(&mut mgr, &view94, 1.0, 0, std::slice::from_ref(&live), None, &mut resolve, false).unwrap();
+    let px = readback(&gpu)[20 * 256 + 220];
+    assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "live brush on resident GPU static slot with cold CPU base must NOT flash pure white #FFFFFF: {px:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}

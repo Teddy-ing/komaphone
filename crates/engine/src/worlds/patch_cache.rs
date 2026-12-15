@@ -73,6 +73,19 @@ pub fn new_patch_id() -> Result<photocraft_scene::shared::PatchId> {
         Err(error("Shared drawing requires the native app"))
     }
 }
+/// Allocate a fresh client operation identity so optimistic edits and outbox ops share matching IDs.
+pub fn new_op_id() -> Result<photocraft_scene::shared::OpId> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(error)?;
+        photocraft_scene::shared::OpId::new(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).map_err(error)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(error("Shared drawing requires the native app"))
+    }
+}
 impl Session {
     /// Non-blocking cache lookup for a content-addressed patch PNG blob.
     pub fn world_cached_patch_blob(&self, canvas: CanvasId, hash: photocraft_scene::shared::media::AssetHash) -> Option<Arc<Vec<u8>>> {

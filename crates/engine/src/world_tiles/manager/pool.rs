@@ -67,6 +67,7 @@ struct SharedState {
     active_dynamic_tiles: BTreeSet<TileKey>,
     active_warm_tiles: BTreeSet<TileKey>,
     active_jobs: BTreeSet<(TileKey, u64, u8, u64)>,
+    inflight_cancels: BTreeMap<(TileKey, u64, u8, u64), Arc<AtomicBool>>,
     latest_dynamic_gen: BTreeMap<TileKey, u64>,
     latest_static_seq: BTreeMap<TileKey, u64>,
     cpu_validated_seqs: BTreeMap<TileKey, u64>,
@@ -83,6 +84,7 @@ impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.active_jobs.remove(&self.key);
+        guard.inflight_cancels.remove(&self.key);
     }
 }
 
@@ -148,6 +150,7 @@ impl WorkerPool {
                 active_dynamic_tiles: BTreeSet::new(),
                 active_warm_tiles: BTreeSet::new(),
                 active_jobs: BTreeSet::new(),
+                inflight_cancels: BTreeMap::new(),
                 latest_dynamic_gen: BTreeMap::new(),
                 latest_static_seq: BTreeMap::new(),
                 cpu_validated_seqs: BTreeMap::new(),
@@ -234,6 +237,9 @@ impl WorkerPool {
         for job in guard.pending.drain(..) {
             job.cancel.store(true, Ordering::Relaxed);
         }
+        for cancel in guard.inflight_cancels.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         guard.completed.clear();
         guard.active_tiles.clear();
         guard.active_dynamic_tiles.clear();
@@ -254,16 +260,31 @@ impl WorkerPool {
             let dl = guard.dirty_log.clone();
             guard.cpu_validated_seqs.retain(|tile, seq| dl.is_tile_valid(*tile, *seq));
         }
-        let SharedState { pending, active_jobs, dirty_log: dl, .. } = &mut *guard;
+        let SharedState { pending, active_jobs, inflight_cancels, dirty_log: dl, .. } = &mut *guard;
         pending.retain(|j| {
-            if matches!(j.kind, JobKind::Static) && !dl.is_tile_valid(j.tile, j.validated_seq) {
+            let stale = !dl.is_tile_valid(j.tile, j.validated_seq);
+            let cancel_job = match &j.kind {
+                JobKind::Static => stale,
+                JobKind::Dynamic { .. } | JobKind::WarmSplitBands { .. } => rects.is_none() || stale,
+            };
+            if cancel_job {
                 j.cancel.store(true, Ordering::Relaxed);
-                active_jobs.remove(&(j.tile, j.validated_seq, KIND_STATIC, 0));
+                let (kind_tag, sig_key) = match &j.kind {
+                    JobKind::Static => (KIND_STATIC, 0),
+                    JobKind::Dynamic { dynamic_sig, .. } => (KIND_DYNAMIC, *dynamic_sig),
+                    JobKind::WarmSplitBands { warm_sig, .. } => (KIND_WARM_SPLIT, *warm_sig),
+                };
+                active_jobs.remove(&(j.tile, j.validated_seq, kind_tag, sig_key));
                 false
             } else {
                 true
             }
         });
+        for (&(tile, validated_seq, _, _), cancel) in inflight_cancels.iter() {
+            if rects.is_none() || !dl.is_tile_valid(tile, validated_seq) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(super) fn set_cpu_validated_seq(&self, tile: TileKey, seq: u64) {
@@ -438,6 +459,7 @@ impl WorkerPool {
                 active_dynamic_tiles: BTreeSet::new(),
                 active_warm_tiles: BTreeSet::new(),
                 active_jobs: BTreeSet::new(),
+                inflight_cancels: BTreeMap::new(),
                 latest_dynamic_gen: BTreeMap::new(),
                 latest_static_seq: BTreeMap::new(),
                 cpu_validated_seqs: BTreeMap::new(),
@@ -458,6 +480,12 @@ impl WorkerPool {
     }
 
     #[cfg(test)]
+    pub(super) fn register_test_inflight_cancel(&self, tile: TileKey, validated_seq: u64, cancel: Arc<AtomicBool>) {
+        let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.inflight_cancels.insert((tile, validated_seq, KIND_STATIC, 0), cancel);
+    }
+
+    #[cfg(test)]
     pub(super) fn trigger_test_compose_error(&self, compose_errors: &AtomicU64, tile: TileKey, seq: u64) {
         let last_warn = Mutex::new(None);
         record_compose_error(compose_errors, &last_warn, "test", tile, seq, &super::err("synthetic compose error"));
@@ -471,6 +499,9 @@ impl Drop for WorkerPool {
             guard.closed = true;
             for job in guard.pending.drain(..) {
                 job.cancel.store(true, Ordering::Relaxed);
+            }
+            for cancel in guard.inflight_cancels.values() {
+                cancel.store(true, Ordering::Relaxed);
             }
             self.state.1.notify_all();
         }
@@ -540,7 +571,7 @@ fn record_compose_error(
 
 fn worker_loop(ctx: WorkerCtx) {
     loop {
-        let job = {
+        let (job, key) = {
             let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             while guard.pending.is_empty() && !guard.closed {
                 guard = ctx.state.1.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -550,14 +581,17 @@ fn worker_loop(ctx: WorkerCtx) {
             }
             let best_idx = guard.pending.iter().enumerate().min_by_key(|(_, j)| job_pop_key(j)).map(|(i, _)| i);
             let Some(idx) = best_idx else { continue };
-            guard.pending.swap_remove(idx)
+            let job = guard.pending.swap_remove(idx);
+            let (kind_tag, sig_key) = match &job.kind {
+                JobKind::Static => (KIND_STATIC, 0),
+                JobKind::Dynamic { dynamic_sig, .. } => (KIND_DYNAMIC, *dynamic_sig),
+                JobKind::WarmSplitBands { warm_sig, .. } => (KIND_WARM_SPLIT, *warm_sig),
+            };
+            let key = (job.tile, job.validated_seq, kind_tag, sig_key);
+            guard.inflight_cancels.insert(key, Arc::clone(&job.cancel));
+            (job, key)
         };
-        let (kind_tag, sig_key) = match &job.kind {
-            JobKind::Static => (KIND_STATIC, 0),
-            JobKind::Dynamic { dynamic_sig, .. } => (KIND_DYNAMIC, *dynamic_sig),
-            JobKind::WarmSplitBands { warm_sig, .. } => (KIND_WARM_SPLIT, *warm_sig),
-        };
-        let _active_guard = ActiveJobGuard { state: Arc::clone(&ctx.state), key: (job.tile, job.validated_seq, kind_tag, sig_key) };
+        let _active_guard = ActiveJobGuard { state: Arc::clone(&ctx.state), key };
 
         if job.cancel.load(Ordering::Relaxed) || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen {
             continue;
@@ -614,7 +648,7 @@ fn run_static_job(ctx: &WorkerCtx, job: &TileJob) {
     }
 
     let patch_lookup = |hash: super::AssetHash, role: super::PatchAssetRole| {
-        let store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(store.get(&hash, role))
     };
     let params = TileComposeParams {
@@ -683,7 +717,7 @@ fn run_dynamic_job(ctx: &WorkerCtx, job: &TileJob, elapsed_ms: u64, dynamic_sig:
         }
     }
     let patch_lookup = |hash: super::AssetHash, role: super::PatchAssetRole| {
-        let store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(store.get(&hash, role))
     };
     let params = TileComposeParams {
@@ -738,7 +772,7 @@ fn run_warm_split_job(ctx: &WorkerCtx, job: &TileJob, elapsed_ms: u64, active_la
         }
     }
     let patch_lookup = |hash: super::AssetHash, role: super::PatchAssetRole| {
-        let store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = ctx.patches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(store.get(&hash, role))
     };
     let params = TileComposeParams {

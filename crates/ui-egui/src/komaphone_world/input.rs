@@ -29,6 +29,14 @@ fn samples_needed(brush: Option<&scene::brush::StrokeBrush>, samples: &[scene::b
         })
 }
 
+pub(crate) fn oversized_stroke_message(lock_width: bool) -> &'static str {
+    if lock_width {
+        "This thickness exceeds the canvas stroke limit at this scale. Unlock thickness, reduce the brush size, or zoom out."
+    } else {
+        "This thickness exceeds the canvas stroke limit at this scale. Reduce the brush size or zoom in."
+    }
+}
+
 fn begin_world_draft(
     app: &mut PhotocraftApp,
     account: photocraft_engine::worlds::Account,
@@ -78,7 +86,7 @@ fn begin_world_draft(
         f64::from(brush.size) / current.camera.zoom
     };
     if !width.is_finite() || width <= 0.0 || width > 2048.0 {
-        return Err("This thickness exceeds the canvas stroke limit at this scale. Unlock thickness, reduce the brush size, or zoom out.".into());
+        return Err(oversized_stroke_message(app.ui.world.tools.lock_width).into());
     }
     let start = coordinates::screen_to_point(current, screen).map_err(|error| error.to_string())?;
     let anchor = coordinates::target(current.camera.canvas, start, current.camera.region.depth, current.camera.zoom).map_err(|error| error.to_string())?.region;
@@ -261,6 +269,7 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
         "y": sy,
         "width": w,
         "height": h,
+        "scale": scale,
         "color": color,
         "tolerance": app.ui.world.fill_tolerance,
         "expand": app.ui.world.fill_expand.min(2),
@@ -389,6 +398,18 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
     let mut moved_draft = false;
     let screen = |position: egui::Pos2| [f64::from(position.x - rect.left()), f64::from(position.y - rect.top())];
     for event in events {
+        if let egui::Event::PointerButton { pos, button, pressed: true, .. } = event
+            && matches!(button, egui::PointerButton::Primary | egui::PointerButton::Middle | egui::PointerButton::Secondary)
+            && response.enabled()
+            && rect.intersect(ui.clip_rect()).contains(pos)
+            && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+        {
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         match event {
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => space = pressed,
             egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. }

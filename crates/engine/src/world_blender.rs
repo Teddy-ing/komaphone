@@ -31,7 +31,6 @@ pub struct WorldBlenderSession {
     pixel_w: u32,
     pixel_h: u32,
     stroke_opacity: f32,
-    orig: Vec<[f32; 4]>,
     live_premul: Vec<[f32; 4]>,
     live_mask: Vec<f32>,
     session: SmudgeSession,
@@ -64,7 +63,6 @@ impl WorldBlenderSession {
         }
         let capture_rect_world = capture_world_rect(&view, capture_origin_px, pixel_w, pixel_h)?;
         let rect = Rect::new(0, 0, pixel_w as i32, pixel_h as i32);
-        let orig = initial_premul.clone();
         let canvas = SmudgeCanvas::new(rect, initial_premul).ok_or_else(|| error("Invalid blender canvas bounds"))?;
         let stroke_opacity = if brush.opacity.is_finite() { brush.opacity.clamp(0.0, 1.0) } else { 1.0 };
         let zoom = view.camera.zoom.clamp(0.01, 100.0) as f32;
@@ -77,7 +75,6 @@ impl WorldBlenderSession {
             pixel_w,
             pixel_h,
             stroke_opacity,
-            orig,
             live_premul: vec![[0.0; 4]; expected],
             live_mask: vec![0.0; expected],
             session,
@@ -181,7 +178,7 @@ impl WorldBlenderSession {
         let w = self.pixel_w as usize;
         let op = self.stroke_opacity;
         let touched = self.session.touched_mask();
-        let pixels = self.session.canvas().pixels();
+        let patch_accum = self.session.patch_accum();
         for y in clipped.y0..clipped.y1 {
             let row = y as usize * w;
             for x in clipped.x0..clipped.x1 {
@@ -192,17 +189,15 @@ impl WorldBlenderSession {
                     *slot = m;
                 }
                 if let Some(slot) = self.live_premul.get_mut(idx) {
-                    if m <= 1e-5 {
+                    if m <= 0.0 || raw_m <= 1e-6 {
                         *slot = [0.0; 4];
                     } else {
-                        let cur = pixels.get(idx).copied().unwrap_or([0.0; 4]);
-                        let orig = self.orig.get(idx).copied().unwrap_or([0.0; 4]);
-                        let inv_m = 1.0 / m;
-                        let keep = 1.0 - m;
-                        let qa = ((cur[3] - orig[3] * keep) * inv_m).clamp(0.0, 1.0);
-                        let qr = ((cur[0] - orig[0] * keep) * inv_m).clamp(0.0, qa);
-                        let qg = ((cur[1] - orig[1] * keep) * inv_m).clamp(0.0, qa);
-                        let qb = ((cur[2] - orig[2] * keep) * inv_m).clamp(0.0, qa);
+                        let acc = patch_accum.get(idx).copied().unwrap_or([0.0; 4]);
+                        let inv = 1.0 / raw_m;
+                        let qa = (acc[3] * inv).clamp(0.0, 1.0);
+                        let qr = (acc[0] * inv).clamp(0.0, qa);
+                        let qg = (acc[1] * inv).clamp(0.0, qa);
+                        let qb = (acc[2] * inv).clamp(0.0, qa);
                         *slot = [qr, qg, qb, qa];
                     }
                 }

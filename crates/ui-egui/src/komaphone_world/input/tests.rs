@@ -350,3 +350,291 @@ fn active_drag_and_in_flight_submit_keep_chrome_visually_enabled_while_stranded_
     assert!(app.ui.world.unfinished());
     assert!(app.ui.world.has_stranded_draft());
 }
+
+#[test]
+fn oversized_stroke_banner_branches_on_lock_width_in_shared_canvas() {
+    let (mut app, _ctx, mut view) = fixture();
+    view.camera.zoom = 0.5;
+    app.session.tools.brush.size = 1500.0;
+    let account = app.session.worlds.account.clone().unwrap();
+
+    // Unlocked (`lock_width = false`): must advise reducing brush size or zooming in, never Unlock thickness / zoom out.
+    app.ui.world.tools.lock_width = false;
+    let unlocked = begin_world_draft(&mut app, account.clone(), &view, [400.0, 300.0], 0.0, Default::default()).unwrap_err();
+    assert!(unlocked.contains("zoom in"), "unlocked banner must advise zooming in: {unlocked}");
+    assert!(!unlocked.contains("Unlock thickness"), "unlocked banner must not mention Unlock thickness: {unlocked}");
+    assert!(!unlocked.contains("zoom out"), "unlocked banner must not mention zoom out: {unlocked}");
+
+    // Locked (`lock_width = true`): keeps Unlock thickness advice.
+    app.ui.world.tools.lock_width = true;
+    let locked = begin_world_draft(&mut app, account, &view, [400.0, 300.0], 0.0, Default::default()).unwrap_err();
+    assert!(locked.contains("Unlock thickness"), "locked banner must retain Unlock thickness: {locked}");
+}
+
+#[test]
+fn returning_from_advanced_switches_unsupported_blur_tool_back_to_brush() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.ui.komaphone.enabled = false;
+    app.ui.tool = crate::Tool::Blur;
+    assert!(!crate::komaphone_workspace::TOOLS.iter().any(|(t, _)| *t == app.ui.tool));
+
+    assert!(crate::komaphone_workspace::open_workroom(&mut app));
+    assert!(app.ui.komaphone.enabled);
+    assert_eq!(app.ui.tool, crate::Tool::Brush, "unsupported Blur tool must switch back to Brush in Workroom");
+
+    // Returning via `advanced_return` banner also resets unsupported tools.
+    app.ui.komaphone.enabled = false;
+    app.ui.tool = crate::Tool::Blur;
+    let ctx = egui::Context::default();
+    let mut click_pos = egui::Pos2::ZERO;
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::komaphone_workspace::advanced_return(&mut app, ui);
+        if let Some(r) = crate::komaphone_workspace::control_rect(ui.ctx(), "workspace.drawing") {
+            click_pos = r.center();
+        }
+    })
+    .textures_delta
+    .clear();
+    for pressed in [true, false] {
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton { pos: click_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+                ..Default::default()
+            },
+            |ui| crate::komaphone_workspace::advanced_return(&mut app, ui),
+        )
+        .textures_delta
+        .clear();
+    }
+    assert!(app.ui.komaphone.enabled);
+    assert_eq!(app.ui.tool, crate::Tool::Brush);
+}
+
+#[test]
+fn canvas_pointer_press_surrenders_size_dragvalue_focus_so_shortcuts_dispatch() {
+    let (mut app, ctx, view) = fixture();
+    app.ui.world.tool = WorldTool::Eraser;
+    let mut size_val = 24.0_f32;
+
+    let run_pass = |app: &mut PhotocraftApp, size_val: &mut f32, events: Vec<egui::Event>, focus_drag: bool| -> (Rect, Rect, bool) {
+        let mut d_rect = Rect::NOTHING;
+        let mut c_rect = Rect::NOTHING;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() }, |ui| {
+            egui::Panel::top("size-bar").show(ui, |ui| {
+                let resp = ui.add(egui::DragValue::new(size_val).range(1.0..=2000.0));
+                d_rect = resp.rect;
+                if focus_drag {
+                    resp.request_focus();
+                }
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                c_rect = area;
+                pointer(app, ui, area, &response, &view);
+            });
+        })
+        .textures_delta
+        .clear();
+        super::super::shortcuts(app, &ctx);
+        (d_rect, c_rect, ctx.egui_wants_keyboard_input())
+    };
+
+    // 1. Focus the numeric Size DragValue -> egui wants keyboard input and `B` shortcut is blocked.
+    let (drag_rect, canvas_rect, wants_kb) = run_pass(&mut app, &mut size_val, vec![], true);
+    assert!(drag_rect.is_positive() && canvas_rect.is_positive());
+    assert!(wants_kb, "focused Size DragValue should initially hold keyboard focus");
+
+    // 2. Press on the Shared Canvas rect (Middle pan click so no unfinished draft remains): focus must be surrendered!
+    let mid = canvas_rect.center();
+    let (_, _, wants_kb_after_press) = run_pass(
+        &mut app,
+        &mut size_val,
+        vec![
+            egui::Event::PointerMoved(mid),
+            egui::Event::PointerButton { pos: mid, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: mid, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE },
+        ],
+        false,
+    );
+    assert!(!wants_kb_after_press, "Shared Canvas pointer press must surrender DragValue keyboard focus");
+
+    // 3. Pressing `B` must now dispatch `shortcuts()` and switch back to Brush!
+    let _ = run_pass(
+        &mut app,
+        &mut size_val,
+        vec![egui::Event::Key { key: egui::Key::B, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        false,
+    );
+    assert_eq!(app.ui.world.tool, WorldTool::Brush, "B shortcut must dispatch after canvas press surrenders focus");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn preparing_overlay_paints_contrasting_card_backdrop_pill() {
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::default());
+    let tokens = crate::theme::Tokens::get(&ctx);
+    let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 480.0));
+    let mut backing = Rect::NOTHING;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        let painter = ui.painter_at(rect);
+        backing = super::super::render::paint_status_overlay_pill(&painter, rect, &tokens, "Preparing the selected canvas revision…");
+    });
+    out.textures_delta.clear();
+    assert!(backing.width() > 100.0 && backing.height() > 16.0, "pill rect must wrap overlay galley: {backing:?}");
+    let has_card_fill = out.shapes.iter().any(|s| {
+        matches!(
+            &s.shape,
+            egui::Shape::Rect(r) if r.rect == backing && r.fill == tokens.card
+        )
+    });
+    let has_text = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Preparing")));
+    assert!(has_card_fill, "overlay must paint a contrasting tokens.card backdrop pill");
+    assert!(has_text, "overlay must paint the message galley inside the pill");
+}
+
+#[test]
+fn window_title_prefers_shared_canvas_name_over_background_workroom_document() {
+    let (mut app, _, _) = fixture();
+    app.ui.komaphone.enabled = true;
+    app.run("file.new", json!({"name": "Background Workroom Draft", "width": 128, "height": 128})).unwrap();
+    assert_eq!(crate::panels::title_bar::window_title(&app), "Background Workroom Draft — Komaphone");
+
+    // Opening Shared Canvases must show the active shared canvas name rather than the background Workroom doc.
+    app.ui.world.open = true;
+    app.session.worlds.active.as_mut().unwrap().info.name = "Team Mural".into();
+    assert_eq!(crate::panels::title_bar::window_title(&app), "Team Mural — Komaphone");
+
+    // Switching to Canvases or Gallery must likewise reflect the active mode.
+    app.ui.world.open = false;
+    app.ui.canvas.open = true;
+    let solo_canvas = CanvasId::new("11111111111111111111111111111111").unwrap();
+    app.session.canvases.active = Some(scene::CanvasInfo {
+        id: solo_canvas,
+        owner: OwnerId::new("22222222222222222222222222222222").unwrap(),
+        name: "Solo Endless".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        revision: 0,
+        camera: coordinates::home(solo_canvas),
+        bookmarks: Vec::new(),
+        stroke_count: 0,
+        undo_count: 0,
+        redo_count: 0,
+    });
+    assert_eq!(crate::panels::title_bar::window_title(&app), "Solo Endless — Komaphone");
+
+    app.ui.canvas.open = false;
+    app.ui.gallery.open = true;
+    assert_eq!(crate::panels::title_bar::window_title(&app), "Gallery — Komaphone");
+}
+
+#[test]
+fn hiding_active_layer_keeps_all_eight_layer_row_y_positions_unchanged() {
+    let (mut app, ctx, _) = fixture();
+    PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::default());
+
+    let measure_rows = |app: &mut PhotocraftApp| -> Vec<f32> {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                super::super::layers_panel::show(app, ui, true);
+            });
+        })
+        .textures_delta
+        .clear();
+        (0..scene::shared::LAYER_COUNT)
+            .map(|id| crate::komaphone_workspace::control_rect(&ctx, &format!("world.layer.{id}.select")).expect("layer row rect").top())
+            .collect()
+    };
+
+    let tops_visible = measure_rows(&mut app);
+    app.session.worlds.active.as_mut().unwrap().viewer.hidden_layers = 1u8 << 0;
+    let tops_hidden = measure_rows(&mut app);
+    assert_eq!(tops_visible.len(), scene::shared::LAYER_COUNT);
+    assert_eq!(tops_visible, tops_hidden, "toggling active layer visibility must not shift any of the 8 layer rows vertically");
+}
+
+#[test]
+fn member_locate_excludes_local_device_and_member_names_left_align() {
+    use photocraft_engine::scene::world_protocol::{Member, Peer, Person};
+
+    let (mut app, ctx, view) = fixture();
+    PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::default());
+    let local_account = app.session.worlds.account.clone().unwrap();
+    let peer_profile = OwnerId::new("55555555555555555555555555555555").unwrap();
+    let peer_device = DeviceId::new("66666666666666666666666666666666").unwrap();
+
+    app.session.worlds.people =
+        vec![Person { profile: local_account.profile, display_name: "Me".into() }, Person { profile: peer_profile, display_name: "Al".into() }];
+    app.session.worlds.members = vec![Member { profile: local_account.profile, owner: true }, Member { profile: peer_profile, owner: false }];
+    app.session.worlds.peers = vec![
+        // Own active device presence echo: MUST be excluded from [Locate]!
+        Peer {
+            profile: local_account.profile,
+            device: local_account.device,
+            camera: view.camera.clone(),
+            preview: Vec::new(),
+            cursor: None,
+            stroke: None,
+            expires_at_ms: 1000,
+        },
+        // Remote collaborator presence: MUST match [Locate]!
+        Peer { profile: peer_profile, device: peer_device, camera: view.camera.clone(), preview: Vec::new(), cursor: None, stroke: None, expires_at_ms: 1000 },
+    ];
+
+    assert!(
+        super::super::panels::member_locate_camera(&app, local_account.profile).is_none(),
+        "own active device must be excluded from member [Locate] lookup"
+    );
+    assert!(super::super::panels::member_locate_camera(&app, peer_profile).is_some(), "remote device must match member [Locate] lookup");
+
+    // Another device signed into the same profile DOES match [Locate].
+    let second_own_device = DeviceId::new("77777777777777777777777777777777").unwrap();
+    app.session.worlds.peers.push(Peer {
+        profile: local_account.profile,
+        device: second_own_device,
+        camera: view.camera.clone(),
+        preview: Vec::new(),
+        cursor: None,
+        stroke: None,
+        expires_at_ms: 1000,
+    });
+    assert!(super::super::panels::member_locate_camera(&app, local_account.profile).is_some());
+
+    // Render People panel and verify short member names left-align flush with the owner row.
+    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 600.0))), ..Default::default() }, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            super::super::panels::members_for_test(&mut app, ui, true, true);
+        });
+    })
+    .textures_delta
+    .clear();
+    let owner_left = crate::komaphone_workspace::control_rect(&ctx, &format!("world.member.name.{}", local_account.profile.as_str())).unwrap().left();
+    let member_left = crate::komaphone_workspace::control_rect(&ctx, &format!("world.member.name.{}", peer_profile.as_str())).unwrap().left();
+    assert!((owner_left - member_left).abs() < 1.0, "member names must left-align flush: owner={owner_left} vs member={member_left}");
+}
+
+#[test]
+fn blender_preset_tooltips_are_distinct_and_describe_smudge_modes() {
+    use photocraft_paint::{SmudgeMode, presets};
+    use std::collections::BTreeSet;
+
+    let builtin = presets::builtin();
+    let mut seen = BTreeSet::new();
+    for (preset_name, _, tooltip) in super::super::BLENDER_PRESET_BUTTONS {
+        assert!(!tooltip.trim().is_empty(), "{preset_name} tooltip must be non-empty");
+        assert!(seen.insert(tooltip), "duplicate blender preset tooltip for {preset_name}: {tooltip}");
+        let preset = presets::find(&builtin, preset_name).expect("built-in blender preset must exist");
+        let mode = preset.brush.smudge.as_ref().expect("blender preset must have smudge settings").mode;
+        let expected_word = match mode {
+            SmudgeMode::Blur => "Blur",
+            SmudgeMode::Dulling => "Dulling",
+            SmudgeMode::Smearing => "Smearing",
+        };
+        assert!(tooltip.contains(expected_word), "{preset_name} tooltip ({tooltip:?}) must accurately name its SmudgeMode ({expected_word})");
+    }
+    assert_eq!(seen.len(), 5);
+}

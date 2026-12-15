@@ -28,7 +28,9 @@ pub fn sync_tool_brush(app: &mut PhotocraftApp) {
     // The live brush is the outgoing tool's, so save it there before the new one takes over: any
     // edit it made since it was last active is in it, so its copy never goes stale.
     let current = app.session.tools.brush.clone();
+    let outgoing_preset = app.session.tools.current_preset.clone();
     save_brush(app, app.ui.brush_tool, current.clone());
+    save_preset(app, app.ui.brush_tool, outgoing_preset);
     app.session.tools.brush = match app.ui.tool_brushes.iter().find(|(t, _)| *t == tool) {
         Some((_, b)) => {
             // A brush remembered from the previous run holds its stored tips as references:
@@ -46,9 +48,10 @@ pub fn sync_tool_brush(app: &mut PhotocraftApp) {
             BrushSettings { smoothing: first_smoothing(), mode: photocraft_color::BlendMode::Normal, opacity, smudge: None, ..current }
         }
     };
-    // The picked preset was the outgoing tool's brush: forget it, so Update Brush can't overwrite
-    // that preset with this tool's brush.
-    app.session.tools.current_preset = None;
+    // Restore the incoming tool's own remembered preset (never inheriting the outgoing tool's
+    // preset, so Update Brush can't overwrite another tool's preset while switching back restores
+    // the preset label and quick-pill highlight).
+    app.session.tools.current_preset = app.ui.tool_presets.iter().find(|(t, _)| *t == tool).and_then(|(_, p)| p.clone());
     app.session.tools.brush_changed();
     app.ui.brush_tool = tool;
 }
@@ -58,6 +61,14 @@ fn save_brush(app: &mut PhotocraftApp, tool: Tool, brush: BrushSettings) {
     match app.ui.tool_brushes.iter_mut().find(|(t, _)| *t == tool) {
         Some(e) => e.1 = brush,
         None => app.ui.tool_brushes.push((tool, brush)),
+    }
+}
+
+/// The preset name `tool` had when it was last active.
+fn save_preset(app: &mut PhotocraftApp, tool: Tool, preset: Option<String>) {
+    match app.ui.tool_presets.iter_mut().find(|(t, _)| *t == tool) {
+        Some(e) => e.1 = preset,
+        None => app.ui.tool_presets.push((tool, preset)),
     }
 }
 
@@ -239,6 +250,21 @@ pub fn pointer_secondary(app: &mut PhotocraftApp, ctx: &egui::Context, down: boo
     false
 }
 
+/// Safe bounding box for the Brush Preset picker: respects the vertical band between top chrome
+/// (header + toolbar) and bottom status bar whenever a real canvas rect has been laid out inside
+/// `screen`, preventing resizing from jumping `pos.y` to `0` over the toolbar or overflowing chrome.
+fn picker_bounds(app: &PhotocraftApp, ctx: &egui::Context) -> egui::Rect {
+    let screen = ctx.content_rect();
+    let canvas = app.last_canvas_rect;
+    let valid_canvas = canvas.is_finite()
+        && canvas.width() > 1.0
+        && canvas.height() >= crate::brush_picker::MIN_SIZE[1]
+        && canvas.top() >= screen.top()
+        && canvas.bottom() <= screen.bottom()
+        && (app.ui.world.open || canvas.top() > screen.top());
+    if valid_canvas { egui::Rect::from_min_max(egui::pos2(screen.left(), canvas.top()), egui::pos2(screen.right(), canvas.bottom())) } else { screen }
+}
+
 /// The Brush Preset picker a right-click or the options-bar brush chip opened, at the pointer. It
 /// edits the session brush like the Brushes panel; a press outside, Escape, Enter or a
 /// double-click on a preset closes it.
@@ -252,30 +278,38 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
     // end a rename in its rename bar. Alt-Tab / window focus loss also closes it cleanly.
     let key_close = app.ui.brush_picker_list.renaming.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
     let focus_lost = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) || i.viewport().focused == Some(false));
-    let screen = ctx.content_rect();
+    let bounds = picker_bounds(app, ctx);
+    let style = ctx.global_style();
+    let chrome_pad = style.spacing.menu_margin.sum() + egui::Vec2::splat(2.0 * style.visuals.window_stroke().width);
+    let id = crate::brush_picker::picker_id();
+    let overhead_id = id.with("chrome-overhead");
+    let measured_overhead =
+        ctx.data(|d| d.get_temp::<egui::Vec2>(overhead_id)).unwrap_or(chrome_pad + egui::vec2(0.0, style.spacing.item_spacing.y)).max(chrome_pad);
+    let max_content = (bounds.size() - measured_overhead).max(egui::vec2(crate::brush_picker::MIN_SIZE[0], crate::brush_picker::MIN_SIZE[1]));
     // The picker's content size: the one its grip was dragged to, or the one it last closed with
     // (kept in egui's own memory, which outlives the app's), or the default. The frame's chrome
-    // sits around it, and together they keep the whole picker on screen.
-    let id = crate::brush_picker::picker_id();
+    // sits around it, and together they keep the whole picker inside `bounds`.
     let size_id = id.with("content-size");
-    let content = app.ui.brush_picker_size.or_else(|| ctx.data_mut(|d| d.get_persisted::<[f32; 2]>(size_id))).map_or_else(
-        || egui::vec2(crate::brush_picker::DEFAULT_SIZE[0], crate::brush_picker::DEFAULT_SIZE[1]),
-        |s| crate::brush_picker::clamp_size(s, screen.size()),
-    );
+    let content = app
+        .ui
+        .brush_picker_size
+        .or_else(|| ctx.data_mut(|d| d.get_persisted::<[f32; 2]>(size_id)))
+        .map_or_else(|| crate::brush_picker::clamp_size(crate::brush_picker::DEFAULT_SIZE, max_content), |s| crate::brush_picker::clamp_size(s, max_content));
     // Remember it for the picker's next open, and — egui's memory being saved — the next run.
     ctx.data_mut(|d| d.insert_persisted(size_id, [content.x, content.y]));
-    let style = ctx.global_style();
-    let size = content + style.spacing.menu_margin.sum() + egui::Vec2::splat(2.0 * style.visuals.window_stroke().width);
-    let pos = egui::pos2(x.min(screen.right() - size.x).max(screen.left()), y.min(screen.bottom() - size.y).max(screen.top()));
+    let size = content + measured_overhead;
+    let pos = egui::pos2(x.min(bounds.right() - size.x).max(bounds.left()), y.min(bounds.bottom() - size.y).max(bounds.top()));
     let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         let before = app.session.tools.brush.clone();
         let mut b = before.clone();
         let list = &mut app.ui.brush_picker_list;
         let frame = egui::Frame::popup(ui.style())
             .show(ui, |ui| crate::brush_picker::body(ui, &mut b, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), list, content));
+        let actual_overhead = (frame.response.rect.size() - content).max(chrome_pad);
+        ui.ctx().data_mut(|d| d.insert_temp(overhead_id, actual_overhead));
         let picks = frame.inner;
         // The corner grip resizes the picker, and the size is remembered across opens.
-        if let Some(new) = crate::brush_picker::resize_grip(ui, frame.response.rect, content) {
+        if let Some(new) = crate::brush_picker::resize_grip(ui, frame.response.rect, content, bounds, actual_overhead) {
             app.ui.brush_picker_size = Some([new.x, new.y]);
         }
         let brush_edited = before != b || !picks.is_empty();

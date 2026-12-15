@@ -128,6 +128,7 @@ impl WorldGpu {
             quads: TileQuadBatch::default(),
             targets: None,
             last_scope_gen: 0,
+            last_layers_vis_gen: 0,
             last_lod: None,
             last_zoom_sample: None,
             rapid_zoom_prefetch_frames: 0,

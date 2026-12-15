@@ -172,6 +172,9 @@ fn dry_media(base: &BrushSettings) -> Vec<BrushPreset> {
             BrushSettings {
                 size: 60.0,
                 tip: TipShape::Sampled(rake_tip(64, 3, 7)),
+                // `rake_tip` places its row of bristles along the tip X axis; rotating 90° keeps
+                // the bristles swept perpendicular to `Control::Direction`.
+                angle: 90.0,
                 spacing: 0.03,
                 shape_dynamics: ShapeDynamics { enabled: true, angle: Dynamic::controlled(Control::Direction), ..Default::default() },
                 transfer: transfer(pressure_min(0.25), Dynamic::default()),
@@ -562,5 +565,38 @@ mod tests {
         // Pressure variants respond to pressure.
         let ps = find(&v, "Hard Round Pressure Size").map(|p| p.brush.shape_dynamics.size.control);
         assert_eq!(ps, Some(Control::PenPressure));
+    }
+
+    #[test]
+    fn rake_preset_rotates_bristles_perpendicular_to_stroke_direction() {
+        let presets = builtin();
+        let rake = find(&presets, "Rake").expect("built-in Rake preset exists");
+        assert_eq!(rake.brush.angle, 90.0, "Rake preset must rotate rake_tip 90° perpendicular to stroke direction");
+
+        let mut surface = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
+        let mut brush = rake.brush.clone();
+        brush.color = [0.0, 0.0, 0.0, 1.0];
+        let stroke = crate::Stroke { brush, points: vec![crate::StrokePoint::new(20.0, 60.0, 1.0), crate::StrokePoint::new(140.0, 60.0, 1.0)] };
+        crate::apply_stroke(&mut surface, &stroke, None, false);
+
+        // Sample a vertical cross-section at the middle of the horizontal stroke (x = 80).
+        // With 90° rotation, 7 bristles fan out vertically across ~60 px producing multiple
+        // separated paint bands with lower-alpha gaps between them rather than a single thin line.
+        let alphas: Vec<f32> = (20..100).map(|y| surface.rgba(80, y)[3]).collect();
+        let first_ink = alphas.iter().position(|&a| a > 0.25).expect("stroke painted");
+        let last_ink = alphas.iter().rposition(|&a| a > 0.25).expect("stroke painted");
+        let span = last_ink - first_ink;
+        assert!(span >= 35, "perpendicular rake bristles should span vertically across brush size, got {span}px");
+        let mut peaks = 0usize;
+        let mut in_peak = false;
+        for &a in &alphas[first_ink..=last_ink] {
+            if a > 0.35 && !in_peak {
+                peaks += 1;
+                in_peak = true;
+            } else if a < 0.20 {
+                in_peak = false;
+            }
+        }
+        assert!(peaks >= 3, "horizontal Rake stroke must render separated parallel bristle tracks, got {peaks} peaks");
     }
 }

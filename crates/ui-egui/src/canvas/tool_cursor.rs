@@ -20,12 +20,20 @@ pub use pen::{PenVariant, pen_rasterization_count, reset_pen_rasterization_count
 
 /// The largest cursor bitmap (physical pixels; points on macOS, see [`native_scale`]); a larger tip
 /// paints its outline instead, with a small OS crosshair at the hotspot, and that outline trails
-/// the pointer by a frame or two (26 ms on a 120 Hz Mac, #1343). Windows takes winit's limit, and
-/// so does macOS: AppKit sets no size limit on an `NSCursor` image. On Linux, X servers and
-/// hardware cursor planes commonly cap cursors at 256 px and fall back to slow software cursors (or
-/// reject them) past that, so stay within it there (#968 used 128). Either way it keeps allocations
-/// bounded for hostile brush sizes or zooms.
-const MAX_SIDE: u16 = if cfg!(any(target_os = "windows", target_os = "macos")) { 2048 } else { 255 };
+/// the pointer by a frame or two (26 ms on a 120 Hz Mac, #1343). macOS takes winit's 2048 limit:
+/// AppKit sets no size limit on an `NSCursor` image. Windows is capped at 128 px because larger
+/// OS `HCURSOR` bitmaps (200–400 px) suffer DWM/hardware-cursor scanline corruption and bleed
+/// unclipped over surrounding chrome. On Linux, X servers and hardware cursor planes commonly cap
+/// cursors at 256 px and fall back to slow software cursors (or reject them) past that, so stay
+/// within it there (#968 used 128). Either way it keeps allocations bounded for hostile brush
+/// sizes or zooms.
+const MAX_SIDE: u16 = if cfg!(target_os = "macos") {
+    2048
+} else if cfg!(target_os = "windows") {
+    128
+} else {
+    255
+};
 
 /// What a bitmap cursor shows. `Hand` is the Hand tool's open hand, or its fist while it drags;
 /// `Zoom` is the Zoom tool's magnifier, with a minus when it zooms out. `Outline` is a brush tip
@@ -336,17 +344,32 @@ fn cached_pen_image(ctx: &egui::Context, variant: PenVariant, scale: f32) -> Opt
     Some(image)
 }
 
+fn extends_outside_clip(painter: &Painter, at: Pos2, shape: &Shape) -> bool {
+    if !matches!(shape, Shape::Circle { .. } | Shape::Outline { .. }) {
+        return false;
+    }
+    let Some(r) = extent(shape) else {
+        return false;
+    };
+    let pad = r + 2.0;
+    let clip = painter.clip_rect();
+    at.x - pad < clip.left() || at.x + pad > clip.right() || at.y - pad < clip.top() || at.y + pad > clip.bottom()
+}
+
 fn show(painter: &Painter, at: Pos2, shape: Shape) -> CursorIcon {
     let ctx = painter.ctx();
     // Where cursor images can't be uploaded (immediate viewports, the web), paint the shape.
     if native(ctx) {
         let scale = native_scale(ctx);
-        if let Some(image) = cached_image(ctx, &shape, scale) {
+        if !extends_outside_clip(painter, at, &shape)
+            && let Some(image) = cached_image(ctx, &shape, scale)
+        {
             ctx.set_cursor_image(Some(image));
             return CursorIcon::None;
         }
-        // An enormous tip cannot fit an OS cursor. Preserve its full-size outline, with an OS
-        // crosshair at the hotspot so the user still gets immediate position feedback.
+        // An enormous tip cannot fit an OS cursor, and an outline that crosses `painter.clip_rect()`
+        // would bleed unclipped over surrounding panels as an OS HCURSOR. Preserve its full-size
+        // viewport-clipped outline, with a small OS crosshair at the hotspot for immediate feedback.
         paint(painter, at, &shape);
         if let Some(image) = cached_image(ctx, &Shape::Crosshair { length: 6.0, gap: 2.0 }, scale) {
             ctx.set_cursor_image(Some(image));

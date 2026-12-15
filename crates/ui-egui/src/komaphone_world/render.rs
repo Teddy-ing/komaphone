@@ -508,8 +508,21 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
     let show_preparing = presentation.shows_preparing_overlay();
     if show_preparing || presentation.stats.pending_assets > 0 {
         let message = if show_preparing { "Preparing the selected canvas revision…" } else { "Loading shared media…" };
-        painter.text(rect.min + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, message, egui::FontId::proportional(13.0), tokens.text);
+        let backing = paint_status_overlay_pill(painter, rect, &tokens, message);
+        app.world_probe.obscured(backing);
     }
+}
+
+/// Paints a high-contrast pill backdrop (`tokens.card` + `tokens.card_border`) for status overlays
+/// on the shared canvas so light/dark canvas art never washes out the message.
+pub(crate) fn paint_status_overlay_pill(painter: &egui::Painter, rect: Rect, tokens: &Tokens, message: &str) -> Rect {
+    let galley = painter.layout_no_wrap(message.to_owned(), egui::FontId::proportional(13.0), tokens.text);
+    let at = rect.min + egui::vec2(14.0, 14.0);
+    let backing = Rect::from_min_size(at, galley.size()).expand2(egui::vec2(8.0, 4.0));
+    painter.rect_filled(backing, 4.0, tokens.card);
+    painter.rect_stroke(backing, 4.0, egui::Stroke::new(1.0, tokens.card_border), egui::StrokeKind::Inside);
+    painter.galley(at, galley, tokens.text);
+    backing
 }
 
 fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport, p: &mut Presentation) -> Result<Option<egui::TextureId>, String> {

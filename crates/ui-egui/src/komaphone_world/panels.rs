@@ -102,8 +102,18 @@ pub(super) fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         }
                         let owner =
                             if app.session.worlds.account.as_ref().is_some_and(|account| account.profile == owner) { "You" } else { display_name(app, owner) };
-                        let pending = app.session.worlds.active.as_ref().filter(|active| active.info.canvas == canvas).map_or(0, |active| active.pending);
-                        ui.small(if pending > 0 { format!("{owner} · {pending} waiting to sync") } else { format!("{owner} · saved revision {revision}") });
+                        let active_match = app.session.worlds.active.as_ref().filter(|active| active.info.canvas == canvas);
+                        let pending = active_match.map_or(0, |active| active.pending);
+                        let sub_status = if pending > 0 {
+                            format!("{owner} · {pending} waiting to sync")
+                        } else if let Some(active) = active_match
+                            && revision > active.info.revision
+                        {
+                            format!("{owner} · syncing updates ({} → {revision})…", active.info.revision)
+                        } else {
+                            format!("{owner} · saved revision {revision}")
+                        };
+                        ui.small(sub_status);
                     });
                 });
             });
@@ -288,6 +298,16 @@ pub(super) fn credit_name(app: &PhotocraftApp, profile: scene::OwnerId) -> Strin
 fn directory_index(row: usize, excluded: Option<usize>) -> usize {
     row.saturating_add(usize::from(excluded.is_some_and(|index| row >= index)))
 }
+pub(crate) fn member_locate_camera(app: &PhotocraftApp, profile: scene::OwnerId) -> Option<scene::Camera> {
+    let local_device = app.session.worlds.account.as_ref().map(|account| account.device);
+    app.session.worlds.peers.iter().find(|p| p.profile == profile && local_device != Some(p.device)).map(|p| p.camera.clone())
+}
+
+#[cfg(test)]
+pub(super) fn members_for_test(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) {
+    members(app, ui, idle, owner);
+}
+
 fn members(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) {
     let refresh = ui.button("Refresh people and members");
     remember(ui, "world.people.refresh", &refresh);
@@ -298,7 +318,7 @@ fn members(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) 
     list_rows(ui, "world-member-list", 1, app.session.worlds.members.len(), |ui, index| {
         let Some(member) = app.session.worlds.members.get(index) else { return };
         let (profile, is_owner) = (member.profile, member.owner);
-        let peer_cam = app.session.worlds.peers.iter().find(|p| p.profile == profile).map(|p| p.camera.clone());
+        let peer_cam = member_locate_camera(app, profile);
         let name = display_name(app, profile).to_owned();
         let full_label = if is_owner { format!("{name} · owner") } else { name.clone() };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -317,7 +337,11 @@ fn members(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) 
                 ui.add(egui::Label::new("· owner").selectable(false));
             }
             let remaining = ui.available_width().max(1.0);
-            ui.add_sized([remaining, ui.spacing().interact_size.y], egui::Label::new(name).truncate().selectable(false)).on_hover_text(&full_label);
+            let row_h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(egui::vec2(remaining, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let label_resp = ui.add(egui::Label::new(name).truncate().selectable(false)).on_hover_text(&full_label);
+                remember(ui, &format!("world.member.name.{}", profile.as_str()), &label_resp);
+            });
         });
     });
     if owner {

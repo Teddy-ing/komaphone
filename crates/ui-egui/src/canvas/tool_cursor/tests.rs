@@ -20,7 +20,7 @@ fn frame(ctx: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> egui::FullOutp
 #[test]
 fn bitmap_has_a_transparent_hotspot_and_the_correct_radius_at_each_dpi() {
     for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
-        let radius = 20.0;
+        let radius = 16.0;
         let image = rasterize(&Shape::Circle { radius, centre: false }, scale).unwrap();
         let [x, y] = image.hotspot;
         assert_eq!(image.size, [2 * x + 1, 2 * y + 1]);
@@ -48,17 +48,59 @@ fn precise_and_tip_centre_crosshairs_have_distinct_hotspots() {
     assert!(alpha(&solid, solid.hotspot[0], solid.hotspot[1]) > 230);
 }
 
-/// On Linux a tip stays within what X servers and hardware cursor planes take (256 px); a larger
-/// one falls back to the painted outline. Windows and macOS take far larger cursors.
+/// Windows caps hardware cursor bitmaps at 128 px to prevent DWM scanline corruption, Linux stays
+/// within X/hardware cursor limits (255 px), and macOS accepts up to 2048 px. Larger tips fall
+/// back to the viewport-clipped vector painter.
 #[test]
 fn cursor_bitmaps_stay_within_the_platform_limit() {
     let fits = |radius: f32| rasterize(&Shape::Circle { radius, centre: false }, 1.0).map(|i| i.size[0]);
-    let large = cfg!(any(target_os = "windows", target_os = "macos"));
-    assert!(fits(100.0).is_some_and(|side| side <= 255));
-    assert_eq!(fits(200.0).is_some(), large);
-    assert_eq!(fits(1000.0).is_some(), large, "a 2000 px brush at 100 % still has a native outline");
-    assert!(fits(200.0).is_none_or(|side| side <= 2048));
+    if cfg!(target_os = "windows") {
+        assert_eq!(MAX_SIDE, 128);
+        assert!(fits(55.0).is_some_and(|side| side <= 128));
+        assert!(fits(64.0).is_none(), ">=128 px cursors on Windows must route to the software vector painter");
+        assert!(fits(100.0).is_none());
+        assert!(fits(200.0).is_none());
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(MAX_SIDE, 2048);
+        assert!(fits(100.0).is_some_and(|side| side <= 255));
+        assert!(fits(200.0).is_some_and(|side| side <= 2048));
+        assert!(fits(1000.0).is_some_and(|side| side <= 2048));
+    } else {
+        assert_eq!(MAX_SIDE, 255);
+        assert!(fits(100.0).is_some_and(|side| side <= 255));
+        assert!(fits(200.0).is_none());
+    }
     assert!(fits(1100.0).is_none(), "nothing past 2048 px");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn cursor_crossing_clip_rect_border_falls_back_to_clipped_vector_painter() {
+    let ctx = egui::Context::default();
+    ctx.add_plugin(CursorLifecycle);
+    let clip = egui::Rect::from_min_max(pos2(100.0, 100.0), pos2(400.0, 400.0));
+    // Well inside clip_rect: uses hardware cursor bitmap and emits no painted circle.
+    let inside = frame(&ctx, |ui| {
+        let painter = ui.painter_at(clip);
+        let icon = circle(&painter, pos2(250.0, 250.0), 20.0, false);
+        ui.ctx().set_cursor_icon(icon);
+    });
+    assert!(inside.platform_output.cursor_image.as_ref().is_some_and(|img| img.size[0] >= 40));
+    assert!(!inside.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Circle(_))));
+
+    // Near the top border of clip_rect: outline extends past clip.top(), so it must fall back
+    // to the viewport-clipped vector painter plus a small crosshair hotspot instead of an unclipped OS HCURSOR.
+    let edge = frame(&ctx, |ui| {
+        let painter = ui.painter_at(clip);
+        let icon = circle(&painter, pos2(250.0, 105.0), 20.0, false);
+        ui.ctx().set_cursor_icon(icon);
+    });
+    let hotspot = edge.platform_output.cursor_image.expect("small crosshair hotspot retained");
+    assert!(hotspot.size[0] < 32, "must not upload full 40+ px unclipped bitmap near border, got {:?}", hotspot.size);
+    assert!(
+        edge.shapes.iter().any(|s| s.clip_rect == clip && matches!(s.shape, egui::Shape::Circle(_))),
+        "cursor outline must paint clipped to painter.clip_rect()"
+    );
 }
 
 #[test]
@@ -225,7 +267,7 @@ fn unchanged_geometry_reuses_the_os_upload_and_dpi_invalidates_it() {
     let scaled = cached_image(&ctx, &shape, 2.0).unwrap();
     assert!(!Arc::ptr_eq(&a.rgba, &scaled.rgba));
     assert!(scaled.size[0] > a.size[0]);
-    let larger = cached_image(&ctx, &Shape::Circle { radius: 40.0, centre: false }, 2.0).unwrap();
+    let larger = cached_image(&ctx, &Shape::Circle { radius: 28.0, centre: false }, 2.0).unwrap();
     assert!(larger.size[0] > scaled.size[0]);
 }
 
@@ -551,7 +593,7 @@ fn close_path_bitmap_has_the_centre_cross_and_a_ring_beside_it() {
 #[test]
 fn circle_bitmaps_evaluate_only_the_ring_and_match_every_pixel() {
     let [dark, light] = crate::theme::Tokens::cursor_outline();
-    for (radius, scale, centre) in [(0.4, 1.0, true), (3.0, 1.0, false), (20.0, 1.25, true), (57.3, 2.0, false), (90.0, 1.0, true)] {
+    for (radius, scale, centre) in [(0.4, 1.0, true), (3.0, 1.0, false), (20.0, 1.25, true), (27.3, 2.0, false), (55.0, 1.0, true)] {
         let shape = Shape::Circle { radius, centre };
         let image = rasterize(&shape, scale).unwrap();
         let [hot, _] = image.hotspot;

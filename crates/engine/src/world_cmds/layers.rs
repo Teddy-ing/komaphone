@@ -80,6 +80,7 @@ struct PaintBucketParams {
     y: u32,
     width: u32,
     height: u32,
+    scale: Option<f64>,
     color: Option<Srgba>,
     tolerance: Option<u8>,
     expand: Option<u8>,
@@ -150,6 +151,10 @@ fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
     if p.x >= p.width || p.y >= p.height {
         return Err(error("Paint bucket seed point is outside the viewport"));
     }
+    let scale = p.scale.unwrap_or(1.0);
+    if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+        return Err(error("Paint bucket scale must be between 0.0 and 1.0"));
+    }
     let expand = p.expand.unwrap_or(1);
     if expand > 2 {
         return Err(error("Paint bucket expand must be between 0 and 2 pixels"));
@@ -171,7 +176,16 @@ fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
         let canvas = active(s)?.info.canvas;
         let profile = identity(s)?.0;
         let display = Arc::clone(&active(s)?.display);
-        let camera = active(s)?.viewer.camera.clone();
+        let raw_camera = active(s)?.viewer.camera.clone();
+        let camera = if (scale - 1.0).abs() <= f64::EPSILON {
+            raw_camera
+        } else {
+            let center = photocraft_scene::coordinates::center(&raw_camera).map_err(error)?;
+            if raw_camera.region.depth == 0 && raw_camera.zoom * scale < photocraft_scene::coordinates::MIN_ROOT_ZOOM {
+                return Err(error("Zoom in slightly before using Paint Bucket at minimum zoom on a wide window"));
+            }
+            photocraft_scene::coordinates::target(canvas, center, raw_camera.region.depth, raw_camera.zoom * scale).map_err(error)?
+        };
         let hidden_layers = active(s)?.viewer.hidden_layers;
         let sample_all_layers = p.sample_all_layers.unwrap_or(true);
         let view = photocraft_scene::Viewport { camera, width: p.width, height: p.height };
@@ -356,7 +370,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.paintBucket",
             "Flood fill a closed screen area on the shared canvas",
-            r#"{"x":u32,"y":u32,"width":u32,"height":u32,"color":srgba?,"tolerance":u8?,"expand":u8?,"antiAlias":bool?,"sampleAllLayers":bool?,"layer":u8?}"#,
+            r#"{"x":u32,"y":u32,"width":u32,"height":u32,"scale":number(0..=1)?,"color":srgba?,"tolerance":u8?,"expand":u8?,"antiAlias":bool?,"sampleAllLayers":bool?,"layer":u8?}"#,
             opened,
             |s, p| {
                 let p: PaintBucketParams = parse(p)?;

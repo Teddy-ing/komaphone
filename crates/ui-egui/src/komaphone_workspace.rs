@@ -174,6 +174,14 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::komaphone_rooms::window(app, ui.ctx());
 }
 
+/// Ensure `app.ui.tool` is represented in the Workroom's curated `TOOLS` rail so returning from
+/// Advanced workspace never leaves an unsupported tool's options bar orphaned with zero rail highlight.
+pub(crate) fn ensure_workroom_tool(app: &mut PhotocraftApp) {
+    if !TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool) {
+        crate::tool_memory::select(app, Tool::Brush);
+    }
+}
+
 /// A discoverable route back from the unchanged Advanced editor.
 pub fn advanced_return(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let tokens = Tokens::get(ui.ctx());
@@ -185,6 +193,7 @@ pub fn advanced_return(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 remember(ui, "workspace.drawing", &response);
                 if response.clicked() {
                     app.ui.komaphone.enabled = true;
+                    ensure_workroom_tool(app);
                 }
                 ui.label(RichText::new("Advanced workspace").color(tokens.text_dim));
             });
@@ -227,6 +236,7 @@ pub fn open_workroom(app: &mut PhotocraftApp) -> bool {
     app.ui.rooms.open = false;
     app.ui.rooms.view_reveal = false;
     app.ui.komaphone.enabled = true;
+    ensure_workroom_tool(app);
     true
 }
 

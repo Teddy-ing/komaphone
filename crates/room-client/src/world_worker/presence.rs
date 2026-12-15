@@ -42,7 +42,6 @@ pub(super) struct Lane {
     info_refresh: Option<CanvasId>,
     completed: VecDeque<StrokeId>,
     ws_cached_peers: Option<(CanvasId, u64, Vec<wire::Peer>)>,
-    ws_presence_seq: Option<u64>,
     ws_peers_seq: Option<u64>,
 }
 impl Coordinator {
@@ -65,7 +64,6 @@ impl Coordinator {
         if let Some(seq) = self.presence.ws_peers_seq.take() {
             self.outbound.push_back(Event::PresenceDropped { sequence: seq });
         }
-        self.presence.ws_presence_seq = None;
         // Physical slots and the shared deadline survive all scope changes.
         Ok(())
     }
@@ -100,8 +98,12 @@ impl Coordinator {
         self.presence.ws_cached_peers = Some((canvas, epoch, peers.clone()));
         self.presence.retry_after = None;
         self.presence.failures = 0;
-        let sequence = self.presence.ws_peers_seq.take().or_else(|| self.presence.ws_presence_seq.take()).unwrap_or(0);
-        self.outbound.push_back(Event::Response { sequence, response: Response::Peers { peers } });
+        if let Some(seq) = self.presence.ws_peers_seq.take() {
+            self.outbound.push_back(Event::Response { sequence: seq, response: Response::Peers { peers: peers.clone() } });
+        }
+        // Server-pushed WS CanvasPresence broadcasts always emit sequence 0 so they cannot be
+        // dropped by Session's bounded evicted_presence_seq watermark.
+        self.outbound.push_back(Event::Response { sequence: 0, response: Response::Peers { peers } });
     }
     pub(super) fn presence_enqueue(&mut self, sequence: u64, action: Action) {
         let canvas = match &action {
@@ -140,7 +142,7 @@ impl Coordinator {
                     Action::Presence { canvas: c, epoch: sampled_epoch, camera, preview, cursor, stroke } if c == canvas && sampled_epoch == epoch => {
                         if let Some(ws) = &self.ws {
                             ws.send_presence(wire::WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke });
-                            self.presence.ws_presence_seq = Some(sequence);
+                            self.presence.next_send = Some(now + CADENCE);
                             self.presence.retry_after = None;
                             self.presence.failures = 0;
                         }
