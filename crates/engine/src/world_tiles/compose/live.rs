@@ -1,5 +1,5 @@
 use super::super::index::{SceneObject, TileQuery, WorldSceneIndex};
-use super::render::{compute_legacy_stroke_coverage, rasterize_legacy_stroke_in_tile, src_over_layer};
+use super::render::{composite_live_blend_onto_rgba8, compute_legacy_stroke_coverage, dither_noise, rasterize_legacy_stroke_in_tile, src_over_layer};
 use super::split_cache::{DynamicSplitCache, SplitCacheRef, all_required_split_bands_warm};
 use super::{
     BAND_BYTES, PlanItem, RgbaFrame, SIDE, TILE_PIXELS, TileComposeParams, TileComposeResult, build_layered_plan, compose_layers_with_split_cache,
@@ -26,7 +26,7 @@ pub struct LiveColdBase<'a> {
     pub is_exact_static: bool,
 }
 
-/// UI-thread non-blocking live-brush composition:
+/// UI-thread non-blocking live-brush and live-blend composition:
 /// - Fast path A: associative `SrcOver` (`Normal`/`Dissolve`, non-`Behind`) or `erase: true`
 ///   with no visible layers above active layer `L`, `layers[L].opacity == 1.0`, no visible layers
 ///   below `L` when erasing, no `live_blend`, and no other peer previews composites directly onto
@@ -34,8 +34,9 @@ pub struct LiveColdBase<'a> {
 /// - Fast path B: when Below-L, Layer-L prefix, and Above-L bands in `DynamicSplitCache` are warm,
 ///   runs bit-exact `[f32; 4]` 8-layer composition in `~0.5–1.5 ms`.
 /// - Cold path C: never rasterizes committed static bands on the UI thread; returns an immediate
-///   non-blocking preview (`used_cold_split_fallback = true`) while `WarmSplitBands` populates the
-///   exact Below-L / Layer-L / Above-L `[f32; 4]` bands off-thread.
+///   non-blocking preview (`used_cold_split_fallback = true`, compositing `live_blend` or the
+///   live brush directly onto `base.rgba8`) while `WarmSplitBands` populates the exact Below-L /
+///   Layer-L / Above-L `[f32; 4]` bands off-thread.
 pub(crate) fn compose_world_tile_nonblocking_live(
     params: &TileComposeParams<'_>,
     local_stroke_id: StrokeId,
@@ -50,10 +51,26 @@ pub(crate) fn compose_world_tile_nonblocking_live(
     let any_committed =
         plan.active_order.iter().any(|&l| plan.layers[usize::from(l)].items.iter().any(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_))));
     let base_is_exact_static = base.is_exact_static || (!any_committed && base.rgba8.is_none());
+    let world = params.index.world();
 
-    // If a live blend preview is active (without a live stroke), use the 3-band split cache path directly.
-    if params.live_blend.is_some() {
-        let focus = params.live_blend.map(|lb| lb.layer);
+    if let Some(live) = params.live_blend {
+        let live_hidden = usize::from(live.layer) >= LAYER_COUNT
+            || (params.hidden_layers & (1u8 << live.layer)) != 0
+            || world.layers.get(usize::from(live.layer)).is_none_or(|l| l.opacity <= 0.0);
+        if live_hidden || !live.world_rect.intersects(&tile_rect) {
+            let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
+            return Ok(TileComposeResult {
+                rgba8,
+                pending_assets: BTreeSet::new(),
+                device_layers,
+                rendered_objects: 0,
+                cancelled: false,
+                used_stale_anim_cache: !base.is_exact_anim,
+                used_cold_split_fallback: false,
+                used_stale_base: !base_is_exact_static,
+            });
+        }
+        let focus = Some(live.layer);
         let (cache_disabled, bands_warm) = {
             let guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let disabled = guard.max_bytes() < BAND_BYTES;
@@ -63,12 +80,13 @@ pub(crate) fn compose_world_tile_nonblocking_live(
         if cache_disabled || bands_warm {
             return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
         }
-        let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
+        let base_bytes = base.rgba8.unwrap_or(&[]);
+        let rgba8 = composite_live_blend_onto_rgba8(&live, params.tile, base_bytes);
         return Ok(TileComposeResult {
             rgba8,
             pending_assets: BTreeSet::new(),
             device_layers,
-            rendered_objects: 0,
+            rendered_objects: 1,
             cancelled: false,
             used_stale_anim_cache: !base.is_exact_anim,
             used_cold_split_fallback: true,
@@ -91,7 +109,6 @@ pub(crate) fn compose_world_tile_nonblocking_live(
     };
 
     let local_layer = local_shared.stroke.layer;
-    let world = params.index.world();
     let local_hidden = usize::from(local_layer) >= LAYER_COUNT
         || (params.hidden_layers & (1u8 << local_layer)) != 0
         || world.layers.get(usize::from(local_layer)).is_none_or(|l| l.opacity <= 0.0);
@@ -243,19 +260,6 @@ pub(crate) fn warm_dynamic_split_bands(
         resolve_media,
     )?;
     Ok(!out.is_empty() && !params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
-}
-#[inline]
-fn dither_noise(wx: i128, wy: i128, lod: u8) -> f32 {
-    const DITHER_SALT: u64 = 0x0000_6469_7468_6572;
-    let mut h = (wx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= (wy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= ((wx >> 64) as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= ((wy >> 64) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    h ^= u64::from(lod).wrapping_mul(0x517C_C1B7_2722_0A95) ^ DITHER_SALT;
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    ((h >> 40) as f32) * (1.0 / 16_777_216.0)
 }
 
 fn composite_live_erase_onto_rgba8(

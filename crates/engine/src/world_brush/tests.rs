@@ -600,3 +600,72 @@ fn dense_300px_stroke_at_81_45x_capture_and_deep_zoom_rake_succeed_while_hostile
     let err = rasterize_world_stroke(&hostile_stroke, &normal_view, 1.0, &mut hostile_work, 10_000);
     assert!(err.is_err(), "uncollapsed workload exceeding max_work must still be rejected");
 }
+
+#[test]
+fn dense_sampled_tip_rake_ancestor_stroke_matches_oracle_within_tolerance() {
+    let (canvas, owner, id) = test_ids();
+    let presets = photocraft_paint::presets::builtin();
+    let mut rake_b = photocraft_paint::presets::find(&presets, "Rake").unwrap().brush.clone();
+    rake_b.size = 60.0;
+    rake_b.spacing = 0.03;
+    rake_b.smoothing.enabled = false;
+    let rake_sb = to_stroke_brush(&rake_b, 1.0, false).unwrap();
+
+    // Multi-segment curved/angled polyline (covers straight segments + curved turns).
+    let pts: Vec<[f64; 2]> = (0..24)
+        .map(|i| {
+            let t = i as f64;
+            [-120.0 + t * 18.0, (t * 0.45).sin() * 45.0]
+        })
+        .collect();
+    let samples: Vec<StrokeSample> = (0..pts.len()).map(|i| StrokeSample { time_ms: i as f64 * 16.0, pressure: 0.75, ..Default::default() }).collect();
+    let rake_stroke = Stroke {
+        id,
+        canvas,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 60.0,
+        color: Srgba { rgba: [0.15, 0.25, 0.65, 1.0] },
+        erase: false,
+        brush: Some(Box::new(rake_sb)),
+        samples: Some(samples),
+        layer: 0,
+    };
+
+    // Test at small physical screen radii (`r_phys = 6.0 px`, `2.4 px`, `0.9 px` -> all <= 8 px).
+    for (label, zoom) in [("rake_6px", 0.20_f64), ("rake_2_4px", 0.08_f64), ("rake_0_9px", 0.03_f64)] {
+        let view = make_view(canvas, zoom, 0, [60.0, 0.0]);
+        let mut work = 0u64;
+        let fast = rasterize_world_stroke(&rake_stroke, &view, 1.0, &mut work, MAX_BRUSH_WORK_SAMPLES).unwrap();
+        let oracle = rasterize_reference(&rake_stroke, &view, 1.0);
+        assert!(fast.is_some(), "{label}: fast raster should produce tiles");
+        assert!(work < MAX_BRUSH_WORK_SAMPLES / 10, "{label}: work {work} should stay well below budget");
+        let diff = max_raster_diff(&fast, &oracle);
+        assert!(diff <= 1.0 / 255.0, "{label}: fast sampled-tip path diverged from oracle by {diff} (> 1/255)");
+        if let (Some(fa), Some(or)) = (&fast, &oracle) {
+            let ma = tiles_map(&fast);
+            let mb = tiles_map(&oracle);
+            for (k, ta) in &ma {
+                let pa = ta.to_premul_rgba8_padded(fa.aliased);
+                let pb = mb[k].to_premul_rgba8_padded(or.aliased);
+                let max_u8 = pa.iter().zip(&pb).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                assert!(max_u8 <= 1, "{label}: u8 diff {max_u8} > 1");
+            }
+        }
+    }
+
+    // Also verify ancestor world-tile rasterization (`LOD 80` and `LOD 79`) + LiveTileBrush parity.
+    for lod in [79u8, 80u8] {
+        let tile = photocraft_scene::spatial::TileKey::new(lod, 0, 0).unwrap();
+        let mut tile_work = 0u64;
+        let tile_fast = rasterize_world_stroke_in_tile(&rake_stroke, tile, &mut tile_work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap();
+        assert!(tile_work < MAX_BRUSH_WORK_SAMPLES / 10, "LOD {lod} tile work {tile_work} must stay bounded");
+        let mut live = LiveTileBrush::new(&rake_stroke, lod).unwrap();
+        live.prepare_tiles(&[tile]).unwrap();
+        let live_raster = live.get_prepared_tile(tile).map(|(_, r)| r.clone());
+        let diff = max_raster_diff(&tile_fast, &live_raster);
+        assert!(diff <= 1.0 / 255.0, "LOD {lod}: LiveTileBrush diverged from tile raster by {diff}");
+    }
+}

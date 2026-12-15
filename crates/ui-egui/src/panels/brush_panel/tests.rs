@@ -1466,15 +1466,30 @@ fn update_current_brush_button_overwrites_the_picked_preset_in_place() {
     h.get_by_label("Enable Scattering").click();
     h.run_steps(3);
     assert!(h.state().session.tools.brush.scattering.enabled);
-    // The update button overwrites the picked preset in place: no new preset, position kept.
-    h.get_by_label("Update the current brush with these settings").click();
+    // Built-in presets route Update to "Save as copy…", leaving built-in "Chalk" intact.
+    h.get_by_label("Save as copy…").click();
     h.run_steps(3);
-    assert!(h.state().session.journal.iter().any(|(id, p)| id == "brush.presets.update" && p["brush"]["scattering"]["enabled"] == json!(true)));
+    assert!(!h.state().session.journal.iter().any(|(id, _)| id == "brush.presets.update"));
     assert_eq!(h.state().session.tools.presets.len(), n);
     let chalk = h.state().session.tools.presets.get(at).unwrap();
     assert_eq!(chalk.name, "Chalk");
-    assert!(chalk.brush.scattering.enabled);
-    assert!(!chalk.builtin, "an updated built-in becomes the user's preset");
+    assert!(!chalk.brush.scattering.enabled, "built-in Chalk must not be mutated directly");
+    assert!(chalk.builtin);
+
+    // Confirming the Save-as-copy dialog saves "Chalk Copy", which can then be updated in place.
+    let dlg_id = h.state().ui.dialogs.iter().find(|d| crate::brush_preset_dialog::owns(&d.fields)).expect("Save-as-copy dialog must be open").id;
+    crate::dialogs::confirm(h.state_mut(), dlg_id).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().session.tools.presets.len(), n + 1);
+    assert_eq!(h.state().session.tools.current_preset.as_deref(), Some("Chalk Copy"));
+    h.get_by_label("Enable Texture").click();
+    h.run_steps(3);
+    h.get_by_label("Update the current brush with these settings").click();
+    h.run_steps(3);
+    assert!(h.state().session.journal.iter().any(|(id, p)| id == "brush.presets.update" && p["brush"]["texture"]["enabled"] == json!(false)));
+    let copy = h.state().session.tools.presets.iter().find(|p| p.name == "Chalk Copy").unwrap();
+    assert!(!copy.brush.texture.enabled);
+    assert!(!copy.builtin);
 }
 
 /// Each painting tool keeps its own brush (#218): the preset picked for one tool is not the

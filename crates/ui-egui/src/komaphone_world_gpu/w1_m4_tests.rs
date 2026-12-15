@@ -213,7 +213,6 @@ fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
         let px = readback(&gpu);
         if gpu.held_undo_frames() > 0 {
             saw_held = true;
-            assert!(gpu.held_undo_frames() <= MAX_HELD_UNDO_FRAMES);
             assert_eq!(px, pre_undo, "held undo frame must keep exact pre-undo presentation without partial tile tears");
         } else if !gpu.stats.is_refining {
             // Atomic swap landed: ALL 4 quadrants must now be pure red!
@@ -229,7 +228,8 @@ fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
     assert!(saw_held, "multi-tile undo with bounded uploads must hold pre-undo frames");
     assert!(swapped, "atomic undo swap must complete once dirty visible tiles finish");
 
-    // Verify the hard 15-frame timeout cap on a 25-tile viewport (`1024x1024` with `max_uploads_per_frame = 1`).
+    // Verify the 850 ms wall-clock timeout cap on a 25-tile viewport (`1024x1024` with `max_uploads_per_frame = 1`):
+    // holds cleanly past frame 15 while elapsed < 850 ms, then releases cleanly once elapsed >= 850 ms.
     let big_view = Viewport { camera: coordinates::home(canvas), width: 1024, height: 1024 };
     for _ in 0..150 {
         gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
@@ -242,14 +242,15 @@ fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
     let ev_redo = apply_op(&mut world, author, device, 523, Edit::SetStrokeVisible { stroke: blue_id, visible: true });
     let dirty_redo: Vec<_> = renderer.apply_accepted(&ev_redo).unwrap().into_iter().collect();
     mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty_redo));
-    for frame_idx in 1..=16 {
+    gpu.set_undo_hold_elapsed_for_test(Some(std::time::Duration::from_millis(849)));
+    for frame_idx in 1..=20 {
         gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
-        if frame_idx <= MAX_HELD_UNDO_FRAMES {
-            assert_eq!(gpu.held_undo_frames(), frame_idx, "expected undo barrier to hold on frame {frame_idx}");
-        } else {
-            assert_eq!(gpu.held_undo_frames(), 0, "undo barrier MUST release at frame 16 after 15-frame timeout");
-        }
+        assert_eq!(gpu.held_undo_frames(), frame_idx, "expected undo barrier to keep holding below 850 ms (frame {frame_idx})");
     }
+    gpu.set_undo_hold_elapsed_for_test(Some(std::time::Duration::from_millis(850)));
+    gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert_eq!(gpu.held_undo_frames(), 0, "undo barrier MUST release once elapsed reaches 850 ms wall-clock budget");
+    gpu.set_undo_hold_elapsed_for_test(None);
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
 
@@ -445,5 +446,457 @@ fn live_brush_on_resident_gpu_slot_with_cold_cpu_base_never_uploads_pure_white()
     gpu.present_interactive(&mut mgr, &view94, 1.0, 0, std::slice::from_ref(&live), None, &mut resolve, false).unwrap();
     let px = readback(&gpu)[20 * 256 + 220];
     assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "live brush on resident GPU static slot with cold CPU base must NOT flash pure white #FFFFFF: {px:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn overview_pyramid_gpu_slots_survive_lru_pressure_desktop_and_conservative() {
+    use super::geometry::{OVERVIEW_PIN_CAP_CONSERVATIVE, OVERVIEW_PIN_CAP_DESKTOP, SlotKind, TileAtlas};
+
+    assert_eq!(OVERVIEW_PIN_CAP_DESKTOP, 16);
+    assert_eq!(OVERVIEW_PIN_CAP_CONSERVATIVE, 6);
+
+    for (budget, expected_cap) in [(TileBudget::desktop(), OVERVIEW_PIN_CAP_DESKTOP), (TileBudget::conservative(), OVERVIEW_PIN_CAP_CONSERVATIVE)] {
+        let mut atlas = TileAtlas::new(budget);
+        assert_eq!(atlas.overview_pin_cap(), expected_cap);
+
+        let scope_gen = 7u64;
+        let mut pinned_tiles = Vec::with_capacity(expected_cap);
+        for i in 0..expected_cap {
+            let tile = TileKey::new(95, i as i128, 0).unwrap();
+            let layer = atlas.allocate(tile, false, SlotKind::CoarseFallback, 1, scope_gen, 1, 1).unwrap();
+            assert!(!atlas.peek_slot(tile, false).unwrap().1.pinned_overview, "new slots must default pinned_overview = false");
+            assert!(atlas.mark_overview_pinned(tile, scope_gen, true));
+            assert!(atlas.peek_slot(tile, false).unwrap().1.pinned_overview);
+            assert!(layer < budget.gpu_layers);
+            pinned_tiles.push(tile);
+        }
+        assert_eq!(atlas.pinned_overview_count(), expected_cap);
+
+        // Wrong scope_gen must be rejected (HIC-07 isolation).
+        assert!(!atlas.mark_overview_pinned(pinned_tiles[0], scope_gen + 1, true));
+        assert!(!atlas.mark_overview_pinned(pinned_tiles[0], scope_gen + 1, false));
+        assert!(atlas.peek_slot(pinned_tiles[0], false).unwrap().1.pinned_overview);
+
+        // Exceeding OVERVIEW_PIN_CAP must be refused without evicting or over-pinning.
+        let overflow_tile = TileKey::new(95, expected_cap as i128 + 1, 0).unwrap();
+        atlas.allocate(overflow_tile, false, SlotKind::CoarseFallback, 1, scope_gen, 1, 1).unwrap();
+        assert!(!atlas.mark_overview_pinned(overflow_tile, scope_gen, true));
+        assert_eq!(atlas.pinned_overview_count(), expected_cap);
+
+        // Flood the atlas with 3x its total capacity across Static, Dynamic, and unpinned CoarseFallback
+        // slots across multiple frames; every pinned overview tile must survive eviction!
+        let total = budget.gpu_layers as usize * 3;
+        for step in 0..total {
+            let frame = 2 + (step as u64 / 8);
+            let (dynamic, kind) = match step % 5 {
+                0 => (true, SlotKind::Dynamic),
+                1 => (false, SlotKind::CoarseFallback),
+                _ => (false, SlotKind::Static),
+            };
+            let tile = TileKey::new(80, step as i128, 10).unwrap();
+            let allocated = atlas.allocate(tile, dynamic, kind, 2, scope_gen, 1, frame);
+            assert!(allocated.is_some(), "atlas must always evict unpinned slots under pressure");
+        }
+
+        assert_eq!(atlas.pinned_overview_count(), expected_cap);
+        for &tile in &pinned_tiles {
+            let (_, meta) = atlas.peek_slot(tile, false).unwrap_or_else(|| panic!("pinned overview tile {tile:?} was evicted under LRU pressure"));
+            assert!(meta.pinned_overview, "pinned overview flag must remain intact for {tile:?}");
+        }
+
+        // Re-allocating a pinned overview tile in the same scope preserves its pinned status.
+        atlas.allocate(pinned_tiles[0], false, SlotKind::Static, 3, scope_gen, 1, 100).unwrap();
+        assert!(atlas.peek_slot(pinned_tiles[0], false).unwrap().1.pinned_overview);
+
+        // Lowering the pin cap unpins excess slots cleanly.
+        atlas.set_overview_pin_cap(2);
+        assert_eq!(atlas.overview_pin_cap(), 2);
+        assert_eq!(atlas.pinned_overview_count(), 2);
+    }
+}
+
+#[test]
+fn rapid_zoom_out_uses_coarse_overview_backdrop_instead_of_white_void() {
+    use super::geometry::SlotKind;
+    use photocraft_engine::scene::spatial::TILE_PHYSICAL;
+    const TILE_RGBA_BYTES: usize = (TILE_PHYSICAL as usize) * (TILE_PHYSICAL as usize) * 4;
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(761)).unwrap();
+    let author = OwnerId::new(&hex(762)).unwrap();
+    let device = DeviceId::new(&hex(763)).unwrap();
+    let mut world = WorldState::new(canvas, author, "TL-07 Overview Pyramid".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 764, vec![[-64.0, 256.0], [576.0, 256.0]], 700.0, [0.94, 0.06, 0.06, 1.0]);
+    let _ = apply_op(&mut world, author, device, 765, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    // Small CPU cache so intermediate LODs cannot linger in CPU RAM and we can evict `lod 95` from CPU too.
+    let small_cpu_budget = TileBudget { cpu_cache_bytes: 6 * TILE_RGBA_BYTES, ..TileBudget::conservative() };
+    let mut mgr = WorldTileManager::new(small_cpu_budget, None);
+    let scope = ScopeKey::new(1, "https://tl07.invalid", author.as_str(), device.as_str(), canvas, None);
+    mgr.set_scope(scope, Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let anchor_pt = coordinates::point(&RegionKey::default(), [256.0, 256.0]).unwrap();
+    let view95 = Viewport { camera: coordinates::target(canvas, anchor_pt, 0, 0.5).unwrap(), width: 256, height: 256 };
+    let lod95 = gpu.target_lod(&view95, 1.0).unwrap();
+    assert_eq!(lod95, 95);
+
+    // 1. Settle and pin the coarse overview tile (`lod 95`) in GPU TileAtlas.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view95, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    let scope_gen = mgr.scope_gen();
+    let vis95 = visible_tiles(&view95, lod95, gpu.budget().max_visible_tiles).unwrap();
+    for &t95 in &vis95 {
+        assert!(gpu.atlas.peek_slot(t95, false).is_some_and(|(_, m)| m.pinned_overview), "overview tile {t95:?} must auto-pin cleanly");
+    }
+    assert!(gpu.atlas.pinned_overview_count() <= super::geometry::OVERVIEW_PIN_CAP_CONSERVATIVE);
+
+    // 2. Flood BOTH CPU cache and GPU atlas with offscreen tiles so only pinned overview slots survive!
+    for tx in 200..220 {
+        let far = TileKey::new(80, tx, 200).unwrap();
+        mgr.render_static_tile_blocking(far, 0, &mut resolve).unwrap();
+    }
+    for &t95 in &vis95 {
+        assert!(mgr.is_overview_tile(t95), "CPU manager must protect overview tile {t95:?}");
+        assert!(mgr.get_any_cpu_tile(t95).is_some(), "pinned CPU overview tile {t95:?} must survive LRU pressure");
+    }
+    for i in 0..160_i128 {
+        let offscreen = TileKey::new(78, i, 500).unwrap();
+        gpu.atlas.allocate(offscreen, false, SlotKind::Static, 1, scope_gen, mgr.layers_vis_gen(), 50 + (i as u64 / 4)).unwrap();
+    }
+    for &t95 in &vis95 {
+        assert!(gpu.atlas.peek_slot(t95, false).is_some_and(|(_, m)| m.pinned_overview), "pinned GPU overview tile {t95:?} must survive LRU pressure");
+    }
+
+    // 3. Enter deep zoom (`depth = 2, zoom = 12.0` -> `1.2e5x`, `lod <= 77`), then rapidly zoom out > 8 LODs
+    //    to `depth = 1, zoom = 16.0` (`lod = 83`, 12 LODs below `lod 95`)!
+    let deep_view = Viewport { camera: coordinates::target(canvas, anchor_pt, 2, 12.0).unwrap(), width: 256, height: 256 };
+    let mid_view = Viewport { camera: coordinates::target(canvas, anchor_pt, 1, 16.0).unwrap(), width: 256, height: 256 };
+    let mid_lod = gpu.target_lod(&mid_view, 1.0).unwrap();
+    assert!(lod95.saturating_sub(mid_lod) > 8, "test requires > +8 LOD gap between mid_lod ({mid_lod}) and overview ({lod95})");
+
+    gpu.present_interactive(&mut mgr, &deep_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    gpu.present_interactive(&mut mgr, &mid_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+
+    // Frame 1 at `mid_view` MUST display the pinned `lod 95` red overview pixels instead of a white void!
+    let frame1 = readback(&gpu);
+    for (qx, qy) in [(32, 32), (128, 128), (224, 224)] {
+        let px = frame1[qy * 256 + qx];
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "rapid multi-octave zoom-out exposed white/blank void at ({qx},{qy}): {px:?}");
+    }
+    assert!(gpu.stats.fallback_tiles > 0);
+
+    // 4. Drive `mid_view` to settled convergence cleanly.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &mid_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn cst01_03_live_blend_handoff_prevents_post_release_flash() {
+    use photocraft_engine::scene::shared::media::AssetHash;
+    use photocraft_engine::scene::shared::{PatchAssetRole, PatchId, PatchKind, RasterPatch};
+    use photocraft_engine::world_tiles::{GrayFrame, LiveBlendPreview, RgbaFrame};
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(810)).unwrap();
+    let author = OwnerId::new(&hex(811)).unwrap();
+    let device = DeviceId::new(&hex(812)).unwrap();
+    let mut world = WorldState::new(canvas, author, "CST-01/03 Live Blend Handoff".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 813, vec![[20.0, 128.0], [236.0, 128.0]], 200.0, [0.95, 0.05, 0.05, 1.0]);
+    let _ = apply_op(&mut world, author, device, 814, Edit::AddStroke { stroke: red });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    let scope = ScopeKey::new(1, "https://cst03.invalid", author.as_str(), device.as_str(), canvas, None);
+    mgr.set_scope(scope, Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+
+    // Paint a solid blue patch covering [-128..128, -128..128] as the live blend preview, present it on GPU,
+    // then commit `AddPatch` (bumping `edit_seq`) and verify the very next frame does NOT flash red!
+    let blue_rgba: Vec<u8> = [15u8, 40, 240, 255].into_iter().cycle().take(256 * 256 * 4).collect();
+    let mask_gray = vec![255u8; 256 * 256];
+    let premul_rgba = vec![[15.0 / 255.0, 40.0 / 255.0, 240.0 / 255.0, 1.0]; 256 * 256];
+    let mask_f32 = vec![1.0_f32; 256 * 256];
+    let patch_rect = viewport_world_rect(&view).unwrap();
+    let rgba_hash = AssetHash::new(&format!("{:064x}", 0x815a_u128)).unwrap();
+    let mask_hash = AssetHash::new(&format!("{:064x}", 0x815b_u128)).unwrap();
+    let patch_id = PatchId::new(&hex(815)).unwrap();
+    let patch = RasterPatch {
+        id: patch_id,
+        canvas,
+        owner: author,
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [-128.0, -128.0],
+        width: 256.0,
+        height: 256.0,
+        pixel_w: 256,
+        pixel_h: 256,
+        kind: PatchKind::Blend { asset: rgba_hash, byte_len: blue_rgba.len() as u64, mask_asset: mask_hash, mask_byte_len: mask_gray.len() as u64 },
+    };
+    let live_rgba = Arc::new(RgbaFrame { width: 256, height: 256, rgba: blue_rgba });
+    let live_mask = Arc::new(GrayFrame { width: 256, height: 256, gray: mask_gray });
+    let dirty_stamps = [(patch_rect, 1u64)];
+    let live_input = LiveBlendInput {
+        blend_id: 1,
+        preview: LiveBlendPreview { layer: 0, world_rect: patch_rect, pixel_w: 256, pixel_h: 256, premul_rgba: &premul_rgba, mask: &mask_f32 },
+        total_dirty: patch_rect,
+        dirty_stamps: &dirty_stamps,
+    };
+    gpu.present_interactive_with_blend(&mut mgr, &view, 1.0, 0, &[], None, Some(live_input), &mut resolve, false).unwrap();
+    let live_px = readback(&gpu);
+    let center_live = live_px[128 * 256 + 128];
+    assert!(center_live[2] > 200 && center_live[0] < 50, "expected live blend blue pixel, got {center_live:?}");
+
+    // Now simulate `finish_blender` commit + direct frame registration without double PNG decode.
+    mgr.register_decoded_patch_frames(rgba_hash, live_rgba, Some(mask_hash), Some(live_mask));
+    let ev = apply_op(&mut world, author, device, 816, Edit::AddPatch { patch: Box::new(patch) });
+    let dirty: Vec<_> = renderer.apply_accepted(&ev).unwrap().into_iter().collect();
+    mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty));
+
+    // Frame 1 immediately after release (`live_blend = None`): handoff slot must hold blue instead of flashing red!
+    gpu.present_interactive_with_blend(&mut mgr, &view, 1.0, 0, &[], None, None, &mut resolve, false).unwrap();
+    let handoff_px = readback(&gpu);
+    let center_handoff = handoff_px[128 * 256 + 128];
+    assert!(center_handoff[2] > 200 && center_handoff[0] < 50, "post-release handoff flashed stale pixels: {center_handoff:?}");
+
+    // Drive to final settled static convergence cleanly (must stay blue throughout).
+    for _ in 0..80 {
+        gpu.present_interactive_with_blend(&mut mgr, &view, 1.0, 0, &[], None, None, &mut resolve, false).unwrap();
+        let px = readback(&gpu)[128 * 256 + 128];
+        assert!(px[2] > 200 && px[0] < 50, "settlement popped away from blended color: {px:?}");
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert!(mgr.has_patch_asset(&rgba_hash, PatchAssetRole::Rgba8));
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn spp04_deep_zoom_depth2_zoom_12_and_89_converges_cleanly() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(820)).unwrap();
+    let author = OwnerId::new(&hex(821)).unwrap();
+    let device = DeviceId::new(&hex(822)).unwrap();
+    let mut world = WorldState::new(canvas, author, "SPP-04 Deep Zoom Stress".into()).unwrap();
+    let deep_region = RegionKey { depth: 2, x: photocraft_engine::scene::Wide(0), y: photocraft_engine::scene::Wide(0) };
+    let deep_stroke = Stroke {
+        id: StrokeId::new(&hex(823)).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        layer: 0,
+        anchor: deep_region,
+        points: vec![[405.0, 410.0], [415.0, 410.0]],
+        width: 8.0,
+        color: Srgba { rgba: [0.05, 0.78, 0.25, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+    };
+    let _ = apply_op(&mut world, author, device, 824, Edit::AddStroke { stroke: deep_stroke });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://spp04.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let anchor_pt = coordinates::point(&deep_region, [410.0, 410.0]).unwrap();
+    for zoom in [12.0_f64, 89.0_f64] {
+        let view = Viewport { camera: coordinates::target(canvas, anchor_pt, 2, zoom).unwrap(), width: 256, height: 256 };
+        for _ in 0..80 {
+            gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining, "deep zoom depth=2 zoom={zoom} must converge cleanly");
+        let px = readback(&gpu);
+        let non_white = px.iter().filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240).count();
+        assert!(non_white > 10, "deep zoom depth=2 zoom={zoom} rendered blank canvas");
+    }
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn cst05_06_07_async_blender_sample_all_layers_dulling_and_blur_gpu_readback() {
+    use photocraft_engine::paint::{SmudgeMode, SmudgeSettings, StrokePoint};
+    use photocraft_engine::scene::shared::PatchId;
+    use photocraft_engine::world_blender::{AsyncBlenderRequest, AsyncWorldBlender};
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(830)).unwrap();
+    let author = OwnerId::new(&hex(831)).unwrap();
+    let device = DeviceId::new(&hex(832)).unwrap();
+    let mut world = WorldState::new(canvas, author, "CST-05/06/07 Blender GPU".into()).unwrap();
+
+    // Layer 0: green stroke at y = 0; blank white paper at (-70, -70).
+    let mut green_l0 = make_brush_stroke(canvas, author, 833, vec![[-80.0, 0.0], [80.0, 0.0]], 32.0, [0.1, 0.85, 0.15, 1.0]);
+    green_l0.layer = 0;
+    let _ = apply_op(&mut world, author, device, 834, Edit::AddStroke { stroke: green_l0 });
+
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+
+    // 1. CST-07: Sample All Layers over blank paper on Layer 0 -> must NOT bake opaque white paper onto Layer 1.
+    let all = presets::builtin();
+    let mut dull_brush = presets::find(&all, "Blender Basic").unwrap().brush.clone();
+    dull_brush.size = 28.0;
+    let resolver: photocraft_engine::world_blender::BlenderAssetResolver = Arc::new(|_| Ok(Vec::new()));
+    let worker = AsyncWorldBlender::start(AsyncBlenderRequest {
+        index: Arc::clone(renderer.index()),
+        view: view.clone(),
+        pixels_per_point: 1.0,
+        layer: 1,
+        hidden_layers: 0,
+        elapsed_ms: 0,
+        brush: dull_brush.clone(),
+        smudge: SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.30,
+            smudge_radius: 0.45,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: true,
+        },
+        fg_color: [0.0, 0.0, 0.0, 1.0],
+        resolve_asset: Arc::clone(&resolver),
+    })
+    .unwrap();
+    // Drag across blank paper at top-left (-70,-70 -> -40,-70 in world = screen 58,58 -> 88,58).
+    worker.push_screen_points(&[StrokePoint::new(58.0, 58.0, 1.0), StrokePoint::new(73.0, 58.0, 1.0), StrokePoint::new(88.0, 58.0, 1.0)]);
+    let blank_finished = worker.finish(PatchId::new(&hex(835)).unwrap(), canvas, author).unwrap();
+    if let Some(fin) = blank_finished {
+        let max_alpha = fin.rgba_frame.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).max().unwrap_or(0);
+        assert_eq!(max_alpha, 0, "sample_all_layers over blank paper must not bake opaque white paper onto Layer 1 (max_alpha={max_alpha})");
+    }
+
+    // 2. CST-05/07: Drag from Layer 0 green (128,128) downward onto transparent Layer 1 (128,160), then commit & readback on GPU.
+    let worker2 = AsyncWorldBlender::start(AsyncBlenderRequest {
+        index: Arc::clone(renderer.index()),
+        view: view.clone(),
+        pixels_per_point: 1.0,
+        layer: 1,
+        hidden_layers: 0,
+        elapsed_ms: 0,
+        brush: dull_brush,
+        smudge: SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.50,
+            smudge_radius: 0.40,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: true,
+        },
+        fg_color: [0.0, 0.0, 0.0, 1.0],
+        resolve_asset: Arc::clone(&resolver),
+    })
+    .unwrap();
+    worker2.push_screen_points(&[StrokePoint::new(128.0, 128.0, 1.0), StrokePoint::new(128.0, 144.0, 1.0), StrokePoint::new(128.0, 160.0, 1.0)]);
+    let green_carry = worker2.finish(PatchId::new(&hex(836)).unwrap(), canvas, author).unwrap().expect("dragging from green must emit blend patch");
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://cst050607.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    mgr.register_decoded_patch_frames(green_carry.rgba_hash, green_carry.rgba_frame, Some(green_carry.mask_hash), Some(green_carry.mask_frame));
+    let ev = apply_op(&mut world, author, device, 837, Edit::AddPatch { patch: Box::new(green_carry.patch) });
+    let dirty: Vec<_> = renderer.apply_accepted(&ev).unwrap().into_iter().collect();
+    mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty));
+
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    // Hide Layer 0: Layer 1 should show ONLY the carried green pickup at (128,150), while untouched (200,200) stays pure white paper!
+    mgr.set_hidden_layers(1u8 << 0);
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let px = readback(&gpu);
+    let carried = px[154 * 256 + 128];
+    let untouched = px[200 * 256 + 200];
+    assert!(carried[1] > carried[0] + 15 && carried[1] > carried[2] + 15, "Layer 1 must retain sampled green pickup when Layer 0 hidden: {carried:?}");
+    assert_eq!(untouched, [255, 255, 255, 255], "untouched area must stay clean: {untouched:?}");
+
+    // 3. CST-06 Opt B: Blur mode with gentle blur_strength=0.10 & color_rate=0.55 on Layer 0 green must NOT turn opaque white!
+    mgr.set_hidden_layers(0);
+    let mut blur_brush = presets::find(&all, "Blender Blur").unwrap().brush.clone();
+    blur_brush.size = 24.0;
+    let worker3 = AsyncWorldBlender::start(AsyncBlenderRequest {
+        index: Arc::clone(renderer.index()),
+        view: view.clone(),
+        pixels_per_point: 1.0,
+        layer: 0,
+        hidden_layers: 0,
+        elapsed_ms: 0,
+        brush: blur_brush,
+        smudge: SmudgeSettings {
+            mode: SmudgeMode::Blur,
+            smudge_length: 0.10,
+            smudge_radius: 0.35,
+            color_rate: 0.55,
+            blur_strength: Some(0.10),
+            sample_all_layers: false,
+        },
+        fg_color: [0.05, 0.10, 0.90, 1.0],
+        resolve_asset: resolver,
+    })
+    .unwrap();
+    worker3.push_screen_points(&[StrokePoint::new(100.0, 128.0, 1.0), StrokePoint::new(140.0, 128.0, 1.0)]);
+    let blur_res = worker3.finish(PatchId::new(&hex(838)).unwrap(), canvas, author).unwrap().expect("blur over green must emit patch");
+    mgr.register_decoded_patch_frames(blur_res.rgba_hash, blur_res.rgba_frame, Some(blur_res.mask_hash), Some(blur_res.mask_frame));
+    let ev2 = apply_op(&mut world, author, device, 839, Edit::AddPatch { patch: Box::new(blur_res.patch) });
+    let dirty2: Vec<_> = renderer.apply_accepted(&ev2).unwrap().into_iter().collect();
+    mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty2));
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let blur_px = readback(&gpu)[128 * 256 + 120];
+    assert!(blur_px[0] < 160 && (blur_px[1] > 140 || blur_px[2] > 140), "CST-06 Blur with Color 55% must preserve color, not dump opaque white: {blur_px:?}");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

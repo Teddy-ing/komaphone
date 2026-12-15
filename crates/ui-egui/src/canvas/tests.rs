@@ -3031,3 +3031,65 @@ fn torn_off_document_is_not_drawn_again_in_the_main_window() {
         assert_eq!(tabs, Some(vec![1]), "{kind:?}: only the docked document stays on the main tab strip");
     }
 }
+
+#[test]
+fn directional_cursor_rotates_with_motion_and_respects_deadzone() {
+    let presets = photocraft_paint::presets::builtin();
+    let rake = photocraft_paint::presets::find(&presets, "Rake").expect("Rake preset").brush.clone();
+    let blender_rake = photocraft_paint::presets::find(&presets, "Blender Rake").expect("Blender Rake preset").brush.clone();
+
+    for (name, brush) in [("Rake", rake), ("Blender Rake", blender_rake)] {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.background_jobs = false;
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.session.tools.brush = brush;
+        app.sync_views();
+        app.ui.extras.rulers = false;
+        app.ui.tool = Tool::Brush;
+
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    return;
+                }
+                egui::CentralPanel::default().show(ui, |ui| document_area(app, ui));
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Pro);
+        h.run_steps(3);
+        let v = &mut h.state_mut().ui.views[0];
+        v.zoom = 1.0;
+        v.center = [200.0, 150.0];
+        v.fit_pending = false;
+        h.run_steps(2);
+
+        let c = h.state().last_canvas_rect.center();
+        let cursor_fp = |harness: &egui_kittest::Harness<'_, PhotocraftApp>| -> Vec<u8> {
+            let out = harness.output();
+            if let Some(img) = &out.platform_output.cursor_image {
+                return img.rgba.to_vec();
+            }
+            format!("{:?}", out.shapes.last()).into_bytes()
+        };
+
+        // Initial hover at center, then move right >= 3 pt.
+        h.event(egui::Event::PointerMoved(c));
+        h.run_steps(2);
+        let p_right = c + egui::vec2(20.0, 0.0);
+        h.event(egui::Event::PointerMoved(p_right));
+        h.run_steps(2);
+        let fp_right = cursor_fp(&h);
+
+        // Idle jitter < 3.0 pt around p_right must preserve the cursor outline unchanged.
+        h.event(egui::Event::PointerMoved(p_right + egui::vec2(1.5, 1.0)));
+        h.run_steps(2);
+        assert_eq!(cursor_fp(&h), fp_right, "{name}: < 3.0 pt jitter must not rotate cursor");
+
+        // Moving down >= 3.0 pt must rotate the cursor outline.
+        h.event(egui::Event::PointerMoved(p_right + egui::vec2(1.5, 25.0)));
+        h.run_steps(2);
+        assert_ne!(cursor_fp(&h), fp_right, "{name}: downward motion >= 3.0 pt must rotate cursor");
+    }
+}

@@ -1543,7 +1543,14 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
                     // tip keeps the circle.
                     _ => {
                         let centre = brush_tip_centre(tool, alt || app.ui.shell.sticky_alt, cur.show_crosshair_in_brush_tip);
-                        let axes = crate::brush_cursor::pen_axes(xf, brush, app.stylus.sample());
+                        let (dir, init_dir) = crate::brush_cursor::track_pointer_direction(
+                            ui.ctx(),
+                            egui::Id::unique(("photocraft-brush-dir", response.id)),
+                            Some(xf),
+                            p,
+                            painting || response.is_pointer_button_down_on(),
+                        );
+                        let axes = crate::brush_cursor::pen_axes_with_direction(xf, brush, app.stylus.sample(), dir, init_dir);
                         crate::brush_cursor::cursor(painter, p, brush, full, axes, cur.painting == PaintingCursor::NormalTip, centre)
                     }
                 }

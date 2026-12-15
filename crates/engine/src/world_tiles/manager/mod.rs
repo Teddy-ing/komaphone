@@ -2,7 +2,9 @@
 //! non-authoritative disk tile cache, and cooperative-cancel background worker pool.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::{DeviceId, PatchAssetRole, SharedStroke};
@@ -13,7 +15,7 @@ use photocraft_scene::spatial::{
 use photocraft_scene::{CanvasId, LAYER_COUNT, StrokeId, Viewport};
 
 use super::compose::{
-    DecodedPatchAsset, DynamicSplitCache, LiveBlendPreview, LiveColdBase, RgbaFrame, TileComposeParams, TileComposeResult, compose_world_tile,
+    DecodedPatchAsset, DynamicSplitCache, GrayFrame, LiveBlendPreview, LiveColdBase, RgbaFrame, TileComposeParams, TileComposeResult, compose_world_tile,
     compose_world_tile_nonblocking_live, compose_world_tile_shared, compose_world_tile_shared_prefer_cached_anim, decode_patch_asset_png,
     warm_dynamic_split_bands,
 };
@@ -26,10 +28,15 @@ const MAX_DIRTY_LOG: usize = 256;
 const MAX_QUEUED_JOBS: usize = 256;
 const MAX_QUEUED_DYNAMIC_JOBS: usize = 64;
 const MAX_COARSE_PREFETCH_TILES: usize = 16;
+const OVERVIEW_PIN_CAP_DESKTOP: usize = 16;
+const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 6;
+const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
 
 /// Process-wide monotonic scope generation so distinct `WorldTileManager` instances
 /// never collide on `scope_gen` when sharing a `WorldGpu` presenter.
 static NEXT_SCOPE_GEN: AtomicU64 = AtomicU64::new(1);
+
+type PreparedLiveTileItem<'a> = (TileKey, Option<Arc<Vec<u8>>>, bool, bool, Option<(StrokeId, &'a RasterizedBrushStroke)>);
 
 fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
@@ -397,6 +404,8 @@ pub struct WorldTileManager {
     /// artwork as non-provisional exact tiles while static workers finish off-thread.
     live_handoff: BTreeMap<TileKey, LiveHandoffEntry>,
     live_handoff_lru: VecDeque<TileKey>,
+    live_blend_handoff: BTreeMap<TileKey, (u64, Arc<Vec<u8>>)>,
+    overview_tiles: BTreeSet<TileKey>,
     active_stroke_tiles: BTreeSet<TileKey>,
     active_local_stroke: Option<StrokeId>,
     active_local_tiles: BTreeSet<TileKey>,
@@ -469,6 +478,8 @@ impl WorldTileManager {
             dynamic_bytes: 0,
             live_handoff: BTreeMap::new(),
             live_handoff_lru: VecDeque::new(),
+            live_blend_handoff: BTreeMap::new(),
+            overview_tiles: BTreeSet::new(),
             active_stroke_tiles: BTreeSet::new(),
             active_local_stroke: None,
             active_local_tiles: BTreeSet::new(),
@@ -537,6 +548,105 @@ impl WorldTileManager {
         self.hidden_layers
     }
 
+    pub fn overview_pin_cap(&self) -> usize {
+        if self.budget.gpu_layers <= GPU_LAYERS_CONSERVATIVE || self.budget.reserved_fallback_slots < OVERVIEW_PIN_CAP_DESKTOP {
+            OVERVIEW_PIN_CAP_CONSERVATIVE
+        } else {
+            OVERVIEW_PIN_CAP_DESKTOP
+        }
+    }
+
+    pub fn overview_tiles(&self) -> &BTreeSet<TileKey> {
+        &self.overview_tiles
+    }
+
+    pub fn is_overview_tile(&self, tile: TileKey) -> bool {
+        self.overview_tiles.contains(&tile)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drain_failed_tiles(&mut self) -> Vec<(TileKey, u64, String)> {
+        self.pool.drain_failed_tiles()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn persistent_compose_error(&self, tile: TileKey) -> Option<(u64, String)> {
+        self.pool.persistent_compose_error(tile)
+    }
+
+    pub fn record_live_blend_handoff(&mut self, tile: TileKey, min_static_seq: u64, rgba8: Arc<Vec<u8>>) {
+        if rgba8.len() != TILE_RGBA_BYTES {
+            return;
+        }
+        if !self.live_blend_handoff.contains_key(&tile)
+            && self.live_blend_handoff.len() >= MAX_LIVE_BLEND_HANDOFF_TILES
+            && let Some(oldest) = self.live_blend_handoff.keys().next().copied()
+        {
+            self.live_blend_handoff.remove(&oldest);
+        }
+        self.live_blend_handoff.insert(tile, (min_static_seq, rgba8));
+    }
+
+    pub fn get_live_blend_handoff(&self, tile: TileKey) -> Option<&Arc<Vec<u8>>> {
+        self.live_blend_handoff.get(&tile).map(|(_, buf)| buf)
+    }
+
+    fn compute_overview_tiles(&self, view: &Viewport, target_lod: u8) -> BTreeSet<TileKey> {
+        let cap = self.overview_pin_cap();
+        let mut out = BTreeSet::new();
+        let Ok(rect) = viewport_world_rect(view) else {
+            return out;
+        };
+        // Always retain coarse root overview LODs (`95..=97`) when compact so rapid multi-octave
+        // zoom-out preserves a whole-canvas backdrop across arbitrary deep-zoom sessions.
+        for o_lod in [MAX_TILE_LOD.saturating_sub(2), MAX_TILE_LOD.saturating_sub(1), MAX_TILE_LOD] {
+            if out.len() >= cap {
+                break;
+            }
+            if o_lod < target_lod {
+                continue;
+            }
+            let (x0, x1, y0, y1) = tile_bounds_for_rect(rect, o_lod);
+            let nx = x1.saturating_sub(x0).saturating_add(1);
+            let ny = y1.saturating_sub(y0).saturating_add(1);
+            if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > 4 {
+                continue;
+            }
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    if out.len() >= cap {
+                        return out;
+                    }
+                    out.insert(TileKey { lod: o_lod, tx, ty });
+                }
+            }
+        }
+        let deltas: &[u8] = if target_lod.saturating_add(2) <= MAX_TILE_LOD { &[6, 4] } else { &[1] };
+        for &delta in deltas {
+            if out.len() >= cap {
+                break;
+            }
+            let Some(o_lod) = target_lod.checked_add(delta).filter(|&l| l <= MAX_TILE_LOD) else {
+                continue;
+            };
+            let (x0, x1, y0, y1) = tile_bounds_for_rect(rect, o_lod);
+            let nx = x1.saturating_sub(x0).saturating_add(1);
+            let ny = y1.saturating_sub(y0).saturating_add(1);
+            if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > cap as i128 {
+                continue;
+            }
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    if out.len() >= cap {
+                        return out;
+                    }
+                    out.insert(TileKey { lod: o_lod, tx, ty });
+                }
+            }
+        }
+        out
+    }
+
     /// Update the personal local hidden-layers bitmask (bit `L` set = layer `L` hidden).
     /// Immediately invalidates cached tiles when the bitmask changes so toggling the Eye
     /// icon never serves stale pixels.
@@ -556,10 +666,14 @@ impl WorldTileManager {
         self.dynamic_bytes = 0;
         self.live_handoff.clear();
         self.live_handoff_lru.clear();
+        self.live_blend_handoff.clear();
         self.provisional_live_tiles.clear();
         self.split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         #[cfg(not(target_arch = "wasm32"))]
-        self.pool.sync_dirty_log(&self.dirty_log, None);
+        {
+            self.pool.set_layers_vis_gen(self.layers_vis_gen);
+            self.pool.sync_dirty_log(&self.dirty_log, None);
+        }
     }
 
     pub fn stats(&self) -> TileManagerStats {
@@ -601,6 +715,7 @@ impl WorldTileManager {
         self.dynamic_req_gen = self.dynamic_req_gen.saturating_add(1);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.pool.set_layers_vis_gen(self.layers_vis_gen);
             self.pool.cancel_all();
             self.pool.media_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
@@ -624,6 +739,8 @@ impl WorldTileManager {
         self.dynamic_bytes = 0;
         self.live_handoff.clear();
         self.live_handoff_lru.clear();
+        self.live_blend_handoff.clear();
+        self.overview_tiles.clear();
         self.active_stroke_tiles.clear();
         self.active_local_stroke = None;
         self.active_local_tiles.clear();
@@ -640,6 +757,8 @@ impl WorldTileManager {
         let layers_changed = self.layers_fp.is_some_and(|old| old != new_fp);
         if layers_changed {
             self.layers_vis_gen = self.layers_vis_gen.saturating_add(1);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.pool.set_layers_vis_gen(self.layers_vis_gen);
         }
         self.layers_fp = Some(new_fp);
         self.scene = Some(Arc::clone(&scene));
@@ -650,6 +769,10 @@ impl WorldTileManager {
                     self.dirty_log.push_rect(rect);
                 }
                 self.invalidate_stale_live_handoffs(&scene, rects);
+                self.live_blend_handoff.retain(|tile, _| {
+                    let phys = tile.physical_rect();
+                    !rects.iter().any(|r| r.intersects(&phys))
+                });
                 #[cfg(not(target_arch = "wasm32"))]
                 self.pool.sync_dirty_log(&self.dirty_log, Some(rects));
             }
@@ -657,6 +780,7 @@ impl WorldTileManager {
                 self.dirty_log.invalidate_all();
                 self.live_handoff.clear();
                 self.live_handoff_lru.clear();
+                self.live_blend_handoff.clear();
                 self.provisional_live_tiles.clear();
                 self.split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -739,6 +863,21 @@ impl WorldTileManager {
         let decoded = decode_patch_asset_png(png_bytes, expected_w, expected_h, role)?;
         self.register_patch_asset(hash, role, decoded);
         Ok(())
+    }
+
+    /// Directly register already-decoded RGBA8 (and optional Gray8 mask) frames for a newly
+    /// committed local `RasterPatch`, bypassing redundant UI-thread PNG decode/re-encode.
+    pub fn register_decoded_patch_frames(
+        &mut self,
+        rgba_hash: AssetHash,
+        rgba_frame: Arc<RgbaFrame>,
+        mask_hash: Option<AssetHash>,
+        mask_frame: Option<Arc<GrayFrame>>,
+    ) {
+        self.register_patch_asset(rgba_hash, PatchAssetRole::Rgba8, DecodedPatchAsset::Rgba(rgba_frame));
+        if let (Some(mh), Some(mf)) = (mask_hash, mask_frame) {
+            self.register_patch_asset(mh, PatchAssetRole::Gray8, DecodedPatchAsset::Gray(mf));
+        }
     }
 
     pub fn has_patch_asset(&self, hash: &AssetHash, role: PatchAssetRole) -> bool {
@@ -853,10 +992,19 @@ impl WorldTileManager {
                 self.live_handoff_lru.remove(pos);
             }
         }
+        if let Some((min_seq, _)) = self.live_blend_handoff.get(&tile)
+            && entry.validated_seq >= *min_seq
+        {
+            self.live_blend_handoff.remove(&tile);
+        }
         let already = self.cpu_cache.contains_key(&tile);
         if !already {
             while self.cpu_bytes.saturating_add(TILE_RGBA_BYTES) > self.budget.cpu_cache_bytes {
-                let Some(oldest) = self.cpu_lru.pop_front() else {
+                let evict_pos = self.cpu_lru.iter().position(|t| !self.overview_tiles.contains(t)).or(if self.cpu_lru.is_empty() { None } else { Some(0) });
+                let Some(pos) = evict_pos else {
+                    break;
+                };
+                let Some(oldest) = self.cpu_lru.remove(pos) else {
                     break;
                 };
                 if self.cpu_cache.remove(&oldest).is_some() {
@@ -954,21 +1102,23 @@ impl WorldTileManager {
         Some((entry.seq, Arc::clone(&entry.rgba8)))
     }
 
-    fn get_live_handoff_for_stroke(&self, tile: TileKey, current_stroke_id: StrokeId, scene: &WorldSceneIndex) -> Option<(u64, Arc<Vec<u8>>, bool)> {
+    fn get_live_handoff_for_stroke(&self, tile: TileKey, current_stroke_id: Option<StrokeId>, scene: &WorldSceneIndex) -> Option<(u64, Arc<Vec<u8>>, bool)> {
         let entry = self.live_handoff.get(&tile)?;
         if entry.seq < self.dirty_log.full_invalidation_seq {
             return None;
         }
-        if entry.last_stroke == current_stroke_id {
-            let (pre_strokes, pre_seq, pre_rgba8) = entry.pre_last.as_ref()?;
-            if *pre_seq < self.dirty_log.full_invalidation_seq {
+        if let Some(sid) = current_stroke_id {
+            if entry.last_stroke == sid {
+                let (pre_strokes, pre_seq, pre_rgba8) = entry.pre_last.as_ref()?;
+                if *pre_seq < self.dirty_log.full_invalidation_seq {
+                    return None;
+                }
+                let exact = self.is_handoff_chain_exact(tile, scene, entry.base_world_rev, pre_strokes);
+                return Some((*pre_seq, Arc::clone(pre_rgba8), exact));
+            }
+            if entry.strokes.contains(&sid) {
                 return None;
             }
-            let exact = self.is_handoff_chain_exact(tile, scene, entry.base_world_rev, pre_strokes);
-            return Some((*pre_seq, Arc::clone(pre_rgba8), exact));
-        }
-        if entry.strokes.contains(&current_stroke_id) {
-            return None;
         }
         let exact = self.is_handoff_chain_exact(tile, scene, entry.base_world_rev, &entry.strokes);
         Some((entry.seq, Arc::clone(&entry.rgba8), exact))
@@ -1358,15 +1508,15 @@ impl WorldTileManager {
     /// Drain completed background static AND dynamic tiles into their respective fenced CPU caches.
     /// Returns newly ready static `(TileKey, CachedCpuTile)`.
     pub fn poll_completed(&mut self) -> Vec<(TileKey, CachedCpuTile)> {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut ready = Vec::new();
+        #[cfg(target_arch = "wasm32")]
+        let ready = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let cur_sg = self.scope_gen.load(Ordering::Acquire);
             for done in self.pool.drain_completed() {
-                if done.scope_gen != cur_sg {
-                    continue;
-                }
-                if !self.dirty_log.is_tile_valid(done.tile, done.validated_seq) {
+                if !self.pool.should_accept_completed(&done, cur_sg, self.layers_vis_gen, &self.dirty_log) {
                     continue;
                 }
                 if done.split_warm_only {
@@ -1387,6 +1537,7 @@ impl WorldTileManager {
                 if done.from_disk {
                     self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
                 }
+                let is_exact_current = self.dirty_log.is_tile_valid(done.tile, done.validated_seq);
                 let cached = CachedCpuTile {
                     rgba8: done.rgba8,
                     validated_seq: done.validated_seq,
@@ -1395,7 +1546,16 @@ impl WorldTileManager {
                     rendered_objects: done.rendered_objects,
                 };
                 self.insert_cpu_tile(done.tile, cached.clone());
-                ready.push((done.tile, cached));
+                if is_exact_current {
+                    ready.push((done.tile, cached));
+                } else if done.near_current
+                    && let Some(scene) = self.scene.as_ref().map(Arc::clone)
+                {
+                    let cur_seq = self.dirty_log.current_seq();
+                    if !self.pool.is_tile_compose_exhausted(done.tile, cur_seq) {
+                        self.pool.schedule_followup_static_tile(done.tile, cur_sg, self.view_gen.load(Ordering::Acquire), cur_seq, self.hidden_layers, scene);
+                    }
+                }
             }
         }
         ready
@@ -1417,7 +1577,10 @@ impl WorldTileManager {
         let sg = self.scope_gen.load(Ordering::Acquire);
         let cur_seq = self.dirty_log.current_seq();
 
+        let overview = self.compute_overview_tiles(view, target_lod);
+        self.overview_tiles = overview.clone();
         let mut active_set: BTreeSet<TileKey> = visible.iter().copied().collect();
+        active_set.extend(overview.iter().copied());
 
         // Compute coarse zoom-out parents (`lod + 1`, `lod + 2`, bounded) and 1-tile pan prefetch ring.
         let mut prefetch = Vec::new();
@@ -1493,6 +1656,9 @@ impl WorldTileManager {
                 if self.get_valid_cpu_tile(tkey).is_some() {
                     continue;
                 }
+                if self.pool.is_tile_compose_exhausted(tkey, cur_seq) {
+                    continue;
+                }
                 missing_visible_count += 1;
                 self.pool.enqueue(pool::TileJob {
                     priority: pool::JobPriority::VisibleTarget(rank as u128),
@@ -1506,13 +1672,31 @@ impl WorldTileManager {
                     kind: pool::JobKind::Static,
                 });
             }
+            // Refresh the pinned coarse overview pyramid asynchronously without gating on
+            // `missing_visible_count == 0`, so zoom-out has coarse tiles immediately ready.
+            for (rank, &okey) in overview.iter().enumerate() {
+                if self.get_valid_cpu_tile(okey).is_some() || self.pool.is_tile_compose_exhausted(okey, cur_seq) {
+                    continue;
+                }
+                self.pool.enqueue(pool::TileJob {
+                    priority: pool::JobPriority::Prefetch(rank as u128),
+                    tile: okey,
+                    scope_gen: sg,
+                    view_gen: vg,
+                    validated_seq: cur_seq,
+                    hidden_layers: self.hidden_layers,
+                    scene: Arc::clone(&scene),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    kind: pool::JobKind::Static,
+                });
+            }
             if missing_visible_count == 0 && allow_prefetch {
                 for (rank, &pkey) in prefetch.iter().enumerate() {
-                    if self.get_valid_cpu_tile(pkey).is_some() {
+                    if self.get_valid_cpu_tile(pkey).is_some() || self.pool.is_tile_compose_exhausted(pkey, cur_seq) {
                         continue;
                     }
                     self.pool.enqueue(pool::TileJob {
-                        priority: pool::JobPriority::Prefetch(rank as u128),
+                        priority: pool::JobPriority::Prefetch(overview.len().saturating_add(rank) as u128),
                         tile: pkey,
                         scope_gen: sg,
                         view_gen: vg,
@@ -1528,7 +1712,7 @@ impl WorldTileManager {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (sg, vg, cold_coarse, prefetch, active_set);
+            let _ = (sg, vg, cold_coarse, overview, prefetch, active_set);
             // WASM is single-threaded: rasterize up to 2 missing visible tiles per frame progressively.
             let mut done = 0usize;
             for &tkey in visible {
@@ -1887,6 +2071,108 @@ impl WorldTileManager {
         Ok(out)
     }
 
+    /// Non-blocking UI-thread composition for active live-blend previews: composites onto
+    /// cached RGBA8 bases while `DynamicSplitCache` warms off-thread via `WarmSplitBands`.
+    pub fn render_live_blend_tiles_nonblocking(
+        &mut self,
+        tiles: &[TileKey],
+        elapsed_ms: u64,
+        previews: &[SharedStroke],
+        live_blend: LiveBlendPreview<'_>,
+        resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
+    ) -> Result<Vec<(TileKey, TileComposeResult)>> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scene = self.scene.as_ref().map(Arc::clone).ok_or_else(|| err("No active world scene in tile manager"))?;
+        let sentinel_id = StrokeId::new("ffffffffffffffffffffffffffffffff").map_err(|e| err(e.to_string()))?;
+        let sg = self.scope_gen.load(Ordering::Acquire);
+        let cur_seq = self.dirty_log.current_seq();
+        let hidden_layers = self.hidden_layers;
+
+        let prepared: Vec<PreparedLiveTileItem<'_>> =
+            tiles.iter().map(|&tile| self.prepare_live_tile_base(&scene, cur_seq, tile, 0, false, None, None)).collect();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if prepared.len() >= 2 {
+            use rayon::prelude::*;
+            for &(tile, _, _, _, _) in &prepared {
+                for id in scene.query_world_rect_media(tile.physical_rect()) {
+                    if let Some(shared) = scene.world().media.get(&id)
+                        && let Ok((_, frame)) = shared.media.frame_at(elapsed_ms)
+                        && !self.has_media_frame(&frame.hash)
+                        && let Some(decoded) = resolve_media(frame)?
+                    {
+                        self.register_media_frame(frame.hash, decoded);
+                    }
+                }
+            }
+            let media_store = self.pool.media_store();
+            let patch_store = self.pool.patch_store();
+            let split_cache = &self.split_cache;
+            let results: Vec<Result<(TileKey, TileComposeResult)>> = prepared
+                .par_iter()
+                .map(|(tile, base_arc, exact_anim, exact_static, _)| {
+                    let patch_lookup =
+                        |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+                    let params = TileComposeParams {
+                        index: &scene,
+                        tile: *tile,
+                        scope_gen: sg,
+                        validated_seq: cur_seq,
+                        elapsed_ms,
+                        hidden_layers,
+                        previews,
+                        live_brush: None,
+                        live_blend: Some(live_blend),
+                        patch_assets: Some(&patch_lookup),
+                        allow_parallel_brush: false,
+                        cancel: None,
+                    };
+                    let base = LiveColdBase { rgba8: base_arc.as_deref().map(Vec::as_slice), is_exact_anim: *exact_anim, is_exact_static: *exact_static };
+                    let mut resolver = |mf: &MediaFrame| Ok(media_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&mf.hash));
+                    let res = compose_world_tile_nonblocking_live(&params, sentinel_id, base, split_cache, &mut resolver)?;
+                    Ok((*tile, res))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(results.len());
+            for r in results {
+                out.push(r?);
+            }
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(prepared.len());
+        for (tile, base_arc, exact_anim, exact_static, _) in prepared {
+            #[cfg(not(target_arch = "wasm32"))]
+            let patch_store = self.pool.patch_store();
+            #[cfg(not(target_arch = "wasm32"))]
+            let patch_lookup =
+                |hash: AssetHash, role: PatchAssetRole| Ok(patch_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+            #[cfg(target_arch = "wasm32")]
+            let patch_lookup =
+                |hash: AssetHash, role: PatchAssetRole| Ok(self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role));
+            let params = TileComposeParams {
+                index: &scene,
+                tile,
+                scope_gen: sg,
+                validated_seq: cur_seq,
+                elapsed_ms,
+                hidden_layers,
+                previews,
+                live_brush: None,
+                live_blend: Some(live_blend),
+                patch_assets: Some(&patch_lookup),
+                allow_parallel_brush: false,
+                cancel: None,
+            };
+            let base = LiveColdBase { rgba8: base_arc.as_deref().map(Vec::as_slice), is_exact_anim: exact_anim, is_exact_static: exact_static };
+            let res = compose_world_tile_nonblocking_live(&params, sentinel_id, base, &self.split_cache, resolve_media)?;
+            out.push((tile, res));
+        }
+        Ok(out)
+    }
+
     /// Non-blocking UI-thread composition for active local live-brush tiles.
     /// Never rasterizes committed static bands on the UI thread: composites pure topmost `SrcOver`
     /// strokes directly onto cached RGBA8 tiles (`~0.1 ms`), uses bit-exact `[f32; 4]` W4 split
@@ -1920,9 +2206,11 @@ impl WorldTileManager {
         // When `tile` does not yet have a valid committed tile for `cur_seq` (e.g., rapid consecutive
         // strokes or drawing right after zoom), check exact disk cache, prior live-stroke handoff,
         // stale cached tile, or resampled ancestor/descendant so we NEVER paint over white unnecessarily.
-        let prepared: Vec<(TileKey, Option<Arc<Vec<u8>>>, bool, bool, Option<(StrokeId, &'a RasterizedBrushStroke)>)> = items
+        let prepared: Vec<PreparedLiveTileItem<'a>> = items
             .iter()
-            .map(|&(tile, bg_sig, has_anim, live_brush)| self.prepare_live_tile_base(&scene, cur_seq, tile, bg_sig, has_anim, local_stroke_id, live_brush))
+            .map(|&(tile, bg_sig, has_anim, live_brush)| {
+                self.prepare_live_tile_base(&scene, cur_seq, tile, bg_sig, has_anim, Some(local_stroke_id), live_brush)
+            })
             .collect();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2011,7 +2299,7 @@ impl WorldTileManager {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn prepare_live_tile_base<'a>(
         &mut self,
         scene: &WorldSceneIndex,
@@ -2019,9 +2307,9 @@ impl WorldTileManager {
         tile: TileKey,
         bg_sig: u64,
         has_anim: bool,
-        local_stroke_id: StrokeId,
+        local_stroke_id: Option<StrokeId>,
         live_brush: Option<(StrokeId, &'a RasterizedBrushStroke)>,
-    ) -> (TileKey, Option<Arc<Vec<u8>>>, bool, bool, Option<(StrokeId, &'a RasterizedBrushStroke)>) {
+    ) -> PreparedLiveTileItem<'a> {
         if has_anim {
             if bg_sig != 0
                 && let Some(hit) = self.get_valid_dynamic_tile(tile, bg_sig)
@@ -2053,6 +2341,11 @@ impl WorldTileManager {
         let cpu_seq = stale_cpu.as_ref().map_or(0, |c| c.validated_seq);
         if let Some((_, handoff_rgba8, exact)) = self.get_live_handoff_for_stroke(tile, local_stroke_id, scene).filter(|(h_seq, _, _)| *h_seq >= cpu_seq) {
             return (tile, Some(handoff_rgba8), true, exact, live_brush);
+        }
+        if let Some((b_seq, blend_rgba8)) = self.live_blend_handoff.get(&tile)
+            && *b_seq >= cpu_seq
+        {
+            return (tile, Some(Arc::clone(blend_rgba8)), true, false, live_brush);
         }
         let fallback = stale_cpu.map(|c| c.rgba8).or_else(|| self.synthesize_fallback_rgba8(tile));
         (tile, fallback, true, false, live_brush)
@@ -2100,13 +2393,12 @@ impl WorldTileManager {
             let res = self.render_dynamic_tile(tile, elapsed_ms, previews, live_brush, resolve_media)?;
             return Ok(vec![(tile, res)]);
         }
-        let scene = self.scene.as_ref().map(Arc::clone).ok_or_else(|| err("No active world scene in tile manager"))?;
-        let sg = self.scope_gen.load(Ordering::Acquire);
-        let cur_seq = self.dirty_log.current_seq();
-
         #[cfg(not(target_arch = "wasm32"))]
         {
             use rayon::prelude::*;
+            let scene = self.scene.as_ref().map(Arc::clone).ok_or_else(|| err("No active world scene in tile manager"))?;
+            let sg = self.scope_gen.load(Ordering::Acquire);
+            let cur_seq = self.dirty_log.current_seq();
             // Pre-resolve any visible media frames referenced by these tiles into `media_store`
             // so worker threads read decoded frames lock-free without calling `&mut resolve_media`.
             for &(tile, _) in items {

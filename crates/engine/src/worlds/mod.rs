@@ -64,6 +64,18 @@ pub struct Recovery {
     pub operation: photocraft_scene::shared::WorldOp,
     pub reason: String,
 }
+#[derive(Clone)]
+struct PreparedWorldIndex {
+    canvas: CanvasId,
+    revision: u64,
+    layers_revision: u64,
+    strokes_len: usize,
+    patches_len: usize,
+    media_len: usize,
+    layers: [photocraft_scene::shared::WorldLayer; photocraft_scene::shared::LAYER_COUNT],
+    index: Arc<crate::world_tiles::WorldSceneIndex>,
+}
+
 #[derive(Default)]
 pub struct Worlds {
     pub account: Option<Account>,
@@ -106,6 +118,7 @@ pub struct Worlds {
     local_mru_ms: BTreeMap<CanvasId, u64>,
     prefs_sync: BTreeMap<CanvasId, CanvasPrefsSync>,
     optimistic_edits: VecDeque<(u64, CanvasId, photocraft_scene::shared::OpId, photocraft_scene::shared::Edit)>,
+    prepared_index: Option<PreparedWorldIndex>,
     patch_blobs: BTreeMap<(CanvasId, photocraft_scene::shared::media::AssetHash), Arc<Vec<u8>>>,
     patch_blobs_order: VecDeque<(CanvasId, photocraft_scene::shared::media::AssetHash)>,
     patch_blobs_bytes: usize,
@@ -180,6 +193,40 @@ impl Worlds {
             None => "Connect to your private service to open shared canvases; local canvases remain available".into(),
         }
     }
+    pub fn set_prepared_index(&mut self, index: Arc<crate::world_tiles::WorldSceneIndex>) {
+        let world = index.world();
+        self.prepared_index = Some(PreparedWorldIndex {
+            canvas: world.canvas,
+            revision: world.revision,
+            layers_revision: world.layers_revision,
+            strokes_len: world.strokes.len(),
+            patches_len: world.patches.len(),
+            media_len: world.media.len(),
+            layers: world.layers.clone(),
+            index,
+        });
+    }
+
+    pub fn clear_prepared_index(&mut self) {
+        self.prepared_index = None;
+    }
+
+    pub fn prepared_index_for(&self, world: &WorldState) -> Option<Arc<crate::world_tiles::WorldSceneIndex>> {
+        let cached = self.prepared_index.as_ref()?;
+        if cached.canvas == world.canvas
+            && cached.revision == world.revision
+            && cached.layers_revision == world.layers_revision
+            && cached.strokes_len == world.strokes.len()
+            && cached.patches_len == world.patches.len()
+            && cached.media_len == world.media.len()
+            && cached.layers == world.layers
+        {
+            Some(Arc::clone(&cached.index))
+        } else {
+            None
+        }
+    }
+
     fn clear_private(&mut self) {
         self.error = None;
         self.notice = None;
@@ -195,6 +242,7 @@ impl Worlds {
         self.local_mru_ms.clear();
         self.prefs_sync.clear();
         self.optimistic_edits.clear();
+        self.prepared_index = None;
         self.patch_blobs.clear();
         self.patch_blobs_order.clear();
         self.patch_blobs_bytes = 0;
@@ -249,7 +297,8 @@ fn apply_optimistic_edit(
 ) {
     if !matches!(
         action,
-        photocraft_scene::shared::Edit::SetStrokeVisible { .. }
+        photocraft_scene::shared::Edit::AddStroke { .. }
+            | photocraft_scene::shared::Edit::SetStrokeVisible { .. }
             | photocraft_scene::shared::Edit::SetMediaVisible { .. }
             | photocraft_scene::shared::Edit::AddPatch { .. }
             | photocraft_scene::shared::Edit::SetPatchVisible { .. }
@@ -405,6 +454,7 @@ impl Session {
             self.worlds.requests.insert(sequence, wire::Action::Info { canvas });
             self.worlds.selected = Some(canvas);
             self.worlds.active = None;
+            self.worlds.prepared_index = None;
             self.worlds.saved_view = None;
             self.worlds.tour_playback = None;
             self.worlds.flight = None;
@@ -446,7 +496,8 @@ impl Session {
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
             let optimistic = matches!(
                 action,
-                photocraft_scene::shared::Edit::SetStrokeVisible { .. }
+                photocraft_scene::shared::Edit::AddStroke { .. }
+                    | photocraft_scene::shared::Edit::SetStrokeVisible { .. }
                     | photocraft_scene::shared::Edit::SetMediaVisible { .. }
                     | photocraft_scene::shared::Edit::SetPatchVisible { .. }
                     | photocraft_scene::shared::Edit::UpdateLayer { .. }
@@ -461,6 +512,7 @@ impl Session {
                     && active.info.canvas == canvas
                 {
                     apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, op_id, &action);
+                    self.worlds.prepared_index = None;
                 }
             } else {
                 let sequence = worker.send(photocraft_room_client::world_worker::Command::Edit { canvas, action: action.clone() }).map_err(error)?;
@@ -474,6 +526,30 @@ impl Session {
             let _ = action;
             Err(error("Shared canvases require the native app"))
         }
+    }
+    /// Commit a locally rendered/validated raster patch (`FinishedBlendPatch`) directly via
+    /// `world_add_patch` without round-tripping through JSON base64 or PNG re-decoding on the UI thread.
+    pub fn world_commit_trusted_patch(
+        &mut self,
+        canvas: CanvasId,
+        patch: photocraft_scene::shared::RasterPatch,
+        blobs: Vec<(photocraft_scene::shared::media::AssetHash, Vec<u8>)>,
+    ) -> Result<()> {
+        let active = self.worlds.active.as_ref().ok_or_else(|| error("Open the matching shared canvas before drawing"))?;
+        if self.worlds.selected != Some(canvas) || active.info.canvas != canvas {
+            return Err(error("Open the matching shared canvas before drawing"));
+        }
+        let profile = self.worlds.account.as_ref().ok_or_else(|| error("Connect your profile to the private service first"))?.profile;
+        if patch.owner != profile {
+            return Err(error("Patch owner does not match the active profile"));
+        }
+        let layer_idx = usize::from(patch.layer);
+        let layer = active.display.layers.get(layer_idx).ok_or_else(|| error("Layer index must be between 0 and 7"))?;
+        if layer.locked {
+            return Err(error("Unlock this layer before drawing"));
+        }
+        self.worlds.tour_playback = None;
+        self.world_add_patch(canvas, patch, blobs)
     }
     /// Commit a validated raster patch + PNG blobs on `canvas`, immediately caching the blobs
     /// locally and applying the patch optimistically so frame 0 renders without waiting for sync.
@@ -508,6 +584,7 @@ impl Session {
                 && active.info.canvas == canvas
             {
                 apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, op_id, &action);
+                self.worlds.prepared_index = None;
             }
             self.worlds.record_local_mru(canvas);
             Ok(())
@@ -647,6 +724,7 @@ impl Session {
                 self.thumbnail_remove(canvas);
                 if self.worlds.selected == Some(canvas) {
                     self.worlds.active = None;
+                    self.worlds.prepared_index = None;
                     self.worlds.selected = None;
                     for (evicted_seq, _) in self.worlds.presence_requests.drain(..) {
                         self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
@@ -773,6 +851,7 @@ impl Session {
             }
         }
         self.worlds.active = Some(Canvas { info, canonical, display, pending, viewer, notice });
+        self.worlds.prepared_index = None;
         self.worlds.prune_retained_peer_previews();
         if save_baseline && let Err(error) = self.world_save_view() {
             self.worlds.error = Some(error.to_string());

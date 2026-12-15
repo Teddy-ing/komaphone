@@ -253,7 +253,8 @@ fn world_blender_sync_live_rect_matches_extract_blend_patch_at_low_alpha() {
     }
     let mut brush = BrushSettings { size: 24.0, hardness: 0.0, spacing: 0.15, opacity: 0.6, flow: 0.08, ..Default::default() };
     brush.smoothing.enabled = false;
-    let smudge = SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.85, smudge_radius: 0.25, color_rate: 0.1, sample_all_layers: false };
+    let smudge =
+        SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.85, smudge_radius: 0.25, color_rate: 0.1, blur_strength: None, sample_all_layers: false };
     let mut blender = WorldBlenderSession::new(0, view.clone(), [0, 0], 64, 64, initial, &brush, smudge, [0.9, 0.2, 0.3, 1.0]).unwrap();
     blender.push_capture_points(&[StrokePoint::new(16.0, 32.0, 1.0), StrokePoint::new(48.0, 32.0, 1.0)]);
 
@@ -300,4 +301,90 @@ fn world_blender_sync_live_rect_matches_extract_blend_patch_at_low_alpha() {
         }
     }
     assert!(checked_low_alpha > 0, "test must exercise low-alpha soft dab fringe pixels");
+}
+
+#[test]
+fn live_blend_cold_split_bands_renders_preview_immediately() {
+    let mut world = WorldState::new(cid(), owner(0), "ColdLiveBlend".into()).unwrap();
+    // Layer 0: committed red stroke around (40, 40); Layer 1: committed blue stroke elsewhere so
+    // split-band isolation is required around focus Layer 0.
+    let s0 = brush_stroke(1, 0, 0, [1.0, 0.0, 0.0, 1.0], false, BlendMode::Normal, vec![[20.0, 40.0], [60.0, 40.0]], 24.0);
+    let s1 = brush_stroke(2, 0, 1, [0.0, 0.0, 1.0, 1.0], false, BlendMode::Normal, vec![[120.0, 120.0], [160.0, 120.0]], 24.0);
+    append(&mut world, 0, Edit::AddStroke { stroke: s0 });
+    append(&mut world, 0, Edit::AddStroke { stroke: s1 });
+
+    let idx = WorldSceneIndex::new(&world).unwrap();
+    let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+    let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+    let tile = TileKey::new(lod, 0, 0).unwrap();
+
+    // Base static tile before live blend.
+    let base_res = compose_world_tile(
+        &TileComposeParams {
+            index: &idx,
+            tile,
+            scope_gen: 1,
+            validated_seq: world.revision,
+            elapsed_ms: 0,
+            hidden_layers: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: None,
+        },
+        None,
+        &mut |_| Ok(None),
+    )
+    .unwrap();
+
+    // Active green live blend preview over an empty area (70..90, 70..90) on Layer 0.
+    let (pw, ph) = (32u32, 32u32);
+    let premul_rgba = vec![[0.0f32, 0.85, 0.15, 1.0]; (pw * ph) as usize];
+    let mask = vec![1.0f32; (pw * ph) as usize];
+    let p0 = coordinates::point(&RegionKey::default(), [68.0, 68.0]).unwrap();
+    let p1 = coordinates::point(&RegionKey::default(), [100.0, 100.0]).unwrap();
+    let live_blend = LiveBlendPreview {
+        layer: 0,
+        world_rect: WorldRect::new(p0.x.0, p0.y.0, p1.x.0, p1.y.0),
+        pixel_w: pw,
+        pixel_h: ph,
+        premul_rgba: &premul_rgba,
+        mask: &mask,
+    };
+
+    // Cold split cache (64 MiB capacity, 0 entries warmed).
+    let split_cache = std::sync::Mutex::new(DynamicSplitCache::new(64 * 1024 * 1024));
+    let params = TileComposeParams {
+        index: &idx,
+        tile,
+        scope_gen: 1,
+        validated_seq: world.revision,
+        elapsed_ms: 0,
+        hidden_layers: 0,
+        previews: &[],
+        live_brush: None,
+        live_blend: Some(live_blend),
+        patch_assets: None,
+        allow_parallel_brush: false,
+        cancel: None,
+    };
+    let base = LiveColdBase { rgba8: Some(&base_res.rgba8), is_exact_anim: true, is_exact_static: true };
+    let dummy_stroke_id = StrokeId::new(&hex(999)).unwrap();
+    let cold_res = compose_world_tile_nonblocking_live(&params, dummy_stroke_id, base, &split_cache, &mut |_| Ok(None)).unwrap();
+
+    assert!(cold_res.used_cold_split_fallback, "cold cache must flag fallback so WarmSplitBands schedules");
+    assert_eq!(cold_res.rendered_objects, 1);
+    let px_cold = tile_px(&cold_res.rgba8, 84, 84);
+    assert!(px_cold[1] > 200 && px_cold[0] < 10 && px_cold[3] == 255, "cold fallback must render live blend immediately, got {px_cold:?}");
+    assert_ne!(cold_res.rgba8, base_res.rgba8);
+
+    // Warm the split bands, then verify exact warm composition matches `compose_world_tile`.
+    let warm_params = TileComposeParams { live_blend: None, ..params };
+    assert!(warm_dynamic_split_bands(&warm_params, 0, &split_cache, &mut |_| Ok(None)).unwrap());
+    let warm_res = compose_world_tile_nonblocking_live(&params, dummy_stroke_id, base, &split_cache, &mut |_| Ok(None)).unwrap();
+    assert!(!warm_res.used_cold_split_fallback, "warm split cache must render exact 8-layer split path");
+    let oracle = compose_world_tile(&params, None, &mut |_| Ok(None)).unwrap();
+    assert_eq!(warm_res.rgba8, oracle.rgba8);
 }

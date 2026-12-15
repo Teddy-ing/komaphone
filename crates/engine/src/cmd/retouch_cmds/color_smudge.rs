@@ -144,6 +144,11 @@ fn resolve_smudge(brush: &BrushSettings, p: &Value) -> Result<SmudgeSettings> {
                 return Err(bad(CMD, format!("`smudge.{name}` ({val}) out of range (0..=1)")));
             }
         }
+        if let Some(blur) = parsed.blur_strength
+            && (!blur.is_finite() || !(0.0..=1.0).contains(&blur))
+        {
+            return Err(bad(CMD, format!("`smudge.blurStrength` ({blur}) out of range (0..=1)")));
+        }
         cfg = parsed;
     }
     if let Some(mv) = p.get("mode")
@@ -159,6 +164,9 @@ fn resolve_smudge(brush: &BrushSettings, p: &Value) -> Result<SmudgeSettings> {
     }
     if let Some(rate) = opt_range(p, "colorRate", 0.0, 1.0)? {
         cfg.color_rate = rate;
+    }
+    if let Some(blur) = opt_range(p, "blurStrength", 0.0, 1.0)? {
+        cfg.blur_strength = Some(blur);
     }
     if let Some(all) = opt_bool(p, "sampleAllLayers")? {
         cfg.sample_all_layers = all;
@@ -376,6 +384,9 @@ mod tests {
             json!({"points": [[10, 10], [20, 20]], "smudgeLength": 1.5}),
             json!({"points": [[10, 10], [20, 20]], "smudgeRadius": 2.0}),
             json!({"points": [[10, 10], [20, 20]], "colorRate": -1.0}),
+            json!({"points": [[10, 10], [20, 20]], "blurStrength": -0.1}),
+            json!({"points": [[10, 10], [20, 20]], "blurStrength": 1.5}),
+            json!({"points": [[10, 10], [20, 20]], "blurStrength": "fast"}),
             json!({"points": [[10, 10], [20, 20]], "sampleAllLayers": "yes"}),
             json!({"points": [[10, 10], [20, 20]], "size": 0}),
             json!({"points": [[10, 10], [20, 20]], "size": 999999}),
@@ -384,6 +395,8 @@ mod tests {
             json!({"points": [[10, 10], [20, 20]], "preset": "NonExistentPreset"}),
             json!({"points": [[10, 10], [20, 20]], "smudge": "not-an-object"}),
             json!({"points": [[10, 10], [20, 20]], "smudge": {"smudgeLength": 5.0}}),
+            json!({"points": [[10, 10], [20, 20]], "smudge": {"blurStrength": 2.0}}),
+            json!({"points": [[10, 10], [20, 20]], "smudge": {"blurStrength": -0.5}}),
             json!({"points": [[10, 10], [20, 20]], "color": "#zzz"}),
             json!({"points": [[10, 10], [20, 20]], "color": [2.0, 0.0, 0.0]}),
             json!({"points": [[10, 10], [20, 20]], "layer": 999999}),
@@ -391,5 +404,41 @@ mod tests {
         for p in bad_cases {
             assert!(s.execute("retouch.colorSmudge", p.clone()).is_err(), "expected Err for {p}");
         }
+    }
+
+    #[test]
+    fn color_smudge_blur_strength_zero_is_identity_and_positive_blurs() {
+        let mut s = session(100, 48, 8, "rgb");
+        paint_layer(&mut s, |x, _| if x < 50 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] });
+        s.execute(
+            "retouch.colorSmudge",
+            json!({
+                "points": [[30, 24], [70, 24]],
+                "size": 24,
+                "mode": "blur",
+                "smudgeLength": 0.0,
+                "smudgeRadius": 0.85,
+                "colorRate": 0.0,
+                "blurStrength": 0.0
+            }),
+        )
+        .unwrap();
+        assert!(rgba(&s, 50, 24)[0] < 0.01 && rgba(&s, 50, 24)[2] > 0.99, "blurStrength=0 & smudgeLength=0 must be identity");
+
+        s.execute(
+            "retouch.colorSmudge",
+            json!({
+                "points": [[30, 24], [70, 24]],
+                "size": 24,
+                "mode": "blur",
+                "smudgeLength": 0.0,
+                "smudgeRadius": 0.85,
+                "colorRate": 0.0,
+                "blurStrength": 0.80
+            }),
+        )
+        .unwrap();
+        let edge = rgba(&s, 50, 24);
+        assert!(edge[0] > 0.15 && edge[2] < 0.85, "blurStrength=0.80 should soften edge: {edge:?}");
     }
 }

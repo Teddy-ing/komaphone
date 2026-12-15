@@ -119,6 +119,7 @@ fn begin_world_draft(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn blender_stroke_point(screen: [f64; 2], pen: crate::stylus::PenSample, elapsed_ms: f64) -> photocraft_paint::StrokePoint {
     let mut pt = photocraft_paint::StrokePoint::new(screen[0], screen[1], pen.pressure);
     pt.tilt_x = pen.tilt_x;
@@ -135,6 +136,7 @@ fn begin_world_blender(
     screen: [f64; 2],
     now: f64,
     pen: crate::stylus::PenSample,
+    pixels_per_point: f32,
 ) -> Result<(), String> {
     let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
     sync_world_tool(app);
@@ -155,29 +157,77 @@ fn begin_world_blender(
                 brush.size = (screen_px as f32).clamp(1.0, photocraft_paint::MAX_BRUSH_SIZE);
             }
         }
-        let (origin, pixel_w, pixel_h, initial_premul) = super::render::capture_for_blender(app, current, layer, smudge.sample_all_layers)?;
-        let session = photocraft_engine::world_blender::WorldBlenderSession::new(
+        let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas first".to_owned())?;
+        let canvas = active.info.canvas;
+        let hidden_layers = active.viewer.hidden_layers;
+        let display = std::sync::Arc::clone(&active.display);
+        let index = if let Some(idx) = app.world_render.current_index_for(&display) {
+            idx
+        } else if let Some(idx) = app.session.worlds.prepared_index_for(&display) {
+            idx
+        } else {
+            let renderer = photocraft_engine::world_media::WorldRenderer::new(&display).map_err(|e| e.to_string())?;
+            let idx = std::sync::Arc::clone(renderer.index());
+            app.session.worlds.set_prepared_index(std::sync::Arc::clone(&idx));
+            idx
+        };
+        let spec = photocraft_engine::world_blender::BlenderCaptureSpec::from_viewport(current, pixels_per_point).map_err(|e| e.to_string())?;
+        let mut cached_blobs: std::collections::BTreeMap<scene::shared::media::AssetHash, std::sync::Arc<Vec<u8>>> = std::collections::BTreeMap::new();
+        if let Ok(rect) = scene::spatial::viewport_world_rect(&spec.capture_view) {
+            let world = index.world();
+            for mid in index.query_world_rect_media(rect) {
+                if let Some(shared) = world.media.get(&mid) {
+                    for mf in &shared.media.frames {
+                        if !cached_blobs.contains_key(&mf.hash)
+                            && let Ok(Some(bytes)) = app.session.worlds.assets.bytes(mf)
+                        {
+                            cached_blobs.insert(mf.hash, bytes);
+                        }
+                    }
+                }
+            }
+            for pid in index.query_world_rect_patches(rect) {
+                if let Some(shared) = world.patches.get(&pid) {
+                    for (hash, _, _) in shared.patch.typed_assets() {
+                        if !cached_blobs.contains_key(&hash)
+                            && let Some(bytes) = app.session.world_cached_patch_blob(canvas, hash)
+                        {
+                            cached_blobs.insert(hash, bytes);
+                        }
+                    }
+                }
+            }
+        }
+        let resolve_asset: photocraft_engine::world_blender::BlenderAssetResolver = std::sync::Arc::new(move |frame| {
+            cached_blobs
+                .get(&frame.hash)
+                .map(|b| (**b).clone())
+                .ok_or_else(|| photocraft_engine::EngineError::Other("Wait for visible canvas media and patches to finish loading before blending".into()))
+        });
+        let elapsed_ms = ((now.max(0.0)) * 1000.0) as u64;
+        let worker = photocraft_engine::world_blender::AsyncWorldBlender::start(photocraft_engine::world_blender::AsyncBlenderRequest {
+            index,
+            view: current.clone(),
+            pixels_per_point,
             layer,
-            current.clone(),
-            origin,
-            pixel_w,
-            pixel_h,
-            initial_premul,
-            &brush,
+            hidden_layers,
+            elapsed_ms,
+            brush,
             smudge,
-            app.session.tools.foreground,
-        )
+            fg_color: app.session.tools.foreground,
+            resolve_asset,
+        })
         .map_err(|e| e.to_string())?;
-        let mut active = super::render::ActiveBlender::new(account, current.camera.canvas, session, now);
-        active.push_screen_point(blender_stroke_point(screen, pen, 0.0));
-        app.world_render.live_blender = Some(Box::new(active));
+        let mut active_blender = super::render::ActiveBlender::new(account, current.camera.canvas, worker, now);
+        active_blender.push_screen_point(blender_stroke_point(screen, pen, 0.0));
+        app.world_render.live_blender = Some(Box::new(active_blender));
         app.ui.world.blender_active = true;
         app.ui.world.message = None;
         Ok(())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (account, current, screen, now, pen, layer);
+        let _ = (account, current, screen, now, pen, layer, pixels_per_point);
         Err("Shared canvas blender requires the native app".into())
     }
 }
@@ -189,7 +239,9 @@ fn move_blender(app: &mut PhotocraftApp, screen: [f64; 2], now: f64, pen: crate:
     #[cfg(not(target_arch = "wasm32"))]
     {
         let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
-            app.session.worlds.account.as_ref() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
+            !b.finish_requested
+                && app.session.worlds.account.as_ref() == Some(&b.account)
+                && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
         });
         if !same_scope {
             app.world_render.clear_live_blender();
@@ -208,6 +260,84 @@ fn move_blender(app: &mut PhotocraftApp, screen: [f64; 2], now: f64, pen: crate:
     false
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn commit_finished_blend(app: &mut PhotocraftApp, result: photocraft_engine::Result<Option<photocraft_engine::world_blender::FinishedBlendPatch>>) {
+    match result {
+        Ok(Some(finished)) => {
+            // Frame-0 instant optimistic display: register pre-decoded frames into tile_manager
+            // and commit directly via `world_commit_trusted_patch`, bypassing UI PNG/base64 round-trips.
+            app.world_render.register_decoded_patch_frames(finished.rgba_hash, finished.rgba_frame, Some(finished.mask_hash), Some(finished.mask_frame));
+            match app.session.world_commit_trusted_patch(finished.patch.canvas, finished.patch, finished.blobs) {
+                Ok(_) => {
+                    app.ui.world.message = None;
+                }
+                Err(error) => {
+                    app.ui.world.message = Some(error.to_string());
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            app.ui.world.message = Some(error.to_string());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn poll_pending_blender(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
+        app.session.worlds.account.as_ref() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
+    });
+    if app.world_render.live_blender.is_some() && !same_scope {
+        app.world_render.clear_live_blender();
+        app.ui.world.blender_active = false;
+        return;
+    }
+    let finished_opt = if let Some(blender) = app.world_render.live_blender.as_deref_mut()
+        && blender.finish_requested
+    {
+        if let Some(res) = blender.worker.poll_finish() {
+            Some(res)
+        } else {
+            ctx.request_repaint();
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(res) = finished_opt {
+        app.world_render.live_blender = None;
+        commit_finished_blend(app, res);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn flush_finishing_blender_blocking(app: &mut PhotocraftApp) {
+    let finishing = app.world_render.live_blender.as_deref().is_some_and(|b| b.finish_requested);
+    if !finishing {
+        return;
+    }
+    let Some(blender) = app.world_render.live_blender.take() else {
+        return;
+    };
+    let same_scope =
+        app.session.worlds.account.as_ref() == Some(&blender.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == blender.canvas);
+    if !same_scope {
+        blender.worker.cancel();
+        return;
+    }
+    if let Some(res) = blender.worker.poll_finish() {
+        commit_finished_blend(app, res);
+        return;
+    }
+    let Ok(patch_id) = photocraft_engine::worlds::new_patch_id() else {
+        blender.worker.cancel();
+        return;
+    };
+    let res = blender.worker.finish(patch_id, blender.canvas, blender.account.profile);
+    commit_finished_blend(app, res);
+}
+
 pub(super) fn finish_blender(app: &mut PhotocraftApp) {
     if !app.ui.world.blender_active {
         return;
@@ -215,39 +345,41 @@ pub(super) fn finish_blender(app: &mut PhotocraftApp) {
     app.ui.world.blender_active = false;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(blender) = app.world_render.live_blender.take() else {
-            return;
-        };
-        let same_scope = app.session.worlds.account.as_ref() == Some(&blender.account)
-            && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == blender.canvas);
+        let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
+            app.session.worlds.account.as_ref() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
+        });
         if !same_scope {
+            app.world_render.clear_live_blender();
             return;
         }
         let patch_id = match photocraft_engine::worlds::new_patch_id() {
             Ok(id) => id,
             Err(error) => {
+                app.world_render.clear_live_blender();
                 app.ui.world.message = Some(error.to_string());
                 return;
             }
         };
-        match blender.session.finish(patch_id, blender.canvas, blender.account.profile) {
-            Ok(Some((patch, blobs))) => {
-                // Frame-0 instant optimistic display: register decoded patch PNGs into tile_manager immediately.
-                app.world_render.register_patch_blobs(&patch, &blobs);
-                use base64::Engine as _;
-                let b64_blobs: Vec<_> =
-                    blobs.iter().map(|(hash, png)| json!({ "hash": hash, "png_b64": base64::engine::general_purpose::STANDARD.encode(png) })).collect();
-                run(app, "komaphone.world.addPatch", json!({ "patch": patch, "blobs": b64_blobs }));
+        let requested = if let Some(blender) = app.world_render.live_blender.as_deref_mut() {
+            if blender.finish_requested {
+                return;
             }
-            Ok(None) => {}
-            Err(error) => {
-                app.ui.world.message = Some(error.to_string());
-            }
+            blender.finish_requested = true;
+            blender.worker.request_finish(patch_id, blender.canvas, blender.account.profile)
+        } else {
+            return;
+        };
+        if let Err(error) = requested {
+            app.world_render.clear_live_blender();
+            app.ui.world.message = Some(error.to_string());
+        } else if let Some(res) = app.world_render.live_blender.as_deref_mut().and_then(|b| b.worker.poll_finish()) {
+            app.world_render.live_blender = None;
+            commit_finished_blend(app, res);
         }
     }
 }
 
-fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64; 2]) {
+fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64; 2], cursor_pos: egui::Pos2) {
     let layer = match active_layer_edit_error(app) {
         Ok(l) => l,
         Err(msg) => {
@@ -280,6 +412,7 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
     match app.run("komaphone.world.paintBucket", payload) {
         Ok(val) => {
             app.ui.world.message = None;
+            app.ui.world.cursor_toast = None;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(patch_str) = val.get("patch").and_then(serde_json::Value::as_str)
                 && let Ok(patch_id) = scene::shared::PatchId::new(patch_str)
@@ -298,6 +431,9 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
             let _ = val;
         }
         Err(error) => {
+            if error.contains("Area isn't closed on screen") {
+                app.ui.world.cursor_toast = Some((error.clone(), cursor_pos, web_time::Instant::now()));
+            }
             app.ui.world.message = Some(error);
         }
     }
@@ -348,16 +484,18 @@ fn handle_canvas_press(
     let quick_pick = button == egui::PointerButton::Primary
         && modifiers.alt
         && matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Blender | WorldTool::Fill);
+    #[cfg(not(target_arch = "wasm32"))]
+    flush_finishing_blender_blocking(app);
     let current = Viewport { camera: camera.clone(), ..view.clone() };
     if app.ui.world.tools.pan || space || button == egui::PointerButton::Middle {
         app.ui.world.pan = Some(Pan { camera: camera.clone(), start: screen, button });
     } else if !reviewing && (app.ui.world.tool == WorldTool::Eyedropper || quick_pick) {
         sample_eyedropper(app, &current, screen, (now.max(0.0) * 1000.0) as u64);
     } else if !reviewing && app.ui.world.tool == WorldTool::Fill {
-        apply_paint_bucket(app, &current, screen);
+        apply_paint_bucket(app, &current, screen, pos);
     } else if !reviewing && app.ui.world.tool == WorldTool::Blender {
         if let Some(account) = app.session.worlds.account.clone() {
-            if let Err(error) = begin_world_blender(app, account, &current, screen, now, pen) {
+            if let Err(error) = begin_world_blender(app, account, &current, screen, now, pen, ui.ctx().pixels_per_point()) {
                 app.ui.world.message = Some(error);
             } else {
                 ui.ctx().request_repaint();

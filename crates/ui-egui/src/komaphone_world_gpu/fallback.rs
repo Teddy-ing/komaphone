@@ -61,9 +61,10 @@ impl WorldGpu {
     ) -> (Vec<(WorldRect, [f32; 4], u32)>, bool, u64) {
         let cur_seq = mgr.edit_seq();
         let assets_gen = mgr.patch_assets_gen();
-        // Layer A: pick the best coarse ancestor level (`lod + 1 ..= lod + 8`) without mutating
-        // `atlas` during candidate search, strictly ranking valid ancestors above stale ones so
-        // an ancient rev-0 white tile can never mask newer artwork.
+        // Layer A: pick the best coarse ancestor level (`lod + 1 ..= MAX_TILE_LOD`, reaching into
+        // the pinned coarse overview pyramid even on multi-octave rapid zoom-outs > +8 LODs) without
+        // mutating `atlas` during candidate search, strictly ranking valid ancestors above stale
+        // ones so an ancient rev-0 white tile can never mask newer artwork.
         struct BackdropCandidate {
             valid_full: bool,
             full: bool,
@@ -73,10 +74,44 @@ impl WorldGpu {
             quads: Vec<(TileKey, WorldRect, [f32; 4])>,
         }
 
-        let max_up = target.lod.saturating_add(8).min(MAX_TILE_LOD);
+        let target_rect = target.logical_rect();
+        let inclusive = WorldRect {
+            min_x: target_rect.min_x,
+            min_y: target_rect.min_y,
+            max_x: target_rect.max_x.saturating_sub(1).max(target_rect.min_x),
+            max_y: target_rect.max_y.saturating_sub(1).max(target_rect.min_y),
+        };
         let remaining_uploads = self.budget.max_uploads_per_frame.saturating_sub(*static_uploads_used);
         let mut best_backdrop: Option<BackdropCandidate> = None;
-        for f_lod in (target.lod + 1)..=max_up {
+        for f_lod in target.lod.saturating_add(1)..=MAX_TILE_LOD {
+            let (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(inclusive, f_lod);
+            let nx = tx1.saturating_sub(tx0).saturating_add(1);
+            let ny = ty1.saturating_sub(ty0).saturating_add(1);
+            if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > 4 {
+                continue;
+            }
+            let mut any_resident = false;
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let fkey = TileKey { lod: f_lod, tx, ty };
+                    if self.atlas.peek_slot(fkey, false).is_some_and(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen)
+                        || self
+                            .atlas
+                            .peek_slot(fkey, true)
+                            .is_some_and(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen && !m.provisional)
+                        || mgr.get_any_cpu_tile(fkey).is_some()
+                    {
+                        any_resident = true;
+                        break;
+                    }
+                }
+                if any_resident {
+                    break;
+                }
+            }
+            if !any_resident {
+                continue;
+            }
             let quads = fallback_quads(target, f_lod, 4);
             if quads.is_empty() {
                 continue;

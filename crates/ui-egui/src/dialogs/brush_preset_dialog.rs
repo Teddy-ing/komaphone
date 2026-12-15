@@ -24,6 +24,20 @@ pub fn suggested_name(presets: &[BrushPreset], current: Option<&str>) -> String 
     }
 }
 
+/// The name suggested when saving a copy of a preset (`"<Name> Copy"`, `"<Name> Copy 2"`, …),
+/// never colliding case-insensitively with an existing preset.
+pub fn suggested_copy_name(presets: &[BrushPreset], base: &str) -> String {
+    let base = base.trim();
+    if base.is_empty() {
+        return crate::brush_panel::new_preset_name(presets);
+    }
+    let first = format!("{base} Copy");
+    if !taken(presets, &first) {
+        return first;
+    }
+    (2..).map(|n| format!("{base} Copy {n}")).find(|n| !taken(presets, n)).unwrap_or(first)
+}
+
 fn taken(presets: &[BrushPreset], name: &str) -> bool {
     presets.iter().any(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
@@ -38,6 +52,25 @@ pub fn open(app: &mut PhotocraftApp, brush: Option<&BrushSettings>) -> u64 {
     fields.insert("name".into(), json!(suggested_name(&tools.presets, tools.current_preset.as_deref())));
     fields.insert("captureSize".into(), json!(true));
     fields.insert("toolSettings".into(), json!(false));
+    fields.insert("color".into(), json!(false));
+    if let Some(b) = brush.and_then(|b| serde_json::to_value(b).ok()) {
+        fields.insert("brush".into(), b);
+    }
+    app.ui.open_dialog(DialogKind::Command, fields)
+}
+
+/// Open the dialog pre-filled for `"Save as copy…"` (used when saving modifications to a
+/// built-in preset or duplicating a preset from the Brushes panel / picker). Suggests
+/// `"<Name> Copy"` and enables `toolSettings` so edited settings are captured. Returns the
+/// dialog's id.
+pub fn open_save_as_copy(app: &mut PhotocraftApp, base_name: &str, brush: Option<&BrushSettings>) -> u64 {
+    let tools = &app.session.tools;
+    let mut fields = Map::new();
+    fields.insert(MARK.into(), json!(true));
+    fields.insert("__label".into(), json!("Save as copy…"));
+    fields.insert("name".into(), json!(suggested_copy_name(&tools.presets, base_name)));
+    fields.insert("captureSize".into(), json!(true));
+    fields.insert("toolSettings".into(), json!(true));
     fields.insert("color".into(), json!(false));
     if let Some(b) = brush.and_then(|b| serde_json::to_value(b).ok()) {
         fields.insert("brush".into(), b);
@@ -162,3 +195,28 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn save_as_copy_suggests_copy_name_and_saves_without_mutating_builtin() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("tools.setBrush", json!({ "preset": "Chalk", "size": 77.0 })).unwrap();
+        let chalk_before = app.session.tools.presets.iter().find(|p| p.name == "Chalk").unwrap().clone();
+        assert!(chalk_before.builtin);
+        let brush = app.session.tools.brush.clone();
+        let id = open_save_as_copy(&mut app, "Chalk", Some(&brush));
+        let dlg = app.ui.dialog_mut(id).unwrap();
+        assert_eq!(dlg.fields["name"], json!("Chalk Copy"));
+        assert_eq!(dlg.fields["toolSettings"], json!(true));
+        crate::dialogs::confirm(&mut app, id).unwrap();
+        let chalk_after = app.session.tools.presets.iter().find(|p| p.name == "Chalk").unwrap();
+        assert_eq!(chalk_after, &chalk_before);
+        let copy = app.session.tools.presets.iter().find(|p| p.name == "Chalk Copy").unwrap();
+        assert!(!copy.builtin);
+        assert_eq!(copy.brush.size, 77.0);
+        assert_eq!(suggested_copy_name(&app.session.tools.presets, "Chalk"), "Chalk Copy 2");
+    }
+}

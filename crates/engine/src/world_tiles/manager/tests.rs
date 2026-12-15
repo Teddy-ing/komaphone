@@ -358,19 +358,19 @@ fn partial_lod_minus_one_child_never_beats_complete_coarse_ancestor() {
 
     // Insert a complete dark coarse ancestor at seq 5 and only 1/4 child at newer seq 9.
     let mut dark_parent = vec![0u8; TILE_RGBA_BYTES];
-    for px in dark_parent.chunks_exact_mut(4) {
-        px.copy_from_slice(&[20, 30, 40, 255]);
+    for px in dark_parent.as_chunks_mut::<4>().0 {
+        *px = [20, 30, 40, 255];
     }
     let mut child_buf = vec![0u8; TILE_RGBA_BYTES];
-    for px in child_buf.chunks_exact_mut(4) {
-        px.copy_from_slice(&[80, 90, 100, 255]);
+    for px in child_buf.as_chunks_mut::<4>().0 {
+        *px = [80, 90, 100, 255];
     }
     mgr.insert_cpu_tile(parent, CachedCpuTile { rgba8: Arc::new(dark_parent), validated_seq: 5, pending_assets: 0, device_layers: 0, rendered_objects: 1 });
     mgr.insert_cpu_tile(first_child, CachedCpuTile { rgba8: Arc::new(child_buf), validated_seq: 9, pending_assets: 0, device_layers: 0, rendered_objects: 1 });
 
     let synth = mgr.synthesize_fallback_rgba8(target).expect("must synthesize from full coarse ancestor");
     // Every single pixel (including the 3/4 outside first_child) must be non-white!
-    let white_pixels = synth.chunks_exact(4).filter(|p| *p == [255, 255, 255, 255]).count();
+    let white_pixels = synth.as_chunks::<4>().0.iter().filter(|p| **p == [255, 255, 255, 255]).count();
     assert_eq!(white_pixels, 0, "1/4 child must never produce a 3/4 white cutout when a full coarse ancestor exists");
 }
 
@@ -418,4 +418,283 @@ fn synthesize_fallback_populates_apron_and_uses_bilinear_filtering() {
     }
     assert!(diffs_small, "bilinear ramp must step smoothly");
     assert!(transitions >= 30, "bilinear ramp should produce smooth per-pixel transitions, got {transitions}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rapid_consecutive_strokes_do_not_starve_static_tile_completion() {
+    let mut world = WorldState::new(cid(), owner(0), "RapidStrokes".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [50.0, 50.0]], [1.0, 0.0, 0.0, 1.0]));
+    let idx1 = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(1024 * 1024)));
+    let split_cache = Arc::new(std::sync::Mutex::new(DynamicSplitCache::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let pool = pool::WorkerPool::start(pool::WorkerPoolConfig {
+        threads: 1,
+        scope_gen: Arc::clone(&scope_gen),
+        view_gen: Arc::clone(&view_gen),
+        media,
+        patches,
+        split_cache,
+        disk_dir: None,
+        disk_max_bytes: 0,
+        compose_errors,
+    });
+
+    let tile = TileKey::new(77, 0, 0).unwrap();
+    let mut dl = DirtyLog::default();
+    let seq1 = dl.push_rect(tile.logical_rect());
+    pool.sync_dirty_log(&dl, Some(&[tile.logical_rect()]));
+    pool.set_active_tiles(BTreeSet::from([tile]));
+
+    // Hold job at seq1 right after compose_world_tile completes, simulating an active stroke burst
+    // mutating the scene while static composition is in-flight.
+    let cancel_seq1 = Arc::new(AtomicBool::new(false));
+    pool.set_test_hold_before_publish(Some((tile, seq1)));
+    pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleTarget(0),
+        tile,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq1,
+        hidden_layers: 0,
+        scene: Arc::clone(&idx1),
+        cancel: Arc::clone(&cancel_seq1),
+        kind: pool::JobKind::Static,
+    });
+    assert!(pool.wait_for_test_hold_before_publish(tile, seq1, std::time::Duration::from_secs(3)), "worker must enter static compose and hit publish gate");
+
+    // Incremental stroke burst lands on the exact same tile (`rects = Some(...)`) while seq1 is in-flight.
+    append_stroke(&mut world, 0, make_brush_stroke(2, 0, 0, vec![[20.0, 20.0], [70.0, 70.0]], [0.0, 1.0, 0.0, 1.0]));
+    let seq2 = dl.push_rect(tile.logical_rect());
+    append_stroke(&mut world, 0, make_brush_stroke(3, 0, 0, vec![[30.0, 30.0], [80.0, 80.0]], [0.0, 0.0, 1.0, 1.0]));
+    let seq3 = dl.push_rect(tile.logical_rect());
+    let idx3 = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    pool.sync_dirty_log(&dl, Some(&[tile.logical_rect()]));
+
+    // 1. Incremental stroke burst must NOT abort in-flight static worker when scope_gen & layers_vis_gen match.
+    assert!(!cancel_seq1.load(Ordering::Relaxed), "incremental sync_dirty_log(Some(rects)) must NOT cancel in-flight static job");
+
+    // Release seq1 and verify it emits as a near-current completion rather than being dropped.
+    pool.set_test_hold_before_publish(None);
+    let mut got_seq1 = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        for done in pool.drain_completed() {
+            if done.tile == tile && done.validated_seq == seq1 {
+                got_seq1 = Some(done);
+                break;
+            }
+        }
+        if got_seq1.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let done1 = got_seq1.expect("near-current static completion at seq1 must not be discarded");
+    assert!(done1.near_current, "seq1 completed after seq2/seq3 must be flagged near_current");
+    assert!(pool.should_accept_completed(&done1, 1, 1, &dl), "Coordinator seam must accept near-current static completion");
+    assert!(!pool.should_accept_completed(&done1, 2, 1, &dl), "scope_gen mismatch must reject");
+    assert!(!pool.should_accept_completed(&done1, 1, 2, &dl), "layers_vis_gen mismatch must reject");
+
+    // 2. Schedule follow-up at S_cur (seq3) and verify monotonic progression completes cleanly.
+    pool.schedule_followup_static_tile(tile, 1, 1, seq3, 0, Arc::clone(&idx3));
+    let mut got_seq3 = None;
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline3 {
+        for done in pool.drain_completed() {
+            if done.tile == tile && done.validated_seq == seq3 {
+                got_seq3 = Some(done);
+                break;
+            }
+        }
+        if got_seq3.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let done3 = got_seq3.expect("follow-up S_cur static tile must complete");
+    assert!(!done3.near_current, "S_cur completion should not be near_current");
+    assert!(seq2 < seq3);
+
+    // 3. Verify layers_vis_gen change DOES cancel tracked in-flight static jobs.
+    let cancel_lvg = Arc::new(AtomicBool::new(false));
+    pool.register_test_inflight_cancel(tile, seq3, Arc::clone(&cancel_lvg));
+    pool.set_layers_vis_gen(2);
+    assert!(cancel_lvg.load(Ordering::Relaxed), "layers_vis_gen change must cancel in-flight static jobs");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compose_error_retries_bounded_and_recovers_cleanly() {
+    let mut world = WorldState::new(cid(), owner(0), "ComposeRetry".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [50.0, 50.0]], [1.0, 0.0, 0.0, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(1024 * 1024)));
+    let split_cache = Arc::new(std::sync::Mutex::new(DynamicSplitCache::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let pool = pool::WorkerPool::start(pool::WorkerPoolConfig {
+        threads: 1,
+        scope_gen: Arc::clone(&scope_gen),
+        view_gen: Arc::clone(&view_gen),
+        media,
+        patches,
+        split_cache,
+        disk_dir: None,
+        disk_max_bytes: 0,
+        compose_errors: Arc::clone(&compose_errors),
+    });
+
+    let tile_ok = TileKey::new(77, 0, 0).unwrap();
+    let tile_fail = TileKey::new(77, 1, 0).unwrap();
+    let mut dl = DirtyLog::default();
+    let seq1 = dl.push_rect(tile_ok.logical_rect());
+    let seq1b = dl.push_rect(tile_fail.logical_rect());
+    pool.sync_dirty_log(&dl, Some(&[tile_ok.logical_rect(), tile_fail.logical_rect()]));
+    pool.set_active_tiles(BTreeSet::from([tile_ok, tile_fail]));
+
+    // 1. Transient failure (2 errors <= MAX_STATIC_COMPOSE_RETRIES=2): recovers on 3rd attempt cleanly.
+    pool.inject_test_compose_failures(tile_ok, usize::from(pool::MAX_STATIC_COMPOSE_RETRIES));
+    pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleTarget(0),
+        tile: tile_ok,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq1b,
+        hidden_layers: 0,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::Static,
+    });
+    let mut recovered = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if pool.drain_completed().iter().any(|c| c.tile == tile_ok && c.validated_seq == seq1b) {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(recovered, "tile_ok must recover after bounded transient retries");
+    assert_eq!(compose_errors.load(Ordering::Relaxed), u64::from(pool::MAX_STATIC_COMPOSE_RETRIES));
+    assert!(pool.drain_failed_tiles().is_empty());
+    assert!(pool.persistent_compose_error(tile_ok).is_none());
+    assert!(!pool.is_tile_compose_exhausted(tile_ok, seq1b));
+    assert!(seq1 < seq1b);
+
+    // 2. Persistent failure (5 injected > 1 + 2 retries): stops at 3 attempts (no infinite loop) & surfaces error.
+    pool.inject_test_compose_failures(tile_fail, 5);
+    pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleTarget(0),
+        tile: tile_fail,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq1b,
+        hidden_layers: 0,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::Static,
+    });
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline2 {
+        if pool.is_tile_compose_exhausted(tile_fail, seq1b) && pool.pending_count() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(pool.is_tile_compose_exhausted(tile_fail, seq1b), "persistent compose error must exhaust retries cleanly");
+    assert_eq!(
+        compose_errors.load(Ordering::Relaxed),
+        u64::from(pool::MAX_STATIC_COMPOSE_RETRIES) + u64::from(pool::MAX_STATIC_COMPOSE_RETRIES) + 1,
+        "must stop at 1 initial + MAX_STATIC_COMPOSE_RETRIES attempts"
+    );
+    assert!(pool.persistent_compose_error(tile_fail).is_some());
+    assert_eq!(pool.drain_failed_tiles().len(), 1);
+
+    // Re-enqueuing at the exact same exhausted seq must be ignored (zero infinite loop).
+    pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleTarget(0),
+        tile: tile_fail,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq1b,
+        hidden_layers: 0,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::Static,
+    });
+    assert_eq!(pool.pending_count(), 0, "exhausted tile at same seq must not re-enqueue");
+
+    // 3. A new edit touching `tile_fail` resets failure state and recovers cleanly.
+    let seq2 = dl.push_rect(tile_fail.logical_rect());
+    pool.sync_dirty_log(&dl, Some(&[tile_fail.logical_rect()]));
+    pool.inject_test_compose_failures(tile_fail, 0);
+    assert!(!pool.is_tile_compose_exhausted(tile_fail, seq2));
+    pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleTarget(0),
+        tile: tile_fail,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq2,
+        hidden_layers: 0,
+        scene: idx,
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::Static,
+    });
+    let mut healed = false;
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline3 {
+        if pool.drain_completed().iter().any(|c| c.tile == tile_fail && c.validated_seq == seq2) {
+            healed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(healed, "tile_fail must recover on new edit seq2");
+    assert!(pool.persistent_compose_error(tile_fail).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tl07_and_spp03_manager_protects_overview_lru_and_bumps_layers_vis_gen() {
+    let mut world = WorldState::new(cid(), owner(0), "TL07-SPP03".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [120.0, 120.0]], [0.9, 0.1, 0.1, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    // Small CPU cache (6 tiles): enough for overview + a couple visible tiles so non-overview tiles rotate out.
+    let small_budget = TileBudget { cpu_cache_bytes: 6 * TILE_RGBA_BYTES, ..TileBudget::conservative() };
+    let mut mgr = WorldTileManager::new(small_budget, None);
+    mgr.set_scope(ScopeKey::new(1, "https://tl07-cpu.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let vis_tile = TileKey::new(94, 0, 0).unwrap();
+    // Schedule view while visible tile is missing (`missing_visible_count == 1`):
+    // overview tiles must still be computed and protected from LRU eviction!
+    mgr.schedule_view_interactive(&view, 94, &[vis_tile], &[], false);
+    let overview = mgr.overview_tiles().clone();
+    assert!(!overview.is_empty(), "overview pyramid must populate for valid viewport");
+    assert!(overview.len() <= mgr.overview_pin_cap());
+    let first_overview = *overview.iter().next().unwrap();
+
+    // Populate the overview tile in CPU cache, then flood >6 non-overview tiles -> overview MUST survive LRU eviction!
+    mgr.render_static_tile_blocking(first_overview, 0, &mut |_| Ok(None)).unwrap();
+    for tx in 10..20_i128 {
+        let non_overview = TileKey::new(94, tx, 99).unwrap();
+        assert!(!mgr.is_overview_tile(non_overview));
+        mgr.render_static_tile_blocking(non_overview, 0, &mut |_| Ok(None)).unwrap();
+    }
+    assert!(mgr.get_valid_cpu_tile(first_overview).is_some(), "pinned CPU overview tile must survive non-overview LRU pressure");
+
+    // SPP-03: set_hidden_layers increments layers_vis_gen so in-flight results from old visibility are rejected.
+    let vis_gen_before = mgr.layers_vis_gen();
+    mgr.set_hidden_layers(1u8 << 0);
+    assert!(mgr.layers_vis_gen() > vis_gen_before);
 }

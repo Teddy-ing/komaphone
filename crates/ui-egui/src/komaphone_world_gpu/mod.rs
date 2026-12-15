@@ -6,9 +6,7 @@
 //! Safe-GPU/WARP (`128`-layer, `33.01 MiB`) budgets, non-blocking progressive
 //! refinement with temporary coarse/fine fallback, and a pure-CPU fallback when
 //! `gpu_render_state` is unavailable.
-#[cfg(test)]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use eframe::{egui_wgpu::RenderState, wgpu};
@@ -59,7 +57,8 @@ use geometry::{SlotKind, TileAtlas, TileQuadBatch};
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_PIXELS: u64 = 8_388_608;
-const MAX_HELD_UNDO_FRAMES: u32 = 15;
+const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
+const UNDO_HOLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(850);
 const MAX_FALLBACK_CHILD_QUADS_PER_FRAME: usize = 256;
 pub(super) const RAPID_ZOOM_PARENT_PREFETCH_CAP: usize = 16;
 pub(super) type Result<T> = std::result::Result<T, String>;
@@ -124,7 +123,12 @@ pub struct WorldGpu {
     pub(super) last_visible_objects: usize,
     pub(super) last_total_objects: usize,
     pub(super) undo_barrier_target_seq: Option<u64>,
+    pub(super) undo_barrier_started_at: Option<web_time::Instant>,
+    #[cfg(test)]
+    pub(super) undo_hold_elapsed_override: Option<std::time::Duration>,
     pub(super) held_undo_frames: u32,
+    pub(super) live_blend_handoff: BTreeMap<TileKey, u64>,
+    pub(super) pinned_overview_tiles: BTreeSet<TileKey>,
     pub(super) frame_counter: u64,
     pub stats: Stats,
 }
@@ -152,10 +156,17 @@ impl WorldGpu {
         self.held_undo_frames
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_undo_hold_elapsed_for_test(&mut self, elapsed: Option<std::time::Duration>) {
+        self.undo_hold_elapsed_override = elapsed;
+    }
+
     pub(crate) fn begin_undo_barrier(&mut self, target_seq: u64) {
         if self.undo_barrier_target_seq != Some(target_seq) {
             self.undo_barrier_target_seq = Some(target_seq);
+            self.undo_barrier_started_at = Some(web_time::Instant::now());
             self.held_undo_frames = 0;
+            self.live_blend_handoff.clear();
         }
     }
 
@@ -178,7 +189,65 @@ impl WorldGpu {
         self.last_visible_objects = 0;
         self.last_total_objects = 0;
         self.undo_barrier_target_seq = None;
+        self.undo_barrier_started_at = None;
         self.held_undo_frames = 0;
+        self.live_blend_handoff.clear();
+        self.pinned_overview_tiles.clear();
+    }
+
+    fn record_live_blend_handoff(&mut self, tile: TileKey, edit_seq: u64) {
+        if !self.live_blend_handoff.contains_key(&tile)
+            && self.live_blend_handoff.len() >= MAX_LIVE_BLEND_HANDOFF_TILES
+            && let Some(evict) = self.live_blend_handoff.iter().min_by_key(|&(&k, &seq)| (seq, k)).map(|(&k, _)| k)
+        {
+            self.live_blend_handoff.remove(&evict);
+        }
+        self.live_blend_handoff.insert(tile, edit_seq);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_overview_pins(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        scope_gen: u64,
+        layers_vis_gen: u64,
+        patch_assets_gen: u64,
+        frame: u64,
+        uploads: &mut Vec<PendingUpload>,
+        static_uploads_used: &mut usize,
+    ) {
+        self.atlas.set_overview_pin_cap(mgr.overview_pin_cap());
+        let desired_overview = mgr.overview_tiles().clone();
+        let unpin: Vec<TileKey> = self.pinned_overview_tiles.difference(&desired_overview).copied().collect();
+        for tile in unpin {
+            self.atlas.mark_overview_pinned(tile, scope_gen, false);
+            self.pinned_overview_tiles.remove(&tile);
+        }
+        for &okey in &desired_overview {
+            if let Some((_, meta)) = self.atlas.peek_slot(okey, false)
+                && meta.scope_gen == scope_gen
+                && meta.layers_vis_gen == layers_vis_gen
+                && meta.pending_assets == 0
+                && mgr.is_tile_valid_at(okey, meta.validated_seq)
+            {
+                if self.atlas.mark_overview_pinned(okey, scope_gen, true) {
+                    self.pinned_overview_tiles.insert(okey);
+                }
+                continue;
+            }
+            if *static_uploads_used < self.budget.max_uploads_per_frame
+                && let Some(cpu_tile) = mgr.get_valid_cpu_tile(okey)
+                && cpu_tile.pending_assets == 0
+                && let Some(layer) = self.atlas.allocate(okey, false, SlotKind::CoarseFallback, cpu_tile.validated_seq, scope_gen, layers_vis_gen, frame)
+            {
+                self.atlas.set_pending_assets(layer, cpu_tile.pending_assets, patch_assets_gen);
+                uploads.push(PendingUpload { layer, rgba8: cpu_tile.rgba8 });
+                *static_uploads_used += 1;
+                if self.atlas.mark_overview_pinned(okey, scope_gen, true) {
+                    self.pinned_overview_tiles.insert(okey);
+                }
+            }
+        }
     }
 
     /// Non-blocking interactive tile presentation: never rasterizes static committed
@@ -230,7 +299,10 @@ impl WorldGpu {
             self.last_visible_objects = 0;
             self.last_total_objects = 0;
             self.undo_barrier_target_seq = None;
+            self.undo_barrier_started_at = None;
             self.held_undo_frames = 0;
+            self.live_blend_handoff.clear();
+            self.pinned_overview_tiles.clear();
         }
         self.frame_counter = self.frame_counter.saturating_add(1);
         let frame = self.frame_counter;
@@ -336,11 +408,16 @@ impl WorldGpu {
         self.last_layers_vis_gen = layers_vis_gen;
         if retain_stale_for_review {
             self.undo_barrier_target_seq = None;
+            self.undo_barrier_started_at = None;
             self.held_undo_frames = 0;
+        }
+        if layers_vis_changed {
+            self.live_blend_handoff.clear();
         }
         let undo_barrier_active = !retain_stale_for_review && self.undo_barrier_target_seq == Some(edit_seq);
         let mut fallback_child_quads_remaining = MAX_FALLBACK_CHILD_QUADS_PER_FRAME;
 
+        let has_live_blend = live_blend.is_some() && !live_blend_tiles.is_empty();
         if let Some(lb) = live_blend
             && !live_blend_tiles.is_empty()
         {
@@ -352,6 +429,7 @@ impl WorldGpu {
                 edit_seq,
                 frame,
                 elapsed_ms,
+                &visible,
                 &live_blend_tiles,
                 &dynamic_items,
                 lb,
@@ -372,6 +450,7 @@ impl WorldGpu {
             elapsed_ms,
             &visible,
             &local_brush_tiles,
+            has_live_blend,
             &dynamic_items,
             live_stroke_id,
             live_tile_brush.as_deref(),
@@ -431,6 +510,7 @@ impl WorldGpu {
                 && meta.pending_assets == 0
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
+                self.live_blend_handoff.remove(&tile);
                 self.atlas.update_validated_seq(layer, mgr.edit_seq());
                 self.quads.push_tile(tile, layer, view)?;
                 continue;
@@ -454,6 +534,9 @@ impl WorldGpu {
                 if static_uploads_used < self.budget.max_uploads_per_frame
                     && let Some(layer) = self.atlas.allocate(tile, false, SlotKind::Static, cpu_tile.validated_seq, scope_gen, layers_vis_gen, frame)
                 {
+                    if cpu_tile.pending_assets == 0 {
+                        self.live_blend_handoff.remove(&tile);
+                    }
                     self.atlas.set_pending_assets(layer, cpu_tile.pending_assets, patch_assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: cpu_tile.rgba8 });
                     static_uploads_used += 1;
@@ -504,8 +587,11 @@ impl WorldGpu {
         {
             enqueue_rapid_zoom_parents(mgr, target_lod, vrect, &mut static_schedule);
         }
-        // Schedule missing static tiles, cold `lod + 2` preview tiles, and (when idle) zoom-out parents + pan ring.
+        // Schedule missing static tiles, cold `lod + 2` preview tiles, overview pyramid, and (when idle) zoom-out parents + pan ring.
         mgr.schedule_view_interactive(view, target_lod, &static_schedule, &missing_no_fallback, local_brush_tiles.is_empty() && live_blend_tiles.is_empty());
+
+        // Pin & upload available overview pyramid tiles in `TileAtlas` so fast zoom-out avoids solid-white voids.
+        self.sync_overview_pins(mgr, scope_gen, layers_vis_gen, patch_assets_gen, frame, &mut uploads, &mut static_uploads_used);
 
         let uploads_count = uploads.len();
         self.upload_pending_tiles(&uploads)?;
@@ -515,9 +601,13 @@ impl WorldGpu {
             && self.held_review_frames < 20
             && self.targets.as_ref().is_some_and(|t| t.size == size)
             && self.last_presented_view.as_ref() == Some(view);
+        #[cfg(test)]
+        let undo_elapsed = self.undo_hold_elapsed_override.unwrap_or_else(|| self.undo_barrier_started_at.map_or(std::time::Duration::ZERO, |t| t.elapsed()));
+        #[cfg(not(test))]
+        let undo_elapsed = self.undo_barrier_started_at.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         let can_hold_undo = undo_barrier_active
             && incomplete
-            && self.held_undo_frames < MAX_HELD_UNDO_FRAMES
+            && undo_elapsed < UNDO_HOLD_BUDGET
             && self.targets.as_ref().is_some_and(|t| t.size == size)
             && self.last_presented_view.as_ref() == Some(view);
 
@@ -530,6 +620,7 @@ impl WorldGpu {
         } else {
             self.held_review_frames = 0;
             self.undo_barrier_target_seq = None;
+            self.undo_barrier_started_at = None;
             self.held_undo_frames = 0;
             let id = self.render_quads(size)?;
             self.last_presented_view = Some(view.clone());
@@ -570,6 +661,7 @@ impl WorldGpu {
         edit_seq: u64,
         frame: u64,
         elapsed_ms: u64,
+        visible: &[TileKey],
         live_blend_tiles: &[TileKey],
         dynamic_items: &DynamicItems,
         live_blend: LiveBlendInput<'_>,
@@ -590,26 +682,68 @@ impl WorldGpu {
                 && meta.dynamic_sig == dyn_sig
                 && mgr.is_tile_valid_at(tile, meta.validated_seq)
             {
+                self.record_live_blend_handoff(tile, edit_seq);
                 self.quads.push_tile(tile, layer, view)?;
             } else {
                 dirty_tiles.push((tile, dyn_sig));
             }
         }
+        let preview_rects = collect_preview_device_rects(mgr, previews)?;
+        let mut active_warm_set = BTreeSet::new();
+        let mut urgent_warm: Vec<SplitWarmJob> = Vec::new();
+        let mut prefetch_warm: Vec<SplitWarmJob> = Vec::new();
         if !dirty_tiles.is_empty() {
             let keys: Vec<TileKey> = dirty_tiles.iter().map(|&(k, _)| k).collect();
-            let composed_batch = mgr.render_live_blend_tiles(&keys, elapsed_ms, previews, live_blend.preview, resolve_media).map_err(|e| e.to_string())?;
+            let composed_batch =
+                mgr.render_live_blend_tiles_nonblocking(&keys, elapsed_ms, previews, live_blend.preview, resolve_media).map_err(|e| e.to_string())?;
             for ((tile, dyn_sig), (_, composed)) in dirty_tiles.into_iter().zip(composed_batch) {
                 pending_assets = pending_assets.saturating_add(composed.pending_assets.len());
                 let rgba8 = Arc::new(composed.rgba8);
-                let cached_sig = if composed.pending_assets.is_empty() { dyn_sig } else { 0 };
+                let is_provisional = composed.used_stale_base || composed.used_cold_split_fallback;
+                let cached_sig = if composed.pending_assets.is_empty() && !is_provisional { dyn_sig } else { 0 };
+                if composed.used_cold_split_fallback {
+                    let devs = tile_split_devices_for(tile.physical_rect(), &preview_rects, None);
+                    if !devs.is_empty() {
+                        active_warm_set.insert(tile);
+                        let wsig = compute_warm_sig(scope_gen, edit_seq, tile, 0, &devs);
+                        urgent_warm.push((tile, wsig, elapsed_ms, devs));
+                    }
+                }
+                if !is_provisional && composed.pending_assets.is_empty() {
+                    mgr.record_live_blend_handoff(tile, edit_seq, Arc::clone(&rgba8));
+                }
+                self.record_live_blend_handoff(tile, edit_seq);
                 if let Some(layer) = self.atlas.allocate(tile, true, SlotKind::Dynamic, edit_seq, scope_gen, layers_vis_gen, frame) {
                     self.atlas.set_dynamic_sig(layer, cached_sig);
-                    self.atlas.set_provisional(layer, false);
+                    self.atlas.set_provisional(layer, is_provisional);
                     uploads.push(PendingUpload { layer, rgba8 });
                     self.quads.push_tile(tile, layer, view)?;
                 }
             }
         }
+        if urgent_warm.is_empty() && !preview_rects.is_empty() {
+            let visible_set: BTreeSet<TileKey> = visible.iter().copied().collect();
+            let active_blend_set: BTreeSet<TileKey> = live_blend_tiles.iter().copied().collect();
+            for &tile in live_blend_tiles.iter().rev() {
+                if prefetch_warm.len() >= 4 {
+                    break;
+                }
+                for &(dx, dy) in &[(-1_i128, 0_i128), (1, 0), (0, -1), (0, 1)] {
+                    if prefetch_warm.len() >= 4 {
+                        break;
+                    }
+                    let nb = TileKey { lod: tile.lod, tx: tile.tx.saturating_add(dx), ty: tile.ty.saturating_add(dy) };
+                    if visible_set.contains(&nb) && !active_blend_set.contains(&nb) && active_warm_set.insert(nb) {
+                        let devs = tile_split_devices_for(nb.physical_rect(), &preview_rects, None);
+                        if !devs.is_empty() {
+                            let wsig = compute_warm_sig(scope_gen, edit_seq, nb, 0, &devs);
+                            prefetch_warm.push((nb, wsig, elapsed_ms, devs));
+                        }
+                    }
+                }
+            }
+        }
+        mgr.schedule_split_warm_tiles_for_layer(active_warm_set, &urgent_warm, &prefetch_warm, live_blend.preview.layer);
         Ok(pending_assets)
     }
 
@@ -625,6 +759,7 @@ impl WorldGpu {
         elapsed_ms: u64,
         visible: &[TileKey],
         local_brush_tiles: &[TileKey],
+        has_live_blend: bool,
         dynamic_items: &DynamicItems,
         live_stroke_id: Option<StrokeId>,
         live_tile_brush: Option<&LiveTileBrush>,
@@ -636,7 +771,9 @@ impl WorldGpu {
     ) -> Result<AsyncDynCounts> {
         let mut counts = AsyncDynCounts::default();
         if local_brush_tiles.is_empty() {
-            mgr.schedule_split_warm_tiles(BTreeSet::new(), &[], &[]);
+            if !has_live_blend {
+                mgr.schedule_split_warm_tiles(BTreeSet::new(), &[], &[]);
+            }
             return Ok(counts);
         }
         let Some(lsid) = live_stroke_id else {
@@ -786,6 +923,17 @@ impl WorldGpu {
     ) -> Result<FallbackResult> {
         let stat_peek = self.atlas.peek_slot(tile, false).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
         let dyn_peek = self.atlas.peek_slot(tile, true).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
+        if !undo_barrier_active
+            && let Some(&handoff_seq) = self.live_blend_handoff.get(&tile)
+            && let Some((_, dmeta)) = dyn_peek
+            && dmeta.validated_seq >= handoff_seq
+            && stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq)
+            && !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, layers_vis_gen, dmeta.validated_seq)
+            && let Some((layer, _)) = self.atlas.get_slot(tile, true, frame)
+        {
+            self.quads.push_tile(tile, layer, view)?;
+            return Ok(FallbackResult { drew_any: true, fully_covered: true });
+        }
         let dyn_fresher_than_stat =
             dyn_peek.is_some_and(|(_, dmeta)| !dmeta.provisional && stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq));
         if dyn_fresher_than_stat

@@ -224,17 +224,61 @@ fn deleted_builtins_stay_deleted_and_overrides_replace_them() {
     let (mut s, _) = session(&dir);
     let first = s.tools.presets[0].name.clone();
     let second = s.tools.presets[1].name.clone();
+    let second_orig_size = s.tools.presets[1].brush.size;
     s.execute("brush.presets.delete", json!({"name": first})).unwrap();
     s.tools.brush.size = 77.0;
-    s.execute("brush.presets.save", json!({"name": second})).unwrap();
+    // Direct save over an active built-in is refused; saving a copy succeeds.
+    assert!(s.execute("brush.presets.save", json!({"name": second})).is_err());
+    let copy_name = format!("{second} Copy");
+    s.execute("brush.presets.save", json!({"name": copy_name})).unwrap();
     let (t, _) = session(&dir);
     assert!(photocraft_paint::presets::find(&t.tools.presets, &first).is_none());
-    let p = photocraft_paint::presets::find(&t.tools.presets, &second).unwrap();
-    assert_eq!((p.builtin, p.brush.size), (false, 77.0));
+    let builtin_second = photocraft_paint::presets::find(&t.tools.presets, &second).unwrap();
+    assert_eq!((builtin_second.builtin, builtin_second.brush.size), (true, second_orig_size));
+    let copy = photocraft_paint::presets::find(&t.tools.presets, &copy_name).unwrap();
+    assert_eq!((copy.builtin, copy.brush.size), (false, 77.0));
     assert_eq!(t.tools.presets.iter().filter(|p| p.name.eq_ignore_ascii_case(&second)).count(), 1);
     // No built-in is ever written.
     let n = dir.files().iter().filter(|f| f.ends_with(".pcbrushes")).count();
     assert_eq!(n, 1);
+}
+
+#[test]
+fn attach_preset_store_never_clobbers_builtin_with_disk_collision() {
+    let mem = MemBackend::default();
+    let builtin = photocraft_paint::presets::builtin().into_iter().find(|p| p.name == "Soft Round").unwrap();
+    // Simulate a legacy/hand-edited group file containing a user preset colliding by name with
+    // built-in "Soft Round", plus an existing "Soft Round Copy" user preset.
+    let gf = json!({
+        "format": GROUP_FORMAT,
+        "version": 1,
+        "group": "",
+        "presets": [
+            {"name": "Soft Round", "brush": {"size": 123.0}},
+            {"name": "Soft Round Copy", "brush": {"size": 88.0}}
+        ]
+    });
+    mem.write(&group_file_name(""), &serde_json::to_vec(&gf).unwrap()).unwrap();
+
+    let mut s = Session::new();
+    let w = s.attach_preset_store(open(Box::new(mem.clone())));
+    assert!(w.iter().any(|msg| msg.contains("Soft Round")), "{w:?}");
+    let kept = photocraft_paint::presets::find(&s.tools.presets, "Soft Round").unwrap();
+    assert!(kept.builtin, "built-in Soft Round must remain built-in");
+    assert_eq!(kept.brush.size, builtin.brush.size, "built-in Soft Round must keep factory size");
+    // Both user presets from disk are preserved without losing either.
+    let copy1 = photocraft_paint::presets::find(&s.tools.presets, "Soft Round Copy").unwrap();
+    assert!((!copy1.builtin) && copy1.brush.size == 88.0);
+    let copy2 = photocraft_paint::presets::find(&s.tools.presets, "Soft Round Copy 2").unwrap();
+    assert!((!copy2.builtin) && copy2.brush.size == 123.0);
+
+    // Next startup reloads cleanly without further collisions or warnings.
+    let mut t = Session::new();
+    let w2 = t.attach_preset_store(open(Box::new(mem)));
+    assert!(w2.is_empty(), "{w2:?}");
+    assert!(photocraft_paint::presets::find(&t.tools.presets, "Soft Round").unwrap().builtin);
+    assert_eq!(photocraft_paint::presets::find(&t.tools.presets, "Soft Round Copy").unwrap().brush.size, 88.0);
+    assert_eq!(photocraft_paint::presets::find(&t.tools.presets, "Soft Round Copy 2").unwrap().brush.size, 123.0);
 }
 
 #[test]

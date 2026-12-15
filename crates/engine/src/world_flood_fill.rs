@@ -39,7 +39,7 @@ pub struct FloodFillOptions {
 
 impl Default for FloodFillOptions {
     fn default() -> Self {
-        Self { tolerance: 24, anti_alias: true, expand: 1, sample_all_layers: true }
+        Self { tolerance: 32, anti_alias: true, expand: 1, sample_all_layers: true }
     }
 }
 
@@ -172,7 +172,7 @@ fn dilate_binary_mask(core: &[u8], work_w: usize, work_h: usize, expand: u8) -> 
         return core.to_vec();
     }
     let r = i32::from(expand);
-    let max_d2 = if expand == 1 { 2 } else { 5 };
+    let max_d2 = if expand == 1 { 1 } else { r * r };
     let mut out = vec![0u8; core.len()];
     for wy in 0..work_h {
         let row = wy * work_w;
@@ -380,13 +380,10 @@ fn sha256_pure(data: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     };
 
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        compress(&mut h, &block);
+    let (chunks, rem) = data.as_chunks::<64>();
+    for block in chunks {
+        compress(&mut h, block);
     }
-    let rem = chunks.remainder();
     let mut pad = [0u8; 64];
     pad[..rem.len()].copy_from_slice(rem);
     pad[rem.len()] = 0x80;
@@ -528,5 +525,77 @@ mod tests {
             let expected = Sha256::digest(&data);
             assert_eq!(pure.as_slice(), expected.as_slice(), "SHA-256 mismatch at len={len}");
         }
+    }
+
+    #[test]
+    fn flood_fill_default_tolerance_is_32_and_expand_1_is_circular() {
+        let defaults = FloodFillOptions::default();
+        assert_eq!(defaults.tolerance, 32);
+        assert!(defaults.anti_alias);
+        assert_eq!(defaults.expand, 1);
+        assert!(defaults.sample_all_layers);
+
+        // 1. Default tolerance (32) accepts per-channel diff <= 32 and stops at diff == 33.
+        let w = 11u32;
+        let h = 11u32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // Fill interior [1..10, 1..10] with diff=32 from white, except outer 1-px black border
+        // and a vertical divider at x=7 with diff=33 from white.
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                    buf[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                } else if x == 7 {
+                    buf[off..off + 4].copy_from_slice(&[222, 255, 255, 255]); // diff = 33
+                } else if x >= 4 {
+                    buf[off..off + 4].copy_from_slice(&[223, 255, 255, 255]); // diff = 32
+                } else {
+                    buf[off..off + 4].copy_from_slice(&[255, 255, 255, 255]); // seed = 255
+                }
+            }
+        }
+        let outcome = flood_fill_rgba8(&buf, w, h, 2, 5, FloodFillOptions { expand: 0, anti_alias: false, ..FloodFillOptions::default() }).unwrap();
+        let FloodFillOutcome::Filled { bbox, .. } = outcome else {
+            panic!("expected closed fill with default tolerance 32");
+        };
+        assert_eq!(bbox, [1, 1, 7, 10], "default tolerance 32 must include diff=32 (x=4..=6) and stop at diff=33 (x=7)");
+
+        // 2. expand = 1 uses 4-connected circular disk (max_d2 = 1): zero diagonal square corners.
+        let sw = 9u32;
+        let sh = 9u32;
+        let mut single = vec![0u8; (sw * sh * 4) as usize];
+        for px in single.as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 255];
+        }
+        let center_off = ((4 * sw + 4) * 4) as usize;
+        single[center_off..center_off + 4].copy_from_slice(&[255, 255, 255, 255]);
+
+        let out1 = flood_fill_rgba8(&single, sw, sh, 4, 4, FloodFillOptions { tolerance: 0, anti_alias: false, expand: 1, sample_all_layers: true }).unwrap();
+        let FloodFillOutcome::Filled { bbox: b1, mask_gray8: m1, width: w1, height: h1 } = out1 else {
+            panic!("expected single-pixel expand=1 fill");
+        };
+        assert_eq!(b1, [3, 3, 6, 6]);
+        assert_eq!((w1, h1), (3, 3));
+        assert_eq!(m1, vec![0, 255, 0, 255, 255, 255, 0, 255, 0], "expand=1 must be 4-connected diamond with zero diagonal corners");
+
+        // 3. expand = 2 uses clean Euclidean r*r=4 circular disk.
+        let out2 = flood_fill_rgba8(&single, sw, sh, 4, 4, FloodFillOptions { tolerance: 0, anti_alias: false, expand: 2, sample_all_layers: true }).unwrap();
+        let FloodFillOutcome::Filled { bbox: b2, mask_gray8: m2, width: w2, height: h2 } = out2 else {
+            panic!("expected single-pixel expand=2 fill");
+        };
+        assert_eq!(b2, [2, 2, 7, 7]);
+        assert_eq!((w2, h2), (5, 5));
+        assert_eq!(
+            m2,
+            vec![
+                0, 0, 255, 0, 0, // dy = -2
+                0, 255, 255, 255, 0, // dy = -1
+                255, 255, 255, 255, 255, // dy = 0
+                0, 255, 255, 255, 0, // dy = +1
+                0, 0, 255, 0, 0, // dy = +2
+            ],
+            "expand=2 must follow Euclidean r*r=4 disk"
+        );
     }
 }

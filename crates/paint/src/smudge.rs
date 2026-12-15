@@ -66,13 +66,17 @@ pub struct SmudgeSettings {
     pub smudge_radius: f32,
     /// 0.0..=1.0: fraction of foreground color mixed into each dab (0.0 for pure blenders).
     pub color_rate: f32,
+    /// Optional 0.0..=1.0 Gaussian blur strength in [`SmudgeMode::Blur`] (`None` derives from
+    /// `smudge_length` for backward compatibility with legacy brushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur_strength: Option<f32>,
     /// Sample all visible layers instead of only the active layer.
     pub sample_all_layers: bool,
 }
 
 impl Default for SmudgeSettings {
     fn default() -> Self {
-        Self { mode: SmudgeMode::Dulling, smudge_length: 0.72, smudge_radius: 0.45, color_rate: 0.0, sample_all_layers: false }
+        Self { mode: SmudgeMode::Dulling, smudge_length: 0.72, smudge_radius: 0.45, color_rate: 0.0, blur_strength: None, sample_all_layers: false }
     }
 }
 
@@ -81,13 +85,23 @@ impl SmudgeSettings {
     pub fn sanitized(self) -> Self {
         let def = Self::default();
         let unit = |v: f32, fallback: f32| if v.is_nan() { fallback } else { v.clamp(0.0, 1.0) };
+        let blur_strength = self.blur_strength.and_then(|v| if v.is_nan() { None } else { Some(v.clamp(0.0, 1.0)) });
         Self {
             mode: self.mode,
             smudge_length: unit(self.smudge_length, def.smudge_length),
             smudge_radius: unit(self.smudge_radius, def.smudge_radius),
             color_rate: unit(self.color_rate, def.color_rate),
+            blur_strength,
             sample_all_layers: self.sample_all_layers,
         }
+    }
+
+    /// Effective Gaussian blur strength (`0.0..=1.0`) for [`SmudgeMode::Blur`], deriving from
+    /// `smudge_length` when `blur_strength` is `None`.
+    #[inline]
+    pub fn effective_blur_strength(&self) -> f32 {
+        let raw = self.blur_strength.unwrap_or(self.smudge_length);
+        if raw.is_nan() { 0.0 } else { raw.clamp(0.0, 1.0) }
     }
 }
 
@@ -230,7 +244,7 @@ impl SmudgeCanvas {
             return None;
         }
         let mut pixels = Vec::with_capacity(expected);
-        for c in premul_rgba8.chunks_exact(4) {
+        for c in premul_rgba8.as_chunks::<4>().0 {
             let a = f32::from(c[3]) / 255.0;
             pixels.push([(f32::from(c[0]) / 255.0).min(a), (f32::from(c[1]) / 255.0).min(a), (f32::from(c[2]) / 255.0).min(a), a]);
         }
@@ -248,7 +262,7 @@ impl SmudgeCanvas {
             return None;
         }
         let mut pixels = Vec::with_capacity(expected);
-        for c in straight_rgba8.chunks_exact(4) {
+        for c in straight_rgba8.as_chunks::<4>().0 {
             let straight = [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, f32::from(c[3]) / 255.0];
             pixels.push(premultiply_rgba(straight));
         }
@@ -385,10 +399,12 @@ impl CarryPatch {
 /// `PatchKind::Blend` extraction via [`Self::extract_blend_patch`].
 #[derive(Clone, Debug)]
 pub struct SmudgeSession {
-    canvas: SmudgeCanvas,
-    /// Separate working buffer and initial snapshot when `stroke_opacity < 1.0`.
-    /// When `stroke_opacity == 1.0`, `canvas.pixels` is updated directly with zero extra memory.
+    target_layer: SmudgeCanvas,
+    sample_source: Option<SmudgeCanvas>,
+    /// Separate working buffer when `stroke_opacity < 1.0`.
+    /// When `stroke_opacity == 1.0`, `target_layer.pixels` is updated directly with zero extra memory.
     work: Option<Vec<[f32; 4]>>,
+    /// Initial snapshot of `target_layer` retained when `stroke_opacity < 1.0` or `sample_source.is_some()`.
     orig: Option<Vec<[f32; 4]>>,
     touched_mask: Vec<f32>,
     patch_accum: Vec<[f32; 4]>,
@@ -420,14 +436,29 @@ impl SmudgeSession {
     /// Start an incremental smudge session on `canvas` with an explicit view zoom (for zoom-aware
     /// stroke smoothing).
     pub fn with_zoom(canvas: SmudgeCanvas, brush: &BrushSettings, settings: SmudgeSettings, fg_color: [f32; 4], zoom: f32) -> Self {
-        let len = canvas.pixels.len();
+        Self::with_sample_source(canvas, None, brush, settings, fg_color, zoom)
+    }
+
+    /// Start an incremental smudge session writing strictly into `target_layer`, while optionally
+    /// reading carry/blur pickups from an immutable `sample_source` backdrop (`sample_all_layers`).
+    pub fn with_sample_source(
+        target_layer: SmudgeCanvas,
+        sample_source: Option<SmudgeCanvas>,
+        brush: &BrushSettings,
+        settings: SmudgeSettings,
+        fg_color: [f32; 4],
+        zoom: f32,
+    ) -> Self {
+        let len = target_layer.pixels.len();
         let ctx = BrushContext::new(brush);
         let generator = DabGenerator::new(&ctx.brush, zoom);
         let settings = settings.sanitized();
         let stroke_opacity = if ctx.brush.opacity.is_finite() { ctx.brush.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        let (work, orig) = if stroke_opacity < 1.0 - 1e-6 { (Some(canvas.pixels.clone()), Some(canvas.pixels.clone())) } else { (None, None) };
+        let work = if stroke_opacity < 1.0 - 1e-6 { Some(target_layer.pixels.clone()) } else { None };
+        let orig = if work.is_some() || sample_source.is_some() { Some(target_layer.pixels.clone()) } else { None };
         Self {
-            canvas,
+            target_layer,
+            sample_source,
             work,
             orig,
             touched_mask: vec![0.0; len],
@@ -471,12 +502,27 @@ impl SmudgeSession {
 
     #[inline]
     pub fn canvas(&self) -> &SmudgeCanvas {
-        &self.canvas
+        &self.target_layer
+    }
+
+    #[inline]
+    pub fn target_layer(&self) -> &SmudgeCanvas {
+        &self.target_layer
+    }
+
+    #[inline]
+    pub fn sample_source(&self) -> Option<&SmudgeCanvas> {
+        self.sample_source.as_ref()
     }
 
     #[inline]
     pub fn into_canvas(self) -> SmudgeCanvas {
-        self.canvas
+        self.target_layer
+    }
+
+    #[inline]
+    pub fn into_target_layer(self) -> SmudgeCanvas {
+        self.target_layer
     }
 
     /// Per-pixel coverage/touch mask (`0.0..=1.0`, row-major over `canvas.rect()`).
@@ -510,12 +556,12 @@ impl SmudgeSession {
     /// [`Self::canvas`] within 8-bit quantization accuracy across opaque, translucent, and
     /// transparent regions (including alpha attenuation and ink spread into transparency).
     pub fn extract_blend_patch(&self) -> Option<(Rect, Vec<u8>, Vec<u8>)> {
-        let dirty = self.dirty_bounds.intersect(&self.canvas.rect);
+        let dirty = self.dirty_bounds.intersect(&self.target_layer.rect);
         if dirty.is_empty() || self.stroke_opacity <= 0.0 {
             return None;
         }
-        let cw = self.canvas.width();
-        let (cx0, cy0) = (self.canvas.rect.x0, self.canvas.rect.y0);
+        let cw = self.target_layer.width();
+        let (cx0, cy0) = (self.target_layer.rect.x0, self.target_layer.rect.y0);
         let op = self.stroke_opacity;
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for y in dirty.y0..dirty.y1 {
@@ -590,7 +636,7 @@ impl SmudgeSession {
             return None;
         }
         let full_rect = self.ctx.dab_rect(dab, false);
-        let rect = full_rect.intersect(&self.canvas.rect);
+        let rect = full_rect.intersect(&self.target_layer.rect);
         if rect.is_empty() {
             return None;
         }
@@ -624,24 +670,41 @@ impl SmudgeSession {
 
     #[inline]
     fn work_pixels(&self) -> &[[f32; 4]] {
-        self.work.as_deref().unwrap_or(&self.canvas.pixels)
+        self.work.as_deref().unwrap_or(&self.target_layer.pixels)
     }
 
-    /// Sample a clamped premultiplied pixel from the current working buffer.
+    /// Sample a clamped premultiplied pickup pixel at `(x, y)`, compositing the active
+    /// `target_layer` working buffer over the immutable `sample_source` when `sample_source` is
+    /// present.
     #[inline]
-    fn work_pixel_clamped(&self, x: i32, y: i32) -> [f32; 4] {
-        let cr = self.canvas.rect;
+    fn pickup_pixel_clamped(&self, x: i32, y: i32) -> [f32; 4] {
+        let cr = self.target_layer.rect;
         let cx = x.clamp(cr.x0, cr.x1 - 1);
         let cy = y.clamp(cr.y0, cr.y1 - 1);
-        let idx = (cy - cr.y0) as usize * self.canvas.width() + (cx - cr.x0) as usize;
-        self.work_pixels().get(idx).copied().unwrap_or([0.0; 4])
+        let idx = (cy - cr.y0) as usize * self.target_layer.width() + (cx - cr.x0) as usize;
+        let work_px = self.work_pixels().get(idx).copied().unwrap_or([0.0; 4]);
+        let Some(src) = self.sample_source.as_ref() else {
+            return work_px;
+        };
+        let src_px = if src.rect == cr { src.pixels.get(idx).copied().unwrap_or([0.0; 4]) } else { src.pixel(cx, cy) };
+        let m = self.touched_mask.get(idx).copied().unwrap_or(0.0);
+        if m <= 1e-6 {
+            return src_px;
+        }
+        let orig_a = self.orig.as_ref().and_then(|o| o.get(idx)).map_or(0.0, |p| p[3]);
+        if orig_a <= 1e-6 {
+            let inv_a = (1.0 - work_px[3]).clamp(0.0, 1.0);
+            [work_px[0] + src_px[0] * inv_a, work_px[1] + src_px[1] * inv_a, work_px[2] + src_px[2] * inv_a, (work_px[3] + src_px[3] * inv_a).clamp(0.0, 1.0)]
+        } else {
+            lerp4(src_px, work_px, m)
+        }
     }
 
-    /// Bilinearly sample the working buffer at continuous document coordinates `(wx, wy)` where
+    /// Bilinearly sample the pickup buffer at continuous document coordinates `(wx, wy)` where
     /// integer `(x, y)` sits at pixel centre `(x + 0.5, y + 0.5)`.
     #[inline]
-    fn sample_work_bilinear(&self, wx: f32, wy: f32) -> [f32; 4] {
-        let cr = self.canvas.rect;
+    fn sample_pickup_bilinear(&self, wx: f32, wy: f32) -> [f32; 4] {
+        let cr = self.target_layer.rect;
         let fx = wx.clamp(cr.x0 as f32, (cr.x1 - 1) as f32);
         let fy = wy.clamp(cr.y0 as f32, (cr.y1 - 1) as f32);
         let x0 = fx.floor() as i32;
@@ -650,15 +713,15 @@ impl SmudgeSession {
         let y1 = (y0 + 1).min(cr.y1 - 1);
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
-        let p00 = self.work_pixel_clamped(x0, y0);
-        let p10 = self.work_pixel_clamped(x1, y0);
-        let p01 = self.work_pixel_clamped(x0, y1);
-        let p11 = self.work_pixel_clamped(x1, y1);
+        let p00 = self.pickup_pixel_clamped(x0, y0);
+        let p10 = self.pickup_pixel_clamped(x1, y0);
+        let p01 = self.pickup_pixel_clamped(x0, y1);
+        let p11 = self.pickup_pixel_clamped(x1, y1);
         lerp4(lerp4(p00, p10, tx), lerp4(p01, p11, tx), ty)
     }
 
     /// Apply one premultiplied pixel blend `work = lerp(work, src, k)` while maintaining the exact
-    /// replace-lerp invariants (`touched_mask`, `patch_accum`, and live `canvas`).
+    /// replace-lerp invariants (`touched_mask`, `patch_accum`, and live `target_layer`).
     #[inline]
     fn blend_pixel_at(&mut self, idx: usize, src: [f32; 4], k: f32) {
         let k = k.clamp(0.0, 1.0);
@@ -680,7 +743,7 @@ impl SmudgeSession {
                 *w = lerp4(*w, src, k);
             }
             if let (Some(out), Some(&o), Some(&m), Some(&acc)) =
-                (self.canvas.pixels.get_mut(idx), orig.get(idx), self.touched_mask.get(idx), self.patch_accum.get(idx))
+                (self.target_layer.pixels.get_mut(idx), orig.get(idx), self.touched_mask.get(idx), self.patch_accum.get(idx))
             {
                 let op = self.stroke_opacity;
                 let om = (op * m).clamp(0.0, 1.0);
@@ -690,101 +753,117 @@ impl SmudgeSession {
                 out[2] = o[2] * s + acc[2] * op;
                 out[3] = o[3] * s + acc[3] * op;
             }
-        } else if let Some(p) = self.canvas.pixels.get_mut(idx) {
+        } else if let Some(p) = self.target_layer.pixels.get_mut(idx) {
             *p = lerp4(*p, src, k);
         }
-    }
-
-    /// Sample a radial/footprint-weighted premultiplied average around `(cx, cy)` within `sample_r`.
-    fn sample_dulling_average(&self, cx: f32, cy: f32, sample_r: f32) -> [f32; 4] {
-        let r = sample_r.max(1.0);
-        let ir = r.ceil() as i32;
-        let ix = cx.floor() as i32;
-        let iy = cy.floor() as i32;
-        let cr = self.canvas.rect;
-        let box_rect =
-            Rect::new(ix.saturating_sub(ir), iy.saturating_sub(ir), ix.saturating_add(ir).saturating_add(1), iy.saturating_add(ir).saturating_add(1))
-                .intersect(&cr);
-        if box_rect.is_empty() {
-            return self.work_pixel_clamped(ix, iy);
-        }
-        // Bound work for giant brushes while remaining pixel-exact for normal radii (<= 24 px).
-        let stride = if r > 24.0 { (r / 24.0).ceil() as i32 } else { 1 }.max(1);
-        let inv_r2 = 1.0 / (r * r).max(1.0);
-        let w = self.canvas.width();
-        let work = self.work_pixels();
-        let mut sum = [0.0f64; 4];
-        let mut w_sum = 0.0f64;
-        let mut y = box_rect.y0;
-        while y < box_rect.y1 {
-            let dy = y as f32 + 0.5 - cy;
-            let dy2 = dy * dy;
-            let row = (y - cr.y0) as usize * w;
-            let mut x = box_rect.x0;
-            while x < box_rect.x1 {
-                let dx = x as f32 + 0.5 - cx;
-                let d2 = dx * dx + dy2;
-                if d2 <= (r + 0.5) * (r + 0.5) {
-                    // Smooth Gaussian-like radial weight (positive, peaks at centre).
-                    let weight = f64::from((-2.0 * d2 * inv_r2).exp());
-                    let idx = row + (x - cr.x0) as usize;
-                    if let Some(&px) = work.get(idx) {
-                        sum[0] += f64::from(px[0]) * weight;
-                        sum[1] += f64::from(px[1]) * weight;
-                        sum[2] += f64::from(px[2]) * weight;
-                        sum[3] += f64::from(px[3]) * weight;
-                        w_sum += weight;
-                    }
-                }
-                x = x.saturating_add(stride);
-            }
-            y = y.saturating_add(stride);
-        }
-        if w_sum <= 1e-9 {
-            return self.work_pixel_clamped(ix, iy);
-        }
-        let inv = 1.0 / w_sum;
-        [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32, (sum[3] * inv) as f32]
     }
 
     fn apply_dulling_dab(&mut self, dab: &Dab, rect: Rect) -> Option<Rect> {
         let len = self.settings.smudge_length;
         let sr = self.settings.smudge_radius;
         let cr = self.settings.color_rate;
-        let sample_r = (dab.radius * sr.max(0.05)).max(1.0);
-        let sampled = self.sample_dulling_average(dab.center.x as f32, dab.center.y as f32, sample_r);
-        let keep = dab_persistence(len, self.ctx.brush.spacing);
-        let carry = match self.carry_color {
-            None => sampled,
-            Some(prev) => lerp4(sampled, prev, keep),
-        };
-        self.carry_color = Some(carry);
-        let dab_p = lerp4(carry, self.fg_premul, cr);
-        let base_strength = (0.35 + 0.60 * len).max(cr);
-        let stamp_rate = per_dab_rate(base_strength, self.ctx.brush.spacing, 0.25);
-        if stamp_rate <= 0.0 {
+        let carry_rate = per_dab_rate(len, self.ctx.brush.spacing, 0.05);
+        let deposit_rate = per_dab_rate(cr, self.ctx.brush.spacing, 0.05);
+        if carry_rate <= 0.0 && deposit_rate <= 0.0 {
             return None;
         }
-        let dab_op = dab.opacity.clamp(0.0, 1.0) * stamp_rate;
+
+        let dab_op_base = dab.opacity.clamp(0.0, 1.0);
+        if dab_op_base <= 0.0 {
+            return None;
+        }
+
         let rw = rect.width() as usize;
-        let cw = self.canvas.width();
-        let (cx0, cy0) = (self.canvas.rect.x0, self.canvas.rect.y0);
-        let mut changed = false;
-        for yy in 0..rect.height() as usize {
-            let y = rect.y0 + yy as i32;
-            let row = (y - cy0) as usize * cw;
-            let mrow = yy * rw;
-            for xx in 0..rw {
-                let m = self.mask_buf.get(mrow + xx).copied().unwrap_or(0.0);
-                let k = (m * dab_op).clamp(0.0, 1.0);
-                if k <= 0.0 {
-                    continue;
+        let cw = self.target_layer.width();
+        let (cx0, cy0) = (self.target_layer.rect.x0, self.target_layer.rect.y0);
+
+        // Pure foreground deposit when `smudge_length == 0.0` (no pickup smear).
+        if carry_rate <= 0.0 {
+            let mut changed = false;
+            for yy in 0..rect.height() as usize {
+                let y = rect.y0 + yy as i32;
+                let row = (y - cy0) as usize * cw;
+                let mrow = yy * rw;
+                for xx in 0..rw {
+                    let m = self.mask_buf.get(mrow + xx).copied().unwrap_or(0.0);
+                    let dep_k = (m * dab_op_base * deposit_rate).clamp(0.0, 1.0);
+                    if dep_k <= 0.0 {
+                        continue;
+                    }
+                    let x = rect.x0 + xx as i32;
+                    self.blend_pixel_at(row + (x - cx0) as usize, self.fg_premul, dep_k);
+                    changed = true;
                 }
-                let x = rect.x0 + xx as i32;
-                self.blend_pixel_at(row + (x - cx0) as usize, dab_p, k);
-                changed = true;
+            }
+            return changed.then_some(rect);
+        }
+
+        let reach = self.dab_smear_reach(dab);
+        let (cx, cy) = (dab.center.x as f32, dab.center.y as f32);
+        let (sn, cs) = dab.angle.sin_cos();
+        let side = match &self.carry_patch {
+            Some(p) => p.side,
+            None => {
+                let nominal_reach = (self.ctx.brush.size * 0.5 * std::f32::consts::SQRT_2).max(reach);
+                ((nominal_reach * 2.0).ceil() as usize).saturating_add(1).clamp(17, MAX_SMEAR_SIDE)
+            }
+        };
+
+        // Sample spatially varying local pickup in tip-local coordinates and soft-blur it
+        // proportional to `smudge_radius` so multi-color edges soften naturally without flattening
+        // the entire dab into one uniform mud color.
+        self.sample_tip_patch(cx, cy, reach, cs, sn, side);
+        let patch_radius = (side.saturating_sub(1)) as f32 * 0.5;
+        let patch_sigma = (patch_radius * sr.max(0.05) * 0.45).clamp(0.5, 24.0);
+        let fresh = std::mem::take(&mut self.fresh_patch);
+        self.blur_src.clear();
+        self.blur_src.extend_from_slice(&fresh);
+        self.blur_rgba_buffer(side, side, patch_sigma);
+        self.fresh_patch = fresh;
+        self.fresh_patch.clear();
+        self.fresh_patch.extend_from_slice(&self.blur_dst);
+
+        let is_first = self.carry_patch.is_none();
+        if is_first {
+            self.carry_patch = Some(CarryPatch { side, data: self.fresh_patch.clone() });
+        }
+
+        let mut changed = false;
+        if let Some(carry) = self.carry_patch.take() {
+            let inv_reach = 1.0 / reach.max(1.0);
+            for yy in 0..rect.height() as usize {
+                let y = rect.y0 + yy as i32;
+                let dy = y as f32 + 0.5 - cy;
+                let row = (y - cy0) as usize * cw;
+                let mrow = yy * rw;
+                for xx in 0..rw {
+                    let m = self.mask_buf.get(mrow + xx).copied().unwrap_or(0.0);
+                    let carry_k = (m * dab_op_base * carry_rate).clamp(0.0, 1.0);
+                    let dep_k = (m * dab_op_base * deposit_rate).clamp(0.0, 1.0);
+                    let k_total = 1.0 - (1.0 - carry_k) * (1.0 - dep_k);
+                    if k_total <= 0.0 {
+                        continue;
+                    }
+                    let x = rect.x0 + xx as i32;
+                    let dx = x as f32 + 0.5 - cx;
+                    let tx = dx * cs - dy * sn;
+                    let ty = -dx * sn - dy * cs;
+                    let carried_p = carry.sample_bilinear(tx * inv_reach, ty * inv_reach);
+                    let src_p = if dep_k <= 0.0 { carried_p } else { lerp4(carried_p, self.fg_premul, dep_k / k_total) };
+                    self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
+                    changed = true;
+                }
+            }
+            self.carry_patch = Some(carry);
+        }
+
+        if !is_first && let Some(carry) = self.carry_patch.as_mut() {
+            let keep = dab_persistence(len, self.ctx.brush.spacing);
+            for (c, &f) in carry.data.iter_mut().zip(&self.fresh_patch) {
+                *c = lerp4(f, *c, keep);
             }
         }
+
         changed.then_some(rect)
     }
 
@@ -832,22 +911,24 @@ impl SmudgeSession {
         let mut changed = false;
         let should_stamp = !is_first || cr > 0.0 || sr > 0.01;
         if should_stamp {
-            let base_strength = if len > 0.0 || cr > 0.0 {
-                (0.95 * len).max(cr)
-            } else if sr > 0.01 {
+            let carry_base = if len > 0.0 {
+                0.95 * len
+            } else if cr <= 0.0 && sr > 0.01 {
                 0.5 * sr
             } else {
                 0.0
             };
-            let stamp_rate = per_dab_rate(base_strength, self.ctx.brush.spacing, 0.40);
-            let dab_op = dab.opacity.clamp(0.0, 1.0) * stamp_rate;
-            if dab_op > 0.0
+            let carry_rate = per_dab_rate(carry_base, self.ctx.brush.spacing, 0.40);
+            let deposit_rate = per_dab_rate(cr, self.ctx.brush.spacing, 0.05);
+            let dab_op_base = dab.opacity.clamp(0.0, 1.0);
+            if dab_op_base > 0.0
+                && (carry_rate > 0.0 || deposit_rate > 0.0)
                 && let Some(carry) = self.carry_patch.take()
             {
                 let inv_reach = 1.0 / reach.max(1.0);
                 let rw = rect.width() as usize;
-                let cw = self.canvas.width();
-                let (cx0, cy0) = (self.canvas.rect.x0, self.canvas.rect.y0);
+                let cw = self.target_layer.width();
+                let (cx0, cy0) = (self.target_layer.rect.x0, self.target_layer.rect.y0);
                 for yy in 0..rect.height() as usize {
                     let y = rect.y0 + yy as i32;
                     let dy = y as f32 + 0.5 - cy;
@@ -855,8 +936,10 @@ impl SmudgeSession {
                     let mrow = yy * rw;
                     for xx in 0..rw {
                         let m = self.mask_buf.get(mrow + xx).copied().unwrap_or(0.0);
-                        let k = (m * dab_op).clamp(0.0, 1.0);
-                        if k <= 0.0 {
+                        let carry_k = (m * dab_op_base * carry_rate).clamp(0.0, 1.0);
+                        let dep_k = (m * dab_op_base * deposit_rate).clamp(0.0, 1.0);
+                        let k_total = 1.0 - (1.0 - carry_k) * (1.0 - dep_k);
+                        if k_total <= 0.0 {
                             continue;
                         }
                         let x = rect.x0 + xx as i32;
@@ -865,8 +948,14 @@ impl SmudgeSession {
                         let tx = dx * cs - dy * sn;
                         let ty = -dx * sn - dy * cs;
                         let carried_p = carry.sample_bilinear(tx * inv_reach, ty * inv_reach);
-                        let src_p = lerp4(carried_p, self.fg_premul, cr);
-                        self.blend_pixel_at(row + (x - cx0) as usize, src_p, k);
+                        let src_p = if dep_k <= 0.0 {
+                            carried_p
+                        } else if carry_k <= 0.0 {
+                            self.fg_premul
+                        } else {
+                            lerp4(carried_p, self.fg_premul, dep_k / k_total)
+                        };
+                        self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
                         changed = true;
                     }
                 }
@@ -889,26 +978,68 @@ impl SmudgeSession {
         let len = self.settings.smudge_length;
         let sr = self.settings.smudge_radius;
         let cr = self.settings.color_rate;
+        let blur_amt = self.settings.effective_blur_strength();
+        let blur_rate = per_dab_rate(blur_amt, self.ctx.brush.spacing, 0.05);
+        let carry_rate = per_dab_rate(len, self.ctx.brush.spacing, 0.05);
+        let deposit_rate = per_dab_rate(cr, self.ctx.brush.spacing, 0.05);
+        let dull_mix = (len * 0.22).clamp(0.0, 0.30);
+        let base_rate = blur_rate.max(if dull_mix > 0.0 { carry_rate } else { 0.0 });
+        if base_rate <= 0.0 && deposit_rate <= 0.0 {
+            return None;
+        }
+        let dab_op_base = dab.opacity.clamp(0.0, 1.0);
+        if dab_op_base <= 0.0 {
+            return None;
+        }
+
+        let rw = rect.width() as usize;
+        let cw = self.target_layer.width();
+        let (cx0, cy0) = (self.target_layer.rect.x0, self.target_layer.rect.y0);
+
+        if base_rate <= 0.0 {
+            let mut changed = false;
+            for yy in 0..rect.height() as usize {
+                let y = rect.y0 + yy as i32;
+                let row = (y - cy0) as usize * cw;
+                let mrow = yy * rw;
+                for xx in 0..rw {
+                    let m = self.mask_buf.get(mrow + xx).copied().unwrap_or(0.0);
+                    let dep_k = (m * dab_op_base * deposit_rate).clamp(0.0, 1.0);
+                    if dep_k <= 0.0 {
+                        continue;
+                    }
+                    let x = rect.x0 + xx as i32;
+                    self.blend_pixel_at(row + (x - cx0) as usize, self.fg_premul, dep_k);
+                    changed = true;
+                }
+            }
+            return changed.then_some(rect);
+        }
+
         let sigma = blur_sigma(dab.radius, sr);
         let halo = (sigma * 2.5).ceil().clamp(2.0, 192.0) as i32;
-        let win = rect.inflate(halo).intersect(&self.canvas.rect);
+        let win = rect.inflate(halo).intersect(&self.target_layer.rect);
         if win.is_empty() {
             return None;
         }
         let ww = win.width() as usize;
         let wh = win.height() as usize;
-        let cw = self.canvas.width();
-        let (cx0, cy0) = (self.canvas.rect.x0, self.canvas.rect.y0);
 
         // Copy only the local blur window (no full-canvas scan).
         self.blur_src.clear();
         self.blur_src.reserve(ww.saturating_mul(wh));
-        {
-            let work = self.work.as_deref().unwrap_or(&self.canvas.pixels);
+        if self.sample_source.is_none() {
+            let work = self.work.as_deref().unwrap_or(&self.target_layer.pixels);
             for y in win.y0..win.y1 {
                 let start = (y - cy0) as usize * cw + (win.x0 - cx0) as usize;
                 if let Some(slice) = work.get(start..start + ww) {
                     self.blur_src.extend_from_slice(slice);
+                }
+            }
+        } else {
+            for y in win.y0..win.y1 {
+                for x in win.x0..win.x1 {
+                    self.blur_src.push(self.pickup_pixel_clamped(x, y));
                 }
             }
         }
@@ -916,9 +1047,14 @@ impl SmudgeSession {
             return None;
         }
 
-        self.blur_rgba_buffer(ww, wh, sigma);
+        if blur_rate > 0.0 {
+            self.blur_rgba_buffer(ww, wh, sigma);
+        } else {
+            self.blur_dst.clear();
+            self.blur_dst.extend_from_slice(&self.blur_src);
+        }
 
-        // Gentle dulling pickup from the blurred dab centre.
+        // Gentle dulling pickup from the blurred dab centre when `smudge_length > 0`.
         let center_x = (dab.center.x.floor() as i32).clamp(win.x0, win.x1 - 1);
         let center_y = (dab.center.y.floor() as i32).clamp(win.y0, win.y1 - 1);
         let center_idx = (center_y - win.y0) as usize * ww + (center_x - win.x0) as usize;
@@ -929,15 +1065,7 @@ impl SmudgeSession {
             Some(prev) => lerp4(center_blurred, prev, keep),
         };
         self.carry_color = Some(carry);
-        let dull_mix = (len * 0.22).clamp(0.0, 0.30);
 
-        let base_strength = (0.45 + 0.50 * len).max(cr);
-        let stamp_rate = per_dab_rate(base_strength, self.ctx.brush.spacing, 0.30);
-        let dab_op = dab.opacity.clamp(0.0, 1.0) * stamp_rate;
-        if dab_op <= 0.0 {
-            return None;
-        }
-        let rw = rect.width() as usize;
         let mut changed = false;
         for yy in 0..rect.height() as usize {
             let y = rect.y0 + yy as i32;
@@ -946,15 +1074,23 @@ impl SmudgeSession {
             let mrow = yy * rw;
             for xx in 0..rw {
                 let m = self.mask_buf.get(mrow + xx).copied().unwrap_or(0.0);
-                let k = (m * dab_op).clamp(0.0, 1.0);
-                if k <= 0.0 {
+                let base_k = (m * dab_op_base * base_rate).clamp(0.0, 1.0);
+                let dep_k = (m * dab_op_base * deposit_rate).clamp(0.0, 1.0);
+                let k_total = 1.0 - (1.0 - base_k) * (1.0 - dep_k);
+                if k_total <= 0.0 {
                     continue;
                 }
                 let blurred_p = self.blur_dst.get(brow + xx).copied().unwrap_or([0.0; 4]);
-                let combined_p = lerp4(blurred_p, carry, dull_mix);
-                let src_p = lerp4(combined_p, self.fg_premul, cr);
+                let combined_p = if dull_mix > 0.0 { lerp4(blurred_p, carry, dull_mix) } else { blurred_p };
+                let src_p = if dep_k <= 0.0 {
+                    combined_p
+                } else if base_k <= 0.0 {
+                    self.fg_premul
+                } else {
+                    lerp4(combined_p, self.fg_premul, dep_k / k_total)
+                };
                 let x = rect.x0 + xx as i32;
-                self.blend_pixel_at(row + (x - cx0) as usize, src_p, k);
+                self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
                 changed = true;
             }
         }
@@ -980,7 +1116,7 @@ impl SmudgeSession {
                 // Inverse of forward rotation: canvas offset (y-down) from tip-local (y-up).
                 let dx = tx * cs - ty * sn;
                 let dy = -(tx * sn + ty * cs);
-                let p = self.sample_work_bilinear(cx + dx - 0.5, cy + dy - 0.5);
+                let p = self.sample_pickup_bilinear(cx + dx - 0.5, cy + dy - 0.5);
                 self.fresh_patch.push(p);
             }
         }
@@ -1243,19 +1379,30 @@ pub fn apply_smudge_stroke_masked(
         return Rect::EMPTY;
     }
 
-    // Read the sampling source (visible composite when `sample_source` is supplied, else `surface`)
-    // into a premultiplied working RGBA `[f32; 4]` buffer.
-    let src_surf = sample_source.unwrap_or(surface);
-    let src_fmt = src_surf.format();
-    let src_ch = src_fmt.channels();
-    let src_raw = src_surf.read_region(outer);
+    // Read the target layer and optional sampling source into premultiplied working RGBA `[f32; 4]`
+    // buffers so `sample_source` never bakes into `target_layer`.
     let pixel_count = outer_pixels as usize;
-    let mut premul = Vec::with_capacity(pixel_count);
-    for px in src_raw.chunks_exact(src_ch) {
-        premul.push(premultiply_rgba(to_rgba(&src_fmt, px)));
-    }
-    let Some(canvas) = SmudgeCanvas::new(outer, premul) else {
+    let read_premul = |s: &Surface| -> Option<SmudgeCanvas> {
+        let fmt = s.format();
+        let ch = fmt.channels();
+        let raw = s.read_region(outer);
+        let mut premul = Vec::with_capacity(pixel_count);
+        for px in raw.chunks_exact(ch) {
+            premul.push(premultiply_rgba(to_rgba(&fmt, px)));
+        }
+        SmudgeCanvas::new(outer, premul)
+    };
+    let Some(target_canvas) = read_premul(surface) else {
         return Rect::EMPTY;
+    };
+    let sample_canvas = match sample_source {
+        Some(src_surf) => {
+            let Some(sc) = read_premul(src_surf) else {
+                return Rect::EMPTY;
+            };
+            Some(sc)
+        }
+        None => None,
     };
 
     // Run full stroke through the shared streaming session with opacity=1.0 internally, then mix
@@ -1265,7 +1412,7 @@ pub fn apply_smudge_stroke_masked(
     let stroke_opacity = if work_brush.opacity.is_finite() { work_brush.opacity.clamp(0.0, 1.0) } else { 1.0 };
     work_brush.opacity = 1.0;
 
-    let mut session = SmudgeSession::new(canvas, &work_brush, settings, fg_color);
+    let mut session = SmudgeSession::with_sample_source(target_canvas, sample_canvas, &work_brush, settings, fg_color, 1.0);
     session.push_points(&stroke.points);
     session.finish();
 
@@ -1382,7 +1529,7 @@ mod tests {
             // Left half: pure opaque red [1, 0, 0, 1]; right half: fully transparent [0, 0, 0, 0].
             let canvas = make_canvas(140, 80, |x, _| if x < 55 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 0.0, 0.0] });
             let brush = BrushSettings { size: 32.0, hardness: 0.25, spacing: 0.10, pressure_size: false, ..Default::default() };
-            let settings = SmudgeSettings { mode, smudge_length: 0.78, smudge_radius: 0.65, color_rate: 0.0, sample_all_layers: false };
+            let settings = SmudgeSettings { mode, smudge_length: 0.78, smudge_radius: 0.65, color_rate: 0.0, blur_strength: None, sample_all_layers: false };
 
             // 1. Stroke from opaque red into transparency.
             let mut session = SmudgeSession::new(canvas.clone(), &brush, settings, [0.0, 0.0, 0.0, 1.0]);
@@ -1450,7 +1597,8 @@ mod tests {
                 });
                 let orig_rgba8 = canvas.to_premul_rgba8();
                 let brush = BrushSettings { size: 30.0, hardness: 0.3, spacing: 0.10, opacity, pressure_size: false, ..Default::default() };
-                let settings = SmudgeSettings { mode, smudge_length: 0.76, smudge_radius: 0.55, color_rate: 0.12, sample_all_layers: false };
+                let settings =
+                    SmudgeSettings { mode, smudge_length: 0.76, smudge_radius: 0.55, color_rate: 0.12, blur_strength: None, sample_all_layers: false };
                 let fg = [0.95, 0.75, 0.1, 1.0];
 
                 // Stroke crossing opaque -> translucent -> transparent, then curving back from
@@ -1488,7 +1636,7 @@ mod tests {
                 assert!((0..ph).any(|y| mask_u8[y * pw + (pw - 1)] > 0), "{mode:?}: right col empty");
 
                 // Every extracted pixel respects premultiplied invariant.
-                for px in patch_rgba8.chunks_exact(4) {
+                for px in patch_rgba8.as_chunks::<4>().0 {
                     assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{mode:?}: invalid premul patch px {px:?}");
                 }
 
@@ -1728,7 +1876,14 @@ mod tests {
     fn apply_smudge_stroke_works_across_depths_color_models_selection_and_sample_source() {
         let brush = BrushSettings { size: 18.0, hardness: 0.4, spacing: 0.1, pressure_size: false, ..Default::default() };
         let stroke = Stroke { brush, points: line_points(18.0, 20.0, 62.0, 20.0, 16) };
-        let settings = SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.80, smudge_radius: 0.45, color_rate: 0.0, sample_all_layers: false };
+        let settings = SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.80,
+            smudge_radius: 0.45,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: false,
+        };
 
         for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F, PixelFormat::GRAYA8, PixelFormat::CMYKA8] {
             let mut s = Surface::new(fmt);
@@ -1777,16 +1932,31 @@ mod tests {
         let legacy: BrushSettings = serde_json::from_str(r#"{"size": 24, "hardness": 0.5}"#).unwrap();
         assert!(legacy.smudge.is_none());
 
-        // SmudgeSettings camelCase round-trip.
-        let cfg = SmudgeSettings { mode: SmudgeMode::Smearing, smudge_length: 0.85, smudge_radius: 0.25, color_rate: 0.1, sample_all_layers: true };
+        // SmudgeSettings camelCase round-trip (omitting blurStrength when None).
+        let cfg = SmudgeSettings {
+            mode: SmudgeMode::Smearing,
+            smudge_length: 0.85,
+            smudge_radius: 0.25,
+            color_rate: 0.1,
+            blur_strength: None,
+            sample_all_layers: true,
+        };
         let j = serde_json::to_value(cfg).unwrap();
         assert_eq!(j["mode"], "smearing");
         assert!((j["smudgeLength"].as_f64().unwrap() - 0.85).abs() < 1e-6);
         assert!((j["smudgeRadius"].as_f64().unwrap() - 0.25).abs() < 1e-6);
         assert!((j["colorRate"].as_f64().unwrap() - 0.10).abs() < 1e-6);
+        assert!(j.get("blurStrength").is_none());
         assert_eq!(j["sampleAllLayers"], true);
         let back: SmudgeSettings = serde_json::from_value(j).unwrap();
         assert_eq!(back, cfg);
+
+        // Explicit blurStrength round-trips cleanly.
+        let cfg_blur = SmudgeSettings { blur_strength: Some(0.4), ..cfg };
+        let j_blur = serde_json::to_value(cfg_blur).unwrap();
+        assert!((j_blur["blurStrength"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+        let back_blur: SmudgeSettings = serde_json::from_value(j_blur).unwrap();
+        assert_eq!(back_blur, cfg_blur);
 
         // Adversarial NaN/infinite inputs never panic.
         let bad_cfg = SmudgeSettings {
@@ -1794,10 +1964,11 @@ mod tests {
             smudge_length: f32::NAN,
             smudge_radius: f32::INFINITY,
             color_rate: f32::NEG_INFINITY,
+            blur_strength: Some(f32::NAN),
             sample_all_layers: false,
         };
         let san = bad_cfg.sanitized();
-        assert!(san.smudge_length.is_finite() && san.smudge_radius == 1.0 && san.color_rate == 0.0);
+        assert!(san.smudge_length.is_finite() && san.smudge_radius == 1.0 && san.color_rate == 0.0 && san.blur_strength.is_none());
 
         let canvas = SmudgeCanvas::filled(Rect::new(0, 0, 32, 32), [0.5, 0.0, 0.0, 0.5]).unwrap();
         let mut sess = SmudgeSession::new(canvas, &BrushSettings::default(), bad_cfg, [f32::NAN, 1.0, 0.0, f32::INFINITY]);
@@ -1805,5 +1976,140 @@ mod tests {
         sess.finish();
         assert!(SmudgeCanvas::new(Rect::EMPTY, Vec::new()).is_none());
         assert!(SmudgeCanvas::new(Rect::new(0, 0, 4, 4), vec![[0.0; 4]; 3]).is_none());
+    }
+
+    #[test]
+    fn dulling_zero_length_zero_color_rate_is_identity() {
+        let canvas = make_canvas(80, 80, |x, y| if (x + y) % 2 == 0 { [1.0, 0.1, 0.05, 1.0] } else { [0.05, 0.2, 0.95, 1.0] });
+        let brush = BrushSettings { size: 28.0, hardness: 0.4, spacing: 0.10, pressure_size: false, ..Default::default() };
+        let settings = SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.0,
+            smudge_radius: 0.85,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: false,
+        };
+        let mut session = SmudgeSession::new(canvas.clone(), &brush, settings, [0.0, 1.0, 0.0, 1.0]);
+        assert!(session.push_points(&line_points(20.0, 40.0, 60.0, 40.0, 16)).is_none());
+        assert!(session.finish().is_none());
+        assert_eq!(session.canvas().pixels(), canvas.pixels());
+        assert!(session.extract_blend_patch().is_none());
+    }
+
+    #[test]
+    fn blur_zero_strength_zero_length_is_identity() {
+        let canvas = make_canvas(80, 80, |x, y| if ((x / 2) + (y / 2)) % 2 == 0 { [1.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] });
+        let brush = BrushSettings { size: 32.0, hardness: 0.3, spacing: 0.12, pressure_size: false, ..Default::default() };
+        for blur_strength in [None, Some(0.0)] {
+            let settings =
+                SmudgeSettings { mode: SmudgeMode::Blur, smudge_length: 0.0, smudge_radius: 0.85, color_rate: 0.0, blur_strength, sample_all_layers: false };
+            let mut session = SmudgeSession::new(canvas.clone(), &brush, settings, [0.0, 0.0, 1.0, 1.0]);
+            assert!(session.push_points(&line_points(20.0, 40.0, 60.0, 40.0, 16)).is_none());
+            assert!(session.finish().is_none());
+            assert_eq!(session.canvas().pixels(), canvas.pixels());
+        }
+
+        // Decoupled `blur_strength > 0` blurs cleanly even when `smudge_length == 0.0`,
+        // without forcing smear drag.
+        let blur_only = SmudgeSettings {
+            mode: SmudgeMode::Blur,
+            smudge_length: 0.0,
+            smudge_radius: 0.85,
+            color_rate: 0.0,
+            blur_strength: Some(0.75),
+            sample_all_layers: false,
+        };
+        let mut s_blur = SmudgeSession::new(canvas.clone(), &brush, blur_only, [0.0; 4]);
+        assert!(s_blur.push_points(&line_points(20.0, 40.0, 60.0, 40.0, 16)).is_some());
+        s_blur.finish();
+        assert_ne!(s_blur.canvas().pixels(), canvas.pixels());
+    }
+
+    #[test]
+    fn dulling_pickup_varies_spatially_across_edge() {
+        // Horizontal multi-color split: top half pure red, bottom half pure green.
+        // Dragging horizontally along y=48 (the boundary) with a 44 px Dulling brush
+        // must soften the boundary without collapsing top and bottom into uniform flat mud.
+        let canvas = make_canvas(140, 96, |_, y| if y < 48 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] });
+        let brush = BrushSettings { size: 44.0, hardness: 0.4, spacing: 0.10, pressure_size: false, ..Default::default() };
+        let settings = SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.75,
+            smudge_radius: 0.45,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: false,
+        };
+        let mut session = SmudgeSession::new(canvas, &brush, settings, [0.0; 4]);
+        session.push_points(&line_points(35.0, 48.0, 105.0, 48.0, 20));
+        session.finish();
+
+        // Both top (y=36) and bottom (y=60) are well inside the 44 px brush (radius 22: y=26..70),
+        // yet they retain strong distinct red vs green dominance instead of one flat muddy average.
+        let top = session.canvas().pixel(70, 36);
+        let mid = session.canvas().pixel(70, 48);
+        let bot = session.canvas().pixel(70, 60);
+        assert!(top[0] > 0.70 && top[1] < 0.30, "top half inside dab must stay predominantly red: {top:?}");
+        assert!(bot[1] > 0.70 && bot[0] < 0.30, "bottom half inside dab must stay predominantly green: {bot:?}");
+        assert!(mid[0] > 0.20 && mid[1] > 0.20, "boundary transitions softly: {mid:?}");
+    }
+
+    #[test]
+    fn color_rate_normalized_across_spacing_003_and_025() {
+        for mode in [SmudgeMode::Dulling, SmudgeMode::Blur] {
+            let base = make_canvas(160, 80, |_, _| [1.0, 0.0, 0.0, 1.0]);
+            let settings =
+                SmudgeSettings { mode, smudge_length: 0.50, smudge_radius: 0.40, color_rate: 0.25, blur_strength: Some(0.50), sample_all_layers: false };
+            let run_spacing = |spacing: f32| -> f32 {
+                let brush = BrushSettings { size: 32.0, hardness: 0.5, spacing, pressure_size: false, ..Default::default() };
+                let mut sess = SmudgeSession::new(base.clone(), &brush, settings, [0.0, 0.0, 1.0, 1.0]);
+                sess.push_points(&line_points(30.0, 40.0, 130.0, 40.0, 40));
+                sess.finish();
+                sess.canvas().pixel(80, 40)[2]
+            };
+            let fg_003 = run_spacing(0.03);
+            let fg_025 = run_spacing(0.25);
+            assert!(fg_003 > 0.15 && fg_025 > 0.15, "{mode:?}: expected visible FG deposit: {fg_003} vs {fg_025}");
+            assert!((fg_003 - fg_025).abs() < 0.12, "{mode:?}: color_rate deposit must stay spacing-normalized across 0.03 ({fg_003}) vs 0.25 ({fg_025})");
+        }
+    }
+
+    #[test]
+    fn smudge_session_sample_all_layers_keeps_unstroked_target_transparent() {
+        // Backdrop (`sample_source`) has opaque red on left and opaque blue on right.
+        // Active `target_layer` starts 100% transparent.
+        let rect = Rect::new(0, 0, 140, 80);
+        let sample_source = make_canvas(140, 80, |x, _| if x < 55 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] });
+        let target_layer = SmudgeCanvas::filled(rect, [0.0, 0.0, 0.0, 0.0]).unwrap();
+        let brush = BrushSettings { size: 28.0, hardness: 0.4, spacing: 0.10, pressure_size: false, ..Default::default() };
+        let settings = SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.80,
+            smudge_radius: 0.45,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: true,
+        };
+        let mut session = SmudgeSession::with_sample_source(target_layer, Some(sample_source.clone()), &brush, settings, [0.0; 4], 1.0);
+        session.push_points(&line_points(35.0, 40.0, 95.0, 40.0, 20));
+        session.finish();
+
+        // Stroked area on `target_layer` picks up and blends red into blue.
+        let stroked = session.target_layer().pixel(65, 40);
+        assert!(stroked[3] > 0.5 && stroked[0] > 0.15, "stroked pixels should receive blended sample_source paint: {stroked:?}");
+
+        // Unstroked pixels on `target_layer` stay 100% transparent `[0, 0, 0, 0]` (never baked!).
+        assert_eq!(session.target_layer().pixel(65, 5), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(session.target_layer().pixel(10, 40), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(session.target_layer().pixel(130, 70), [0.0, 0.0, 0.0, 0.0]);
+
+        // Extracted blend patch reconstructs `target_layer` over empty transparent base identically.
+        let (patch_rect, patch_rgba8, mask_u8) = session.extract_blend_patch().expect("blend patch");
+        let mut reconstructed = vec![0u8; (140 * 80 * 4) as usize];
+        apply_blend_patch(&mut reconstructed, rect, patch_rect, &patch_rgba8, &mask_u8);
+        let live_rgba8 = session.target_layer().to_premul_rgba8();
+        let max_err = reconstructed.iter().zip(&live_rgba8).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_err <= 1, "reconstructed blend patch must match target_layer within 1/255, got {max_err}");
     }
 }

@@ -204,6 +204,13 @@ pub fn advanced_return(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 /// Explicit dimension label for deep-zoom continuous canvases that have no fixed pixel bounds.
 pub(crate) const UNBOUNDED_CANVAS_LABEL: &str = "Unbounded canvas";
 
+fn format_si_zoom(scaled: f64, suffix: &str) -> String {
+    let rounded = (scaled * 10.0).round() / 10.0;
+    let formatted = format!("{rounded:.1}");
+    let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
+    format!("Zoom {trimmed}{suffix}×")
+}
+
 /// Accurate scale readout for deep-zoom continuous canvases, retaining exact depth semantics
 /// (`100^depth * zoom`) without inventing finite full-world dimensions or misleading percentages.
 pub(crate) fn deep_canvas_scale_label(camera: &photocraft_engine::scene::Camera) -> String {
@@ -211,7 +218,20 @@ pub(crate) fn deep_canvas_scale_label(camera: &photocraft_engine::scene::Camera)
     if !scale.is_finite() || scale <= 0.0 {
         return "Scale unavailable".into();
     }
-    if scale < 100_000.0 { format!("Zoom {scale:.2}×") } else { format!("Zoom {scale:.1e}×") }
+    if scale < 100_000.0 {
+        format!("Zoom {scale:.2}×")
+    } else if scale < 1_000_000.0 {
+        let k = scale / 1_000.0;
+        if (k * 10.0).round() < 10_000.0 { format_si_zoom(k, "k") } else { "Zoom 1M×".into() }
+    } else if scale < 1_000_000_000.0 {
+        let m = scale / 1_000_000.0;
+        if (m * 10.0).round() < 10_000.0 { format_si_zoom(m, "M") } else { "Zoom 1B×".into() }
+    } else if scale < 1_000_000_000_000.0 {
+        let b = scale / 1_000_000_000.0;
+        if (b * 10.0).round() < 10_000.0 { format_si_zoom(b, "B") } else { format!("Zoom {scale:.1e}×") }
+    } else {
+        format!("Zoom {scale:.1e}×")
+    }
 }
 
 /// Return directly to the Komaphone drawing workroom from Gallery, Canvases, Shared canvases,
@@ -451,6 +471,12 @@ fn brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                             ui.separator();
                             ui.label("Strength");
                             smudge_changed |= percent(ui, &mut smudge.smudge_length);
+                            let mut blur_strength = smudge.effective_blur_strength();
+                            ui.label("Blur");
+                            if percent(ui, &mut blur_strength) {
+                                smudge.blur_strength = Some(blur_strength);
+                                smudge_changed = true;
+                            }
                             ui.label("Radius");
                             smudge_changed |= percent(ui, &mut smudge.smudge_radius);
                             ui.label("Color");
@@ -733,4 +759,36 @@ fn drafts_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         });
     });
     app.ui.komaphone.drafts_open = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deep_canvas_scale_label;
+    use photocraft_engine::scene::{Camera, CanvasId, RegionKey, Wide};
+
+    fn cam(depth: u8, zoom: f64) -> Camera {
+        Camera {
+            canvas: CanvasId::new("00000000000000000000000000000001").unwrap(),
+            region: RegionKey { depth, ..RegionKey::default() },
+            offset: [Wide(0), Wide(0)],
+            zoom,
+        }
+    }
+
+    #[test]
+    fn deep_canvas_scale_label_formats_si_suffixes_k_m_b_before_scientific() {
+        assert_eq!(deep_canvas_scale_label(&cam(0, 1.0)), "Zoom 1.00×");
+        assert_eq!(deep_canvas_scale_label(&cam(1, 999.99)), "Zoom 99999.00×");
+        assert_eq!(deep_canvas_scale_label(&cam(2, 10.0)), "Zoom 100k×");
+        assert_eq!(deep_canvas_scale_label(&cam(2, 15.0)), "Zoom 150k×");
+        assert_eq!(deep_canvas_scale_label(&cam(2, 15.24)), "Zoom 152.4k×");
+        assert_eq!(deep_canvas_scale_label(&cam(3, 1.0)), "Zoom 1M×");
+        assert_eq!(deep_canvas_scale_label(&cam(3, 1.5)), "Zoom 1.5M×");
+        assert_eq!(deep_canvas_scale_label(&cam(4, 12.0)), "Zoom 1.2B×");
+        assert_eq!(deep_canvas_scale_label(&cam(6, 1.0)), "Zoom 1.0e12×");
+        assert_eq!(deep_canvas_scale_label(&cam(0, 0.0)), "Scale unavailable");
+        assert_eq!(deep_canvas_scale_label(&cam(0, -1.0)), "Scale unavailable");
+        assert_eq!(deep_canvas_scale_label(&cam(0, f64::NAN)), "Scale unavailable");
+        assert_eq!(deep_canvas_scale_label(&cam(200, 1.0)), "Scale unavailable");
+    }
 }

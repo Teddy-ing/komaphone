@@ -48,6 +48,8 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
             inflight: false,
             next_poll: now,
             network_after: now,
+            retry_failures: 0,
+            retry_jitter_seq: 0,
             cached_directory: None,
             directory_start: None,
             directory_scan: None,
@@ -662,6 +664,8 @@ fn pending_cache_stays_consistent_across_enqueue_ack_and_restart() {
         inflight: false,
         next_poll: Instant::now(),
         network_after: Instant::now(),
+        retry_failures: 0,
+        retry_jitter_seq: 0,
         cached_directory: None,
         directory_start: None,
         directory_scan: None,
@@ -754,4 +758,227 @@ fn accept_code_installs_replica_and_grant() {
         .unwrap();
     assert!(state.replicas.contains_key(&invited_canvas));
     assert_eq!(state.queue.cached_grant(state.lease().unwrap(), invited_canvas).unwrap(), Some((1, 1)));
+}
+
+#[test]
+fn append_preempts_background_get_prefs_and_fetch_media() {
+    use photocraft_scene::{
+        RegionKey, Srgba,
+        shared::{PatchId, PatchKind, RasterPatch},
+    };
+
+    let (_root, mut state, canvas) = fixture();
+    let owner = state.lease().unwrap().scope().profile;
+    let other_canvas = CanvasId::new(&format!("{:032x}", 444)).unwrap();
+    let bg_hash1 = AssetHash::new(&"a".repeat(64)).unwrap();
+    let bg_hash2 = AssetHash::new(&"b".repeat(64)).unwrap();
+    let active_hash = AssetHash::new(&"c".repeat(64)).unwrap();
+
+    // Seed background housekeeping ahead of interactive mutations.
+    state.command(1, Command::Request(Action::GetPrefs { canvas })).unwrap();
+    state.command(2, Command::Request(Action::List { after: None, limit: 128 })).unwrap();
+    state.command(3, Command::Request(Action::FetchMedia { canvas: other_canvas, hash: bg_hash1, offset: 0 })).unwrap();
+    state.requests.push_back((4, Action::Info { canvas: other_canvas }));
+    assert!(state.patch_lane.enqueue_download(0, other_canvas, bg_hash2, false));
+
+    // User queues an interactive stroke on the active canvas.
+    state.command(10, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 101) } }).unwrap();
+    let (sender, jobs) = mpsc::sync_channel(4);
+    state.schedule(&sender).unwrap();
+    let job1 = jobs.try_recv().expect("Append must be scheduled immediately");
+    assert!(matches!(job1.action, Action::Append { ref operation } if operation.canvas == canvas), "expected Append, got {:?}", job1.action);
+
+    // Acknowledge Append and verify active-canvas UploadPatchChunk also preempts background work.
+    assert!(matches!(job1.action, Action::Append { .. }));
+    let Action::Append { operation: op1 } = job1.action else {
+        return;
+    };
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: Action::Append { operation: op1.clone() },
+            result: Ok(Response::Accepted { event: Box::new(AcceptedOp { revision: 1, op: op1 }) }),
+        })
+        .unwrap();
+
+    let blob = vec![7u8; 32];
+    let patch_hash = AssetHash::new(&patch::sha256_hex(&blob)).unwrap();
+    let patch = RasterPatch {
+        id: PatchId::new(&format!("{:032x}", 202)).unwrap(),
+        canvas,
+        owner,
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [0.0, 0.0],
+        width: 4.0,
+        height: 4.0,
+        pixel_w: 2,
+        pixel_h: 2,
+        kind: PatchKind::Fill { color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] }, mask_asset: patch_hash, mask_byte_len: blob.len() as u64 },
+    };
+    state.command(11, Command::AddPatch { canvas, patch: Box::new(patch), blobs: vec![(patch_hash, blob.clone())] }).unwrap();
+    state.schedule(&sender).unwrap();
+    let job2 = jobs.try_recv().expect("UploadPatchChunk must preempt background requests");
+    assert!(
+        matches!(job2.action, Action::UploadPatchChunk { canvas: c, hash, .. } if c == canvas && hash == patch_hash),
+        "expected UploadPatchChunk, got {:?}",
+        job2.action
+    );
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: job2.action,
+            result: Ok(Response::PatchChunk { complete: true, received_bytes: blob.len() as u64 }),
+        })
+        .unwrap();
+
+    // Upload the AddPatch op itself while a non-active FetchMedia transfer is parked mid-download.
+    state.patch_lane.active_download =
+        Some(patch::PatchDownloadState { canvas: other_canvas, hash: bg_hash2, sequences: Vec::new(), bytes: vec![1, 2, 3], expected_total: Some(128) });
+    state.schedule(&sender).unwrap();
+    let job3 = jobs.try_recv().expect("AddPatch Append must preempt stalled non-active active_download");
+    assert!(matches!(job3.action, Action::Append { .. }), "expected Append for AddPatch, got {:?}", job3.action);
+    let Action::Append { operation: op2 } = job3.action else {
+        return;
+    };
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: Action::Append { operation: op2.clone() },
+            result: Ok(Response::Accepted { event: Box::new(AcceptedOp { revision: 2, op: op2 }) }),
+        })
+        .unwrap();
+
+    // Explicit active-canvas ReadPatchBlob preempts background GetPrefs/List and non-active active_download.
+    state.command(12, Command::ReadPatchBlob { canvas, hash: active_hash }).unwrap();
+    state.schedule(&sender).unwrap();
+    let job4 = jobs.try_recv().expect("Active ReadPatchBlob must preempt GetPrefs/List");
+    assert!(
+        matches!(job4.action, Action::FetchMedia { canvas: c, hash, offset: 0 } if c == canvas && hash == active_hash),
+        "expected active FetchMedia, got {:?}",
+        job4.action
+    );
+    assert!(
+        state
+            .reply(Reply {
+                generation: state.generation,
+                sequence: 12,
+                action: job4.action,
+                result: Err(Error::Rejected { code: "invalid".into(), message: "skip".into() }),
+            })
+            .is_err()
+    );
+
+    // Once interactive work is empty, background housekeeping drains cleanly.
+    state.network_after = Instant::now();
+    state.schedule(&sender).unwrap();
+    let job5 = jobs.try_recv().expect("Background GetPrefs should drain after interactive queue");
+    assert!(matches!(job5.action, Action::GetPrefs { canvas: c } if c == canvas), "expected GetPrefs, got {:?}", job5.action);
+}
+
+#[test]
+fn transient_error_uses_jittered_250ms_500ms_2s_backoff_and_409_still_quarantines() {
+    let (_root, mut state, canvas) = fixture();
+    let owner = state.lease().unwrap().scope().profile;
+    let lease = state.lease().unwrap().clone();
+
+    state.command(10, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 1) } }).unwrap();
+    let (sender, jobs) = mpsc::sync_channel(4);
+
+    let expected_ranges = [
+        (Duration::from_millis(200), Duration::from_millis(300)),
+        (Duration::from_millis(400), Duration::from_millis(600)),
+        (Duration::from_millis(1600), Duration::from_millis(2400)),
+        (Duration::from_millis(1600), Duration::from_millis(2400)),
+    ];
+
+    let mut op1_saved = None;
+    for (idx, (min_d, max_d)) in expected_ranges.into_iter().enumerate() {
+        state.network_after = Instant::now();
+        state.schedule(&sender).unwrap();
+        let job = jobs.try_recv().expect("pending Append must schedule when cooldown elapsed");
+        assert!(matches!(job.action, Action::Append { .. }), "expected Append, got {:?}", job.action);
+        let Action::Append { ref operation } = job.action else {
+            return;
+        };
+        op1_saved = Some(operation.clone());
+
+        let before = Instant::now();
+        let err = state.reply(Reply { generation: state.generation, sequence: job.sequence, action: job.action, result: Err(Error::Unavailable) });
+        assert!(matches!(err, Err(Error::Unavailable)));
+        let cooldown = state.network_after.saturating_duration_since(before);
+        assert!(
+            cooldown >= min_d && cooldown <= max_d.saturating_add(Duration::from_millis(25)),
+            "attempt {idx} cooldown {cooldown:?} outside expected [{min_d:?}, {max_d:?}]"
+        );
+        // While still inside cooldown window, schedule() must not emit a job.
+        state.schedule(&sender).unwrap();
+        assert!(jobs.try_recv().is_err(), "schedule must respect active backoff cooldown");
+    }
+
+    // Any successful reply resets backoff back to 250ms (±20%).
+    let op1 = op1_saved.unwrap();
+    state
+        .reply(Reply {
+            generation: state.generation,
+            sequence: 0,
+            action: Action::Append { operation: op1.clone() },
+            result: Ok(Response::Accepted { event: Box::new(AcceptedOp { revision: 1, op: op1 }) }),
+        })
+        .unwrap();
+    assert_eq!(state.retry_failures, 0);
+
+    state.command(11, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 2) } }).unwrap();
+    state.network_after = Instant::now();
+    state.schedule(&sender).unwrap();
+    let job_reset = jobs.try_recv().unwrap();
+    let before_reset = Instant::now();
+    assert!(
+        state
+            .reply(Reply { generation: state.generation, sequence: job_reset.sequence, action: job_reset.action.clone(), result: Err(Error::Unavailable) })
+            .is_err()
+    );
+    let reset_cooldown = state.network_after.saturating_duration_since(before_reset);
+    assert!(
+        reset_cooldown >= Duration::from_millis(200) && reset_cooldown <= Duration::from_millis(325),
+        "post-success backoff must reset to 250ms (±20%), got {reset_cooldown:?}"
+    );
+
+    // Terminal 409 Conflict / sequence mismatch quarantines immediately with no retry loop.
+    state.network_after = Instant::now();
+    state.schedule(&sender).unwrap();
+    let conflict_job = jobs.try_recv().unwrap();
+    assert!(matches!(conflict_job.action, Action::Append { .. }));
+    let Action::Append { operation: op2 } = conflict_job.action.clone() else {
+        return;
+    };
+    let conflict_err = state.reply(Reply {
+        generation: state.generation,
+        sequence: conflict_job.sequence,
+        action: conflict_job.action,
+        result: Err(Error::Rejected { code: "conflict".into(), message: "409 sequence mismatch".into() }),
+    });
+    assert!(matches!(conflict_err, Err(Error::Rejected { ref code, .. }) if code == "conflict"));
+    assert!(state.queue.pending(&lease, 10).unwrap().is_empty(), "409 must quarantine op out of pending");
+    let recovered = state.queue.recovery(&lease, 10).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].operation, op2);
+    assert_eq!(recovered[0].reason, RecoveryReason::Conflict);
+    assert!(state.requests.iter().any(|(_, a)| matches!(a, Action::Info { canvas: c } if *c == canvas)));
+
+    // Terminal AccessRemoved (unauthorized) revokes and quarantines without retry loop.
+    state.reply(info_reply(&state, canvas, 0)).unwrap();
+    state.requests.clear();
+    let err = state.reply(Reply {
+        generation: state.generation,
+        sequence: 0,
+        action: Action::Info { canvas },
+        result: Err(Error::Rejected { code: "unauthorized".into(), message: "AccessRemoved".into() }),
+    });
+    assert!(matches!(err, Err(Error::Rejected { ref code, .. }) if code == "unauthorized"));
+    assert!(state.outbound.iter().any(|ev| matches!(ev, Event::Revoked { canvas: c } if *c == canvas)));
+    assert!(!state.replicas.contains_key(&canvas));
 }

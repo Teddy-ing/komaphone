@@ -410,12 +410,26 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             // Overwrite the preset the current brush was picked from (Photoshop's "update the
             // selected brush"): no new preset, the brush keeps its place in the list.
-            let current = app.session.tools.current_preset.clone().filter(|n| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
-            let update =
-                ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "check", 24.0, false, tl!("Update the current brush with these settings"))).inner;
-            update.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, current.is_some(), "Update the current brush with these settings"));
+            let current = app
+                .session
+                .tools
+                .current_preset
+                .clone()
+                .and_then(|n| app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(&n)).map(|p| (p.name.clone(), p.builtin)));
+            let is_builtin = current.as_ref().is_some_and(|(_, builtin)| *builtin);
+            let tooltip =
+                if is_builtin { tl!("Save a copy of this built-in brush with these settings") } else { tl!("Update the current brush with these settings") };
+            let update = ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "check", 24.0, false, tooltip)).inner;
+            update.widget_info(|| {
+                let label = if is_builtin { "Save as copy…" } else { "Update the current brush with these settings" };
+                egui::WidgetInfo::labeled(egui::Role::Button, current.is_some(), label)
+            });
             if update.clicked() {
-                run_or_status(app, "brush.presets.update", json!({ "brush": serde_json::to_value(&b).unwrap_or(Value::Null) }));
+                if let Some((name, true)) = current {
+                    crate::brush_preset_dialog::open_save_as_copy(app, &name, Some(&b));
+                } else {
+                    run_or_status(app, "brush.presets.update", json!({ "brush": serde_json::to_value(&b).unwrap_or(Value::Null) }));
+                }
             }
         });
     });
@@ -470,23 +484,34 @@ fn color_smudge_section(ui: &mut egui::Ui, b: &mut BrushSettings) {
             changed |= all_resp.changed();
         });
         ui.add_space(2.0);
+        let mut slider_row = |ui: &mut egui::Ui, label: &str, value: &mut f32, id: &str| {
+            ui.label(egui::RichText::new(label).color(t.text_dim).size(11.5));
+            let mut pct = (*value * 100.0).round();
+            let sl = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
+            let dv = ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).speed(1.0).max_decimals(0).suffix("%"));
+            let field_changed = sl.changed() || dv.changed();
+            crate::komaphone_workspace::remember(ui, id, &sl.union(dv));
+            if field_changed {
+                *value = (pct / 100.0).clamp(0.0, 1.0);
+                changed = true;
+            }
+        };
         ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 62.0;
-            for (label, field, id) in [
-                ("Smudge Length", &mut s.smudge_length, "brushSettings.colorSmudge.length"),
-                ("Smudge Radius", &mut s.smudge_radius, "brushSettings.colorSmudge.radius"),
-                ("Color Rate", &mut s.color_rate, "brushSettings.colorSmudge.colorRate"),
-            ] {
-                ui.label(egui::RichText::new(label).color(t.text_dim).size(11.5));
-                let mut pct = (*field * 100.0).round();
-                let sl = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false));
-                let dv = ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).speed(1.0).max_decimals(0).suffix("%"));
-                let field_changed = sl.changed() || dv.changed();
-                crate::komaphone_workspace::remember(ui, id, &sl.union(dv));
-                if field_changed {
-                    *field = (pct / 100.0).clamp(0.0, 1.0);
-                    changed = true;
-                }
+            ui.spacing_mut().slider_width = 92.0;
+            slider_row(ui, "Smudge Length", &mut s.smudge_length, "brushSettings.colorSmudge.length");
+            ui.add_space(8.0);
+            slider_row(ui, "Smudge Radius", &mut s.smudge_radius, "brushSettings.colorSmudge.radius");
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 92.0;
+            slider_row(ui, "Color Rate", &mut s.color_rate, "brushSettings.colorSmudge.colorRate");
+            ui.add_space(8.0);
+            let mut blur = s.effective_blur_strength();
+            let prev_blur = blur;
+            slider_row(ui, "Blur Strength", &mut blur, "brushSettings.colorSmudge.blurStrength");
+            if (blur - prev_blur).abs() > f32::EPSILON {
+                s.blur_strength = Some(blur);
             }
         });
         if changed && s != current {

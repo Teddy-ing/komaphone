@@ -114,11 +114,18 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Rename preset `i` (shared by Brush Settings and Edit › Presets › Preset Manager): refuses a
-/// name another preset has (case-insensitively), makes the preset the user's and keeps the
-/// current preset pointing at it.
+/// name another preset has (case-insensitively) or a built-in name shadowed by a user preset,
+/// makes the preset the user's and keeps the current preset pointing at it.
 pub(crate) fn rename_at(s: &mut Session, i: usize, new: &str, cmd: &str) -> Result<()> {
-    if index_of(&s.tools.presets, new).is_some_and(|j| j != i) {
+    if let Some(existing) = index_of(&s.tools.presets, new).filter(|&j| j != i).and_then(|j| s.tools.presets.get(j)) {
+        if existing.builtin {
+            return Err(bad(cmd, format!("cannot overwrite built-in preset `{}`", existing.name)));
+        }
         return Err(bad(cmd, format!("a brush preset named `{new}` already exists")));
+    }
+    let is_user_preset = s.tools.presets.get(i).is_some_and(|pr| !pr.builtin);
+    if is_user_preset && photocraft_paint::presets::builtin().iter().any(|b| b.name.eq_ignore_ascii_case(new)) {
+        return Err(bad(cmd, format!("cannot shadow built-in preset `{new}`")));
     }
     let pr = s.tools.presets.get_mut(i).ok_or_else(|| bad(cmd, "no such preset"))?;
     if pr.name != new {

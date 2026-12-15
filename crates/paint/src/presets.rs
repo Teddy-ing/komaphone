@@ -453,7 +453,14 @@ pub fn blender_presets() -> Vec<BrushPreset> {
                 size: 48.0,
                 hardness: 0.0,
                 spacing: 0.12,
-                smudge: Some(SmudgeSettings { mode: SmudgeMode::Blur, smudge_length: 0.55, smudge_radius: 0.85, color_rate: 0.0, sample_all_layers: false }),
+                smudge: Some(SmudgeSettings {
+                    mode: SmudgeMode::Blur,
+                    smudge_length: 0.25,
+                    smudge_radius: 0.85,
+                    color_rate: 0.0,
+                    blur_strength: Some(0.80),
+                    sample_all_layers: false,
+                }),
                 ..base.clone()
             },
         ),
@@ -463,7 +470,14 @@ pub fn blender_presets() -> Vec<BrushPreset> {
                 size: 40.0,
                 hardness: 0.35,
                 spacing: 0.08,
-                smudge: Some(SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.72, smudge_radius: 0.45, color_rate: 0.0, sample_all_layers: false }),
+                smudge: Some(SmudgeSettings {
+                    mode: SmudgeMode::Dulling,
+                    smudge_length: 0.72,
+                    smudge_radius: 0.45,
+                    color_rate: 0.0,
+                    blur_strength: None,
+                    sample_all_layers: false,
+                }),
                 ..base.clone()
             },
         ),
@@ -480,6 +494,7 @@ pub fn blender_presets() -> Vec<BrushPreset> {
                     smudge_length: 0.88,
                     smudge_radius: 0.15,
                     color_rate: 0.0,
+                    blur_strength: None,
                     sample_all_layers: false,
                 }),
                 ..base.clone()
@@ -497,6 +512,7 @@ pub fn blender_presets() -> Vec<BrushPreset> {
                     smudge_length: 0.68,
                     smudge_radius: 0.35,
                     color_rate: 0.0,
+                    blur_strength: None,
                     sample_all_layers: false,
                 }),
                 ..base.clone()
@@ -517,6 +533,7 @@ pub fn blender_presets() -> Vec<BrushPreset> {
                     smudge_length: 0.85,
                     smudge_radius: 0.10,
                     color_rate: 0.0,
+                    blur_strength: None,
                     sample_all_layers: false,
                 }),
                 ..base
@@ -598,5 +615,17 @@ mod tests {
             }
         }
         assert!(peaks >= 3, "horizontal Rake stroke must render separated parallel bristle tracks, got {peaks} peaks");
+    }
+
+    #[test]
+    fn blender_blur_preset_decouples_blur_strength_from_smudge_length() {
+        let presets = blender_presets();
+        let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Blender Blur", "Blender Basic", "Blender Knife Edge", "Blender Textured Soft", "Blender Rake"]);
+        assert!(presets.iter().all(|p| p.builtin));
+        let blur = find(&presets, "Blender Blur").unwrap().brush.smudge.unwrap();
+        assert_eq!(blur.mode, SmudgeMode::Blur);
+        assert!(blur.blur_strength.is_some_and(|v| v >= 0.70));
+        assert!(blur.smudge_length < 0.40);
     }
 }

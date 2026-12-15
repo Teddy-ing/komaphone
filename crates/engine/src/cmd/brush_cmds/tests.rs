@@ -370,6 +370,7 @@ fn presets_save_appends_at_the_end_and_update_overwrites_in_place() {
     assert_eq!(s.tools.current_preset.as_deref(), Some("Chalk"));
     let n = s.tools.presets.len();
     let chalk_at = s.tools.presets.iter().position(|p| p.name == "Chalk").unwrap();
+    let chalk_orig_size = s.tools.presets[chalk_at].brush.size;
     // A new preset appends at the end, picked preset or not.
     s.execute("brush.presets.save", json!({"name": "Mine"})).unwrap();
     assert_eq!(s.tools.presets.last().unwrap().name, "Mine");
@@ -378,18 +379,33 @@ fn presets_save_appends_at_the_end_and_update_overwrites_in_place() {
     // A reset clears the picked preset.
     s.execute("tools.setBrush", json!({"reset": true})).unwrap();
     assert_eq!(s.tools.current_preset, None);
-    // Editing the brush keeps the picked preset current; update overwrites it in place.
+    // Editing a picked built-in keeps it current, but update and colliding save must refuse to
+    // overwrite built-in "Chalk"; saving "Chalk Copy" succeeds and updates in place.
     s.execute("tools.setBrush", json!({"preset": "Chalk"})).unwrap();
     s.execute("tools.setBrush", json!({"size": 55})).unwrap();
     assert_eq!(s.tools.current_preset.as_deref(), Some("Chalk"));
-    let r = s.execute("brush.presets.update", json!({})).unwrap();
-    assert_eq!(r["name"], "Chalk");
-    assert_eq!(s.tools.presets.len(), n + 2, "no new preset (the two saves added two)");
-    assert_eq!(s.tools.presets.iter().position(|p| p.name == "Chalk"), Some(chalk_at));
+    let err = s.execute("brush.presets.update", json!({})).unwrap_err().to_string();
+    assert!(err.contains("Save as copy"), "{err}");
+    assert!(s.execute("brush.presets.save", json!({"name": "Chalk"})).is_err());
+    assert!(s.execute("brush.presets.save", json!({"name": "chalk"})).is_err());
     let chalk = s.tools.presets.iter().find(|p| p.name == "Chalk").unwrap();
-    assert_eq!(chalk.brush.size, 55.0);
-    assert!(!chalk.builtin, "an updated built-in becomes the user's preset");
-    // A named update of another preset.
+    assert_eq!((chalk.builtin, chalk.brush.size), (true, chalk_orig_size));
+    assert_eq!(s.tools.presets.iter().position(|p| p.name == "Chalk"), Some(chalk_at));
+
+    // Saving a copy succeeds and selects it; updating that user preset overwrites in place.
+    s.execute("brush.presets.save", json!({"name": "Chalk Copy"})).unwrap();
+    assert_eq!(s.tools.current_preset.as_deref(), Some("Chalk Copy"));
+    let copy_at = s.tools.presets.iter().position(|p| p.name == "Chalk Copy").unwrap();
+    assert_eq!(s.tools.presets.len(), n + 3);
+    s.execute("tools.setBrush", json!({"size": 61})).unwrap();
+    let r = s.execute("brush.presets.update", json!({})).unwrap();
+    assert_eq!(r["name"], "Chalk Copy");
+    assert_eq!(s.tools.presets.len(), n + 3, "update writes in place without adding a preset");
+    assert_eq!(s.tools.presets.iter().position(|p| p.name == "Chalk Copy"), Some(copy_at));
+    let copy = s.tools.presets.iter().find(|p| p.name == "Chalk Copy").unwrap();
+    assert_eq!((copy.builtin, copy.brush.size), (false, 61.0));
+
+    // A named update of another user preset.
     s.execute("brush.presets.update", json!({"name": "Mine", "brush": {"size": 9}})).unwrap();
     assert_eq!(s.tools.presets.iter().find(|p| p.name == "Mine").unwrap().brush.size, 9.0);
     // Errors: no such preset, and no preset to update after a reset.
@@ -401,6 +417,33 @@ fn presets_save_appends_at_the_end_and_update_overwrites_in_place() {
     s.execute("brush.presets.delete", json!({"name": "Chalk"})).unwrap();
     assert_eq!(s.tools.current_preset, None);
     assert!(s.execute("brush.presets.update", json!({})).is_err());
+}
+
+#[test]
+fn brush_presets_save_and_update_reject_builtin_overwrite_without_panic() {
+    let mut s = session(20, 20);
+    let soft_orig = s.tools.presets.iter().find(|p| p.name == "Soft Round").unwrap().clone();
+    assert!(soft_orig.builtin);
+    s.execute("tools.setBrush", json!({"preset": "Soft Round", "size": 99})).unwrap();
+    assert!(s.execute("brush.presets.update", json!({})).is_err());
+    assert!(s.execute("brush.presets.update", json!({"name": "soft round", "brush": {"size": 44}})).is_err());
+    assert!(s.execute("brush.presets.save", json!({"name": "Soft Round"})).is_err());
+    assert!(s.execute("brush.presets.save", json!({"name": "soft round"})).is_err());
+    // defineFromSelection must also refuse overwriting a built-in preset.
+    s.edit("setup", |doc, active| {
+        doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(Rect::new(2, 2, 8, 8), &[0.0, 0.0, 0.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.rect", json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+    assert!(s.execute("brush.defineFromSelection", json!({"name": "Soft Round"})).is_err());
+    // Built-in Soft Round remains unchanged.
+    assert_eq!(s.tools.presets.iter().find(|p| p.name == "Soft Round").unwrap(), &soft_orig);
+    // User preset cannot be renamed onto a built-in name (neither active nor deleted).
+    s.execute("brush.presets.save", json!({"name": "User Brush"})).unwrap();
+    assert!(s.execute("brush.presets.rename", json!({"name": "User Brush", "newName": "Soft Round"})).is_err());
+    s.execute("brush.presets.delete", json!({"name": "Chalk"})).unwrap();
+    assert!(s.execute("brush.presets.rename", json!({"name": "User Brush", "newName": "Chalk"})).is_err());
 }
 
 #[test]

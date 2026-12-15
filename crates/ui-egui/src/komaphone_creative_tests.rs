@@ -845,7 +845,14 @@ mod visual_captures {
                     harness.event(Event::PointerMoved(end));
                     harness.step();
                     harness.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-                    harness.run_steps(4);
+                    for _ in 0..50 {
+                        harness.step();
+                        if !harness.state().world_render.has_live_blender() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    harness.run_steps(2);
                 }
                 assert_eq!(harness.state().session.worlds.active.as_ref().unwrap().display.patches.len(), 5, "{tag}: expected 5 blend patches");
 

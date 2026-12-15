@@ -4,11 +4,13 @@
 use std::collections::BTreeMap;
 
 use photocraft_engine::scene::Viewport;
-use photocraft_engine::scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, WorldRect, world_rect_to_screen};
+use photocraft_engine::scene::spatial::{GPU_LAYERS_CONSERVATIVE, TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, WorldRect, world_rect_to_screen};
 use photocraft_engine::world_tiles::TileBudget;
 
 use super::Result;
 
+pub const OVERVIEW_PIN_CAP_DESKTOP: usize = 16;
+pub const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 6;
 pub(super) const ALIGNED_ROW_BYTES: u32 = (TILE_PHYSICAL * 4).next_multiple_of(256);
 pub(super) const STAGING_TILE_BYTES: usize = (ALIGNED_ROW_BYTES * TILE_PHYSICAL) as usize;
 
@@ -32,19 +34,26 @@ pub(super) struct SlotMeta {
     pub kind: SlotKind,
     pub dynamic_sig: u64,
     pub provisional: bool,
+    pub pinned_overview: bool,
 }
 
 /// Manages `N` (`256` desktop / `128` conservative) array layers of the `260×260×N`
 /// GPU tile texture array with protected coarse-fallback and dynamic partitions.
 pub(super) struct TileAtlas {
     budget: TileBudget,
+    pinned_overview_cap: usize,
     slots: Vec<Option<SlotMeta>>,
     lookup: BTreeMap<(TileKey, bool), u32>,
 }
 
 impl TileAtlas {
     pub fn new(budget: TileBudget) -> Self {
-        Self { budget, slots: vec![None; budget.gpu_layers as usize], lookup: BTreeMap::new() }
+        let pinned_overview_cap = if budget.gpu_layers <= GPU_LAYERS_CONSERVATIVE || budget.reserved_fallback_slots < OVERVIEW_PIN_CAP_DESKTOP {
+            OVERVIEW_PIN_CAP_CONSERVATIVE
+        } else {
+            OVERVIEW_PIN_CAP_DESKTOP
+        };
+        Self { budget, pinned_overview_cap, slots: vec![None; budget.gpu_layers as usize], lookup: BTreeMap::new() }
     }
 
     pub fn clear(&mut self) {
@@ -96,6 +105,59 @@ impl TileAtlas {
         }
     }
 
+    #[cfg(test)]
+    pub fn overview_pin_cap(&self) -> usize {
+        self.pinned_overview_cap
+    }
+
+    pub fn pinned_overview_count(&self) -> usize {
+        self.slots.iter().flatten().filter(|s| s.pinned_overview).count()
+    }
+
+    pub fn set_overview_pin_cap(&mut self, cap: usize) {
+        self.pinned_overview_cap = cap;
+        let mut pinned: Vec<(u64, usize)> =
+            self.slots.iter().enumerate().filter_map(|(idx, s)| s.as_ref().filter(|m| m.pinned_overview).map(|m| (m.last_frame, idx))).collect();
+        if pinned.len() > cap {
+            pinned.sort_unstable();
+            let to_unpin = pinned.len() - cap;
+            for &(_, idx) in pinned.iter().take(to_unpin) {
+                if let Some(Some(meta)) = self.slots.get_mut(idx) {
+                    meta.pinned_overview = false;
+                }
+            }
+        }
+    }
+
+    pub fn mark_overview_pinned(&mut self, tile: TileKey, scope_gen: u64, pinned: bool) -> bool {
+        let Some(&layer) = self.lookup.get(&(tile, false)) else {
+            return false;
+        };
+        let Some(Some(existing)) = self.slots.get(layer as usize) else {
+            return false;
+        };
+        if existing.scope_gen != scope_gen {
+            return false;
+        }
+        if !pinned {
+            if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
+                meta.pinned_overview = false;
+            }
+            return true;
+        }
+        if existing.pinned_overview {
+            return true;
+        }
+        if self.pinned_overview_count() >= self.pinned_overview_cap {
+            return false;
+        }
+        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
+            meta.pinned_overview = true;
+            return true;
+        }
+        false
+    }
+
     /// Allocate or reuse a GPU texture array layer for `(tile, dynamic)`.
     /// Never evicts a layer touched during `frame`; protects reserved fallback and dynamic quotas.
     #[allow(clippy::too_many_arguments)]
@@ -109,7 +171,7 @@ impl TileAtlas {
         layers_vis_gen: u64,
         frame: u64,
     ) -> Option<u32> {
-        let meta = SlotMeta {
+        let mut meta = SlotMeta {
             tile,
             dynamic,
             validated_seq,
@@ -121,9 +183,12 @@ impl TileAtlas {
             kind,
             dynamic_sig: 0,
             provisional: false,
+            pinned_overview: false,
         };
         if let Some(&existing) = self.lookup.get(&(tile, dynamic)) {
             if let Some(slot) = self.slots.get_mut(existing as usize) {
+                let keep_pin = !dynamic && slot.as_ref().is_some_and(|old| old.scope_gen == scope_gen && old.pinned_overview);
+                meta.pinned_overview = keep_pin;
                 *slot = Some(meta);
             }
             return Some(existing);
@@ -165,20 +230,26 @@ impl TileAtlas {
                 continue;
             }
             // Lower priority tier = preferred eviction victim.
-            let tier = match meta.kind {
-                SlotKind::Static => 0u8,
-                SlotKind::Dynamic => {
-                    if incoming == SlotKind::Dynamic || dynamic_count > self.budget.reserved_dynamic_slots {
-                        1
-                    } else {
-                        3
+            // Pinned coarse overview slots stay protected above all unpinned slots and are only
+            // evicted as an absolute last resort when every unpinned slot is locked in `frame`.
+            let tier = if meta.pinned_overview {
+                5u8
+            } else {
+                match meta.kind {
+                    SlotKind::Static => 0u8,
+                    SlotKind::Dynamic => {
+                        if incoming == SlotKind::Dynamic || dynamic_count > self.budget.reserved_dynamic_slots {
+                            1
+                        } else {
+                            3
+                        }
                     }
-                }
-                SlotKind::CoarseFallback => {
-                    if incoming == SlotKind::CoarseFallback || fallback_count > self.budget.reserved_fallback_slots {
-                        2
-                    } else {
-                        4
+                    SlotKind::CoarseFallback => {
+                        if incoming == SlotKind::CoarseFallback || fallback_count > self.budget.reserved_fallback_slots {
+                            2
+                        } else {
+                            4
+                        }
                     }
                 }
             };

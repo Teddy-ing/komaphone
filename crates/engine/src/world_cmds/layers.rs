@@ -1,4 +1,6 @@
 //! Shared-canvas 8-layer management, raster patch commit, and bounded Paint Bucket commands.
+use std::sync::Arc;
+
 use base64::Engine;
 use photocraft_scene::Srgba;
 use photocraft_scene::shared::LAYER_COUNT;
@@ -75,18 +77,18 @@ struct AddPatchParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct PaintBucketParams {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    scale: Option<f64>,
-    color: Option<Srgba>,
-    tolerance: Option<u8>,
-    expand: Option<u8>,
-    anti_alias: Option<bool>,
-    sample_all_layers: Option<bool>,
-    layer: Option<u8>,
+pub(crate) struct PaintBucketParams {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale: Option<f64>,
+    pub(crate) color: Option<Srgba>,
+    pub(crate) tolerance: Option<u8>,
+    pub(crate) expand: Option<u8>,
+    pub(crate) anti_alias: Option<bool>,
+    pub(crate) sample_all_layers: Option<bool>,
+    pub(crate) layer: Option<u8>,
 }
 
 fn parse_add_patch(value: &Value) -> Result<AddPatchParams> {
@@ -145,6 +147,15 @@ fn validate_order_permutation(order: &[u8; LAYER_COUNT]) -> Result<()> {
 }
 
 fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
+    let prepared_index = s.worlds.active.as_ref().and_then(|active_canvas| s.worlds.prepared_index_for(&active_canvas.display));
+    run_paint_bucket_with_index(s, p, prepared_index)
+}
+
+pub(crate) fn run_paint_bucket_with_index(
+    s: &mut Session,
+    p: PaintBucketParams,
+    prepared_index: Option<Arc<crate::world_tiles::WorldSceneIndex>>,
+) -> Result<Value> {
     if p.width == 0 || p.height == 0 || p.width > MAX_PATCH_SIDE || p.height > MAX_PATCH_SIDE {
         return Err(error("Paint bucket viewport must be between 1 and 2048 pixels"));
     }
@@ -172,7 +183,6 @@ fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::sync::Arc;
         let canvas = active(s)?.info.canvas;
         let profile = identity(s)?.0;
         let display = Arc::clone(&active(s)?.display);
@@ -192,7 +202,10 @@ fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
         let (layer_mask, opaque_paper, apply_layer_opacity) = if sample_all_layers { (!hidden_layers, true, true) } else { (1u8 << layer, false, false) };
 
         let rgba = {
-            let mut renderer = crate::world_media::WorldRenderer::new(&display)?;
+            let mut renderer = match prepared_index {
+                Some(index) if index.world().canvas == canvas => crate::world_media::WorldRenderer::from_index(index),
+                _ => crate::world_media::WorldRenderer::new(&display)?,
+            };
             let mut resolve = |frame: &photocraft_scene::shared::media::MediaFrame| -> Result<Vec<u8>> {
                 if let Some(bytes) = s.worlds.assets.bytes(frame)? {
                     return Ok((*bytes).clone());
@@ -206,7 +219,7 @@ fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
         };
 
         let options = crate::world_flood_fill::FloodFillOptions {
-            tolerance: p.tolerance.unwrap_or(24),
+            tolerance: p.tolerance.unwrap_or(32),
             anti_alias: p.anti_alias.unwrap_or(true),
             expand,
             sample_all_layers,
@@ -225,7 +238,7 @@ fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (expand, color, layer);
+        let _ = (expand, color, layer, prepared_index);
         Err(error("Shared canvas paint bucket requires the native app"))
     }
 }
@@ -378,4 +391,189 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             },
         ),
     ]
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::world_tiles::WorldSceneIndex;
+    use crate::worlds::{Account, Canvas, Viewer};
+    use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, WorldState};
+    use photocraft_scene::world_protocol as wire;
+    use photocraft_scene::{CanvasId, OwnerId, RegionKey, Stroke, StrokeId};
+
+    fn test_session(root: &std::path::Path, world: Arc<WorldState>, canvas: CanvasId, owner: OwnerId, dev: DeviceId) -> Session {
+        let mut session = Session::new();
+        let init = session.enable_worlds(root.join("world.db"), Default::default());
+        assert!(init.is_ok(), "enable_worlds failed in test_session: {:?}", init.err());
+        session.worlds.account = Some(Account { endpoint: "http://127.0.0.1:1".into(), profile: owner, device: dev });
+        session.worlds.selected = Some(canvas);
+        session.worlds.active = Some(Canvas {
+            info: wire::CanvasSummary {
+                canvas,
+                owner,
+                name: world.name.clone(),
+                import_origin: None,
+                initial_name: world.name.clone(),
+                revision: world.revision,
+                epoch: 1,
+                updated_ms: 0,
+            },
+            canonical: world.clone(),
+            display: world,
+            pending: 0,
+            viewer: Viewer { camera: photocraft_scene::coordinates::home(canvas), bookmarks: vec![], review: None, hidden_layers: 0, active_layer: 0 },
+            notice: None,
+        });
+        session
+    }
+
+    #[test]
+    fn paint_bucket_default_tolerance_is_32_and_reuses_prepared_world_index() {
+        let root = tempfile::tempdir().unwrap();
+        let canvas = CanvasId::new("000000000000000000000000000003b0").unwrap();
+        let owner = OwnerId::new("000000000000000000000000000003b1").unwrap();
+        let dev = DeviceId::new("000000000000000000000000000003b2").unwrap();
+
+        // 1. Default tolerance is 32: a closed black square split vertically by a diff=30 barrier
+        //    is crossed when tolerance=None (defaults to 32) and stopped when tolerance=Some(24).
+        let mut world = WorldState::new(canvas, owner, "Tolerance32".into()).unwrap();
+        let outer = Stroke {
+            id: StrokeId::new("000000000000000000000000000003b3").unwrap(),
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[-40.0, -40.0], [40.0, -40.0], [40.0, 40.0], [-40.0, 40.0], [-40.0, -40.0]],
+            width: 8.0,
+            color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            layer: 0,
+            brush: None,
+            samples: None,
+        };
+        let barrier = Stroke {
+            id: StrokeId::new("000000000000000000000000000003b4").unwrap(),
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[0.0, -40.0], [0.0, 40.0]],
+            width: 8.0,
+            // Channel diff from white (255) is ~30: crossed by default tol=32, blocked by tol=24.
+            color: Srgba { rgba: [225.0 / 255.0, 1.0, 1.0, 1.0] },
+            erase: false,
+            layer: 0,
+            brush: None,
+            samples: None,
+        };
+        for (rev, (op_id, stroke)) in [("000000000000000000000000000003b5", outer), ("000000000000000000000000000003b6", barrier)].into_iter().enumerate() {
+            world
+                .apply(&AcceptedOp {
+                    revision: (rev + 1) as u64,
+                    op: WorldOp {
+                        id: OpId::new(op_id).unwrap(),
+                        canvas,
+                        author: owner,
+                        device: dev,
+                        sequence: (rev + 1) as u64,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        let indexed_world = Arc::new(world);
+        let prepared = Arc::new(WorldSceneIndex::new(&indexed_world).unwrap());
+
+        let mut session = test_session(&root.path().join("tol"), indexed_world.clone(), canvas, owner, dev);
+        let tol24 = run_paint_bucket_with_index(
+            &mut session,
+            PaintBucketParams {
+                x: 44,
+                y: 64,
+                width: 128,
+                height: 128,
+                scale: None,
+                color: Some(Srgba { rgba: [1.0, 0.0, 0.0, 1.0] }),
+                tolerance: Some(24),
+                expand: Some(0),
+                anti_alias: Some(false),
+                sample_all_layers: Some(true),
+                layer: Some(0),
+            },
+            Some(Arc::clone(&prepared)),
+        )
+        .unwrap();
+        let bbox24 = tol24["bbox"].as_array().unwrap();
+        let x1_24 = bbox24[2].as_u64().unwrap();
+        assert!(x1_24 <= 64, "tolerance=24 must stop at diff=30 barrier (x1={x1_24})");
+
+        let mut session_default = test_session(&root.path().join("default"), indexed_world.clone(), canvas, owner, dev);
+        let tol_default = run_paint_bucket_with_index(
+            &mut session_default,
+            PaintBucketParams {
+                x: 44,
+                y: 64,
+                width: 128,
+                height: 128,
+                scale: None,
+                color: Some(Srgba { rgba: [1.0, 0.0, 0.0, 1.0] }),
+                tolerance: None,
+                expand: Some(0),
+                anti_alias: Some(false),
+                sample_all_layers: Some(true),
+                layer: Some(0),
+            },
+            Some(Arc::clone(&prepared)),
+        )
+        .unwrap();
+        let bbox_def = tol_default["bbox"].as_array().unwrap();
+        let x1_def = bbox_def[2].as_u64().unwrap();
+        assert!(x1_def > 80, "default tolerance=32 must cross diff=30 barrier into right half (x1={x1_def})");
+
+        // 2. Prove prepared_index is reused without rebuilding from display:
+        //    keep active.display completely empty while passing prepared_index containing the closed box.
+        let empty_world = Arc::new(WorldState::new(canvas, owner, "EmptyDisplay".into()).unwrap());
+        let mut session_reuse = test_session(&root.path().join("reuse"), empty_world, canvas, owner, dev);
+        let err = run_paint_bucket_with_index(
+            &mut session_reuse,
+            PaintBucketParams {
+                x: 44,
+                y: 64,
+                width: 128,
+                height: 128,
+                scale: None,
+                color: Some(Srgba { rgba: [0.0, 1.0, 0.0, 1.0] }),
+                tolerance: None,
+                expand: None,
+                anti_alias: None,
+                sample_all_layers: None,
+                layer: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Area isn't closed on screen"), "None index must use empty display: {err}");
+
+        let reused = run_paint_bucket_with_index(
+            &mut session_reuse,
+            PaintBucketParams {
+                x: 44,
+                y: 64,
+                width: 128,
+                height: 128,
+                scale: None,
+                color: Some(Srgba { rgba: [0.0, 1.0, 0.0, 1.0] }),
+                tolerance: None,
+                expand: None,
+                anti_alias: None,
+                sample_all_layers: None,
+                layer: None,
+            },
+            Some(prepared),
+        )
+        .unwrap();
+        assert_eq!(reused["filled"], true, "Some(prepared_index) must reuse WorldSceneIndex directly");
+    }
 }

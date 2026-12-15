@@ -350,7 +350,7 @@ impl WorldWorker {
             self.pause_authenticated();
             return Err(Error::Unavailable);
         }
-        let sequence = self.sequence.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Busy)?;
+        let sequence = self.sequence.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Busy)?;
         if matches!(command, Command::Access(_) | Command::Relocate { .. }) {
             self.pause_authenticated();
             self.priority.put(Envelope { sequence, ticket: self.auth_fence.ticket(), command });
@@ -371,7 +371,7 @@ impl WorldWorker {
         if !matches!(action, Action::Presence { .. } | Action::Peers { .. }) {
             return Err(other("Presence lane only accepts Presence or Peers actions"));
         }
-        let sequence = self.sequence.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Busy)?;
+        let sequence = self.sequence.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::Busy)?;
         let ticket = self.auth_fence.ticket();
         {
             let mut slot = self.presence_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -568,6 +568,8 @@ struct Coordinator {
     inflight: bool,
     next_poll: Instant,
     network_after: Instant,
+    retry_failures: u32,
+    retry_jitter_seq: u64,
     cached_directory: Option<Option<CanvasId>>,
     directory_start: Option<u64>,
     directory_scan: Option<directory::Scan>,
@@ -583,6 +585,10 @@ mod presence;
 struct RecoveryResume {
     sequence: u64,
     refreshed: bool,
+}
+struct PendingUploadPlan {
+    ready: Option<(u64, Action)>,
+    fallback_incomplete: Option<CanvasId>,
 }
 impl Coordinator {
     fn lease(&self) -> Result<&Activation> {
@@ -635,6 +641,7 @@ impl Coordinator {
             self.outbound.push_back(Event::Activated { sequence, scope: None });
         }
         self.network_after = Instant::now();
+        self.retry_failures = 0;
         Ok(())
     }
     fn cached_directory_page(&mut self) -> Result<()> {
@@ -848,6 +855,7 @@ impl Coordinator {
                 self.patch_lane.failed_downloads.clear();
                 self.network_after = Instant::now();
                 self.next_poll = Instant::now();
+                self.retry_failures = 0;
                 Ok(())
             }
         }
@@ -1071,8 +1079,39 @@ impl Coordinator {
             self.checkpoint_transfers.remove(canvas);
         }
         self.fail_resume_for_action(action, sequence, &error.to_string());
-        self.network_after = Instant::now() + Duration::from_secs(2);
+        if !Self::is_terminal_error(&error) {
+            let delay = self.next_transient_backoff(sequence);
+            self.network_after = Instant::now() + delay;
+        }
         Err(error)
+    }
+
+    fn is_terminal_error(error: &Error) -> bool {
+        match error {
+            Error::Credentials(_) => true,
+            Error::Rejected { code, .. } => !matches!(code.as_str(), "unavailable" | "busy" | "rate_limited" | "timeout"),
+            Error::Unavailable | Error::Busy | Error::Storage(_) | Error::Invalid(_) => false,
+        }
+    }
+
+    fn next_transient_backoff(&mut self, sequence: u64) -> Duration {
+        let attempt = self.retry_failures;
+        self.retry_failures = self.retry_failures.saturating_add(1);
+        self.retry_jitter_seq = self.retry_jitter_seq.wrapping_add(1);
+        let base_ms: u64 = match attempt {
+            0 => 250,
+            1 => 500,
+            _ => 2_000,
+        };
+        let mut x = self.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sequence.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ u64::from(attempt).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ self.retry_jitter_seq;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let pct = 80 + (x % 41);
+        Duration::from_millis(base_ms.saturating_mul(pct) / 100)
     }
 
     fn reply(&mut self, reply: Reply) -> Result<()> {
@@ -1361,6 +1400,7 @@ impl Coordinator {
                         }
                     }
                 }
+                self.retry_failures = 0;
                 return Ok(());
             }
             (Action::Leave { canvas } | Action::Delete { canvas, .. }, Response::Done) => {
@@ -1395,6 +1435,7 @@ impl Coordinator {
         {
             self.outbound.push_back(Event::Response { sequence: reply.sequence, response });
         }
+        self.retry_failures = 0;
         Ok(())
     }
     fn fail_resume_for_action(&mut self, action: &Action, sequence: u64, message: &str) {
@@ -1589,6 +1630,80 @@ impl Coordinator {
         true
     }
 
+    fn is_background_request(selected: Option<CanvasId>, action: &Action) -> bool {
+        match action {
+            Action::List { .. } | Action::Trash { .. } | Action::People { .. } | Action::GetPrefs { .. } | Action::FetchMedia { .. } => true,
+            Action::Info { canvas } | Action::Events { canvas, .. } | Action::CheckpointMeta { canvas } | Action::CheckpointChunk { canvas, .. } => {
+                selected != Some(*canvas)
+            }
+            _ => false,
+        }
+    }
+
+    fn pop_first_request(&mut self, mut pred: impl FnMut(&Action) -> bool) -> Option<(u64, Action)> {
+        let idx = self.requests.iter().position(|(_, action)| pred(action))?;
+        self.requests.remove(idx)
+    }
+
+    fn has_canvas_sync_request(&self, canvas: CanvasId) -> bool {
+        self.requests.iter().any(|(_, action)| {
+            matches!(
+                action,
+                Action::Info { canvas: c }
+                    | Action::Events { canvas: c, .. }
+                    | Action::CheckpointMeta { canvas: c }
+                    | Action::CheckpointChunk { canvas: c, .. }
+                    if *c == canvas
+            )
+        })
+    }
+
+    fn upload_work_for_op(&mut self, lease: &Activation, op: &WorldOp) -> Result<Option<(u64, Action)>> {
+        if let Some((hash, bytes)) = self.queue.next_pending_patch_blob(lease, op.canvas, op)? {
+            let reuse = self.patch_lane.active_upload.as_ref().is_some_and(|u| u.canvas == op.canvas && u.hash == hash && u.next_offset < u.bytes.len() as u64);
+            if !reuse {
+                self.patch_lane.active_upload = Some(patch::PatchUploadState { canvas: op.canvas, hash, bytes, next_offset: 0 });
+            }
+            Ok(self.patch_lane.active_upload.as_ref().and_then(patch::PatchUploadState::next_chunk_action).map(|action| (0, action)))
+        } else {
+            self.patch_lane.active_upload = None;
+            Ok(Some((0, upload_action(op.clone())?)))
+        }
+    }
+
+    fn next_pending_upload_work(&mut self, lease: &Activation) -> Result<PendingUploadPlan> {
+        if let Some(selected) = self.selected {
+            self.ensure_pending_cached(lease, selected)?;
+            if let Some(op) = self.pending_cache.get(&selected).and_then(|ops| ops.first()).cloned() {
+                if self.replicas.get(&selected).is_some_and(WorldReplica::complete) {
+                    return Ok(PendingUploadPlan { ready: self.upload_work_for_op(lease, &op)?, fallback_incomplete: None });
+                }
+                return Ok(PendingUploadPlan { ready: Some((0, Action::Info { canvas: selected })), fallback_incomplete: None });
+            }
+        }
+        let mut cursor = None;
+        let mut seen_canvases = std::collections::BTreeSet::new();
+        let mut fallback_incomplete = None;
+        for _ in 0..16 {
+            let page = self.queue.pending_page(lease, cursor, 64)?;
+            for queued in &page.items {
+                let canvas = queued.operation.canvas;
+                if !seen_canvases.insert(canvas) {
+                    continue;
+                }
+                if self.replicas.get(&canvas).is_some_and(WorldReplica::complete) {
+                    return Ok(PendingUploadPlan { ready: self.upload_work_for_op(lease, &queued.operation)?, fallback_incomplete: None });
+                }
+                if fallback_incomplete.is_none() {
+                    fallback_incomplete = Some(canvas);
+                }
+            }
+            let Some(next) = page.next else { break };
+            cursor = Some(next);
+        }
+        Ok(PendingUploadPlan { ready: None, fallback_incomplete })
+    }
+
     fn schedule(&mut self, sender: &SyncSender<Job>) -> Result<()> {
         if !self.auth_fence.allowed(self.auth_ticket) {
             return Ok(());
@@ -1604,36 +1719,31 @@ impl Coordinator {
         }
         let lease = self.lease()?.clone();
         self.queue.ensure_current(&lease)?;
-        let work = if let Some(work) = self.requests.pop_front() {
+        let selected = self.selected;
+        let work = if let Some(work) = self.pop_first_request(|action| !Self::is_background_request(selected, action)) {
             Some(work)
-        } else if let Some(queued) = self.queue.pending(&lease, 1)?.first() {
-            if self.replicas.get(&queued.operation.canvas).is_some_and(WorldReplica::complete) {
-                if let Some((hash, bytes)) = self.queue.next_pending_patch_blob(&lease, queued.operation.canvas, &queued.operation)? {
-                    let reuse = self
-                        .patch_lane
-                        .active_upload
-                        .as_ref()
-                        .is_some_and(|u| u.canvas == queued.operation.canvas && u.hash == hash && u.next_offset < u.bytes.len() as u64);
-                    if !reuse {
-                        self.patch_lane.active_upload = Some(patch::PatchUploadState { canvas: queued.operation.canvas, hash, bytes, next_offset: 0 });
-                    }
-                    self.patch_lane.active_upload.as_ref().and_then(patch::PatchUploadState::next_chunk_action).map(|action| (0, action))
-                } else {
-                    self.patch_lane.active_upload = None;
-                    Some((0, upload_action(queued.operation.clone())?))
-                }
-            } else {
-                Some((0, Action::Info { canvas: queued.operation.canvas }))
-            }
-        } else if let Some(dl) = &self.patch_lane.active_download {
-            Some((dl.sequences.first().copied().unwrap_or(0), Action::FetchMedia { canvas: dl.canvas, hash: dl.hash, offset: dl.bytes.len() as u64 }))
-        } else if let Some(work) = self.next_patch_download_work(&lease)? {
-            Some(work)
-        } else if now >= self.next_poll {
-            self.next_poll = now + poll_interval;
-            self.selected.map(|canvas| (0, Action::Info { canvas }))
         } else {
-            None
+            let PendingUploadPlan { ready: ready_upload, fallback_incomplete } = self.next_pending_upload_work(&lease)?;
+            if let Some(work) = ready_upload {
+                Some(work)
+            } else if let Some(dl) = self.patch_lane.active_download.as_ref().filter(|dl| !dl.sequences.is_empty() || selected == Some(dl.canvas)) {
+                Some((dl.sequences.first().copied().unwrap_or(0), Action::FetchMedia { canvas: dl.canvas, hash: dl.hash, offset: dl.bytes.len() as u64 }))
+            } else if let Some(work) = self.next_patch_download_work(&lease, true)? {
+                Some(work)
+            } else if let Some(work) = self.requests.pop_front() {
+                Some(work)
+            } else if let Some(canvas) = fallback_incomplete {
+                if !self.has_canvas_sync_request(canvas) { Some((0, Action::Info { canvas })) } else { None }
+            } else if let Some(dl) = &self.patch_lane.active_download {
+                Some((dl.sequences.first().copied().unwrap_or(0), Action::FetchMedia { canvas: dl.canvas, hash: dl.hash, offset: dl.bytes.len() as u64 }))
+            } else if let Some(work) = self.next_patch_download_work(&lease, false)? {
+                Some(work)
+            } else if now >= self.next_poll {
+                self.next_poll = now + poll_interval;
+                self.selected.map(|canvas| (0, Action::Info { canvas }))
+            } else {
+                None
+            }
         };
         let Some((sequence, action)) = work else { return Ok(()) };
         let Some(access) = &self.access else { return Ok(()) };
@@ -1652,8 +1762,18 @@ impl Coordinator {
         Ok(())
     }
 
-    fn next_patch_download_work(&mut self, lease: &Activation) -> Result<Option<(u64, Action)>> {
-        while let Some((seq, canvas, hash)) = self.patch_lane.download_queue.pop_front() {
+    fn next_patch_download_work(&mut self, lease: &Activation, only_active: bool) -> Result<Option<(u64, Action)>> {
+        loop {
+            let idx = if only_active {
+                let selected = self.selected;
+                self.patch_lane.download_queue.iter().position(|(seq, canvas, _)| *seq != 0 || selected == Some(*canvas))
+            } else if self.patch_lane.download_queue.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            let Some(idx) = idx else { break };
+            let Some((seq, canvas, hash)) = self.patch_lane.download_queue.remove(idx) else { break };
             let cached = self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(canvas, hash);
             if let Some(bytes) = cached {
                 if seq != 0 {
@@ -1668,6 +1788,9 @@ impl Coordinator {
                     self.outbound.push_back(Event::PatchBlob { sequence: seq, canvas, hash, bytes });
                 }
                 continue;
+            }
+            if only_active && let Some(prev) = self.patch_lane.active_download.take() {
+                self.patch_lane.download_queue.push_back((0, prev.canvas, prev.hash));
             }
             let mut dl = patch::PatchDownloadState { canvas, hash, sequences: Vec::new(), bytes: Vec::new(), expected_total: None };
             dl.add_sequence(seq);
@@ -1734,6 +1857,8 @@ fn run(
         inflight: false,
         next_poll: now,
         network_after: now,
+        retry_failures: 0,
+        retry_jitter_seq: 0,
         cached_directory: None,
         directory_start: None,
         directory_scan: None,
@@ -1884,7 +2009,8 @@ fn run(
             && let Err(error) = state.schedule(&sender)
         {
             state.outbound.push_back(Event::Error { sequence: 0, message: error.to_string() });
-            state.network_after = Instant::now() + Duration::from_secs(2);
+            let delay = state.next_transient_backoff(0);
+            state.network_after = Instant::now() + delay;
         }
         if !state.flush_outbound(events) {
             return Ok(());

@@ -3,6 +3,7 @@ use super::{FORMAT, OutputSurface, PendingUpload, Result, Stats, Targets, WorldG
 use eframe::{egui_wgpu::RenderState, wgpu};
 use photocraft_engine::scene::spatial::TILE_PHYSICAL;
 use photocraft_engine::world_tiles::TileBudget;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl WorldGpu {
     pub fn new(rs: &RenderState, health: photocraft_gpu::DeviceHealth) -> Result<Self> {
@@ -139,7 +140,12 @@ impl WorldGpu {
             last_visible_objects: 0,
             last_total_objects: 0,
             undo_barrier_target_seq: None,
+            undo_barrier_started_at: None,
+            #[cfg(test)]
+            undo_hold_elapsed_override: None,
             held_undo_frames: 0,
+            live_blend_handoff: BTreeMap::new(),
+            pinned_overview_tiles: BTreeSet::new(),
             frame_counter: 0,
             stats: Stats::default(),
         })

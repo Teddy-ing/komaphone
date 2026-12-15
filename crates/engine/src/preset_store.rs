@@ -1129,6 +1129,18 @@ fn builtin_names() -> &'static [String] {
     NAMES.get_or_init(|| photocraft_paint::presets::builtin().into_iter().map(|p| p.name).collect())
 }
 
+/// First `<base> Copy`, `<base> Copy 2`, `<base> Copy 3`… name not already present in `lib`
+/// (case-insensitively), so a disk collision never overwrites or shadows a built-in preset.
+fn disambiguate_preset_name(lib: &[BrushPreset], pending: &[BrushPreset], base: &str) -> String {
+    let base = base.trim();
+    let taken = |candidate: &str| lib.iter().any(|p| p.name.eq_ignore_ascii_case(candidate)) || pending.iter().any(|p| p.name.eq_ignore_ascii_case(candidate));
+    let first = format!("{base} Copy");
+    if !taken(&first) {
+        return first;
+    }
+    (2..=u32::MAX).map(|n| format!("{base} Copy {n}")).find(|candidate| !taken(candidate)).unwrap_or(first)
+}
+
 impl Session {
     /// Record a brush preset change (create, delete, rename, import…): the attached store, if
     /// any, syncs after the running command.
@@ -1136,9 +1148,10 @@ impl Session {
         self.tools.presets_rev += 1;
     }
 
-    /// Attach a loaded store: merge its presets into the library (a stored preset replaces the
-    /// built-in of the same name; presets created before the store finished loading win), hide
-    /// deleted built-ins, then sync. Returns the load warnings.
+    /// Attach a loaded store: merge its presets into the library (built-in presets are never
+    /// overwritten — colliding disk presets are preserved under a copy name; in-memory user presets
+    /// created before the store finished loading win), hide deleted built-ins, then sync. Returns
+    /// the load warnings.
     pub fn attach_preset_store(&mut self, opened: Opened) -> Vec<String> {
         let Opened { store, presets, hidden_builtins, order, mut warnings, actions: disk, patterns } = opened;
         let builtins = crate::pattern_cmds::builtin();
@@ -1166,9 +1179,17 @@ impl Session {
         }
         let lib = &mut self.tools.presets;
         lib.retain(|p| !(p.builtin && hidden_builtins.iter().any(|h| h.eq_ignore_ascii_case(&p.name))));
-        for p in presets {
-            match lib.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&p.name)) {
-                Some(x) if x.builtin => *x = p,
+        let mut disk_presets = presets.into_iter();
+        while let Some(mut p) = disk_presets.next() {
+            match lib.iter().find(|x| x.name.eq_ignore_ascii_case(&p.name)) {
+                Some(x) if x.builtin => {
+                    let original = p.name.clone();
+                    let copy_name = disambiguate_preset_name(lib, disk_presets.as_slice(), &original);
+                    p.name = copy_name.clone();
+                    p.builtin = false;
+                    lib.push(p);
+                    warnings.push(format!("brush presets: `{original}` collided with a built-in preset and was preserved as `{copy_name}`"));
+                }
                 Some(_) => {}
                 None => lib.push(p),
             }

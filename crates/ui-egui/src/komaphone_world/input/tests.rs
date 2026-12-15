@@ -638,3 +638,127 @@ fn blender_preset_tooltips_are_distinct_and_describe_smudge_modes() {
     }
     assert_eq!(seen.len(), 5);
 }
+
+#[test]
+fn spp01_saved_stroke_retains_visual_draft_until_renderer_absorbs_and_clears_on_switch() {
+    fn sync_frame(app: &mut PhotocraftApp, ctx: &egui::Context, time: f64) {
+        ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| super::super::sync(app, ui)).textures_delta.clear();
+    }
+    let (mut app, ctx, view) = fixture();
+    let rect = frame(&mut app, &ctx, &view, 0.0, vec![]);
+    let p0 = rect.center();
+    let p1 = p0 + egui::vec2(24.0, 0.0);
+
+    // Draw and submit a stroke.
+    frame(&mut app, &ctx, &view, 0.1, vec![egui::Event::PointerMoved(p0), button(p0, true)]);
+    frame(&mut app, &ctx, &view, 0.12, vec![egui::Event::PointerMoved(p1), button(p1, false)]);
+    let draft_id = app.ui.world.draft.as_ref().expect("draft held pending durable commit").id;
+    let canvas_id = app.session.worlds.active.as_ref().unwrap().info.canvas;
+
+    // Simulate Event::Saved arriving before Event::State / WorldRenderer rebuild.
+    app.session.worlds.durable_strokes.insert((canvas_id, draft_id));
+    sync_frame(&mut app, &ctx, 0.14);
+    assert!(app.ui.world.draft.is_none(), "input draft must release immediately so rapid strokes stay unblocked");
+    assert!(!app.ui.world.unfinished(), "unfinished() must clear immediately on Event::Saved");
+    assert_eq!(app.ui.world.retained_visual_drafts.len(), 1, "visual draft must stay retained until tile/renderer absorption");
+
+    let (previews, local_live) = super::super::render::collect_previews(&app, &view, false, None);
+    assert!(previews.iter().any(|p| p.stroke.id == draft_id), "retained draft must keep rendering in previews");
+    assert!(local_live.as_ref().is_some_and(|(id, _, _)| *id == draft_id), "retained brush draft must keep LiveTileBrush continuity");
+
+    // Draw a rapid consecutive 2nd stroke immediately before Event::State absorption — input stays unblocked
+    // and both drafts stay represented in `collect_previews` without any 1-2 s disappearance!
+    frame(
+        &mut app,
+        &ctx,
+        &view,
+        0.15,
+        vec![
+            egui::Event::PointerMoved(rect.center() + egui::vec2(25.0, 0.0)),
+            button(rect.center() + egui::vec2(25.0, 0.0), true),
+            egui::Event::PointerMoved(rect.center() + egui::vec2(55.0, 0.0)),
+            button(rect.center() + egui::vec2(55.0, 0.0), false),
+        ],
+    );
+    let draft2_id = app.ui.world.draft.as_ref().expect("2nd stroke must begin immediately while 1st visual draft awaits Event::State").id;
+    assert_ne!(draft2_id, draft_id);
+    let (previews_both, local_live_2) = super::super::render::collect_previews(&app, &view, false, None);
+    assert!(previews_both.iter().any(|p| p.stroke.id == draft_id), "1st retained visual draft must stay visible alongside 2nd stroke");
+    assert!(previews_both.iter().any(|p| p.stroke.id == draft2_id), "2nd stroke draft must also render immediately");
+    assert!(local_live_2.as_ref().is_some_and(|(id, _, _)| *id == draft2_id));
+
+    // Once rendered_world contains `draft_id`, collect_previews stops returning it and sync retires it cleanly.
+    let mut world_with_stroke = (*app.session.worlds.active.as_ref().unwrap().display).clone();
+    let stroke = previews.iter().find(|p| p.stroke.id == draft_id).unwrap().stroke.clone();
+    let dev = app.session.worlds.account.as_ref().unwrap().device;
+    world_with_stroke.strokes.insert(
+        draft_id,
+        photocraft_engine::scene::shared::SharedStroke { stroke, device: dev, provenance: None, visible: true, created_revision: 1, changed_revision: 1 },
+    );
+    let (previews_after, _) = super::super::render::collect_previews(&app, &view, false, Some(&world_with_stroke));
+    assert!(!previews_after.iter().any(|p| p.stroke.id == draft_id));
+
+    // Verify strict HIC-07 isolation: switching active canvas purges retained_visual_drafts.
+    assert_eq!(app.ui.world.retained_visual_drafts.len(), 1);
+    app.session.worlds.active = None;
+    sync_frame(&mut app, &ctx, 0.16);
+    assert!(app.ui.world.retained_visual_drafts.is_empty(), "retained visual drafts must never leak across canvas switches");
+}
+
+#[test]
+fn cst09_paint_bucket_unclosed_area_shows_near_cursor_toast() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, view) = fixture();
+    app.session.enable_worlds(dir.path().join("world.db"), Default::default()).unwrap();
+    let rect = frame(&mut app, &ctx, &view, 0.0, vec![]);
+    app.ui.world.tool = super::super::WorldTool::Fill;
+    let pos = rect.center();
+    frame(&mut app, &ctx, &view, 0.1, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+    let toast = app.ui.world.cursor_toast.as_ref().expect("unclosed fill must set near-cursor toast");
+    assert!(toast.0.contains("Area isn't closed on screen"), "unexpected toast text: {:?}", toast.0);
+    assert_eq!(toast.1, pos);
+}
+
+#[test]
+fn ui09_and_cst06_shared_canvas_toolbar_size_slider_width_and_blur_slider() {
+    let (mut app, ctx, _view) = fixture();
+    PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::default());
+
+    // 1. Brush toolbar Size slider width >= 120 pt & inline range <= 500 px while DragValue handles > 500 px.
+    super::super::select_world_tool(&mut app, crate::Tool::Brush);
+    app.session.tools.brush.size = 1200.0;
+    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 200.0))), ..Default::default() }, |ui| {
+        super::super::toolbar(&mut app, ui);
+    })
+    .textures_delta
+    .clear();
+    let brush_size_rect = crate::komaphone_workspace::control_rect(&ctx, "world.width").expect("brush size rect");
+    assert!(brush_size_rect.width() >= 120.0, "Size slider + DragValue must be widened (>= 120 pt), got {}", brush_size_rect.width());
+    assert_eq!(app.session.tools.brush.size, 1200.0, "500 px slider cap must not clamp >500 px brush.size values");
+
+    // 2. Blender toolbar exposes independent Strength, Blur, Radius, Color controls.
+    app.ui.world.tool = super::super::WorldTool::Blender;
+    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 200.0))), ..Default::default() }, |ui| {
+        super::super::toolbar(&mut app, ui);
+    })
+    .textures_delta
+    .clear();
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.strength").is_some());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.blurStrength").is_some());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.radius").is_some());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.colorRate").is_some());
+}
+
+#[test]
+fn cst16_sample_visible_pixel_reuses_prepared_index() {
+    let (mut app, _ctx, view) = fixture();
+    let display = Arc::clone(&app.session.worlds.active.as_ref().unwrap().display);
+    let renderer = photocraft_engine::world_media::WorldRenderer::new(&display).unwrap();
+    let expected_idx = Arc::clone(renderer.index());
+    app.session.worlds.set_prepared_index(Arc::clone(&expected_idx));
+
+    let sampled = super::super::render::sample_visible_pixel(&mut app, &view, [100.0, 100.0], 0).unwrap();
+    assert_eq!(sampled, [1.0, 1.0, 1.0, 1.0], "blank paper must sample white");
+    let after = app.session.worlds.prepared_index_for(&display).expect("prepared index must remain cached");
+    assert!(Arc::ptr_eq(&after, &expected_idx), "sample_visible_pixel must reuse prepared WorldSceneIndex instead of rebuilding WorldRenderer::new");
+}

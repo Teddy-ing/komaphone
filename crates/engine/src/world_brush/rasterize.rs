@@ -25,9 +25,81 @@ use std::sync::{
 // Cached prepared tips & textures
 // ---------------------------------------------------------------------------
 
+pub(super) struct PaddedMipLevel {
+    pub(super) w: usize,
+    pub(super) h: usize,
+    pub(super) pw: usize,
+    pub(super) data: Vec<f32>,
+    pub(super) pfx_min: f32,
+    pub(super) pfx_max: f32,
+    pub(super) pfy_min: f32,
+    pub(super) pfy_max: f32,
+}
+
+pub(super) struct PaddedMips {
+    pub(super) levels: Vec<PaddedMipLevel>,
+}
+
+impl PaddedMips {
+    pub(super) fn from_mips(mips: &Mips) -> Self {
+        let (w0, h0) = mips.levels.first().map_or((1, 1), |(w, h, _)| ((*w).max(1), (*h).max(1)));
+        let tw = w0 as f32;
+        let th = h0 as f32;
+        let mut levels = Vec::with_capacity(mips.levels.len());
+        for (w, h, src) in &mips.levels {
+            let w = *w;
+            let h = *h;
+            let pw = w.saturating_add(2);
+            let ph = h.saturating_add(2);
+            let mut data = vec![0.0f32; pw.saturating_mul(ph)];
+            let mut nz_x0 = w;
+            let mut nz_x1 = 0usize;
+            let mut nz_y0 = h;
+            let mut nz_y1 = 0usize;
+            let mut any_nz = false;
+            for y in 0..h {
+                let src_row = y.saturating_mul(w);
+                let dst_row = (y + 1).saturating_mul(pw);
+                for x in 0..w {
+                    let v = src.get(src_row + x).copied().unwrap_or(0.0);
+                    if let Some(slot) = data.get_mut(dst_row + x + 1) {
+                        *slot = v;
+                    }
+                    if v > 0.0 {
+                        any_nz = true;
+                        nz_x0 = nz_x0.min(x);
+                        nz_x1 = nz_x1.max(x);
+                        nz_y0 = nz_y0.min(y);
+                        nz_y1 = nz_y1.max(y);
+                    }
+                }
+            }
+            let (pfx_min, pfx_max, pfy_min, pfy_max) = if !any_nz || w == 0 || h == 0 {
+                (1.0, 0.0, 1.0, 0.0)
+            } else {
+                let wf = w as f32;
+                let hf = h as f32;
+                let txp_min_pfx = (-1.0 / tw) * wf + 0.5;
+                let txp_max_pfx = (1.0 + 1.0 / tw) * wf + 0.5;
+                let typ_min_pfy = (-1.0 / th) * hf + 0.5;
+                let typ_max_pfy = (1.0 + 1.0 / th) * hf + 0.5;
+                let pfx_min = txp_min_pfx.max(nz_x0 as f32).max(0.0);
+                let pfx_max = txp_max_pfx.min((nz_x1 + 2) as f32).min((w + 1) as f32 - 1e-5);
+                let pfy_min = typ_min_pfy.max(nz_y0 as f32).max(0.0);
+                let pfy_max = typ_max_pfy.min((nz_y1 + 2) as f32).min((h + 1) as f32 - 1e-5);
+                (pfx_min, pfx_max, pfy_min, pfy_max)
+            };
+            levels.push(PaddedMipLevel { w, h, pw, data, pfx_min, pfx_max, pfy_min, pfy_max });
+        }
+        Self { levels }
+    }
+}
+
 pub(super) struct PreparedAssets {
     pub(super) tip: Option<Arc<Mips>>,
+    pub(super) tip_padded: Option<Arc<PaddedMips>>,
     pub(super) dual_tip: Option<Arc<Mips>>,
+    pub(super) dual_tip_padded: Option<Arc<PaddedMips>>,
     pub(super) texture: Option<Arc<PatternImage>>,
 }
 
@@ -91,7 +163,9 @@ type AssetCacheEntry = ([u8; 32], Arc<PreparedAssets>);
 pub(super) fn prepare_assets(brush: &StrokeBrush) -> Result<Arc<PreparedAssets>> {
     if matches!(brush.tip, BrushTip::Round) && brush.dual_brush.is_none() && brush.texture.is_none() {
         static EMPTY: OnceLock<Arc<PreparedAssets>> = OnceLock::new();
-        return Ok(Arc::clone(EMPTY.get_or_init(|| Arc::new(PreparedAssets { tip: None, dual_tip: None, texture: None }))));
+        return Ok(Arc::clone(
+            EMPTY.get_or_init(|| Arc::new(PreparedAssets { tip: None, tip_padded: None, dual_tip: None, dual_tip_padded: None, texture: None })),
+        ));
     }
     static CACHE: OnceLock<Mutex<Vec<AssetCacheEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
@@ -110,11 +184,13 @@ pub(super) fn prepare_assets(brush: &StrokeBrush) -> Result<Arc<PreparedAssets>>
         BrushTip::Procedural { style, size, seed, param } => Some(Arc::new(Mips::new(&generate_procedural_tip(*style, *size, *seed, *param)))),
         BrushTip::Sampled { width, height, png_b64 } => Some(Arc::new(Mips::new(&decode_gray_tile_png(*width, *height, png_b64)?))),
     };
+    let tip_padded = tip.as_deref().map(|m| Arc::new(PaddedMips::from_mips(m)));
     let dual_tip = match brush.dual_brush.as_deref().map(|d| &d.tip) {
         None | Some(BrushTip::Round) => None,
         Some(BrushTip::Procedural { style, size, seed, param }) => Some(Arc::new(Mips::new(&generate_procedural_tip(*style, *size, *seed, *param)))),
         Some(BrushTip::Sampled { width, height, png_b64 }) => Some(Arc::new(Mips::new(&decode_gray_tile_png(*width, *height, png_b64)?))),
     };
+    let dual_tip_padded = dual_tip.as_deref().map(|m| Arc::new(PaddedMips::from_mips(m)));
     let texture = match &brush.texture {
         None => None,
         Some(tx) => {
@@ -133,7 +209,7 @@ pub(super) fn prepare_assets(brush: &StrokeBrush) -> Result<Arc<PreparedAssets>>
             Some(Arc::new(img))
         }
     };
-    let prepared = Arc::new(PreparedAssets { tip, dual_tip, texture });
+    let prepared = Arc::new(PreparedAssets { tip, tip_padded, dual_tip, dual_tip_padded, texture });
     {
         let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= 64 {
@@ -394,17 +470,17 @@ impl BrushTransform {
         }
     }
 
-    /// Project a canonical brush-space box `[cx - reach, cx + reach] × [cy - reach, cy + reach]`
+    /// Project a canonical brush-space box `[cx - reach_x, cx + reach_x] × [cy - reach_y, cy + reach_y]`
     /// to clamped physical viewport pixel bounds `[x0, y0, x1, y1)`.
-    fn clip_dab_rect(&self, cx: f64, cy: f64, reach_brush: f64) -> Option<(u32, u32, u32, u32)> {
+    fn clip_dab_rect_xy(&self, cx: f64, cy: f64, reach_x: f64, reach_y: f64) -> Option<(u32, u32, u32, u32)> {
         let half_w = f64::from(self.phys_w) * 0.5;
         let half_h = f64::from(self.phys_h) * 0.5;
         let rel_x = Double::scalar(cx).sub(self.cam_bx);
         let rel_y = Double::scalar(cy).sub(self.cam_by);
-        let sx_min = rel_x.sub(Double::scalar(reach_brush)).mul(Double::scalar(self.phys_per_brush_x)).value() + half_w;
-        let sx_max = rel_x.add(Double::scalar(reach_brush)).mul(Double::scalar(self.phys_per_brush_x)).value() + half_w;
-        let sy_min = rel_y.sub(Double::scalar(reach_brush)).mul(Double::scalar(self.phys_per_brush_y)).value() + half_h;
-        let sy_max = rel_y.add(Double::scalar(reach_brush)).mul(Double::scalar(self.phys_per_brush_y)).value() + half_h;
+        let sx_min = rel_x.sub(Double::scalar(reach_x)).mul(Double::scalar(self.phys_per_brush_x)).value() + half_w;
+        let sx_max = rel_x.add(Double::scalar(reach_x)).mul(Double::scalar(self.phys_per_brush_x)).value() + half_w;
+        let sy_min = rel_y.sub(Double::scalar(reach_y)).mul(Double::scalar(self.phys_per_brush_y)).value() + half_h;
+        let sy_max = rel_y.add(Double::scalar(reach_y)).mul(Double::scalar(self.phys_per_brush_y)).value() + half_h;
         if sx_max <= 0.0 || sy_max <= 0.0 || sx_min >= f64::from(self.phys_w) || sy_min >= f64::from(self.phys_h) {
             return None;
         }
@@ -413,6 +489,10 @@ impl BrushTransform {
         let y0 = (sy_min.floor() - 1.0).clamp(0.0, f64::from(self.phys_h)) as u32;
         let y1 = (sy_max.ceil() + 1.0).clamp(0.0, f64::from(self.phys_h)) as u32;
         (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+    }
+
+    fn clip_dab_rect(&self, cx: f64, cy: f64, reach_brush: f64) -> Option<(u32, u32, u32, u32)> {
+        self.clip_dab_rect_xy(cx, cy, reach_brush, reach_brush)
     }
 
     /// Map a canonical brush-space point to logical viewport screen coordinates (for smoothing string).
@@ -610,6 +690,44 @@ pub(super) struct StrokeRenderCtx {
     pub(super) per_dab_color: bool,
     pub(super) wet: bool,
     pub(super) has_dual: bool,
+    /// Per-stroke quantized `(angle, radius, roundness, flips)` affine slice cache for dense
+    /// small sampled-tip strokes (`r_phys <= 8 px` or `spacing < 0.15`), avoiding repeated
+    /// trig/mip-level/bbox calculations across consecutive dabs.
+    sampled_slice_cache: Mutex<SampledSliceCache>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SampledSliceKey {
+    dual: bool,
+    level: usize,
+    angle_bin: i32,
+    r_bin: u32,
+    ro_bin: u32,
+    flips: u8,
+}
+
+#[derive(Clone, Copy)]
+struct SampledSliceParams {
+    cs: f32,
+    sn: f32,
+    dx_c: f64,
+    dy_c: f64,
+    half_bx: f64,
+    half_by: f64,
+    sx: f64,
+    sy: f64,
+    dfx_dx: f64,
+    dfy_dx: f64,
+    dfx_dy: f64,
+    dfy_dy: f64,
+    mw: usize,
+    mh: usize,
+}
+
+#[derive(Default)]
+struct SampledSliceCache {
+    last: Option<(SampledSliceKey, SampledSliceParams)>,
+    entries: BTreeMap<SampledSliceKey, SampledSliceParams>,
 }
 
 impl StrokeRenderCtx {
@@ -625,6 +743,7 @@ impl StrokeRenderCtx {
             per_dab_color: brush.color_dynamics.is_some() && !stroke.erase,
             wet: brush.wet_edges,
             has_dual: brush.dual_brush.is_some(),
+            sampled_slice_cache: Mutex::new(SampledSliceCache::default()),
         }
     }
 
@@ -644,6 +763,9 @@ impl StrokeRenderCtx {
     }
 
     pub(super) fn prepare_dab(&self, d: &Dab, dual: bool) -> Option<PreparedDab> {
+        if !d.center.x.is_finite() || !d.center.y.is_finite() || !d.radius.is_finite() || d.radius <= 0.0 || !d.angle.is_finite() || !d.roundness.is_finite() {
+            return None;
+        }
         let b = &self.brush;
         let aliased = b.aliased && !dual;
         let (cx, cy) = if aliased {
@@ -652,8 +774,6 @@ impl StrokeRenderCtx {
         } else {
             (d.center.x, d.center.y)
         };
-        let reach_b = self.dab_reach_brush(d, dual);
-        let (x0, y0, x1, y1) = self.xf.clip_dab_rect(cx, cy, reach_b)?;
         let (hardness, has_mips) = if dual {
             (b.dual_brush.as_deref().map_or(1.0, |db| db.hardness), self.assets.dual_tip.is_some())
         } else {
@@ -665,7 +785,6 @@ impl StrokeRenderCtx {
         let tex_scale = b.texture.as_ref().map_or(1.0, |tx| tx.scale);
         let tex_mode = b.texture.as_ref().map_or(MaskMode::Multiply, |tx| mask_mode_to_paint(tx.mode));
 
-        let (sn, cs) = d.angle.sin_cos();
         let (fx, fy) = (if d.flip_x { -1.0f32 } else { 1.0f32 }, if d.flip_y { -1.0f32 } else { 1.0f32 });
         let proj = (!dual && d.proj_scale < 0.999).then(|| {
             let (ps, pc) = d.proj_angle.sin_cos();
@@ -680,15 +799,8 @@ impl StrokeRenderCtx {
         } else {
             (rm_true, 1.0)
         };
-        let profile = ScaledTipProfile::new(rm, hardness, self.xf.phys_per_brush);
-        let slack_brush = (0.5 / self.xf.phys_per_brush.max(1e-6)).min(rm.max(0.5));
-        let reach = if aliased || has_mips { rm } else { profile.reach.max(rm) };
-        let reach2 = (reach + slack_brush) * (reach + slack_brush);
-        let small = !has_mips && !aliased && rm_phys < SMALL_TIP_RADIUS && subpixel_att >= 1.0;
-        let small_reach2 = (reach + 0.75 * self.xf.brush_per_phys_x.max(self.xf.brush_per_phys_y) as f32).powi(2);
-        let aliased_supersample = aliased && self.xf.phys_per_brush < 0.75;
-
         let mips_ref = if dual { self.assets.dual_tip.as_deref() } else { self.assets.tip.as_deref() };
+        let padded_ref = if dual { self.assets.dual_tip_padded.as_deref() } else { self.assets.tip_padded.as_deref() };
         let (level, inv_scale, tw, th) = match mips_ref {
             Some(m) => {
                 let (w0, h0, _) = m.levels.first().map_or((1, 1, &[][..]), |(w, h, data)| (*w, *h, data.as_slice()));
@@ -698,9 +810,99 @@ impl StrokeRenderCtx {
             }
             None => (0, 1.0, 1.0, 1.0),
         };
+
+        let r_phys = r * self.xf.phys_per_brush;
+        let use_sampled_affine = has_mips && !aliased && proj.is_none() && padded_ref.is_some();
+        let use_slice_cache = use_sampled_affine && (r_phys <= 8.0 || b.spacing < 0.15);
+
+        let (sn, cs, x0, y0, x1, y1, sampled_affine) = if use_sampled_affine
+            && let Some(pm_all) = padded_ref
+            && let Some(pm) = pm_all.levels.get(level)
+        {
+            if pm.pfx_min >= pm.pfx_max || pm.pfy_min >= pm.pfy_max {
+                return None;
+            }
+            let (exact_sn, exact_cs) = d.angle.sin_cos();
+            let slice_params = if use_slice_cache {
+                let (angle_bin, q_angle, r_bin, q_r, ro_bin, q_ro) = if r_phys <= 8.0 {
+                    // Quantize angle finely enough that edge displacement is < 0.4/255 px (`r_phys * dtheta/2 <= 0.0016 px`).
+                    let bins = if r_phys <= 2.0 {
+                        4096.0
+                    } else if r_phys <= 4.0 {
+                        8192.0
+                    } else {
+                        16384.0
+                    };
+                    let angle_norm = d.angle.rem_euclid(std::f32::consts::TAU);
+                    let angle_bin = ((angle_norm / std::f32::consts::TAU) * bins).round() as i32;
+                    let q_angle = (angle_bin as f32 / bins) * std::f32::consts::TAU;
+                    // Scale-invariant top-11-bit mantissa quantization (`< 2^-12` relative error at any zoom depth).
+                    let r_bin_raw = r.to_bits().saturating_add(0x0800) & !0x0fff;
+                    let q_r_raw = f32::from_bits(r_bin_raw);
+                    let (r_bin, q_r) = if q_r_raw.is_finite() && q_r_raw > 0.0 { (r_bin_raw, q_r_raw) } else { (r.to_bits(), r) };
+                    let ro_bin_raw = ro.to_bits().saturating_add(0x0800) & !0x0fff;
+                    let q_ro_raw = f32::from_bits(ro_bin_raw);
+                    let (ro_bin, q_ro) = if q_ro_raw.is_finite() && q_ro_raw > 0.0 { (ro_bin_raw, q_ro_raw.min(1.0)) } else { (ro.to_bits(), ro) };
+                    (angle_bin, q_angle, r_bin, q_r, ro_bin, q_ro)
+                } else {
+                    (d.angle.to_bits() as i32, d.angle, r.to_bits(), r, ro.to_bits(), ro)
+                };
+                let flips = u8::from(d.flip_x) | (u8::from(d.flip_y) << 1);
+                let key = SampledSliceKey { dual, level, angle_bin, r_bin, ro_bin, flips };
+                let mut cache = self.sampled_slice_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((lk, lp)) = cache.last
+                    && lk == key
+                {
+                    lp
+                } else if let Some(&cached) = cache.entries.get(&key) {
+                    cache.last = Some((key, cached));
+                    cached
+                } else {
+                    let q_inv_scale = tw.max(th) / (2.0 * q_r);
+                    let (q_sn, q_cs) = q_angle.sin_cos();
+                    let p = compute_sampled_slice_params(pm, tw, th, q_inv_scale, q_ro, q_cs, q_sn, fx, fy, self.xf.brush_per_phys_x, self.xf.brush_per_phys_y);
+                    if cache.entries.len() < 256 {
+                        cache.entries.insert(key, p);
+                    }
+                    cache.last = Some((key, p));
+                    p
+                }
+            } else {
+                compute_sampled_slice_params(pm, tw, th, inv_scale, ro, exact_cs, exact_sn, fx, fy, self.xf.brush_per_phys_x, self.xf.brush_per_phys_y)
+            };
+            let (x0, y0, x1, y1) = self.xf.clip_dab_rect_xy(cx + slice_params.dx_c, cy + slice_params.dy_c, slice_params.half_bx, slice_params.half_by)?;
+            (exact_sn, exact_cs, x0, y0, x1, y1, Some(slice_params))
+        } else {
+            let (sn, cs) = d.angle.sin_cos();
+            let reach_b = self.dab_reach_brush(d, dual);
+            let (x0, y0, x1, y1) = self.xf.clip_dab_rect(cx, cy, reach_b)?;
+            (sn, cs, x0, y0, x1, y1, None)
+        };
+
+        let profile =
+            if has_mips { ScaledTipProfile { core: 0.0, shoulder: 1.0, reach: rm } } else { ScaledTipProfile::new(rm, hardness, self.xf.phys_per_brush) };
+        let slack_brush = (0.5 / self.xf.phys_per_brush.max(1e-6)).min(rm.max(0.5));
+        let reach = if aliased || has_mips { rm } else { profile.reach.max(rm) };
+        let reach2 = (reach + slack_brush) * (reach + slack_brush);
+        let small = !has_mips && !aliased && rm_phys < SMALL_TIP_RADIUS && subpixel_att >= 1.0;
+        let small_reach2 = (reach + 0.75 * self.xf.brush_per_phys_x.max(self.xf.brush_per_phys_y) as f32).powi(2);
+        let aliased_supersample = aliased && self.xf.phys_per_brush < 0.75;
+
         let dab_off_x = self.xf.cam_bx.sub(Double::scalar(cx)).value();
         let dab_off_y = self.xf.cam_by.sub(Double::scalar(cy)).value();
+        let (pfx_origin, pfy_origin, dfx_dx, dfy_dx, dfx_dy, dfy_dy) = if let Some(sp) = sampled_affine {
+            let half_w = f64::from(self.xf.phys_w) * 0.5;
+            let half_h = f64::from(self.xf.phys_h) * 0.5;
+            let dx_x0 = dab_off_x + (f64::from(x0) + 0.5 - half_w) * self.xf.brush_per_phys_x;
+            let dy_y0 = dab_off_y + (f64::from(y0) + 0.5 - half_h) * self.xf.brush_per_phys_y;
+            let pfx0 = (dx_x0 * f64::from(sp.cs * fx) - dy_y0 * f64::from(sp.sn * fx)) * sp.sx + 0.5 * (sp.mw as f64 + 1.0);
+            let pfy0 = (dx_x0 * f64::from(sp.sn * fy) + dy_y0 * f64::from(sp.cs * fy)) * sp.sy + 0.5 * (sp.mh as f64 + 1.0);
+            (pfx0, pfy0, sp.dfx_dx, sp.dfy_dx, sp.dfx_dy, sp.dfy_dy)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
         let fast_round = !dual && !has_mips && !aliased && !small && proj.is_none() && !noise && !tex_tip;
+        let fast_sampled = use_sampled_affine && !dual && !wet && !self.per_dab_color && !noise && !tex_tip;
         let a_ux = cs * fx * ro;
         let a_uy = -sn * fx * ro;
         let a_vx = -sn * fy;
@@ -749,6 +951,14 @@ impl StrokeRenderCtx {
             tw,
             th,
             fast_round,
+            use_sampled_affine,
+            fast_sampled,
+            pfx_origin,
+            pfy_origin,
+            dfx_dx,
+            dfy_dx,
+            dfx_dy,
+            dfy_dy,
             a_ux,
             a_uy,
             a_vx,
@@ -756,6 +966,45 @@ impl StrokeRenderCtx {
             core2,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_sampled_slice_params(
+    pm: &PaddedMipLevel,
+    tw: f32,
+    th: f32,
+    inv_scale: f32,
+    ro: f32,
+    cs: f32,
+    sn: f32,
+    fx: f32,
+    fy: f32,
+    dbx: f64,
+    dby: f64,
+) -> SampledSliceParams {
+    let mw_f = pm.w as f32;
+    let mh_f = pm.h as f32;
+    let u_min_raw = (((pm.pfx_min - 0.5) / mw_f) * tw - tw * 0.5) / inv_scale - 1e-3;
+    let u_max_raw = (((pm.pfx_max - 0.5) / mw_f) * tw - tw * 0.5) / inv_scale + 1e-3;
+    let typ_min = ((pm.pfy_min - 0.5) / mh_f) * th;
+    let typ_max = ((pm.pfy_max - 0.5) / mh_f) * th;
+    let v_min_raw = -ro * (typ_max - th * 0.5) / inv_scale - 1e-3;
+    let v_max_raw = -ro * (typ_min - th * 0.5) / inv_scale + 1e-3;
+    let u_c = 0.5 * (u_min_raw + u_max_raw);
+    let u_h = 0.5 * (u_max_raw - u_min_raw);
+    let v_c = 0.5 * (v_min_raw + v_max_raw);
+    let v_h = 0.5 * (v_max_raw - v_min_raw);
+    let dx_c = f64::from(u_c * fx * cs - v_c * fy * sn);
+    let dy_c = f64::from(-(u_c * fx * sn + v_c * fy * cs));
+    let half_bx = f64::from(cs.abs() * u_h + sn.abs() * v_h) + dbx.max(dby) * 0.5;
+    let half_by = f64::from(sn.abs() * u_h + cs.abs() * v_h) + dbx.max(dby) * 0.5;
+    let sx = (f64::from(inv_scale) / f64::from(tw)) * f64::from(mw_f);
+    let sy = (f64::from(inv_scale) / (f64::from(ro) * f64::from(th))) * f64::from(mh_f);
+    let dfx_dx = dbx * f64::from(cs * fx) * sx;
+    let dfy_dx = dbx * f64::from(sn * fy) * sy;
+    let dfx_dy = dby * f64::from(-sn * fx) * sx;
+    let dfy_dy = dby * f64::from(cs * fy) * sy;
+    SampledSliceParams { cs, sn, dx_c, dy_c, half_bx, half_by, sx, sy, dfx_dx, dfy_dx, dfx_dy, dfy_dy, mw: pm.w, mh: pm.h }
 }
 
 pub(super) struct PreparedDab {
@@ -799,6 +1048,14 @@ pub(super) struct PreparedDab {
     tw: f32,
     th: f32,
     pub(super) fast_round: bool,
+    pub(super) use_sampled_affine: bool,
+    pub(super) fast_sampled: bool,
+    pfx_origin: f64,
+    pfy_origin: f64,
+    dfx_dx: f64,
+    dfy_dx: f64,
+    dfx_dy: f64,
+    dfy_dy: f64,
     a_ux: f32,
     a_uy: f32,
     a_vx: f32,
@@ -1438,6 +1695,206 @@ fn try_accumulate_uniform_dab(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u
     true
 }
 
+#[inline]
+fn clip_linear_span(start: f32, step: f32, lo: f32, hi: f32, i_min: &mut i32, i_max: &mut i32) {
+    if step.abs() <= 1e-12 {
+        if start < lo || start > hi {
+            *i_min = 1;
+            *i_max = 0;
+        }
+        return;
+    }
+    let (t0, t1) = if step > 0.0 { ((lo - start) / step, (hi - start) / step) } else { ((hi - start) / step, (lo - start) / step) };
+    let a = (t0 - 1e-4).ceil() as i32;
+    let b = (t1 + 1e-4).floor() as i32;
+    *i_min = (*i_min).max(a);
+    *i_max = (*i_max).min(b);
+}
+
+struct TileClipBounds {
+    tile_x0: u32,
+    tile_y0: u32,
+    tile_w: u32,
+    tile_h: u32,
+    px0: u32,
+    py0: u32,
+    px1: u32,
+    py1: u32,
+}
+
+#[inline(always)]
+fn sample_padded_exact(pm: &PaddedMipLevel, pd: &PreparedDab, dx_s: f32, dy_s: f32) -> Option<f32> {
+    let u = pd.cs * pd.fx * dx_s - pd.sn * pd.fx * dy_s;
+    let v = -pd.sn * pd.fy * dx_s - pd.cs * pd.fy * dy_s;
+    let txp = u * pd.inv_scale + pd.tw * 0.5;
+    let typ = -(v / pd.ro) * pd.inv_scale + pd.th * 0.5;
+    if txp < -1.0 || typ < -1.0 || txp > pd.tw + 1.0 || typ > pd.th + 1.0 {
+        return None;
+    }
+    let fx = (txp / pd.tw) * (pm.w as f32) - 0.5;
+    let fy = (typ / pd.th) * (pm.h as f32) - 0.5;
+    let (x0_f, y0_f) = (fx.floor(), fy.floor());
+    let tx = fx - x0_f;
+    let ty = fy - y0_f;
+    let ix = x0_f as i64 + 1;
+    let iy = y0_f as i64 + 1;
+    if ix < 0 || iy < 0 || ix > pm.w as i64 || iy > pm.h as i64 {
+        return Some(0.0);
+    }
+    let row_off = (iy as usize) * pm.pw + (ix as usize);
+    let (Some(r0), Some(r1)) = (pm.data.get(row_off..row_off + 2), pm.data.get(row_off + pm.pw..row_off + pm.pw + 2)) else {
+        return Some(0.0);
+    };
+    let a = r0[0] + (r0[1] - r0[0]) * tx;
+    let b = r1[0] + (r1[1] - r1[0]) * tx;
+    Some(a + (b - a) * ty)
+}
+
+fn accumulate_sampled_affine_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, bounds: TileClipBounds, pd: &PreparedDab, pm: &PaddedMipLevel) -> u64 {
+    let TileClipBounds { tile_x0, tile_y0, tile_w, tile_h, px0, py0, px1, py1 } = bounds;
+    let can_early_out = !pd.dual && !pd.wet && !ctx.per_dab_color;
+    let lx0 = (px0 - tile_x0) as usize;
+    let lx1 = (px1 - tile_x0) as usize;
+    let ly0 = (py0 - tile_y0) as usize;
+    let ly1 = (py1 - tile_y0) as usize;
+    let stride = WORLD_BRUSH_TILE as usize;
+
+    // Early sub-box saturation cull before entering mip sampling loops (dense small dabs).
+    if can_early_out && (px1 - px0) <= 32 && (py1 - py0) <= 32 {
+        let mut all_saturated = true;
+        for ly in ly0..ly1 {
+            let row = tile.cov.get(ly * stride + lx0..ly * stride + lx1).unwrap_or_default();
+            if row.iter().any(|&c| c < pd.opacity) {
+                all_saturated = false;
+                break;
+            }
+        }
+        if all_saturated {
+            return 1;
+        }
+    }
+
+    let n_cols = (px1 - px0) as i32;
+    let dx_start = f64::from(px0 - pd.x0);
+    let dy_start = f64::from(py0 - pd.y0);
+    let fx_top = pd.pfx_origin + dx_start * pd.dfx_dx + dy_start * pd.dfx_dy;
+    let fy_top = pd.pfy_origin + dx_start * pd.dfy_dx + dy_start * pd.dfy_dy;
+    let dbx = ctx.xf.brush_per_phys_x;
+    let dby = ctx.xf.brush_per_phys_y;
+    let half_w = f64::from(ctx.xf.phys_w) * 0.5;
+    let half_h = f64::from(ctx.xf.phys_h) * 0.5;
+    let dx_base0 = pd.dab_off_x + (f64::from(px0) + 0.5 - half_w) * dbx;
+    let dy_base0 = pd.dab_off_y + (f64::from(py0) + 0.5 - half_h) * dby;
+    let mut charged = 0u64;
+
+    if pd.fast_sampled {
+        if pd.alpha <= 0.0 || pd.opacity <= 0.0 {
+            return 1;
+        }
+        let mut wrote = false;
+        for row_idx in 0..(py1 - py0) {
+            let row_f = f64::from(row_idx);
+            let fx_row = fx_top + row_f * pd.dfx_dy;
+            let fy_row = fy_top + row_f * pd.dfy_dy;
+            let mut i_min = 0i32;
+            let mut i_max = n_cols - 1;
+            clip_linear_span(fx_row as f32, pd.dfx_dx as f32, pm.pfx_min, pm.pfx_max, &mut i_min, &mut i_max);
+            clip_linear_span(fy_row as f32, pd.dfy_dx as f32, pm.pfy_min, pm.pfy_max, &mut i_min, &mut i_max);
+            if i_min > i_max {
+                continue;
+            }
+            let ly = ly0 + row_idx as usize;
+            let dy_s = (dy_base0 + row_f * dby) as f32;
+            let row_slice = tile.cov.get_mut(ly * stride + lx0..ly * stride + lx1).unwrap_or_default();
+            charged = charged.saturating_add((i_max - i_min + 1) as u64);
+            for i in i_min..=i_max {
+                let Some(cov_slot) = row_slice.get_mut(i as usize) else { continue };
+                let c = *cov_slot;
+                if c >= pd.opacity {
+                    continue;
+                }
+                let dx_s = (dx_base0 + f64::from(i) * dbx) as f32;
+                let Some(s) = sample_padded_exact(pm, pd, dx_s, dy_s) else {
+                    continue;
+                };
+                if s <= 0.0 {
+                    continue;
+                }
+                let v = s * pd.alpha;
+                *cov_slot = c + v * (pd.opacity - c);
+                wrote = true;
+            }
+        }
+        if wrote {
+            tile.touched = true;
+        }
+        if px0 == tile_x0 && px1 == tile_x0 + tile_w && py0 == tile_y0 && py1 == tile_y0 + tile_h && pd.opacity > tile.min_cov {
+            tile.min_cov = tile.min_cov.max(tile_active_min_cov(tile, tile_w as usize, tile_h as usize));
+        }
+        return charged.max(1);
+    }
+
+    let tex_origin = pd.tex_tip.then(|| ctx.assets.texture.as_deref().map(|pat| (pat, ctx.xf.tile_tex_origin(px0, py0, pat, pd.tex_scale)))).flatten();
+    let hash_origin = pd.noise.then(|| ctx.xf.tile_hash_origin(px0, py0));
+
+    for row_idx in 0..(py1 - py0) {
+        let row_f = f64::from(row_idx);
+        let fx_row = fx_top + row_f * pd.dfx_dy;
+        let fy_row = fy_top + row_f * pd.dfy_dy;
+        let mut i_min = 0i32;
+        let mut i_max = n_cols - 1;
+        clip_linear_span(fx_row as f32, pd.dfx_dx as f32, pm.pfx_min, pm.pfx_max, &mut i_min, &mut i_max);
+        clip_linear_span(fy_row as f32, pd.dfy_dx as f32, pm.pfy_min, pm.pfy_max, &mut i_min, &mut i_max);
+        if i_min > i_max {
+            continue;
+        }
+        let py = py0 + row_idx;
+        let ly = (py - tile_y0) as usize;
+        let dy_s = (dy_base0 + row_f * dby) as f32;
+        let hy = hash_origin.map(|(_, _, hy0, fy0)| ctx.xf.hash_cell_y(hy0, fy0, row_idx, py));
+        let row_tex_y = tex_origin.map(|(_, (_, ty0))| ty0 + f64::from(row_idx) * dby);
+        charged = charged.saturating_add((i_max - i_min + 1) as u64);
+        for i in i_min..=i_max {
+            let sx_step = i as u32;
+            let px = px0 + sx_step;
+            let lx = (px - tile_x0) as usize;
+            let ti = ly * stride + lx;
+            if can_early_out && tile.cov.get(ti).copied().unwrap_or(0.0) >= pd.opacity {
+                continue;
+            }
+            let dx_s = (dx_base0 + f64::from(i) * dbx) as f32;
+            let Some(mut val) = sample_padded_exact(pm, pd, dx_s, dy_s) else {
+                continue;
+            };
+            if val <= 0.0 {
+                continue;
+            }
+            let rn = 1.0 - val;
+            if let (Some((hx0, fx0, _, _)), Some(hy_val)) = (hash_origin, hy)
+                && val < 1.0
+            {
+                let hx_val = ctx.xf.hash_cell_x(hx0, fx0, sx_step, px);
+                let n = hash2(hx_val, hy_val, NOISE_SALT);
+                let hard = if n < val { 1.0 } else { 0.0 };
+                val += (hard - val) * 0.7;
+            }
+            if let (Some((pat, (tx0, _))), Some(wy)) = (tex_origin, row_tex_y) {
+                let wx = tx0 + f64::from(sx_step) * dbx;
+                val = texture_combine(pd.tex_mode, val, sample_texture(pat, pd.tex_scale, wx, wy), pd.depth);
+            }
+            let v = val * pd.alpha;
+            if v <= 0.0 {
+                continue;
+            }
+            deposit_dab_pixel(tile, ti, pd, ctx.per_dab_color, v, rn);
+        }
+    }
+    if can_early_out && px0 == tile_x0 && px1 == tile_x0 + tile_w && py0 == tile_y0 && py1 == tile_y0 + tile_h && pd.opacity > tile.min_cov {
+        tile.min_cov = tile.min_cov.max(tile_active_min_cov(tile, tile_w as usize, tile_h as usize));
+    }
+    charged.max(1)
+}
+
 pub(super) fn accumulate_dab_on_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, tx: u32, ty: u32, pd: &PreparedDab) -> u64 {
     if tile.uniform && try_accumulate_uniform_dab(tile, ctx, tx, ty, pd) {
         return 1;
@@ -1462,6 +1919,12 @@ pub(super) fn accumulate_dab_on_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx
     }
     if pd.fast_round {
         return accumulate_fast_round_tile(tile, ctx, tx, ty, pd);
+    }
+    if pd.use_sampled_affine
+        && let Some(pm_all) = if pd.dual { ctx.assets.dual_tip_padded.as_deref() } else { ctx.assets.tip_padded.as_deref() }
+        && let Some(pm) = pm_all.levels.get(pd.level)
+    {
+        return accumulate_sampled_affine_tile(tile, ctx, TileClipBounds { tile_x0, tile_y0, tile_w, tile_h, px0, py0, px1, py1 }, pd, pm);
     }
 
     let mips = if pd.dual { ctx.assets.dual_tip.as_deref() } else { ctx.assets.tip.as_deref() };

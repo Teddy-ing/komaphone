@@ -54,13 +54,88 @@ struct Mailbox {
     completed: VecDeque<Completed>,
     closed: bool,
 }
+type ScopeCanvasKey = (String, photocraft_scene::OwnerId, photocraft_scene::shared::DeviceId, CanvasId);
+fn scope_canvas_key(scope: &WorldScope, canvas: CanvasId) -> ScopeCanvasKey {
+    (scope.endpoint.clone(), scope.profile, scope.device, canvas)
+}
+#[derive(Clone)]
+struct DiskEntry {
+    key: Key,
+    path: PathBuf,
+}
+#[derive(Default)]
+struct DiskIndex {
+    scanned_root: Option<PathBuf>,
+    known_paths: BTreeSet<PathBuf>,
+    latest_by_canvas: BTreeMap<ScopeCanvasKey, DiskEntry>,
+}
+impl DiskIndex {
+    fn record(&mut self, key: Key, path: PathBuf) {
+        self.known_paths.insert(path.clone());
+        let map_key = scope_canvas_key(&key.scope, key.info.canvas);
+        let replace = self
+            .latest_by_canvas
+            .get(&map_key)
+            .is_none_or(|existing| (key.info.epoch, key.info.revision) >= (existing.key.info.epoch, existing.key.info.revision));
+        if replace {
+            self.latest_by_canvas.insert(map_key, DiskEntry { key, path });
+        }
+    }
+    fn evict_path(&mut self, path: &Path) {
+        self.known_paths.remove(path);
+        self.latest_by_canvas.retain(|_, entry| entry.path != path);
+    }
+    fn scan_new_files(&mut self, root: &Path) {
+        if self.scanned_root.as_deref() != Some(root) {
+            self.known_paths.clear();
+            self.latest_by_canvas.clear();
+            self.scanned_root = Some(root.to_path_buf());
+        }
+        let Ok(entries) = std::fs::read_dir(root) else { return };
+        for (count, entry) in entries.enumerate() {
+            if count >= 1024 {
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.strip_suffix(".thumb").is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if self.known_paths.contains(&path) {
+                continue;
+            }
+            self.known_paths.insert(path.clone());
+            match read_cache_meta(&path) {
+                Ok(Some(key)) => self.record(key, path),
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    self.evict_path(&path);
+                }
+            }
+        }
+    }
+}
 #[derive(Default)]
 struct Shared {
     mailbox: Mutex<Mailbox>,
     wake: Condvar,
+    disk_index: Mutex<DiskIndex>,
 }
 fn lock(shared: &Shared) -> MutexGuard<'_, Mailbox> {
     shared.mailbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn lock_disk(shared: &Shared) -> MutexGuard<'_, DiskIndex> {
+    shared.disk_index.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn canonicalize_cache_root(root: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(root).map_err(error)?;
+    std::fs::canonicalize(root).map_err(error)
 }
 fn current(shared: &Shared, key: &Key, generation: u64) -> bool {
     let state = lock(shared);
@@ -88,6 +163,7 @@ impl Drop for Worker {
 #[derive(Default)]
 pub(super) struct State {
     worker: Option<Worker>,
+    cache_root: Option<PathBuf>,
     access: Option<WorldAccess>,
     catalog: BTreeMap<CanvasId, Key>,
     memory: BTreeMap<CanvasId, (Key, Arc<Thumbnail>)>,
@@ -96,6 +172,7 @@ pub(super) struct State {
     failures: BTreeMap<CanvasId, (Instant, String)>,
     last_observe_at: BTreeMap<CanvasId, Instant>,
     debounced: BTreeSet<CanvasId>,
+    disk_miss: BTreeSet<(CanvasId, u64)>,
     active_canvas: Option<CanvasId>,
 }
 fn same_grant(stored: &Key, current: &Key) -> bool {
@@ -116,7 +193,9 @@ impl State {
         if self.worker.is_some() {
             return Err(error("Canvas thumbnails already configured"));
         }
-        self.worker = Some(Worker::start(path, certificate)?);
+        let canonical = canonicalize_cache_root(&path)?;
+        self.worker = Some(Worker::start(canonical.clone(), certificate)?);
+        self.cache_root = Some(canonical);
         Ok(())
     }
     /// Clears all presentation and cancels work. The separately managed opaque
@@ -129,6 +208,7 @@ impl State {
         self.failures.clear();
         self.last_observe_at.clear();
         self.debounced.clear();
+        self.disk_miss.clear();
         self.active_canvas = None;
         if let Some(worker) = &self.worker {
             let mut state = lock(&worker.shared);
@@ -150,6 +230,7 @@ impl State {
         self.failures.retain(|canvas, _| self.catalog.contains_key(canvas));
         self.last_observe_at.retain(|canvas, _| self.catalog.contains_key(canvas));
         self.debounced.retain(|canvas| self.catalog.contains_key(canvas));
+        self.disk_miss.retain(|(canvas, _)| self.catalog.contains_key(canvas));
         self.lru.retain(|canvas| self.memory.contains_key(canvas));
         if let Some(worker) = &self.worker {
             let mut state = lock(&worker.shared);
@@ -170,6 +251,9 @@ impl State {
             if previous.get(canvas).is_some_and(|old| old.info.revision < key.info.revision) {
                 self.failures.remove(canvas);
             }
+            if previous.get(canvas).is_some_and(|old| old.info.revision != key.info.revision || old.info.epoch != key.info.epoch) {
+                self.disk_miss.retain(|(c, _)| c != canvas);
+            }
         }
         self.reconcile();
     }
@@ -188,6 +272,7 @@ impl State {
             key.info = info.clone();
             let key = key.clone();
             self.failures.remove(&info.canvas);
+            self.disk_miss.retain(|(c, _)| *c != info.canvas);
             let now = Instant::now();
             let in_burst = self.pending.contains_key(&info.canvas) || self.last_observe_at.get(&info.canvas).is_some_and(|at| at.elapsed() < OBSERVE_DEBOUNCE);
             self.last_observe_at.insert(info.canvas, now);
@@ -213,6 +298,14 @@ impl State {
         }
         self.enqueue_job(key, None);
     }
+    fn insert_job_prioritized(requests: &mut VecDeque<Job>, job: Job) {
+        if job.source.is_some() {
+            let pos = requests.iter().position(|existing| existing.source.is_none()).unwrap_or(requests.len());
+            requests.insert(pos, job);
+        } else {
+            requests.push_back(job);
+        }
+    }
     fn enqueue_job(&mut self, key: Key, source: Option<Arc<WorldState>>) {
         let canvas = key.info.canvas;
         let (Some(worker), Some(access)) = (&self.worker, &self.access) else { return };
@@ -221,9 +314,104 @@ impl State {
             return;
         }
         let generation = state.generation;
-        state.requests.push_back(Job { key: key.clone(), generation, access: access.copy_for_worker(), source });
+        Self::insert_job_prioritized(&mut state.requests, Job { key: key.clone(), generation, access: access.copy_for_worker(), source });
         self.pending.insert(canvas, key);
         worker.shared.wake.notify_one();
+    }
+    fn upgrade_pending_job(&mut self, key: Key, world: Arc<WorldState>) {
+        let canvas = key.info.canvas;
+        let (Some(worker), Some(access)) = (&self.worker, &self.access) else { return };
+        let mut state = lock(&worker.shared);
+        if let Some(idx) = state.requests.iter().position(|job| job.key.info.canvas == canvas) {
+            if let Some(mut job) = state.requests.remove(idx) {
+                let already_current =
+                    job.source.as_ref().is_some_and(|existing| existing.revision >= world.revision && job.key.info.revision >= key.info.revision);
+                if !already_current {
+                    job.key = key.clone();
+                    job.generation = state.generation;
+                    job.source = Some(world);
+                }
+                Self::insert_job_prioritized(&mut state.requests, job);
+                self.pending.insert(canvas, key);
+                worker.shared.wake.notify_one();
+            }
+        } else if state.requests.len() < JOBS && state.completed.len() < JOBS {
+            let generation = state.generation;
+            let job = Job { key: key.clone(), generation, access: access.copy_for_worker(), source: Some(world) };
+            Self::insert_job_prioritized(&mut state.requests, job);
+            self.pending.insert(canvas, key);
+            worker.shared.wake.notify_one();
+        }
+    }
+    fn insert_memory(&mut self, key: Key, image: Arc<Thumbnail>) {
+        let canvas = key.info.canvas;
+        self.lru.retain(|id| *id != canvas);
+        self.lru.push_back(canvas);
+        self.memory.insert(canvas, (key, image));
+        while self.memory.len() > MEMORY_ITEMS {
+            if let Some(old) = self.lru.pop_front() {
+                self.memory.remove(&old);
+                self.disk_miss.retain(|(c, _)| *c != old);
+            } else {
+                break;
+            }
+        }
+    }
+    fn try_load_disk_cache(&mut self, key: &Key) -> Result<Option<Arc<Thumbnail>>> {
+        let canvas = key.info.canvas;
+        if self.disk_miss.contains(&(canvas, key.info.revision)) {
+            return Ok(None);
+        }
+        let (Some(root), Some(worker)) = (&self.cache_root, &self.worker) else {
+            return Ok(None);
+        };
+        let exact_path = root.join(format!("{}.thumb", key.id()?));
+        match read_cache(&exact_path, key) {
+            Ok(Some(image)) => {
+                lock_disk(&worker.shared).record(key.clone(), exact_path);
+                let arc = Arc::new(image);
+                self.insert_memory(key.clone(), Arc::clone(&arc));
+                return Ok(Some(arc));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = std::fs::remove_file(&exact_path);
+                lock_disk(&worker.shared).evict_path(&exact_path);
+            }
+        }
+        let stale_entry = {
+            let mut index = lock_disk(&worker.shared);
+            let scope_key = scope_canvas_key(&key.scope, canvas);
+            if !index.latest_by_canvas.contains_key(&scope_key) {
+                index.scan_new_files(root);
+            } else if index.latest_by_canvas.get(&scope_key).is_some_and(|e| e.key.info.revision < key.info.revision) {
+                // Check for any newly persisted `.thumb` files written directly since the last scan.
+                index.scan_new_files(root);
+            }
+            index.latest_by_canvas.get(&scope_key).filter(|entry| same_grant(&entry.key, key)).cloned()
+        };
+        if let Some(entry) = stale_entry {
+            let keep_memory = self.memory.get(&canvas).is_some_and(|(stored, _)| same_grant(stored, key) && stored.info.revision >= entry.key.info.revision);
+            if !keep_memory {
+                match read_cache(&entry.path, &entry.key) {
+                    Ok(Some(stale_image)) => {
+                        self.insert_memory(entry.key, Arc::new(stale_image));
+                    }
+                    Ok(None) => {
+                        lock_disk(&worker.shared).evict_path(&entry.path);
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&entry.path);
+                        lock_disk(&worker.shared).evict_path(&entry.path);
+                    }
+                }
+            }
+        }
+        if self.disk_miss.len() >= 4096 {
+            self.disk_miss.clear();
+        }
+        self.disk_miss.insert((canvas, key.info.revision));
+        Ok(None)
     }
     pub fn contains(&self, canvas: CanvasId) -> bool {
         self.catalog.contains_key(&canvas)
@@ -265,6 +453,7 @@ impl State {
             match item.result {
                 Ok(image) => {
                     self.failures.remove(&canvas);
+                    self.disk_miss.retain(|(c, _)| *c != canvas);
                     let keep_existing = self.memory.get(&canvas).is_some_and(|(stored, existing)| {
                         stored.info.revision > item.key.info.revision
                             || (existing.revision > 0
@@ -274,16 +463,7 @@ impl State {
                     if keep_existing {
                         continue;
                     }
-                    self.lru.retain(|id| *id != canvas);
-                    self.lru.push_back(canvas);
-                    self.memory.insert(canvas, (item.key, Arc::new(image)));
-                    while self.memory.len() > MEMORY_ITEMS {
-                        if let Some(old) = self.lru.pop_front() {
-                            self.memory.remove(&old);
-                        } else {
-                            break;
-                        }
-                    }
+                    self.insert_memory(item.key, Arc::new(image));
                 }
                 Err(message) => {
                     if self.memory.get(&canvas).is_none_or(|(stored, _)| stored.info.revision < item.key.info.revision) {
@@ -315,18 +495,21 @@ impl State {
         self.active_canvas = Some(canvas);
         let Some(key) = self.catalog.get(&canvas).cloned() else { return Ok(None) };
         let valid_source = source.filter(|world| world.canvas == canvas && world.revision >= key.info.revision && world.owner == key.info.owner);
-        let fallback = if let Some((stored, image)) = self.memory.get(&canvas) {
-            if *stored == key {
-                self.failures.remove(&canvas);
-                self.debounced.remove(&canvas);
-                self.lru.retain(|id| *id != canvas);
-                self.lru.push_back(canvas);
-                return Ok(Some(Arc::clone(image)));
-            }
-            same_grant(stored, &key).then(|| Arc::clone(image))
-        } else {
-            None
-        };
+        if let Some((stored, image)) = self.memory.get(&canvas)
+            && *stored == key
+        {
+            self.failures.remove(&canvas);
+            self.debounced.remove(&canvas);
+            self.lru.retain(|id| *id != canvas);
+            self.lru.push_back(canvas);
+            return Ok(Some(Arc::clone(image)));
+        }
+        if let Some(exact) = self.try_load_disk_cache(&key)? {
+            self.failures.remove(&canvas);
+            self.debounced.remove(&canvas);
+            return Ok(Some(exact));
+        }
+        let fallback = self.memory.get(&canvas).and_then(|(stored, image)| same_grant(stored, &key).then(|| Arc::clone(image)));
         if let Some((at, message)) = self.failures.get(&canvas).cloned() {
             if valid_source.is_some() {
                 self.failures.remove(&canvas);
@@ -339,6 +522,9 @@ impl State {
             }
         }
         if self.pending.get(&canvas).is_some_and(|p| same_grant(p, &key)) {
+            if let Some(world) = valid_source {
+                self.upgrade_pending_job(key, world);
+            }
             return Ok(fallback);
         }
         if self.debounced.contains(&canvas) {
@@ -383,13 +569,17 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
     if !alive() {
         return Err(error("Thumbnail cancelled"));
     }
-    std::fs::create_dir_all(root).map_err(error)?;
+    let root = canonicalize_cache_root(root)?;
     let path = root.join(format!("{}.thumb", job.key.id()?));
     match read_cache(&path, &job.key) {
-        Ok(Some(image)) => return Ok(image),
+        Ok(Some(image)) => {
+            lock_disk(shared).record(job.key.clone(), path);
+            return Ok(image);
+        }
         Ok(None) => {}
         Err(_) => {
             std::fs::remove_file(&path).map_err(error)?;
+            lock_disk(shared).evict_path(&path);
         }
     }
     let reader = job.access.thumbnail_reader(certificate).map_err(error)?;
@@ -423,7 +613,7 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
         },
         &mut alive,
     )?;
-    write_cache(root, &path, &job.key, &thumbnail)?;
+    write_cache_indexed(&root, &path, &job.key, &thumbnail, Some(&shared.disk_index))?;
     if !alive() {
         return Err(error("Thumbnail scope changed before publication"));
     }
@@ -636,6 +826,23 @@ struct Cache {
     hash: String,
     png: Vec<u8>,
 }
+fn read_cache_meta(path: &Path) -> Result<Option<Key>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_FILE + 1).read_to_end(&mut bytes).map_err(error)?;
+    if bytes.len() as u64 > MAX_CACHE_FILE {
+        return Err(error("Thumbnail cache exceeds its file limit"));
+    }
+    let saved: Cache = serde_json::from_slice(&bytes).map_err(error)?;
+    if saved.schema != CACHE_SCHEMA || saved.png.len() > 128 * 1024 || saved.hash != format!("{:x}", Sha256::digest(&saved.png)) {
+        return Err(error("Thumbnail cache identity/checksum mismatch"));
+    }
+    Ok(Some(saved.key))
+}
 fn read_cache(path: &Path, key: &Key) -> Result<Option<Thumbnail>> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -663,7 +870,11 @@ fn read_cache(path: &Path, key: &Key) -> Result<Option<Thumbnail>> {
     }
     Ok(Some(Thumbnail { width: WIDTH, height: HEIGHT, rgba: image.into_raw(), revision: key.info.revision }))
 }
+#[cfg(test)]
 fn write_cache(root: &Path, path: &Path, key: &Key, image: &Thumbnail) -> Result<()> {
+    write_cache_indexed(root, path, key, image, None)
+}
+fn write_cache_indexed(root: &Path, path: &Path, key: &Key, image: &Thumbnail, index: Option<&Mutex<DiskIndex>>) -> Result<()> {
     use image::ImageEncoder;
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(&image.rgba, WIDTH, HEIGHT, image::ExtendedColorType::Rgba8).map_err(error)?;
@@ -672,17 +883,31 @@ fn write_cache(root: &Path, path: &Path, key: &Key, image: &Thumbnail) -> Result
     if bytes.len() as u64 > MAX_CACHE_FILE {
         return Err(error("Thumbnail encoded cache limit"));
     }
-    make_room(root, bytes.len() as u64)?;
+    make_room_indexed(root, bytes.len() as u64, index)?;
     let mut temporary = tempfile::NamedTempFile::new_in(root).map_err(error)?;
     temporary.write_all(&bytes).map_err(error)?;
     temporary.as_file().sync_all().map_err(error)?;
     match temporary.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(_) => {
+            if let Some(index) = index {
+                index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(key.clone(), path.to_path_buf());
+            }
+            Ok(())
+        }
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Some(index) = index {
+                index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(key.clone(), path.to_path_buf());
+            }
+            Ok(())
+        }
         Err(e) => Err(error(e.error)),
     }
 }
+#[cfg(test)]
 fn make_room(root: &Path, incoming: u64) -> Result<()> {
+    make_room_indexed(root, incoming, None)
+}
+fn make_room_indexed(root: &Path, incoming: u64, index: Option<&Mutex<DiskIndex>>) -> Result<()> {
     let mut files = Vec::new();
     let mut bytes = 0u64;
     for (count, entry) in std::fs::read_dir(root).map_err(error)?.enumerate() {
@@ -708,7 +933,10 @@ fn make_room(root: &Path, incoming: u64) -> Result<()> {
         if count < DISK_ITEMS && bytes.saturating_add(incoming) <= DISK_BYTES {
             break;
         }
-        std::fs::remove_file(path).map_err(error)?;
+        std::fs::remove_file(&path).map_err(error)?;
+        if let Some(index) = index {
+            index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).evict_path(&path);
+        }
         bytes = bytes.saturating_sub(length);
         count = count.saturating_sub(1);
     }
@@ -804,7 +1032,7 @@ mod wave1_tests {
 
         let thumb = render_scene(&world, &mut |_| Err(error("no media")), &mut || true).unwrap();
         assert!(
-            thumb.rgba.chunks_exact(4).any(|px| px[0] > 200 && px[1] < 100 && px[2] < 100),
+            thumb.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 200 && px[1] < 100 && px[2] < 100),
             "thumbnail must frame off-home red ink rather than (0,0) white/faint strokes"
         );
     }
@@ -964,5 +1192,196 @@ mod wave1_tests {
         let kept = state.get(canvas, None).unwrap().unwrap();
         assert_eq!(kept.revision, 2);
         assert_eq!(kept.rgba, art_rgba);
+    }
+
+    #[test]
+    fn disk_thumb_returns_immediately_behind_slow_network_job() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let cache_dir = root.path().join("thumbs");
+        let mut state = State::default();
+        state.start(cache_dir.clone(), None).unwrap();
+        state.access(Some(&access));
+
+        let mut k1 = make_key(1);
+        k1.scope = access.scope().clone();
+        k1.info.owner = k1.scope.profile;
+        k1.info.revision = 1;
+        let c1 = k1.info.canvas;
+
+        let mut k2 = make_key(2);
+        k2.scope = access.scope().clone();
+        k2.info.owner = k2.scope.profile;
+        k2.info.canvas = CanvasId::new(&hex(2)).unwrap();
+        k2.info.revision = 4;
+        let c2 = k2.info.canvas;
+
+        state.catalog(&[k1.info.clone(), k2.info.clone()]);
+        let shared = Arc::clone(&state.worker.as_ref().unwrap().shared);
+        let generation = lock(&shared).generation;
+
+        // Stall the worker thread via completed mailbox backpressure + queued slow network job for c1.
+        {
+            let mut mailbox = lock(&shared);
+            for idx in 0..JOBS {
+                mailbox.completed.push_back(Completed {
+                    key: k1.clone(),
+                    generation: generation.saturating_add(99), // stale generation so poll wouldn't install it
+                    result: Err(format!("stall {idx}")),
+                });
+            }
+        }
+        assert!(state.get(c1, None).unwrap().is_none());
+
+        // Persist c2's `.thumb` on disk directly; get(c2, None) must return it synchronously
+        // without waiting behind c1's stalled worker queue!
+        let c2_rgba = vec![77u8; (WIDTH * HEIGHT * 4) as usize];
+        let canonical = canonicalize_cache_root(&cache_dir).unwrap();
+        let c2_path = canonical.join(format!("{}.thumb", k2.id().unwrap()));
+        write_cache(&canonical, &c2_path, &k2, &Thumbnail { width: WIDTH, height: HEIGHT, rgba: c2_rgba.clone(), revision: 4 }).unwrap();
+
+        let hit = state.get(c2, None).unwrap().expect("disk .thumb must return immediately even behind a blocked network queue");
+        assert_eq!(hit.revision, 4);
+        assert_eq!(hit.rgba, c2_rgba);
+        assert!(!state.is_pending(c2), "exact disk hit must not enqueue a network job");
+    }
+
+    #[test]
+    fn stale_while_revalidate_serves_latest_cached_rev_per_canvas() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let cache_dir = root.path().join("thumbs");
+        let mut state = State::default();
+        state.start(cache_dir.clone(), None).unwrap();
+        state.access(Some(&access));
+
+        let mut k1 = make_key(1);
+        k1.scope = access.scope().clone();
+        k1.info.owner = k1.scope.profile;
+        k1.info.revision = 1;
+        let canvas = k1.info.canvas;
+
+        let mut k3 = k1.clone();
+        k3.info.revision = 3;
+
+        let canonical = canonicalize_cache_root(&cache_dir).unwrap();
+        let rev1_rgba = vec![33u8; (WIDTH * HEIGHT * 4) as usize];
+        let rev3_rgba = vec![99u8; (WIDTH * HEIGHT * 4) as usize];
+        write_cache(
+            &canonical,
+            &canonical.join(format!("{}.thumb", k1.id().unwrap())),
+            &k1,
+            &Thumbnail { width: WIDTH, height: HEIGHT, rgba: rev1_rgba, revision: 1 },
+        )
+        .unwrap();
+        write_cache(
+            &canonical,
+            &canonical.join(format!("{}.thumb", k3.id().unwrap())),
+            &k3,
+            &Thumbnail { width: WIDTH, height: HEIGHT, rgba: rev3_rgba.clone(), revision: 3 },
+        )
+        .unwrap();
+
+        // Catalog advances to rev 5 (no rev 5 `.thumb` on disk yet).
+        let mut info5 = k1.info.clone();
+        info5.revision = 5;
+        state.catalog(std::slice::from_ref(&info5));
+
+        let stale = state.get(canvas, None).unwrap().expect("must serve latest cached rev 3 immediately");
+        assert_eq!(stale.revision, 3);
+        assert_eq!(stale.rgba, rev3_rgba);
+        assert!(state.is_pending(canvas), "rev 5 revalidation must be scheduled in background");
+
+        // Revision rollback below cached rev 3 MUST NOT serve stale rev 3.
+        let mut info2 = k1.info.clone();
+        info2.revision = 2;
+        state.catalog(std::slice::from_ref(&info2));
+        // Only rev 1 is <= rev 2? Wait: latest_by_canvas tracks rev 3, which is > rev 2, so same_grant is false!
+        assert!(state.get(canvas, None).unwrap().is_none(), "rollback below cached rev must not serve newer cached thumbnail");
+
+        // Epoch bump MUST NOT serve stale epoch-1 thumbnail.
+        let mut info_epoch2 = info5.clone();
+        info_epoch2.epoch = 2;
+        state.catalog(std::slice::from_ref(&info_epoch2));
+        assert!(state.get(canvas, None).unwrap().is_none(), "epoch bump must isolate cached thumbnails");
+
+        // All disk entries stay strictly `.thumb` within `make_room` bounds (zero orphan files).
+        let shared = Arc::clone(&state.worker.as_ref().unwrap().shared);
+        for n in 0..DISK_ITEMS {
+            std::fs::write(canonical.join(format!("{n:064x}.thumb")), [0u8]).unwrap();
+        }
+        make_room_indexed(&canonical, 1024, Some(&shared.disk_index)).unwrap();
+        let disk_count = std::fs::read_dir(&canonical).unwrap().count();
+        assert!(disk_count < DISK_ITEMS);
+        let non_thumb = std::fs::read_dir(&canonical).unwrap().filter_map(|e| e.ok()).filter(|e| !e.file_name().to_string_lossy().ends_with(".thumb")).count();
+        assert_eq!(non_thumb, 0, "stale-while-revalidate must leave zero orphan non-.thumb files");
+    }
+
+    #[test]
+    fn pending_none_source_upgrades_when_active_canonical_arrives() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let shared = Arc::new(Shared::default());
+        let mut state = State { worker: Some(Worker { shared: Arc::clone(&shared) }), ..Default::default() };
+        state.access(Some(&access));
+
+        let mut k_net = make_key(1);
+        k_net.scope = access.scope().clone();
+        k_net.info.owner = k_net.scope.profile;
+        k_net.info.canvas = CanvasId::new(&hex(1)).unwrap();
+        k_net.info.revision = 1;
+        let c_net = k_net.info.canvas;
+
+        let mut k1 = make_key(2);
+        k1.scope = access.scope().clone();
+        k1.info.owner = k1.scope.profile;
+        k1.info.canvas = CanvasId::new(&hex(2)).unwrap();
+        k1.info.revision = 1;
+        let c1 = k1.info.canvas;
+
+        state.catalog(&[k_net.info.clone(), k1.info.clone()]);
+
+        // Both start as network-only jobs (`source: None`), with c_net ahead of c1.
+        assert!(state.get(c_net, None).unwrap().is_none());
+        assert!(state.get(c1, None).unwrap().is_none());
+        assert_eq!(lock(&shared).requests.len(), 2);
+        assert_eq!(lock(&shared).requests[0].key.info.canvas, c_net);
+        assert!(lock(&shared).requests[1].source.is_none());
+
+        // Active canonical WorldState arrives for c1 while c1 is still pending with source: None.
+        let mut scene = WorldState::new(c1, k1.info.owner, k1.info.name.clone()).unwrap();
+        let mut stroke = simple_stroke(50, 1, c1, vec![[-40.0, 0.0], [40.0, 0.0]], [1.0, 0.0, 0.0, 1.0], false);
+        stroke.owner = k1.info.owner;
+        scene
+            .apply(&AcceptedOp {
+                revision: 1,
+                op: WorldOp {
+                    id: OpId::new(&hex(70_001)).unwrap(),
+                    canvas: c1,
+                    author: k1.info.owner,
+                    device: k1.scope.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke { stroke },
+                },
+            })
+            .unwrap();
+        assert!(state.get(c1, Some(Arc::new(scene))).unwrap().is_none());
+
+        // Pending job for c1 must be upgraded in-place (not duplicated) AND prioritized ahead of c_net!
+        let upgraded = {
+            let mut mailbox = lock(&shared);
+            assert_eq!(mailbox.requests.len(), 2, "upgrading pending job must not duplicate queue entries");
+            assert_eq!(mailbox.requests[0].key.info.canvas, c1, "local rasterization must be prioritized ahead of slow network jobs");
+            assert!(mailbox.requests[0].source.is_some(), "pending job source must upgrade from None to Some(world_state)");
+            assert_eq!(mailbox.requests[1].key.info.canvas, c_net);
+            assert!(mailbox.requests[1].source.is_none());
+            mailbox.requests.pop_front().unwrap()
+        };
+
+        // Running `prepare` on the upgraded job renders locally with zero network access.
+        let thumb = prepare(root.path(), &shared, &upgraded, None).unwrap();
+        assert_eq!(thumb.revision, 1);
+        assert!(thumb.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 200 && px[1] < 100 && px[2] < 100));
     }
 }

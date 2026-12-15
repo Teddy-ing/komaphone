@@ -45,6 +45,8 @@ pub(crate) fn prune(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.world.last_world_error = None;
         app.ui.world.renaming_layer = None;
         app.ui.world.layer_opacity_drag = None;
+        app.ui.world.retained_visual_drafts.clear();
+        app.ui.world.cursor_toast = None;
         app.ui.world.blender_active = false;
         app.world_render.clear_live_blender();
         if !app.ui.world.unfinished() {
@@ -182,6 +184,10 @@ pub struct WorldUi {
     pub(crate) renaming_layer: Option<(u8, String)>,
     #[serde(skip)]
     pub(crate) layer_opacity_drag: Option<(u8, f32)>,
+    #[serde(skip)]
+    retained_visual_drafts: Vec<RetainedVisualDraft>,
+    #[serde(skip)]
+    pub(crate) cursor_toast: Option<(String, egui::Pos2, web_time::Instant)>,
 }
 impl Default for WorldUi {
     fn default() -> Self {
@@ -229,8 +235,15 @@ impl Default for WorldUi {
             blender_active: false,
             renaming_layer: None,
             layer_opacity_drag: None,
+            retained_visual_drafts: Vec::new(),
+            cursor_toast: None,
         }
     }
+}
+#[derive(Clone, Debug, PartialEq)]
+struct RetainedVisualDraft {
+    scope_gen: u64,
+    draft: Box<Draft>,
 }
 #[derive(Clone, Debug, PartialEq)]
 struct Draft {
@@ -274,6 +287,8 @@ impl WorldUi {
         self.blender_active = false;
         self.renaming_layer = None;
         self.layer_opacity_drag = None;
+        self.retained_visual_drafts.clear();
+        self.cursor_toast = None;
         if let Some(draft) = self.draft.as_mut() {
             draft.drawing = false;
             self.message = Some("An unfinished stroke is retained. Return to its original account and canvas to save it.".into());
@@ -791,26 +806,12 @@ fn sync_pending_state(app: &mut PhotocraftApp) {
 
 fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     sync_pending_state(app);
-    if let Some(draft) = &app.ui.world.draft
-        && app.session.worlds.account.as_ref() == Some(&draft.account)
-    {
-        let canvas = draft.stroke.viewport.camera.canvas;
-        if app.session.worlds.durable_strokes.contains(&(canvas, draft.id))
-            || app
-                .session
-                .worlds
-                .active
-                .as_ref()
-                .is_some_and(|a| a.info.canvas == canvas && a.display.canvas == canvas && a.display.strokes.contains_key(&draft.id))
-        {
-            app.ui.world.draft = None;
-        } else if !app.session.worlds.busy()
-            && (app.session.worlds.error.is_some() || app.session.worlds.worker_stopped())
-            && let Some(draft) = app.ui.world.draft.as_mut()
-        {
-            draft.submitted = false;
-        }
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    input::poll_pending_blender(app, ui.ctx());
+    #[cfg(not(target_arch = "wasm32"))]
+    let cur_scope_gen = app.world_render.tile_manager_scope_gen();
+    #[cfg(target_arch = "wasm32")]
+    let cur_scope_gen = 0u64;
     let selected = app.session.worlds.active.as_ref().map(|a| a.info.canvas);
     if app.ui.world.selected != selected {
         app.ui.world.selected = selected;
@@ -818,6 +819,8 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.ui.world.pan = None;
         app.ui.world.view_save_due = None;
         app.ui.world.blender_active = false;
+        app.ui.world.retained_visual_drafts.retain(|entry| Some(entry.draft.stroke.viewport.camera.canvas) == selected);
+        app.ui.world.cursor_toast = None;
         #[cfg(not(target_arch = "wasm32"))]
         app.world_render.clear_live_blender();
         app.ui.world.renaming_layer = None;
@@ -834,6 +837,47 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
             run(app, "komaphone.world.people", json!({}));
         }
     }
+    if let Some(draft) = &app.ui.world.draft
+        && app.session.worlds.account.as_ref() == Some(&draft.account)
+    {
+        let canvas = draft.stroke.viewport.camera.canvas;
+        let in_display = app
+            .session
+            .worlds
+            .active
+            .as_ref()
+            .is_some_and(|a| a.info.canvas == canvas && a.display.canvas == canvas && a.display.strokes.contains_key(&draft.id));
+        if app.session.worlds.durable_strokes.contains(&(canvas, draft.id)) || in_display {
+            if let Some(taken) = app.ui.world.draft.take() {
+                #[cfg(not(target_arch = "wasm32"))]
+                let rendered = app.world_render.rendered_scene_contains_stroke(canvas, taken.id);
+                #[cfg(target_arch = "wasm32")]
+                let rendered = true;
+                if !rendered {
+                    if app.ui.world.retained_visual_drafts.len() >= 16 {
+                        app.ui.world.retained_visual_drafts.remove(0);
+                    }
+                    app.ui.world.retained_visual_drafts.push(RetainedVisualDraft { scope_gen: cur_scope_gen, draft: taken });
+                }
+            }
+        } else if !app.session.worlds.busy()
+            && (app.session.worlds.error.is_some() || app.session.worlds.worker_stopped())
+            && let Some(draft) = app.ui.world.draft.as_mut()
+        {
+            draft.submitted = false;
+        }
+    }
+    app.ui.world.retained_visual_drafts.retain(|entry| {
+        let canvas = entry.draft.stroke.viewport.camera.canvas;
+        let same_account = app.session.worlds.account.as_ref() == Some(&entry.draft.account);
+        let same_canvas = app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == canvas);
+        let same_scope = entry.scope_gen == 0 || entry.scope_gen == cur_scope_gen;
+        #[cfg(not(target_arch = "wasm32"))]
+        let rendered = app.world_render.rendered_scene_contains_stroke(canvas, entry.draft.id);
+        #[cfg(target_arch = "wasm32")]
+        let rendered = true;
+        same_account && same_canvas && same_scope && !rendered
+    });
     let now = ui.input(|input| input.time);
     let delta = app.ui.world.last_time.replace(now).map_or(0.0, |last| (now - last).clamp(0.0, 0.25));
     let ms = (delta * 1000.0) as u64;
@@ -1141,7 +1185,7 @@ pub(crate) const BLENDER_PRESET_BUTTONS: [(&str, &str, &str); 5] = [
     ("Blender Rake", "world.blender.preset.rake", "Smearing mode — 5-bristle directional rake that streaks paint across strokes"),
 ];
 
-fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+pub(super) fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     sync_world_tool(app);
     let tokens = Tokens::get(ui.ctx());
     let wtool = app.ui.world.tool;
@@ -1250,16 +1294,17 @@ fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                                 let mut brush = before.clone();
                                 let active_tool = active_world_tool(app);
                                 let size_label = ui.add(egui::Label::new("Size").selectable(false));
+                                let mut slider_size = brush.size.clamp(1.0, 500.0);
                                 let slider_resp = ui
                                     .scope(|ui| {
-                                        ui.spacing_mut().slider_width = 72.0;
-                                        ui.add_enabled(
-                                            visual_editing,
-                                            egui::Slider::new(&mut brush.size, 1.0..=photocraft_paint::MAX_BRUSH_SIZE).logarithmic(true).show_value(false),
-                                        )
-                                        .labelled_by(size_label.id)
+                                        ui.spacing_mut().slider_width = 128.0;
+                                        ui.add_enabled(visual_editing, egui::Slider::new(&mut slider_size, 1.0..=500.0).logarithmic(true).show_value(false))
+                                            .labelled_by(size_label.id)
                                     })
                                     .inner;
+                                if slider_resp.changed() {
+                                    brush.size = slider_size;
+                                }
                                 let value_resp = ui
                                     .add_enabled(
                                         visual_editing,
@@ -1319,16 +1364,17 @@ fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                                 let mut brush = before.clone();
                                 let mut smudge = brush.smudge.unwrap_or_default();
                                 let size_label = ui.add(egui::Label::new("Size").selectable(false));
+                                let mut slider_size = brush.size.clamp(1.0, 500.0);
                                 let slider_resp = ui
                                     .scope(|ui| {
-                                        ui.spacing_mut().slider_width = 64.0;
-                                        ui.add_enabled(
-                                            visual_editing,
-                                            egui::Slider::new(&mut brush.size, 1.0..=photocraft_paint::MAX_BRUSH_SIZE).logarithmic(true).show_value(false),
-                                        )
-                                        .labelled_by(size_label.id)
+                                        ui.spacing_mut().slider_width = 128.0;
+                                        ui.add_enabled(visual_editing, egui::Slider::new(&mut slider_size, 1.0..=500.0).logarithmic(true).show_value(false))
+                                            .labelled_by(size_label.id)
                                     })
                                     .inner;
+                                if slider_resp.changed() {
+                                    brush.size = slider_size;
+                                }
                                 let value_resp = ui
                                     .add_enabled(
                                         visual_editing,
@@ -1345,6 +1391,11 @@ fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
                                 let mut smudge_changed = false;
                                 smudge_changed |= percent_slider_control(ui, &mut smudge.smudge_length, "Strength", "world.blender.strength", visual_editing);
+                                let mut blur_strength = smudge.effective_blur_strength();
+                                if percent_slider_control(ui, &mut blur_strength, "Blur", "world.blender.blurStrength", visual_editing) {
+                                    smudge.blur_strength = Some(blur_strength);
+                                    smudge_changed = true;
+                                }
                                 smudge_changed |= percent_slider_control(ui, &mut smudge.smudge_radius, "Radius", "world.blender.radius", visual_editing);
                                 smudge_changed |= percent_slider_control(ui, &mut smudge.color_rate, "Color", "world.blender.colorRate", visual_editing);
                                 let all_resp = ui
@@ -1582,7 +1633,14 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     rotation: 0.0,
                     aspect: 1.0,
                 };
-                let axes = crate::brush_cursor::pen_axes(&xf, brush, app.stylus.sample());
+                let (dir, init_dir) = crate::brush_cursor::track_pointer_direction(
+                    ui.ctx(),
+                    egui::Id::unique("komaphone-world-brush-dir"),
+                    Some(&xf),
+                    pos,
+                    app.ui.world.draft.as_ref().is_some_and(|d| d.drawing) || app.ui.world.blender_active,
+                );
+                let axes = crate::brush_cursor::pen_axes_with_direction(&xf, brush, app.stylus.sample(), dir, init_dir);
                 crate::brush_cursor::cursor(
                     &painter,
                     pos,

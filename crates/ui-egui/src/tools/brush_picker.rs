@@ -63,6 +63,8 @@ pub enum Pick {
     OpenSettings,
     /// Save the current brush as a new preset, then name it in the rename bar.
     NewPreset,
+    /// Open the Save as copy… dialog for the current preset.
+    SaveAsCopy(String),
     /// Import brushes (.abr) with the file dialog.
     Import,
 }
@@ -157,6 +159,10 @@ pub fn restore(app: &mut PhotocraftApp) {
 pub fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, picks: Vec<Pick>) {
     for pick in picks {
         match pick {
+            Pick::List(a @ Action::SaveAsCopy(_)) => {
+                close(&mut app.ui);
+                brushes_tab::apply(app, vec![a]);
+            }
             Pick::List(a) => brushes_tab::apply(app, vec![a]),
             Pick::OpenSettings => open_settings(app, ctx),
             // Photoshop asks for the new preset's name and what it captures first, in a dialog that
@@ -164,6 +170,10 @@ pub fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, picks: Vec<Pick>) {
             Pick::NewPreset => {
                 close(&mut app.ui);
                 crate::brush_preset_dialog::open(app, None);
+            }
+            Pick::SaveAsCopy(name) => {
+                close(&mut app.ui);
+                brushes_tab::apply(app, vec![Action::SaveAsCopy(name)]);
             }
             Pick::Import => {
                 let _ = crate::preset_files_ui::import_brushes(app);
@@ -377,6 +387,12 @@ fn gear_menu(ui: &mut egui::Ui, current: Option<&str>, presets: &[BrushPreset], 
         ui.separator();
         let current = current.filter(|n| presets.iter().any(|p| p.name.eq_ignore_ascii_case(n))).map(str::to_string);
         ui.add_enabled_ui(current.is_some(), |ui| {
+            if ui.button(tl!("Save as copy…")).clicked()
+                && let Some(name) = current.clone()
+            {
+                picks.push(Pick::SaveAsCopy(name));
+                ui.close();
+            }
             if ui.button(tl!("Rename Brush…")).clicked()
                 && let Some(name) = current.clone()
             {
@@ -406,4 +422,27 @@ fn gear_menu(ui: &mut egui::Ui, current: Option<&str>, presets: &[BrushPreset], 
             ui.close();
         }
     });
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn save_as_copy_pick_closes_picker_and_opens_copy_dialog() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("tools.setBrush", json!({ "preset": "Chalk", "size": 65.0 })).unwrap();
+        let ctx = egui::Context::default();
+        open(&mut app.ui, &ctx, [200.0, 200.0]);
+        assert!(app.ui.brush_picker.is_some());
+
+        apply(&mut app, &ctx, vec![Pick::SaveAsCopy("Chalk".into())]);
+        assert!(app.ui.brush_picker.is_none(), "Save as copy… closes the picker like NewPreset");
+        assert_eq!(app.ui.dialogs.len(), 1);
+        assert_eq!(app.ui.dialogs[0].fields["name"], json!("Chalk Copy"));
+        let id = app.ui.dialogs[0].id;
+        crate::dialogs::confirm(&mut app, id).unwrap();
+        assert!(app.session.tools.presets.iter().find(|p| p.name == "Chalk").unwrap().builtin);
+        assert_eq!(app.session.tools.presets.iter().find(|p| p.name == "Chalk Copy").unwrap().brush.size, 65.0);
+    }
 }

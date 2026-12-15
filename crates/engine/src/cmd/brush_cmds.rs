@@ -905,13 +905,18 @@ fn name_param(p: &Value, cmd: &str) -> Result<String> {
     p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(cmd, "missing `name`"))
 }
 
-/// Replace the preset of that name, or append it at the end of the list.
-fn upsert(s: &mut Session, preset: BrushPreset) {
+/// Replace the user preset of that name, or append it at the end of the list. Refuses to
+/// overwrite a built-in preset.
+fn upsert(s: &mut Session, preset: BrushPreset, cmd: &str) -> Result<()> {
     match s.tools.presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&preset.name)) {
+        Some(x) if x.builtin => {
+            return Err(bad(cmd, format!("Cannot overwrite built-in preset '{}'. Choose a new copy name instead.", x.name)));
+        }
         Some(x) => *x = preset,
         None => s.tools.presets.push(preset),
     }
     s.brush_presets_changed();
+    Ok(())
 }
 
 fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -926,7 +931,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     if captures.color {
         brush.color = s.tools.foreground;
     }
-    upsert(s, BrushPreset { name: name.clone(), brush, builtin: false, group: String::new(), folder: Vec::new(), captures });
+    upsert(s, BrushPreset { name: name.clone(), brush, builtin: false, group: String::new(), folder: Vec::new(), captures }, cmd)?;
     // The saved brush is the current brush now (Photoshop selects the brush it just saved).
     s.tools.current_preset = Some(name.clone());
     s.tools.brush_changed();
@@ -956,10 +961,10 @@ pub(crate) fn forget_deleted_preset(s: &mut Session, name: &str) {
     s.brush_presets_changed();
 }
 
-/// Overwrite an existing preset with the current brush (or the current brush plus a `brush`
+/// Overwrite an existing user preset with the current brush (or the current brush plus a `brush`
 /// patch), in place: no new preset, the position, name and group stay. The preset defaults to the
-/// one the current brush was picked from. A built-in that is updated becomes the user's preset
-/// (built-ins regenerate with their factory settings).
+/// one the current brush was picked from. Built-in presets cannot be overwritten directly; callers
+/// should save a copy instead.
 fn presets_update(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "brush.presets.update";
     let name = match p.get("name").filter(|v| !v.is_null()) {
@@ -971,8 +976,10 @@ fn presets_update(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.tools.brush.clone(),
     };
     let pr = s.tools.presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(cmd, format!("no brush preset named `{name}`")))?;
+    if pr.builtin {
+        return Err(bad(cmd, format!("Cannot overwrite built-in preset '{}'. Use Save as copy instead.", pr.name)));
+    }
     pr.brush = brush;
-    pr.builtin = false;
     let (name, group) = (pr.name.clone(), pr.group.clone());
     s.brush_presets_changed();
     Ok(json!({ "name": name, "group": group }))
@@ -1035,7 +1042,11 @@ fn define_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (brush, tw, th) = sampled_brush(cmd, &v, w, h)?;
-    upsert(s, BrushPreset { name: name.clone(), brush: brush.clone(), builtin: false, group: String::new(), folder: Vec::new(), captures: Default::default() });
+    upsert(
+        s,
+        BrushPreset { name: name.clone(), brush: brush.clone(), builtin: false, group: String::new(), folder: Vec::new(), captures: Default::default() },
+        cmd,
+    )?;
     s.tools.brush = brush;
     s.tools.current_preset = Some(name.clone());
     s.tools.brush_changed();

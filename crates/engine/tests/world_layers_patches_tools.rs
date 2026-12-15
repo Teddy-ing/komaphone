@@ -396,7 +396,7 @@ fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matche
         256,
         cap,
         &blend_brush,
-        SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.7, smudge_radius: 0.5, color_rate: 0.0, sample_all_layers: false },
+        SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.7, smudge_radius: 0.5, color_rate: 0.0, blur_strength: None, sample_all_layers: false },
         [0.0; 4],
     )
     .unwrap();
@@ -759,7 +759,14 @@ fn world_blender_session_live_preview_matches_committed_patch_for_single_and_all
 
         let mut brush = BrushSettings { size: 22.0, hardness: 0.5, spacing: 0.15, opacity: 0.85, flow: 1.0, ..Default::default() };
         brush.smoothing.enabled = false;
-        let smudge = SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.75, smudge_radius: 0.5, color_rate: 0.0, sample_all_layers: sample_all };
+        let smudge = SmudgeSettings {
+            mode: SmudgeMode::Dulling,
+            smudge_length: 0.75,
+            smudge_radius: 0.5,
+            color_rate: 0.0,
+            blur_strength: None,
+            sample_all_layers: sample_all,
+        };
         let mut session = WorldBlenderSession::new(0, view.clone(), [0, 0], 256, 256, captured, &brush, smudge, [0.0, 0.0, 0.0, 1.0]).unwrap();
 
         // Drag across the red -> blue boundary in screen coords (world (25,40)..(55,40) => screen (153,168)..(183,168)).

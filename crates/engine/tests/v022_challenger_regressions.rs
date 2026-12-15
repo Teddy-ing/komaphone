@@ -608,7 +608,7 @@ fn probe_3b_alpha_safety_zero_dark_fringes_and_layer0_preserved_underneath() {
 
         let mut brush = BrushSettings { size: 28.0, hardness: 0.5, spacing: 0.15, opacity: 1.0, flow: 1.0, ..Default::default() };
         brush.smoothing.enabled = false;
-        let smudge = SmudgeSettings { mode, smudge_length: 0.8, smudge_radius: 0.5, color_rate: 0.0, sample_all_layers: false };
+        let smudge = SmudgeSettings { mode, smudge_length: 0.8, smudge_radius: 0.5, color_rate: 0.0, blur_strength: None, sample_all_layers: false };
         let mut blender = WorldBlenderSession::new(1, view.clone(), [0, 0], 128, 128, l1_before, &brush, smudge, [0.0; 4]).unwrap();
 
         // Drag from opaque bright yellow (x=36) rightwards into transparent space (x=96).
@@ -1017,7 +1017,7 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
         256,
         cap_l0,
         &blend_brush,
-        SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.72, smudge_radius: 0.45, color_rate: 0.0, sample_all_layers: false },
+        SmudgeSettings { mode: SmudgeMode::Dulling, smudge_length: 0.72, smudge_radius: 0.45, color_rate: 0.0, blur_strength: None, sample_all_layers: false },
         [0.0; 4],
     )
     .unwrap();

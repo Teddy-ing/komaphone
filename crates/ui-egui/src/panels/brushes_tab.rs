@@ -71,6 +71,8 @@ pub enum Action {
     BeginRename(Renaming),
     /// Commit a rename typed in the rename bar.
     Rename(Renaming),
+    /// Open the Save as copy… dialog seeded with this preset's name and settings.
+    SaveAsCopy(String),
     Delete(String),
     /// Delete a group (`folder` empty) or one of its nested folders, with their presets.
     DeleteGroup {
@@ -280,6 +282,18 @@ pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
                     }
                 }
             }
+            Action::SaveAsCopy(name) => {
+                let brush = if app.session.tools.current_preset.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&name)) {
+                    Some(app.session.tools.brush.clone())
+                } else {
+                    app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(&name)).map(|p| {
+                        let mut b = p.brush.clone();
+                        let _ = app.session.load_brush_tips(&mut b);
+                        b
+                    })
+                };
+                crate::brush_preset_dialog::open_save_as_copy(app, &name, brush.as_ref());
+            }
             Action::Delete(name) => run_or_status(app, "brush.presets.delete", json!({ "name": name })),
             Action::DeleteGroup { group, folder } => {
                 let mut p = json!({ "group": group });
@@ -319,6 +333,10 @@ fn preset_interactions(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, p: &
         acts.push(Action::Select(p.name.clone()));
     }
     resp.context_menu(|ui| {
+        if ui.button(tl!("Save as copy…")).clicked() {
+            acts.push(Action::SaveAsCopy(p.name.clone()));
+            ui.close();
+        }
         if ui.button(tl!("Rename Brush…")).clicked() {
             acts.push(Action::BeginRename(Renaming { group: false, name: p.name.clone(), folder: Vec::new(), text: String::new() }));
             ui.close();
