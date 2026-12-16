@@ -386,9 +386,48 @@ fn qol005_full_photocraft_layer_options_work_in_komaphone_workspace() {
 
 #[test]
 fn qol005_empty_locked_multi_layer_and_save_reopen_persistence() {
-    // 1. No-document empty state in Komaphone workspace.
+    // 1. No-document empty state in Komaphone workspace: toolbar-free Home Hub hides the Layers
+    //    sidebar, and when the Layers sidebar renders with zero open documents (e.g. Reveal view),
+    //    its flyout disables document-dependent layer actions.
     {
         let mut h = komaphone_harness(Session::new(), vec2(1280.0, 720.0), 1.0);
+        assert!(komaphone_workspace::is_home_active(h.state()));
+        assert!(crate::layer_row_ui::recorded(&h.ctx).is_empty());
+        assert!(komaphone_workspace::control_rect(&h.ctx, "layers.menu").is_none(), "Home Hub suppresses Layers panel");
+
+        let alice = Participant {
+            id: ParticipantId::new(&"11".repeat(16)).unwrap(),
+            device: PartyDeviceId::new(&"22".repeat(16)).unwrap(),
+            display_name: "Alice".into(),
+        };
+        let room_id = RoomId::new(&"33".repeat(16)).unwrap();
+        let game_id = GameId::new(&"44".repeat(16)).unwrap();
+        let project = photocraft_engine::party::ProjectId::new(&"55".repeat(16)).unwrap();
+        h.state_mut().session.rooms.status.profile = Some(alice.clone());
+        h.state_mut().session.rooms.status.room = Some(RoomView {
+            id: room_id,
+            revision: 1,
+            epoch: 1,
+            phase: Phase::Reveal,
+            round: 0,
+            mode: Mode::ExquisiteCorpse,
+            timer_ms: None,
+            moderator: alice.id,
+            members: vec![MemberView { participant: alice.clone(), connected: true, ready: true }],
+            waiting: vec![],
+            paused: None,
+            deadline_ms: None,
+            assignment: None,
+            reveal: vec![photocraft_engine::party::room::RevealedEntry::Missing {
+                assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 0 }, player: alice.id, project },
+                reason: "Fixture".into(),
+            }],
+        });
+        h.state_mut().ui.rooms.view_reveal = true;
+        h.run_steps(4);
+
+        assert!(!komaphone_workspace::is_home_active(h.state()));
+        assert!(h.state().session.active().is_none());
         assert!(crate::layer_row_ui::recorded(&h.ctx).is_empty());
         let menu_pos = komaphone_workspace::control_rect(&h.ctx, "layers.menu").expect("flyout visible").center();
         click_at(&mut h, menu_pos, PointerButton::Primary, Modifiers::NONE);

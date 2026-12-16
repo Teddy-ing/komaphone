@@ -55,9 +55,35 @@ pub(super) fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing.y = 3.0;
             let idle = !app.ui.world.has_stranded_draft();
             if !app.session.worlds.connected() {
-                if ui.button("Open Private room").clicked() {
+                let width = ui.available_width().max(120.0);
+                let primary_stroke = if tokens.bevel { tokens.field_border } else { tokens.primary_bg };
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(egui::RichText::new("Sign in to see your shared canvases.").color(tokens.text_dim)).wrap().selectable(false));
+                ui.add_space(6.0);
+                let sign_in_resp = ui.add(
+                    egui::Button::new(egui::RichText::new("Sign in with Google").color(tokens.primary_text).strong())
+                        .fill(tokens.primary_bg)
+                        .stroke(egui::Stroke::new(1.0, primary_stroke))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(width, 30.0)),
+                );
+                remember(ui, "world.sidebar.signIn", &sign_in_resp);
+                if sign_in_resp.clicked() {
+                    crate::komaphone_account::open_sign_in_gate(app, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases), None);
+                }
+                ui.add_space(4.0);
+                let local_resp = ui.add_enabled(
+                    idle,
+                    egui::Button::new(egui::RichText::new("Local Infinite Canvases").color(tokens.text))
+                        .fill(tokens.field)
+                        .stroke(egui::Stroke::new(1.0, tokens.field_border))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(width, 28.0)),
+                );
+                remember(ui, "world.sidebar.localCanvases", &local_resp);
+                if local_resp.clicked() && !app.ui.world.unfinished() {
                     app.ui.world.open = false;
-                    app.ui.rooms.open = true;
+                    crate::komaphone_canvas::open(app);
                 }
                 return;
             }

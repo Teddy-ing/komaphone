@@ -191,6 +191,7 @@ pub fn open(app: &mut PhotocraftApp) {
     app.ui.canvas.open = true;
     app.ui.gallery.open = false;
     app.ui.rooms.open = false;
+    app.ui.komaphone.home_open = false;
     if !app.session.canvases.busy() {
         run(app, "komaphone.canvas.list", json!({}));
     }
@@ -210,26 +211,53 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
         .show(ui, |ui| {
             let full = ui.max_rect();
-            ui.horizontal_centered(|ui| {
-                ui.add_space(caption_left);
-                ui.strong("Komaphone · Canvases");
-                let response = ui
-                    .add_enabled(app.ui.canvas.gesture.is_none() && app.ui.canvas.unsaved_stroke.is_none(), egui::Button::new("Workroom"))
-                    .on_hover_text("Return to your drawing workroom with open drawings");
-                remember(ui, "canvas.return", &response);
-                remember(ui, "workspace.workroom", &response);
-                if response.clicked() {
-                    crate::komaphone_workspace::open_workroom(app);
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("Local only").color(tokens.text_dim));
-                let response = ui.add_enabled(!app.ui.canvas.has_uncommitted_drawing(), egui::Button::new("Shared canvases"));
-                remember(ui, "canvas.shared", &response);
-                if response.clicked() {
-                    crate::komaphone_world::open(app);
-                }
-                let (rect, response) = ui.allocate_exact_size(egui::vec2((ui.available_width() - caption_right - 6.0).max(0.0), 32.0), Sense::click_and_drag());
-                ui.ctx().data_mut(|data| data.insert_temp(crate::titlebar::modal_drag_area_id(), rect));
+            ui.painter().hline(full.x_range(), full.bottom() - 0.5, egui::Stroke::new(1.0, tokens.separator));
+            let left_end = ui
+                .horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(caption_left);
+                    let home_btn = crate::komaphone_workspace::home_back_button(ui, !app.ui.canvas.has_uncommitted_drawing())
+                        .on_hover_text("Return to Komaphone Home without closing open drawings");
+                    remember(ui, "canvas.home", &home_btn);
+                    if home_btn.clicked() {
+                        crate::komaphone_workspace::open_home(app);
+                    }
+                    ui.strong("Komaphone · Local Infinite Canvases");
+                    let response = ui
+                        .add_enabled(app.ui.canvas.gesture.is_none() && app.ui.canvas.unsaved_stroke.is_none(), egui::Button::new("Solo Drawing"))
+                        .on_hover_text("Return to Solo Drawing with open drawings");
+                    remember(ui, "canvas.return", &response);
+                    remember(ui, "workspace.workroom", &response);
+                    if response.clicked() {
+                        crate::komaphone_workspace::open_workroom(app);
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Local only").color(tokens.text_dim));
+                    let response = ui.add_enabled(!app.ui.canvas.has_uncommitted_drawing(), egui::Button::new("Shared Canvases"));
+                    remember(ui, "canvas.shared", &response);
+                    if response.clicked() {
+                        if app.session.worlds.connected() {
+                            app.ui.komaphone.home_open = false;
+                            crate::komaphone_world::open(app);
+                        } else {
+                            crate::komaphone_account::open_sign_in_gate(app, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases), None);
+                        }
+                    }
+                    ui.cursor().left()
+                })
+                .inner;
+            let right_edge = if caption_right > 0.0 { full.right() - caption_right - 8.0 } else { full.right() };
+            let right_rect = egui::Rect::from_min_max(egui::pos2(left_end.min(right_edge), full.top()), egui::pos2(right_edge, full.bottom()));
+            let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            right_ui.spacing_mut().item_spacing.x = 6.0;
+            crate::komaphone_account::pill(app, &mut right_ui);
+            let right_start = right_ui.cursor().right();
+            let drag_l = (left_end + 4.0).min(right_start);
+            let drag_r = (right_start - 4.0).max(drag_l);
+            let drag_rect = egui::Rect::from_x_y_ranges(drag_l..=drag_r, full.y_range());
+            ui.ctx().data_mut(|data| data.insert_temp(crate::titlebar::modal_drag_area_id(), drag_rect));
+            if drag_rect.width() > 4.0 {
+                let response = ui.interact(drag_rect, egui::Id::unique("komaphone-canvas-drag"), Sense::click_and_drag());
                 if response.drag_started() && app.custom_titlebar {
                     crate::titlebar::start_os_move(ui.ctx());
                 }
@@ -237,7 +265,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-            });
+            }
             if app.custom_titlebar {
                 crate::titlebar::caption_buttons(app, ui, full);
             }

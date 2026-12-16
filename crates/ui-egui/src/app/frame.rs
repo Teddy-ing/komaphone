@@ -35,6 +35,8 @@ impl PhotocraftApp {
         crate::world_probe::drain(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::komaphone_world::prune(self, ctx);
+        #[cfg(target_arch = "wasm32")]
+        crate::komaphone_world::sync_account_transition(self);
         crate::komaphone_gallery::prune_textures(self, ctx);
         crate::komaphone_game_view::sync(self, ctx);
         if self.session.rooms.available() {
@@ -331,6 +333,7 @@ impl PhotocraftApp {
         }
         // In Full Screen Mode, Tab shows the menu bar, options bar, toolbar and dock (#6760).
         let tabbed_in = !chrome && self.ui.panels.full_screen_chrome;
+        crate::komaphone_account::sync_post_sign_in(self);
         if self.ui.world.open {
             crate::komaphone_world::show(self, ui);
             crate::paint_mouse::show_picker(self, &ctx);
@@ -338,7 +341,8 @@ impl PhotocraftApp {
             crate::komaphone_canvas::show(self, ui);
         } else if self.ui.komaphone.enabled && (chrome || tabbed_in) {
             crate::komaphone_workspace::chrome(self, ui);
-            if !self.ui.gallery.open && !crate::komaphone_game_view::has_reveal(self) {
+            let home_active = crate::komaphone_workspace::is_home_active(self);
+            if !self.ui.gallery.open && !crate::komaphone_game_view::has_reveal(self) && !home_active {
                 crate::komaphone_game_view::reference_panel(self, ui);
             }
             let t = theme::Tokens::get(&ctx);
@@ -347,7 +351,7 @@ impl PhotocraftApp {
                     crate::komaphone_gallery::show(self, ui);
                 } else if crate::komaphone_game_view::has_reveal(self) {
                     crate::komaphone_game_view::reveal(self, ui);
-                } else if self.session.documents().is_empty() {
+                } else if home_active {
                     crate::komaphone_workspace::home(self, ui);
                 } else {
                     canvas::document_area(self, ui);
@@ -405,6 +409,7 @@ impl PhotocraftApp {
         camera_raw_ui::show(self, &ctx);
         wide_angle_ui::show(self, &ctx);
         canvas::extra_windows(self, &ctx);
+        crate::komaphone_account::modal(self, &ctx);
         notices::show(self, &ctx);
         updates_ui::show(self, &ctx);
         gpu_status::show_fallback(self, &ctx);

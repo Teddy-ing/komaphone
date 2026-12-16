@@ -465,6 +465,73 @@ fn qol004_bottom_left_dimensions_and_zoom_update_across_finite_party_and_deep_ca
 // ------------------------------------------------------------------ QOL-011
 
 #[cfg(not(target_arch = "wasm32"))]
+fn run_qol011_frame(ctx: &egui::Context, app: &mut PhotocraftApp, time: f64, events: Vec<Event>) {
+    let size = Vec2::new(1280.0, 720.0);
+    let mut out =
+        ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(time), events, ..Default::default() }, |ui| {
+            crate::komaphone_account::sync_post_sign_in(app);
+            if app.ui.world.open {
+                crate::komaphone_world::show(app, ui);
+            } else if app.ui.canvas.open {
+                crate::komaphone_canvas::show(app, ui);
+            } else {
+                komaphone_workspace::chrome(app, ui);
+                let home_active = komaphone_workspace::is_home_active(app);
+                if !app.ui.gallery.open && !crate::komaphone_game_view::has_reveal(app) && !home_active {
+                    crate::komaphone_game_view::reference_panel(app, ui);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if app.ui.gallery.open {
+                        crate::komaphone_gallery::show(app, ui);
+                    } else if crate::komaphone_game_view::has_reveal(app) {
+                        crate::komaphone_game_view::reveal(app, ui);
+                    } else if home_active {
+                        komaphone_workspace::home(app, ui);
+                    } else {
+                        crate::canvas::document_area(app, ui);
+                    }
+                });
+            }
+            crate::komaphone_account::modal(app, ui.ctx());
+        });
+    out.textures_delta.clear();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_qol011_shared_canvases_roundtrip(
+    ctx: &egui::Context,
+    app: &mut PhotocraftApp,
+    click: &impl Fn(&mut PhotocraftApp, &str),
+    next_time: &impl Fn() -> f64,
+    doc_count_before: usize,
+    active_id: photocraft_doc::DocId,
+) {
+    click(app, "workspace.worlds");
+    assert!(app.ui.account.modal_open, "signed-out Shared Canvases click opens inline sign-in gate");
+    assert_eq!(app.ui.account.post_sign_in, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases));
+    assert!(!app.ui.world.open);
+    app.session.worlds.account = Some(photocraft_engine::worlds::Account {
+        endpoint: "https://komaphone.tedsoftware.org".into(),
+        profile: photocraft_engine::scene::OwnerId::new(&"11".repeat(16)).unwrap(),
+        device: photocraft_engine::scene::shared::DeviceId::new(&"22".repeat(16)).unwrap(),
+    });
+    run_qol011_frame(ctx, app, next_time(), vec![]);
+    assert!(!app.ui.account.modal_open);
+    assert!(app.ui.world.open);
+    click(app, "workspace.workroom");
+    assert!(!app.ui.world.open);
+    assert_eq!(app.session.documents().len(), doc_count_before);
+    assert_eq!(app.session.active().unwrap().doc.id, active_id);
+    // While already connected, Shared Canvases opens directly and returns cleanly to Workroom.
+    click(app, "workspace.worlds");
+    assert!(app.ui.world.open);
+    click(app, "workspace.workroom");
+    assert!(!app.ui.world.open);
+    assert_eq!(app.session.documents().len(), doc_count_before);
+    assert_eq!(app.session.active().unwrap().doc.id, active_id);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_and_reveal() {
     let dir = tempfile::tempdir().unwrap();
@@ -509,52 +576,31 @@ fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_an
 
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, app.ui.theme);
-    let size = Vec2::new(1280.0, 720.0);
-    let run_full = |app: &mut PhotocraftApp, time: f64, events: Vec<Event>| {
-        let mut out =
-            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(time), events, ..Default::default() }, |ui| {
-                if app.ui.world.open {
-                    crate::komaphone_world::show(app, ui);
-                } else if app.ui.canvas.open {
-                    crate::komaphone_canvas::show(app, ui);
-                } else {
-                    komaphone_workspace::chrome(app, ui);
-                    if !app.ui.gallery.open && !crate::komaphone_game_view::has_reveal(app) {
-                        crate::komaphone_game_view::reference_panel(app, ui);
-                    }
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        if app.ui.gallery.open {
-                            crate::komaphone_gallery::show(app, ui);
-                        } else if crate::komaphone_game_view::has_reveal(app) {
-                            crate::komaphone_game_view::reveal(app, ui);
-                        } else if app.session.documents().is_empty() {
-                            komaphone_workspace::home(app, ui);
-                        } else {
-                            crate::canvas::document_area(app, ui);
-                        }
-                    });
-                }
-            });
-        out.textures_delta.clear();
+    let time = std::cell::Cell::new(0.0_f64);
+    let next_time = || {
+        let t = time.get() + 0.1;
+        time.set(t);
+        t
     };
-    let mut time = 0.0;
-    let mut click = |app: &mut PhotocraftApp, id: &str| {
+    let click = |app: &mut PhotocraftApp, id: &str| {
         for _ in 0..2 {
-            time += 0.1;
-            run_full(app, time, vec![]);
+            run_qol011_frame(&ctx, app, next_time(), vec![]);
         }
         let rect = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing {id}"));
         let pos = rect.center();
-        time += 0.1;
-        run_full(
+        run_qol011_frame(
+            &ctx,
             app,
-            time,
+            next_time(),
             vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }],
         );
-        time += 0.1;
-        run_full(app, time, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        time += 0.1;
-        run_full(app, time, vec![]);
+        run_qol011_frame(
+            &ctx,
+            app,
+            next_time(),
+            vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        );
+        run_qol011_frame(&ctx, app, next_time(), vec![]);
     };
 
     // 1. Gallery -> Workroom directly without cycling Canvases/Party and without creating a draft.
@@ -574,13 +620,8 @@ fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_an
     assert_eq!(app.session.documents().len(), doc_count_before);
     assert_eq!(app.session.active().unwrap().doc.id, active_id);
 
-    // 3. Shared Canvases -> Workroom.
-    click(&mut app, "workspace.worlds");
-    assert!(app.ui.world.open);
-    click(&mut app, "workspace.workroom");
-    assert!(!app.ui.world.open);
-    assert_eq!(app.session.documents().len(), doc_count_before);
-    assert_eq!(app.session.active().unwrap().doc.id, active_id);
+    // 3. Shared Canvases -> Workroom (signed-out routes through inline sign-in gate, then opens once connected).
+    assert_qol011_shared_canvases_roundtrip(&ctx, &mut app, &click, &next_time, doc_count_before, active_id);
 
     // 4. Party (Private room) opened over Gallery -> Workroom button in Private room closes BOTH and returns to Workroom.
     click(&mut app, "workspace.gallery");

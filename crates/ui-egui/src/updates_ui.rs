@@ -46,7 +46,7 @@ fn open_prompt(app: &mut PhotocraftApp, release: &Release) {
 }
 
 /// Avoid interrupting active drawing, stranded-draft recovery, playback, live party rounds,
-/// or blocking file/close prompts with an automatic update dialog.
+/// active sign-in gates, or blocking file/close prompts with an automatic update dialog.
 fn should_defer_prompt(app: &PhotocraftApp) -> bool {
     app.ui.world.unfinished()
         || app.ui.canvas.has_uncommitted_drawing()
@@ -54,6 +54,7 @@ fn should_defer_prompt(app: &PhotocraftApp) -> bool {
         || app.session.worlds.tour_playback.is_some()
         || app.session.worlds.active.as_ref().is_some_and(|a| a.viewer.review.as_ref().and_then(|r| r.interval.as_ref()).is_some_and(|i| i.playing))
         || app.session.rooms.status.room.as_ref().is_some_and(|room| matches!(room.phase, Phase::Drawing | Phase::Transfer))
+        || app.ui.account.modal_open
         || app.discard.is_some()
         || app.ui.world.close_prompt
         || app.ui.canvas.close_prompt
@@ -351,6 +352,25 @@ mod tests {
         at(&mut app, &ctx, 2.0);
         assert!(app.updates_rt.prompt_open(), "deferred prompt must open once idle");
         assert!(app.ui.updates_open);
+
+        // Automatic startup update dialogs must also defer while the inline sign-in gate modal is open.
+        let (mut gated, _, gated_sender) = self::app();
+        gated.ui.account.modal_open = true;
+        at(&mut gated, &ctx, 0.0);
+        gated_sender
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(Ok(Some(Release { version: "99.0.1".into(), url: "https://github.com/Teddy-ing/komaphone/releases/tag/v99.0.1".into() })))
+            .unwrap();
+        at(&mut gated, &ctx, 1.0);
+        assert!(!gated.updates_rt.prompt_open(), "automatic prompt must wait while inline sign-in gate modal is open");
+        assert!(!gated.ui.updates_open);
+        gated.ui.account.modal_open = false;
+        at(&mut gated, &ctx, 2.0);
+        assert!(gated.updates_rt.prompt_open(), "deferred prompt opens after inline sign-in gate closes");
+        assert!(gated.ui.updates_open);
     }
 
     #[test]

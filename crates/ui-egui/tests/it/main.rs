@@ -28,6 +28,7 @@ mod full_res_preview;
 mod gpu_device_loss;
 mod komaphone_latency;
 mod komaphone_rooms;
+mod komaphone_wave1_ui;
 mod komaphone_workspace;
 mod layout_perf;
 mod live_stroke_canvas;

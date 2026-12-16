@@ -93,17 +93,13 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Private room")
-        .id(egui::Id::unique("komaphone-rooms"))
-        .open(&mut open)
-        .default_width(650.0)
-        .default_height(560.0)
-        .max_height(640.0)
-        .show(ctx, |ui| {
+    egui::Window::new("Party Game").id(egui::Id::unique("komaphone-rooms")).open(&mut open).default_width(650.0).default_height(560.0).max_height(640.0).show(
+        ctx,
+        |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Private games for two or three players").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let response = ui.button("Workroom").on_hover_text("Return to your drawing workroom with open drawings");
+                    let response = ui.button("Solo Drawing").on_hover_text("Return to Solo Drawing with your open drawings");
                     crate::komaphone_workspace::remember(ui, "workspace.return", &response);
                     crate::komaphone_workspace::remember(ui, "rooms.workroom", &response);
                     if response.clicked() {
@@ -143,128 +139,12 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     create_join(app, ui);
                 }
             });
-        });
+        },
+    );
     app.ui.rooms.open &= open;
 }
 fn connection(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let status = app.session.rooms.status.clone();
-    if app.ui.rooms.display_name.is_empty()
-        && let Some(profile) = &status.profile
-    {
-        app.ui.rooms.display_name = profile.display_name.clone();
-    }
-    if status.signing_in {
-        ui.label("Finish signing in with Google in your browser.");
-        button(app, ui, "Cancel sign-in", "komaphone.account.cancel", json!({}));
-        return;
-    }
-    if let Some(relocation) = &status.relocation {
-        ui.label("This account move is paused. Its saved drawings and queued edits are retained.");
-        button(
-            app,
-            ui,
-            "Resume account move",
-            "komaphone.account.relocate",
-            json!({"endpoint":relocation.to_endpoint,"display_name":app.ui.rooms.display_name}),
-        );
-        button(app, ui, "Sign out", "komaphone.account.signOut", json!({}));
-        return;
-    }
-    if status.paired {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(status.profile.as_ref().map_or("Your profile", |p| p.display_name.as_str()));
-            ui.label(if status.hosted && !status.signed_in {
-                "Sign in to reconnect"
-            } else if !status.polling {
-                "Connection paused"
-            } else if status.connected {
-                "Connected"
-            } else if status.room.is_none() && status.pending == 0 && status.error.is_none() {
-                if status.hosted { "Signed in · ready" } else { "Ready" }
-            } else {
-                "Service unavailable · reconnecting"
-            });
-        });
-        if !status.polling && (!status.hosted || status.signed_in) {
-            ui.label("Reconnect to resume syncing your saved artwork.");
-            // Durable pending work is why a paused account may need Retry; it
-            // must not disable this explicit recovery action via Rooms::busy.
-            button(app, ui, "Reconnect", "komaphone.room.retry", json!({}));
-        }
-    }
-    if !status.paired {
-        egui::Grid::new("room-connection").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            let label = ui.label("Your name");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.display_name).char_limit(96)).labelled_by(label.id);
-            ui.end_row();
-        });
-        ui.collapsing("First-time service invitation", |ui| {
-            let label = ui.label("Enter the private invitation from your service administrator.");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.admission).password(true).char_limit(64)).labelled_by(label.id);
-        });
-        let response = ui.add_enabled(app.session.is_enabled("komaphone.account.signIn"), egui::Button::new("Sign in with Google"));
-        crate::komaphone_workspace::remember(ui, "komaphone.account.signIn", &response);
-        if response.clicked() {
-            let admission = std::mem::take(&mut app.ui.rooms.admission);
-            let endpoint = if app.ui.rooms.advanced_connection { app.ui.rooms.endpoint.as_str() } else { "https://komaphone.tedsoftware.org" };
-            run(app, "komaphone.account.signIn", json!({"endpoint":endpoint,"display_name":app.ui.rooms.display_name,"admission":admission}));
-        }
-        ui.label("Local drawing is available without signing in.");
-        ui.collapsing("Advanced connection", |ui| {
-            let label = ui.label("Service address");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.endpoint).char_limit(2048)).labelled_by(label.id);
-            ui.checkbox(&mut app.ui.rooms.advanced_connection, "Use this custom service address");
-            if app.ui.rooms.advanced_connection {
-                button(
-                    app,
-                    ui,
-                    "Connect to private network",
-                    "komaphone.room.connect",
-                    json!({"endpoint":app.ui.rooms.endpoint,"display_name":app.ui.rooms.display_name}),
-                );
-            }
-        });
-    }
-    if status.profile.is_some() && status.endpoint.as_deref() != Some("https://komaphone.tedsoftware.org") {
-        ui.collapsing("Move this saved profile to hosting", |ui| {
-            ui.label("Use this after the administrator moves the original service. Google sign-in must prove ownership before queued artwork moves.");
-            button(app, ui, "Move saved profile to hosting", "komaphone.account.relocate", json!({"display_name":app.ui.rooms.display_name}));
-        });
-    }
-    if status.hosted || !status.accounts.is_empty() {
-        if status.signed_in {
-            button(app, ui, "Sign out", "komaphone.account.signOut", json!({}));
-        } else if status.paired {
-            button(
-                app,
-                ui,
-                "Sign in again",
-                "komaphone.account.signIn",
-                json!({"endpoint":status.endpoint.as_deref().unwrap_or("https://komaphone.tedsoftware.org"),"display_name":app.ui.rooms.display_name}),
-            );
-        }
-        button(app, ui, "Use another account", "komaphone.account.select", json!({"slot":null}));
-        if status.accounts.len() > 1 {
-            ui.collapsing("Saved accounts on this computer", |ui| {
-                for account in &status.accounts {
-                    if status.account_slot.as_deref() == Some(&account.id) {
-                        continue;
-                    }
-                    let label = account.profile.as_ref().map_or("Unfinished sign-in", |profile| profile.display_name.as_str());
-                    let response = ui.add_enabled(app.session.is_enabled("komaphone.account.select"), egui::Button::new(label));
-                    if response.clicked() {
-                        if let Some(endpoint) = &account.endpoint {
-                            app.ui.rooms.endpoint = endpoint.clone();
-                        }
-                        if let Some(profile) = &account.profile {
-                            app.ui.rooms.display_name = profile.display_name.clone();
-                        }
-                        run(app, "komaphone.account.select", json!({"slot":account.id}));
-                    }
-                }
-            });
-        }
-    }
+    crate::komaphone_account::connection_controls(app, ui);
 }
 fn options(ui: &mut egui::Ui, state: &mut RoomUi) {
     ui.horizontal_wrapped(|ui| {

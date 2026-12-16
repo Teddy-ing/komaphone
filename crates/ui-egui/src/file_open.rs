@@ -379,16 +379,16 @@ impl PhotocraftApp {
     /// order however long each takes to open in the background (#3248). Returns how many opened.
     pub fn open_komaphone_uri(&mut self, uri: &str) -> Result<(), String> {
         let join = parse_komaphone_join_uri(uri)?;
-        crate::komaphone_world::open(self);
-        if !self.ui.world.open {
-            return Err(self.ui.canvas.message.clone().unwrap_or_else(|| "Unable to open shared canvases right now.".into()));
-        }
-        self.ui.komaphone.enabled = true;
-        self.ui.chrome.home = None;
-        self.ui.world.accept_code = join.code_or_token.clone();
-        self.ui.world.pending_invite_endpoint = join.endpoint.clone();
-        self.ui.world.message = None;
         if self.session.worlds.connected() {
+            crate::komaphone_world::open(self);
+            if !self.ui.world.open {
+                return Err(self.ui.canvas.message.clone().unwrap_or_else(|| "Unable to open shared canvases right now.".into()));
+            }
+            self.ui.komaphone.enabled = true;
+            self.ui.chrome.home = None;
+            self.ui.world.accept_code = join.code_or_token.clone();
+            self.ui.world.pending_invite_endpoint = join.endpoint.clone();
+            self.ui.world.message = None;
             self.ui.world.pending_deep_link = None;
             if let Err(err) = self.run("komaphone.world.previewInvite", serde_json::json!({ "code_or_token": join.code_or_token })) {
                 let msg = err.to_string();
@@ -396,8 +396,17 @@ impl PhotocraftApp {
                 return Err(msg);
             }
         } else {
+            self.ui.komaphone.enabled = true;
+            self.ui.chrome.home = None;
+            self.ui.world.accept_code = join.code_or_token.clone();
+            self.ui.world.pending_invite_endpoint = join.endpoint.clone();
             self.ui.world.pending_deep_link = Some(join);
-            self.ui.world.message = Some("Connect your profile in Private room to preview and join this shared canvas invitation.".into());
+            self.ui.world.message = None;
+            crate::komaphone_account::open_sign_in_gate(
+                self,
+                Some(crate::komaphone_account::PostSignInTarget::DeepLinkInvite),
+                Some("Sign in with Google to preview and join this shared canvas invitation.".into()),
+            );
         }
         Ok(())
     }

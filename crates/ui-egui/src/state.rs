@@ -207,6 +207,8 @@ pub struct UiState {
     #[serde(default)]
     pub komaphone: crate::komaphone_workspace::WorkspaceState,
     #[serde(default)]
+    pub account: crate::komaphone_account::AccountUi,
+    #[serde(default)]
     pub gallery: crate::komaphone_gallery::GalleryUi,
     pub canvas: crate::komaphone_canvas::CanvasUi,
     #[serde(default)]
@@ -543,6 +545,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             komaphone: Default::default(),
+            account: Default::default(),
             gallery: Default::default(),
             canvas: Default::default(),
             world: Default::default(),

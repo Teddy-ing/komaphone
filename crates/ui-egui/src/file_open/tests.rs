@@ -1174,7 +1174,13 @@ fn os_event_open_routes_komaphone_uri_without_touching_local_documents() {
     let ctx = egui::Context::default();
     app.drain_os_events(&ctx);
     assert!(app.session.documents().is_empty(), "komaphone:// deep link must never open as a local document");
-    assert!(app.ui.world.open, "komaphone:// deep link opens Shared Canvases");
+    assert!(!app.ui.world.open, "signed-out komaphone:// deep link opens the inline sign-in gate instead of stranding on Shared Canvases");
+    assert!(app.ui.account.modal_open, "signed-out komaphone:// deep link opens the inline sign-in gate");
+    assert_eq!(app.ui.account.post_sign_in, Some(crate::komaphone_account::PostSignInTarget::DeepLinkInvite));
+    let notice = app.ui.account.gate_notice.as_deref().unwrap_or("");
+    assert!(notice.contains("Sign in with Google"), "gate notice should guide sign-in: {notice}");
+    assert!(!notice.contains("ABCD-EFGH"), "gate notice must never leak invite code (HIC-09): {notice}");
+    assert!(app.ui.world.message.is_none(), "signed-out deep link must not set the legacy amber error banner");
     assert_eq!(app.ui.world.accept_code, "ABCD-EFGH");
     assert_eq!(app.ui.world.pending_invite_endpoint.as_deref(), Some("https://komaphone.example.org"));
     assert_eq!(
@@ -1182,4 +1188,6 @@ fn os_event_open_routes_komaphone_uri_without_touching_local_documents() {
         Some("ABCD-EFGH"),
         "while offline/disconnected, pending_deep_link waits for connection before previewInvite"
     );
+    let account_dbg = format!("{:?}", app.ui.account);
+    assert!(!account_dbg.contains("ABCD-EFGH"), "AccountUi Debug must redact invite secrets (HIC-09): {account_dbg}");
 }

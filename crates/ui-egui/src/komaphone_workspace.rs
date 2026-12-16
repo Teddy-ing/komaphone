@@ -7,6 +7,39 @@ use serde_json::{Value, json};
 
 use crate::{PhotocraftApp, Tool, menus, panels, theme::Tokens};
 
+/// Transient text buffer for invite codes or `komaphone://` links whose `Debug` representation
+/// is always redacted so secrets never leak to logs or debug output (`HIC-09`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RedactedInput(String);
+
+impl RedactedInput {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_mut_string(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn set(&mut self, value: impl Into<String>) {
+        self.0 = value.into();
+    }
+}
+
+impl std::fmt::Debug for RedactedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"<redacted>\"")
+    }
+}
+
 /// Serializable view state, embedded in `UiState`. Native Komaphone enables the workspace;
 /// reusable editor hosts retain their existing layout until they explicitly select it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -21,10 +54,26 @@ pub struct WorkspaceState {
     /// reused PhotoCraft Layers panel without expanding Komaphone into the full Advanced dock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub properties_open: bool,
+    /// Dedicated toolbar-free Home Hub explicitly opened while solo drawings remain open.
+    #[serde(default)]
+    pub home_open: bool,
     /// Tracks an in-flight Save to gallery request started from the Workroom header so its
     /// confirmation or error surfaces in the Workroom status bar.
     #[serde(skip)]
     pub saving_to_gallery: bool,
+    /// Transient invite code / `komaphone://` quick-join field on Home Hub (`HIC-09` redacted).
+    #[serde(skip)]
+    pub quick_join: RedactedInput,
+    /// Inline validation or join feedback shown under Home Hub's quick-join bar (never holds raw codes).
+    #[serde(skip)]
+    pub quick_join_error: Option<String>,
+    /// One-shot flag so Home Hub requests the gallery list automatically once per session.
+    #[serde(skip)]
+    pub home_gallery_requested: bool,
+    /// Active document ID last observed by `sync_home_state`, so creating or opening a new
+    /// document while `home_open` is true immediately transitions into Solo Drawing.
+    #[serde(skip)]
+    pub last_active_doc: Option<photocraft_doc::DocId>,
 }
 
 /// Tools deliberately visible without a flyout or a keyboard shortcut.
@@ -74,6 +123,14 @@ pub(crate) fn forget_rect(ctx: &egui::Context, name: &str) {
     });
 }
 
+pub(crate) fn forget_rects<'a>(ctx: &egui::Context, names: impl IntoIterator<Item = &'a str>) {
+    ctx.data_mut(|data| {
+        for name in names {
+            data.remove::<ControlRect>(egui::Id::unique(("komaphone-control", name)));
+        }
+    });
+}
+
 /// Current or last completed frame's rectangle, useful for mouse-driven acceptance and
 /// automation. Coordinates are points in the current egui viewport, never document pixels.
 pub fn control_rect(ctx: &egui::Context, name: &str) -> Option<Rect> {
@@ -100,54 +157,34 @@ fn project_command(app: &mut PhotocraftApp, id: &str, params: Value) {
     }
 }
 
-/// Empty drawing workspace; upstream credits remain in the editor's About window.
+/// Whether the dedicated toolbar-free Komaphone Home Hub currently owns the main window.
+pub fn is_home_active(app: &PhotocraftApp) -> bool {
+    app.ui.komaphone.enabled
+        && !app.ui.world.open
+        && !app.ui.canvas.open
+        && !app.ui.gallery.open
+        && !crate::komaphone_game_view::has_reveal(app)
+        && (app.session.documents().is_empty() || app.ui.komaphone.home_open)
+}
+
+/// Auto-clear `home_open` when a new document becomes active via UI or engine command so opening
+/// or creating any drawing immediately reveals Solo Drawing, while keeping existing drawings open
+/// when the user explicitly clicked `← Home`.
+pub(crate) fn sync_home_state(app: &mut PhotocraftApp) {
+    let current = app.session.active().map(|doc| doc.doc.id);
+    if app.ui.komaphone.home_open && current.is_some() && current != app.ui.komaphone.last_active_doc {
+        app.ui.komaphone.home_open = false;
+    }
+    if !app.ui.gallery.open && app.session.gallery.opened_document {
+        app.session.gallery.opened_document = false;
+        app.ui.komaphone.home_open = false;
+    }
+    app.ui.komaphone.last_active_doc = current;
+}
+
+/// Toolbar-free full-window Home Hub; upstream credits remain in the editor's About window.
 pub fn home(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.28).max(16.0));
-        ui.heading("Komaphone");
-        ui.label("Draw with one or two friends.");
-        ui.add_space(16.0);
-        let response = ui.button("Private room");
-        remember(ui, "home.room", &response);
-        if response.clicked() {
-            app.ui.rooms.open = true;
-        }
-        let response = ui.button("New drawing");
-        remember(ui, "home.new", &response);
-        if response.clicked() {
-            project_command(app, "komaphone.project.new", json!({}));
-        }
-        let response = ui.button("Gallery");
-        remember(ui, "home.gallery", &response);
-        if response.clicked() {
-            crate::komaphone_gallery::open(app);
-        }
-        let response = ui.button("Canvases");
-        remember(ui, "home.canvases", &response);
-        if response.clicked() {
-            crate::komaphone_canvas::open(app);
-        }
-        let response = ui.button("Shared canvases");
-        remember(ui, "home.worlds", &response);
-        if response.clicked() {
-            crate::komaphone_world::open(app);
-        }
-        if menus::is_enabled(app, "help.checkForUpdates") {
-            ui.add_space(6.0);
-            let response = ui.button("Check for updates");
-            remember(ui, "home.updates", &response);
-            if response.clicked()
-                && let Err(error) = menus::invoke(app, ui.ctx(), "help.checkForUpdates", json!({}))
-            {
-                app.ui.status = error;
-            }
-        }
-        ui.add_space(12.0);
-        ui.label(RichText::new("Your local drawings stay saved when the service is unavailable.").color(tokens.text_dim));
-        ui.add_space(24.0);
-        ui.label(RichText::new("An independent drawing game based on PhotoCraft.").color(tokens.text_dim));
-    });
+    crate::komaphone_home::show(app, ui);
 }
 
 /// Draws curated chrome around the unmodified document canvas. Call once before the central
@@ -156,7 +193,21 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if ui.ctx().data(|data| data.get_temp::<Tokens>(egui::Id::unique("photocraft-theme"))).is_none() {
         PhotocraftApp::setup_context(ui.ctx(), app.ui.theme);
     }
+    sync_home_state(app);
+    if is_home_active(app) {
+        crate::komaphone_home::forget_drawing_controls(ui.ctx());
+        crate::komaphone_home::top_bar(app, ui);
+        drafts_window(app, ui.ctx());
+        crate::komaphone_rooms::window(app, ui.ctx());
+        return;
+    }
+    crate::komaphone_home::forget_home_controls(ui.ctx());
     header(app, ui);
+    if is_home_active(app) {
+        crate::komaphone_home::forget_drawing_controls(ui.ctx());
+        ui.ctx().request_repaint();
+        return;
+    }
     if app.ui.gallery.open {
         crate::komaphone_rooms::window(app, ui.ctx());
         return;
@@ -234,17 +285,15 @@ pub(crate) fn deep_canvas_scale_label(camera: &photocraft_engine::scene::Camera)
     }
 }
 
-/// Return directly to the Komaphone drawing workroom from Gallery, Canvases, Shared canvases,
-/// Party/Private room, or Reveal without creating a new draft, altering open tabs/selection/unsaved
-/// work, or changing phase/assignment restrictions. Refuses cleanly while a continuous-canvas
-/// stroke is still uncommitted.
-pub fn open_workroom(app: &mut PhotocraftApp) -> bool {
+/// Return directly to the toolbar-free Komaphone Home Hub without closing open solo drawings or
+/// altering unsaved work. Refuses cleanly while a continuous-canvas stroke is still uncommitted.
+pub fn open_home(app: &mut PhotocraftApp) -> bool {
     if app.ui.world.open && app.ui.world.unfinished() {
-        app.ui.world.message = Some("Save or retry the unfinished stroke before returning to the workroom.".into());
+        app.ui.world.message = Some("Save or retry the unfinished stroke before returning to Home.".into());
         return false;
     }
     if app.ui.canvas.open && app.ui.canvas.has_uncommitted_drawing() {
-        app.ui.canvas.message = Some("Save the unfinished local stroke before returning to the workroom.".into());
+        app.ui.canvas.message = Some("Save the unfinished local stroke before returning to Home.".into());
         return false;
     }
     if app.ui.canvas.open && app.session.canvases.flight.is_some() {
@@ -256,6 +305,35 @@ pub fn open_workroom(app: &mut PhotocraftApp) -> bool {
     app.ui.rooms.open = false;
     app.ui.rooms.view_reveal = false;
     app.ui.komaphone.enabled = true;
+    app.ui.komaphone.home_open = true;
+    app.ui.komaphone.last_active_doc = app.session.active().map(|doc| doc.doc.id);
+    true
+}
+
+/// Return directly to the Komaphone drawing workroom from Home Hub, Gallery, Canvases, Shared
+/// canvases, Party/Private room, or Reveal without creating a new draft, altering open
+/// tabs/selection/unsaved work, or changing phase/assignment restrictions. Refuses cleanly while
+/// a continuous-canvas stroke is still uncommitted.
+pub fn open_workroom(app: &mut PhotocraftApp) -> bool {
+    if app.ui.world.open && app.ui.world.unfinished() {
+        app.ui.world.message = Some("Save or retry the unfinished stroke before returning to Solo Drawing.".into());
+        return false;
+    }
+    if app.ui.canvas.open && app.ui.canvas.has_uncommitted_drawing() {
+        app.ui.canvas.message = Some("Save the unfinished local stroke before returning to Solo Drawing.".into());
+        return false;
+    }
+    if app.ui.canvas.open && app.session.canvases.flight.is_some() {
+        let _ = app.run("komaphone.canvas.flight", json!({"state":"cancel"}));
+    }
+    app.ui.world.open = false;
+    app.ui.canvas.open = false;
+    app.ui.gallery.open = false;
+    app.ui.rooms.open = false;
+    app.ui.rooms.view_reveal = false;
+    app.ui.komaphone.enabled = true;
+    app.ui.komaphone.home_open = false;
+    app.ui.komaphone.last_active_doc = app.session.active().map(|doc| doc.doc.id);
     ensure_workroom_tool(app);
     true
 }
@@ -289,6 +367,33 @@ pub fn workroom_save_to_gallery_state(app: &PhotocraftApp) -> Result<&'static st
     if has_saved { Ok("Update the saved copy of this drawing in Gallery > Saved") } else { Ok("Save this drawing to Gallery > Saved") }
 }
 
+/// Crisp matte `"Home"` back button with a vector left-arrow painted directly via `ui.painter()`,
+/// avoiding Unicode arrow glyphs (`U+2190`) absent from default test fonts (`Ubuntu-Light`).
+pub(crate) fn home_back_button(ui: &mut egui::Ui, enabled: bool) -> Response {
+    let tokens = Tokens::get(ui.ctx());
+    let pad = ui.spacing().button_padding;
+    let arrow_w = 10.0;
+    let gap = 4.0;
+    let galley = ui.painter().layout_no_wrap("Home".into(), egui::TextStyle::Button.resolve(ui.style()), if enabled { tokens.text } else { tokens.text_dim });
+    let size = egui::vec2(pad.x * 2.0 + arrow_w + gap + galley.size().x, (pad.y * 2.0 + galley.size().y).max(ui.spacing().interact_size.y));
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled { ui.style().interact(&resp) } else { &ui.style().visuals.widgets.noninteractive };
+        ui.painter().rect(rect, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        let ink = if enabled { visuals.text_color() } else { tokens.text_dim };
+        let cy = rect.center().y;
+        let x0 = rect.left() + pad.x + 1.5;
+        let x1 = x0 + arrow_w - 2.0;
+        let stroke = egui::Stroke::new(1.3, ink);
+        ui.painter().line_segment([egui::pos2(x1, cy), egui::pos2(x0, cy)], stroke);
+        ui.painter().line(vec![egui::pos2(x0 + 3.2, cy - 3.2), egui::pos2(x0, cy), egui::pos2(x0 + 3.2, cy + 3.2)], stroke);
+        let text_pos = egui::pos2(rect.left() + pad.x + arrow_w + gap, cy - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, ink);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Home"));
+    resp
+}
+
 fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if app.ui.komaphone.saving_to_gallery && !app.session.gallery.busy() {
         app.ui.komaphone.saving_to_gallery = false;
@@ -304,85 +409,127 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let (caption_left, caption_right) = crate::titlebar::reserved(app, ui.ctx());
     egui::Panel::top("komaphone-header")
         .exact_size(crate::titlebar::bar_height(app, ui.ctx(), 42.0))
-        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
+        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(8, 0)))
         .show(ui, |ui| {
             let full = ui.max_rect();
             crate::zoom_field::set_title_bar_rect(ui.ctx(), full);
-            ui.horizontal_centered(|ui| {
-                ui.add_space(caption_left);
-                ui.strong("Komaphone");
-                ui.separator();
-                let in_workroom = !app.ui.gallery.open && !crate::komaphone_game_view::has_reveal(app);
-                let response = ui.add(egui::Button::new("Workroom").selected(in_workroom)).on_hover_text("Return to your drawing workroom with open drawings");
-                remember(ui, "workspace.workroom", &response);
-                if response.clicked() {
-                    open_workroom(app);
-                }
-                let response = ui.add(egui::Button::new("Private room").selected(app.ui.rooms.open));
-                remember(ui, "workspace.room", &response);
-                if response.clicked() {
-                    app.ui.rooms.open = true;
-                }
-                let response = ui.add(egui::Button::new("Gallery").selected(app.ui.gallery.open));
-                remember(ui, "workspace.gallery", &response);
-                if response.clicked() {
-                    crate::komaphone_gallery::open(app);
-                }
-                let response = ui.button("Canvases");
-                remember(ui, "workspace.canvases", &response);
-                if response.clicked() {
-                    crate::komaphone_canvas::open(app);
-                }
-                let response = ui.button("Shared canvases");
-                remember(ui, "workspace.worlds", &response);
-                if response.clicked() {
-                    crate::komaphone_world::open(app);
-                }
-                ui.separator();
-                let response = ui.button("New drawing");
-                remember(ui, "komaphone.project.new", &response);
-                if response.clicked() {
-                    match app.run("komaphone.project.new", json!({})) {
-                        Ok(_) => {
-                            open_workroom(app);
-                        }
-                        Err(error) => app.ui.status = error,
+            ui.painter().hline(full.x_range(), full.bottom() - 0.5, egui::Stroke::new(1.0, tokens.separator));
+            let left_end = ui
+                .horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+                    ui.add_space(caption_left);
+                    let home_btn = home_back_button(ui, true).on_hover_text("Return to Komaphone Home without closing open drawings");
+                    remember(ui, "workspace.home", &home_btn);
+                    if home_btn.clicked() {
+                        open_home(app);
                     }
-                }
-                if in_workroom {
-                    let save_state = workroom_save_to_gallery_state(app);
-                    let (enabled, tooltip) = match save_state {
-                        Ok(tip) => (true, tip),
-                        Err(reason) => (false, reason),
-                    };
-                    let response = ui.add_enabled(enabled, egui::Button::new("Save to gallery")).on_hover_text(tooltip).on_disabled_hover_text(tooltip);
-                    remember(ui, "workspace.saveToGallery", &response);
+                    ui.separator();
+                    let in_workroom = !app.ui.gallery.open && !crate::komaphone_game_view::has_reveal(app);
+                    let response = ui.add(egui::Button::new("Solo Drawing").selected(in_workroom)).on_hover_text("Return to Solo Drawing with open drawings");
+                    remember(ui, "workspace.workroom", &response);
                     if response.clicked() {
-                        match app.run("komaphone.gallery.save", json!({})) {
-                            Ok(_) => {
-                                app.ui.komaphone.saving_to_gallery = true;
-                                app.ui.status = "Saving to gallery…".into();
-                                app.ui.status_error = false;
-                            }
-                            Err(error) => {
-                                app.ui.status = error;
-                                app.ui.status_error = true;
-                            }
+                        open_workroom(app);
+                    }
+                    let response = ui.add(egui::Button::new("Party Game").selected(app.ui.rooms.open));
+                    remember(ui, "workspace.room", &response);
+                    if response.clicked() {
+                        if crate::komaphone_account::is_signed_in_or_paired(app) || app.session.rooms.status.room.is_some() {
+                            app.ui.rooms.open = true;
+                        } else {
+                            crate::komaphone_account::open_sign_in_gate(
+                                app,
+                                Some(crate::komaphone_account::PostSignInTarget::PartyGame { join_code: false }),
+                                None,
+                            );
                         }
                     }
-                }
-                command(app, ui, "Import image", "file.placeEmbedded", json!({}));
-                ui.separator();
-                command(app, ui, "Undo", "edit.undo", json!({}));
-                command(app, ui, "Redo", "edit.redo", json!({}));
-                let response = ui.button("Advanced").on_hover_text("Open the full editor without changing your drawing");
-                remember(ui, "workspace.advanced", &response);
-                if response.clicked() {
-                    app.ui.komaphone.enabled = false;
-                }
-                let remaining = (ui.available_width() - caption_right - 6.0).max(0.0);
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(remaining, 32.0), Sense::click_and_drag());
-                ui.ctx().data_mut(|data| data.insert_temp(crate::titlebar::modal_drag_area_id(), rect));
+                    let response = ui.add(egui::Button::new("Gallery").selected(app.ui.gallery.open));
+                    remember(ui, "workspace.gallery", &response);
+                    if response.clicked() {
+                        crate::komaphone_gallery::open(app);
+                    }
+                    let response = ui.button("Local Canvases").on_hover_text("Open Local Infinite Canvases (offline)");
+                    remember(ui, "workspace.canvases", &response);
+                    if response.clicked() {
+                        crate::komaphone_canvas::open(app);
+                    }
+                    let response = ui.button("Shared Canvases");
+                    remember(ui, "workspace.worlds", &response);
+                    if response.clicked() {
+                        if app.session.worlds.connected() {
+                            app.ui.komaphone.home_open = false;
+                            crate::komaphone_world::open(app);
+                        } else {
+                            crate::komaphone_account::open_sign_in_gate(app, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases), None);
+                        }
+                    }
+                    ui.separator();
+                    let response = ui.button("New").on_hover_text("Create a new solo drawing");
+                    remember(ui, "komaphone.project.new", &response);
+                    if response.clicked() {
+                        match app.run("komaphone.project.new", json!({})) {
+                            Ok(_) => {
+                                open_workroom(app);
+                            }
+                            Err(error) => app.ui.status = error,
+                        }
+                    }
+                    if in_workroom {
+                        let save_state = workroom_save_to_gallery_state(app);
+                        let (enabled, tooltip) = match save_state {
+                            Ok(tip) => (true, tip),
+                            Err(reason) => (false, reason),
+                        };
+                        let response = ui.add_enabled(enabled, egui::Button::new("Save")).on_hover_text(tooltip).on_disabled_hover_text(tooltip);
+                        remember(ui, "workspace.saveToGallery", &response);
+                        if response.clicked() {
+                            match app.run("komaphone.gallery.save", json!({})) {
+                                Ok(_) => {
+                                    app.ui.komaphone.saving_to_gallery = true;
+                                    app.ui.status = "Saving to gallery…".into();
+                                    app.ui.status_error = false;
+                                }
+                                Err(error) => {
+                                    app.ui.status = error;
+                                    app.ui.status_error = true;
+                                }
+                            }
+                        }
+                    } else {
+                        forget_rect(ui.ctx(), "workspace.saveToGallery");
+                    }
+                    let import_enabled = menus::is_enabled(app, "file.placeEmbedded");
+                    let import_btn = ui.add_enabled(import_enabled, egui::Button::new("Import")).on_hover_text("Import image");
+                    remember(ui, "file.placeEmbedded", &import_btn);
+                    if import_btn.clicked()
+                        && let Err(error) = menus::invoke(app, ui.ctx(), "file.placeEmbedded", json!({}))
+                    {
+                        app.ui.status = error;
+                    }
+                    ui.separator();
+                    command(app, ui, "Undo", "edit.undo", json!({}));
+                    command(app, ui, "Redo", "edit.redo", json!({}));
+                    let response = ui.button("Advanced").on_hover_text("Open the full editor without changing your drawing");
+                    remember(ui, "workspace.advanced", &response);
+                    if response.clicked() {
+                        app.ui.komaphone.enabled = false;
+                    }
+                    ui.cursor().left()
+                })
+                .inner;
+            let right_edge = if caption_right > 0.0 { full.right() - caption_right - 8.0 } else { full.right() };
+            let right_rect = egui::Rect::from_min_max(egui::pos2(left_end.min(right_edge), full.top()), egui::pos2(right_edge, full.bottom()));
+            let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            right_ui.spacing_mut().item_spacing.x = 6.0;
+            crate::komaphone_account::pill(app, &mut right_ui);
+            let right_start = right_ui.cursor().right();
+            let drag_l = (left_end + 4.0).min(right_start);
+            let drag_r = (right_start - 4.0).max(drag_l);
+            let drag_rect = egui::Rect::from_x_y_ranges(drag_l..=drag_r, full.y_range());
+            ui.ctx().data_mut(|data| data.insert_temp(crate::titlebar::modal_drag_area_id(), drag_rect));
+            if drag_rect.width() > 4.0 {
+                let response = ui.interact(drag_rect, egui::Id::unique("komaphone-header-drag"), Sense::click_and_drag());
                 if response.drag_started() && app.custom_titlebar {
                     crate::titlebar::start_os_move(ui.ctx());
                 }
@@ -390,7 +537,7 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-            });
+            }
             if app.custom_titlebar {
                 crate::titlebar::caption_buttons(app, ui, full);
             }

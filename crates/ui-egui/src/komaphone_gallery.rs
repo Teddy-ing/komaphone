@@ -180,6 +180,7 @@ fn remember(ui: &egui::Ui, id: &str, response: &egui::Response) {
 
 pub fn open(app: &mut PhotocraftApp) {
     app.ui.gallery.open = true;
+    app.ui.komaphone.home_open = false;
     app.ui.gallery.confirm_empty_trash = false;
     app.ui.gallery.confirm_delete = None;
     if !app.session.gallery.busy() {
@@ -204,39 +205,55 @@ pub(crate) fn prune_textures(app: &PhotocraftApp, ctx: &egui::Context) {
             allowed.push(egui::Id::unique("gallery-preview"));
         }
     }
+    let mut home_allowed = Vec::new();
+    if crate::komaphone_workspace::is_home_active(app) {
+        home_allowed.extend(app.session.gallery.thumbnails.keys().map(|(id, draft)| egui::Id::unique(("home-thumb", id.as_str(), *draft))));
+    }
     ctx.data_mut(|data| {
-        let cache = egui::Id::unique("gallery-texture-keys");
-        let mut keys = data.get_temp::<TextureKeys>(cache).unwrap_or_default();
-        keys.0.retain(|key| {
-            if allowed.contains(key) {
-                true
-            } else {
-                data.remove::<Texture>(*key);
-                false
-            }
-        });
-        data.insert_temp(cache, keys);
+        for (cache_name, keep) in [("gallery-texture-keys", &allowed), ("home-gallery-texture-keys", &home_allowed)] {
+            let cache = egui::Id::unique(cache_name);
+            let mut keys = data.get_temp::<TextureKeys>(cache).unwrap_or_default();
+            keys.0.retain(|key| {
+                if keep.contains(key) {
+                    true
+                } else {
+                    data.remove::<Texture>(*key);
+                    false
+                }
+            });
+            data.insert_temp(cache, keys);
+        }
     });
 }
-fn texture(ui: &egui::Ui, key: egui::Id, revision: u64, image: &photocraft_engine::rooms::media::RoomImage) -> TextureHandle {
-    ui.ctx().data_mut(|data| {
-        let keys = data.get_temp_mut_or_default::<TextureKeys>(egui::Id::unique("gallery-texture-keys"));
+fn texture_in_ctx(ctx: &egui::Context, cache_name: &str, key: egui::Id, revision: u64, image: &photocraft_engine::rooms::media::RoomImage) -> TextureHandle {
+    ctx.data_mut(|data| {
+        let keys = data.get_temp_mut_or_default::<TextureKeys>(egui::Id::unique(cache_name));
         if !keys.0.contains(&key) {
             keys.0.push(key);
         }
     });
-    if let Some(texture) = ui.ctx().data(|data| data.get_temp::<Texture>(key))
+    if let Some(texture) = ctx.data(|data| data.get_temp::<Texture>(key))
         && texture.revision == revision
     {
         return texture.handle;
     }
-    let handle = ui.ctx().load_texture(
+    let handle = ctx.load_texture(
         format!("gallery-{key:?}"),
         egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba),
         egui::TextureOptions::LINEAR,
     );
-    ui.ctx().data_mut(|data| data.insert_temp(key, Texture { revision, handle: handle.clone() }));
+    ctx.data_mut(|data| data.insert_temp(key, Texture { revision, handle: handle.clone() }));
     handle
+}
+fn texture(ui: &egui::Ui, key: egui::Id, revision: u64, image: &photocraft_engine::rooms::media::RoomImage) -> TextureHandle {
+    texture_in_ctx(ui.ctx(), "gallery-texture-keys", key, revision, image)
+}
+/// Cached thumbnail texture handle for Home Hub's Recent Artwork strip, pruned automatically
+/// by [`prune_textures`] whenever Home Hub closes or the engine evicts a private thumbnail.
+pub(crate) fn thumbnail_texture(app: &PhotocraftApp, ctx: &egui::Context, id: &ProjectId, draft: bool) -> Option<TextureHandle> {
+    let image = app.session.gallery.thumbnails.get(&(*id, draft))?;
+    let revision = app.session.gallery.items.iter().find(|item| item.id == *id && item.draft == draft).map_or(0, |item| item.revision);
+    Some(texture_in_ctx(ctx, "home-gallery-texture-keys", egui::Id::unique(("home-thumb", id.as_str(), draft)), revision, image))
 }
 
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -244,6 +261,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if app.session.gallery.opened_document {
         app.session.gallery.opened_document = false;
         app.ui.gallery.open = false;
+        app.ui.komaphone.home_open = false;
         app.ui.gallery.confirm_empty_trash = false;
         app.ui.gallery.confirm_delete = None;
         app.ui.rooms.view_reveal = false;
@@ -796,6 +814,7 @@ fn detail(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 if response.clicked() {
                     run(app, "komaphone.project.open", json!({"project":manifest.id}));
                     app.ui.gallery.open = false;
+                    app.ui.komaphone.home_open = false;
                     app.ui.rooms.view_reveal = false;
                 }
                 let save_enabled = app.session.is_enabled("komaphone.gallery.save");
