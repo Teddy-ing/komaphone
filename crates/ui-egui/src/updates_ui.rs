@@ -54,6 +54,8 @@ fn should_defer_prompt(app: &PhotocraftApp) -> bool {
         || app.session.worlds.tour_playback.is_some()
         || app.session.worlds.active.as_ref().is_some_and(|a| a.viewer.review.as_ref().and_then(|r| r.interval.as_ref()).is_some_and(|i| i.playing))
         || app.session.rooms.status.room.as_ref().is_some_and(|room| matches!(room.phase, Phase::Drawing | Phase::Transfer))
+        || crate::komaphone_rooms::is_lobby_active(app)
+        || crate::komaphone_game_view::has_reveal(app)
         || app.ui.account.modal_open
         || app.discard.is_some()
         || app.ui.world.close_prompt

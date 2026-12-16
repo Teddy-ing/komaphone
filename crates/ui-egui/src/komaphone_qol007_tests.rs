@@ -145,6 +145,9 @@ fn run_workspace_frame(app: &mut PhotocraftApp, ctx: &egui::Context, events: Vec
 #[test]
 fn corpse_bottom_drag_handle_expands_stops_at_artwork_anchors_top_seam_and_supports_explicit_crop() {
     let (_dir, mut app) = active_corpse_app();
+    // Open the collapsible reference/height drawer so the 1280×720 canvas keeps the expanded bottom
+    // drag handle in view and exposes the numeric segment-height controls exercised below.
+    app.ui.rooms.ref_drawer_open = true;
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, app.ui.theme);
 
@@ -368,7 +371,7 @@ fn variable_height_corpse_reveal_displays_exact_dimensions_and_preserves_qol002_
     assert!(h.query_by_label("Head · Alice").is_some());
     assert!(h.query_by_label("1024 × 1728 (192 + 512 + 1024) · credits stay outside artwork").is_some());
 
-    h.get_by_label("Full creature").click();
+    h.get_by_label("3. Full Creature").click();
     h.run_steps(2);
     assert_eq!(h.state().ui.rooms.corpse_view.visible_parts, 3);
     assert!(h.query_by_label("Torso and arms · Bob").is_some());

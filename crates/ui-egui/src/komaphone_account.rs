@@ -93,8 +93,12 @@ pub fn sync_post_sign_in(app: &mut PhotocraftApp) {
                 app.ui.account.post_sign_in = None;
                 app.ui.account.gate_notice = None;
                 app.ui.account.action_error = None;
-                app.ui.komaphone.home_open = false;
+                app.ui.world.open = false;
+                app.ui.canvas.open = false;
+                app.ui.gallery.open = false;
+                app.ui.rooms.view_reveal = false;
                 app.ui.rooms.open = true;
+                app.ui.komaphone.home_open = false;
             }
         }
         None => {

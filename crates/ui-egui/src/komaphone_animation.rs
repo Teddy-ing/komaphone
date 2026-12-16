@@ -203,17 +203,31 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
     if usize::from(state.chain) >= room.members.len() {
         state.chain = 0;
     }
-    ui.strong("Finished animations");
-    ui.horizontal_wrapped(|ui| {
+    let tokens = Tokens::get(ui.ctx());
+    let row_right = ui.max_rect().right();
+    let chain_row = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         for (chain, member) in room.members.iter().enumerate().take(3) {
-            let response = ui.selectable_label(usize::from(state.chain) == chain, format!("{}’s chain", member.participant.display_name));
+            let selected = usize::from(state.chain) == chain;
+            let response = ui.add(
+                egui::Button::new(egui::RichText::new(format!("{}’s chain", member.participant.display_name)).size(12.0).color(if selected {
+                    tokens.primary_text
+                } else {
+                    tokens.text
+                }))
+                .fill(if selected { tokens.primary_bg } else { tokens.field })
+                .stroke(egui::Stroke::new(1.0, if selected { tokens.accent_border } else { tokens.field_border }))
+                .corner_radius(egui::CornerRadius::same(4))
+                .min_size(egui::vec2(0.0, 26.0)),
+            );
             control_rect(ui, &format!("komaphone.animation.chain.{chain}"), &response);
-            if response.clicked() {
+            if response.clicked() && !selected {
                 state.chain = chain as u8;
                 state.frame = 0;
                 state.pause();
             }
         }
+        ui.cursor().left()
     });
     let entries = match reveal_chain(room, state.chain) {
         Ok(entries) => entries,
@@ -233,41 +247,9 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
     let ready = entries.iter().zip(&frames).all(|(entry, frame)| matches!(entry, RevealedEntry::Missing { .. }) || frame.is_some());
     if !ready {
         state.pause();
-        ui.label("Loading this animation’s saved frames before playback…");
     }
     let now = ui.input(|input| input.time);
     state.advance(now, entries.len());
-    ui.horizontal_wrapped(|ui| {
-        let play = ui.add_enabled(ready, egui::Button::new(if state.playing { "Pause animation" } else { "Play animation" }));
-        control_rect(ui, "komaphone.animation.play", &play);
-        if play.clicked() {
-            if state.playing {
-                state.pause();
-            } else {
-                if !state.looping && state.frame == entries.len().saturating_sub(1) {
-                    state.frame = 0;
-                }
-                state.playing = true;
-                state.clock = Some(now);
-            }
-        }
-        let looping = ui.checkbox(&mut state.looping, "Loop");
-        control_rect(ui, "komaphone.animation.loop", &looping);
-        let speed = ui.add(egui::Slider::new(&mut state.fps, 1..=24).text("frames / second"));
-        control_rect(ui, "komaphone.animation.speed", &speed);
-    });
-    let scrub = ui.add(
-        egui::Slider::new(&mut state.frame, 0..=entries.len().saturating_sub(1))
-            .text("Frame")
-            .custom_formatter(|value, _| format!("{}", (value as u32).saturating_add(1))),
-    );
-    control_rect(ui, "komaphone.animation.frame", &scrub);
-    if scrub.changed() {
-        state.pause();
-    }
-    if state.playing {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.0 / f64::from(state.fps)));
-    }
     if let Some(entry) = entries.get(state.frame) {
         let assignment = match entry {
             RevealedEntry::Artwork { assignment, .. } | RevealedEntry::Missing { assignment, .. } => assignment,
@@ -277,24 +259,123 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
             .iter()
             .find(|member| member.participant.id == assignment.player)
             .map_or("Unknown artist", |member| member.participant.display_name.as_str());
-        ui.label(format!("Frame {} of {} · {}", state.frame + 1, entries.len(), artist));
+        let caption = format!("Frame {} of {} · {}", state.frame + 1, entries.len(), artist);
+        let right_min_x = (chain_row.inner + 12.0).min(row_right);
+        let right_rect =
+            egui::Rect::from_min_max(egui::pos2(right_min_x, chain_row.response.rect.top()), egui::pos2(row_right, chain_row.response.rect.bottom()));
+        if right_rect.width() >= 140.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                ui.label(egui::RichText::new(caption).size(12.5).color(tokens.text_dim));
+            });
+        } else {
+            ui.label(egui::RichText::new(caption).size(12.5).color(tokens.text_dim));
+        }
+    }
+    if !ready {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Loading this animation’s saved frames before playback…").small().color(tokens.text_dim));
+    }
+    ui.add_space(8.0);
+
+    let avail_h = ui.available_height();
+    let stage_h = if avail_h.is_finite() { (avail_h - 150.0).clamp(220.0, 680.0) } else { 420.0 };
+    let stage_w = ui.available_width().max(1.0);
+    let (stage_rect, _) = ui.allocate_exact_size(egui::vec2(stage_w, stage_h), egui::Sense::hover());
+    let painter = ui.painter_at(stage_rect);
+    painter.rect(stage_rect, egui::CornerRadius::same(4), tokens.card, egui::Stroke::new(1.0, tokens.card_border), egui::StrokeKind::Inside);
+    let inner = stage_rect.shrink(10.0);
+    if inner.width() > 2.0 && inner.height() > 2.0 {
+        painter.rect_filled(inner, egui::CornerRadius::same(2), tokens.canvas);
+    }
+
+    if let Some(entry) = entries.get(state.frame) {
         match entry {
             RevealedEntry::Artwork { .. } => {
-                if let Some(texture) = frames.get(state.frame).copied().flatten() {
-                    picture(ui, texture, 380.0);
+                if let Some((id, size)) = frames.get(state.frame).copied().flatten() {
+                    if size.x > 0.0 && size.y > 0.0 && size.is_finite() && inner.width() > 2.0 && inner.height() > 2.0 {
+                        let scale = (inner.width() / size.x).min(inner.height() / size.y).min(1.0);
+                        let art_rect = egui::Rect::from_center_size(inner.center(), size * scale);
+                        painter.image(id, art_rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                        painter.rect_stroke(art_rect, 0.0, egui::Stroke::new(1.0, tokens.card_border), egui::StrokeKind::Outside);
+                    } else {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
+                            ui.label("The frame preview has an invalid size. Refresh the room.");
+                        });
+                    }
                 } else {
-                    ui.label("Loading the revealed frame…");
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
+                        ui.label(egui::RichText::new("Loading the revealed frame…").color(tokens.text_dim));
+                    });
                 }
             }
             RevealedEntry::Missing { reason, .. } => {
-                let tokens = Tokens::get(ui.ctx());
-                egui::Frame::new().fill(tokens.card).inner_margin(16.0).show(ui, |ui| {
-                    ui.strong("Missing frame");
-                    ui.label(reason);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)), |ui| {
+                    egui::Frame::NONE
+                        .fill(tokens.card)
+                        .stroke(egui::Stroke::new(1.0, tokens.card_border))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            ui.strong("Missing frame");
+                            ui.label(reason);
+                        });
                 });
             }
         }
     }
+
+    ui.add_space(8.0);
+    egui::Frame::NONE
+        .fill(tokens.card)
+        .stroke(egui::Stroke::new(1.0, tokens.card_border))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(1.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let play_label = if state.playing { "Pause animation" } else { "Play animation" };
+                let play = ui.add_enabled(
+                    ready,
+                    egui::Button::new(egui::RichText::new(play_label).strong().size(12.0).color(if ready { tokens.primary_text } else { tokens.text_dim }))
+                        .fill(if ready { tokens.primary_bg } else { tokens.field })
+                        .stroke(egui::Stroke::new(1.0, if ready { tokens.accent_border } else { tokens.field_border }))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::vec2(0.0, 26.0)),
+                );
+                control_rect(ui, "komaphone.animation.play", &play);
+                if play.clicked() {
+                    if state.playing {
+                        state.pause();
+                    } else {
+                        if !state.looping && state.frame == entries.len().saturating_sub(1) {
+                            state.frame = 0;
+                        }
+                        state.playing = true;
+                        state.clock = Some(now);
+                    }
+                }
+                let looping = ui.checkbox(&mut state.looping, "Loop");
+                control_rect(ui, "komaphone.animation.loop", &looping);
+                let speed = ui.add(egui::Slider::new(&mut state.fps, 1..=24).text("frames / second"));
+                control_rect(ui, "komaphone.animation.speed", &speed);
+                let scrub = ui.add(
+                    egui::Slider::new(&mut state.frame, 0..=entries.len().saturating_sub(1))
+                        .text("Frame")
+                        .custom_formatter(|value, _| format!("{}", (value as u32).saturating_add(1))),
+                );
+                control_rect(ui, "komaphone.animation.frame", &scrub);
+                if scrub.changed() {
+                    state.pause();
+                }
+                let notes = ui.checkbox(&mut state.show_notes, "Open handoff notes");
+                control_rect(ui, "komaphone.animation.notes", &notes);
+            });
+        });
+    if state.playing {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.0 / f64::from(state.fps)));
+    }
+    ui.add_space(4.0);
     ui.collapsing("Frame order and credits", |ui| {
         for entry in &entries {
             let (assignment, missing) = match entry {
@@ -309,8 +390,6 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
             ui.label(format!("{} · {}{}", u16::from(assignment.id.round) + 1, artist, if missing { " · missing" } else { "" }));
         }
     });
-    let notes = ui.checkbox(&mut state.show_notes, "Open handoff notes");
-    control_rect(ui, "komaphone.animation.notes", &notes);
     state.show_notes
 }
 

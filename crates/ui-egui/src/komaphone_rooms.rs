@@ -1,9 +1,38 @@
-//! Private-room presentation. All room mutations use the engine command seam.
+//! Full-window private Party Game lobby and presentation. All room mutations use the engine
+//! command seam. Styled in Krita 5's matte neutral grammar via [`theme::Tokens`].
+use crate::komaphone_account::{DEFAULT_ENDPOINT, sanitize_endpoint_display, semantic_emerald};
+use crate::komaphone_workspace::{forget_rects, remember};
 use crate::{PhotocraftApp, theme::Tokens};
-use egui::RichText;
-use photocraft_engine::party::room::{Phase, RoomView};
+use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use photocraft_engine::party::Mode;
+use photocraft_engine::party::room::{MemberView, PauseReason, Phase, RoomView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
+
+const CARD_RADIUS: u8 = 4;
+const CHIP_RADIUS: u8 = 3;
+const MAX_CONTENT_WIDTH: f32 = 1040.0;
+
+const LOBBY_CONTROL_IDS: &[&str] = &[
+    "rooms.home",
+    "rooms.workroom",
+    "workspace.return",
+    "rooms.join.link",
+    "rooms.join.linkSubmit",
+    "rooms.invite.copyLink",
+    "rooms.invite.copySecret",
+    "rooms.copyId",
+    "rooms.mode.animation",
+    "rooms.mode.corpse",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealPendingAction {
+    Timelapse,
+    Export,
+    Remix,
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,17 +68,45 @@ pub struct RoomUi {
     pub last_reveal_save_time: f64,
     #[serde(skip)]
     pub requested_notes: Option<(photocraft_engine::party::RoomId, photocraft_engine::party::GameId, u64)>,
+    #[serde(skip)]
+    pub auto_opened_assignment: Option<photocraft_engine::party::AssignmentId>,
+    #[serde(skip)]
+    pub pending_round_guard: Option<photocraft_engine::party::AssignmentId>,
+    #[serde(skip)]
+    pub round_cue: Option<(u8, f64)>,
+    #[serde(skip)]
+    pub pending_submit: Option<photocraft_engine::party::AssignmentId>,
+    #[serde(skip)]
+    pub ref_drawer_open: bool,
+    #[serde(skip)]
+    pub reveal_pending_action: Option<RevealPendingAction>,
+    #[serde(skip)]
+    pub reveal_timelapse_active: bool,
+    #[serde(skip)]
+    pub reveal_part_replay_index: u8,
+    #[serde(skip)]
+    pub join_link: String,
+    #[serde(skip)]
+    pub pending_room_invite: Option<crate::file_open::DeepLinkRoom>,
 }
+
 impl std::fmt::Debug for RoomUi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RoomUi").finish_non_exhaustive()
+        f.debug_struct("RoomUi")
+            .field("open", &self.open)
+            .field("invitation", &"<redacted>")
+            .field("admission", &"<redacted>")
+            .field("join_link", &"<redacted>")
+            .field("pending_room_invite", &self.pending_room_invite)
+            .finish_non_exhaustive()
     }
 }
+
 impl Default for RoomUi {
     fn default() -> Self {
         Self {
             open: false,
-            endpoint: "https://komaphone.tedsoftware.org".into(),
+            endpoint: DEFAULT_ENDPOINT.into(),
             display_name: String::new(),
             room_id: String::new(),
             invitation: String::new(),
@@ -70,17 +127,103 @@ impl Default for RoomUi {
             announced_reveal: None,
             last_reveal_save_time: 0.0,
             requested_notes: None,
+            auto_opened_assignment: None,
+            pending_round_guard: None,
+            round_cue: None,
+            pending_submit: None,
+            ref_drawer_open: false,
+            reveal_pending_action: None,
+            reveal_timelapse_active: false,
+            reveal_part_replay_index: 0,
+            join_link: String::new(),
+            pending_room_invite: None,
         }
     }
 }
+
+/// Whether the full-window Party Game lobby currently owns the Komaphone window.
+pub fn is_lobby_active(app: &PhotocraftApp) -> bool {
+    app.ui.komaphone.enabled && app.ui.rooms.open && !app.ui.world.open && !app.ui.canvas.open
+}
+
+/// Format a shareable `komaphone://room/...` invite URI, omitting the default hosted endpoint.
+pub fn format_room_invite_uri(room_id: &str, secret: &str, endpoint: Option<&str>) -> String {
+    let base = format!("komaphone://room/{room_id}?invite={secret}");
+    match endpoint.map(str::trim).filter(|ep| !ep.is_empty() && *ep != DEFAULT_ENDPOINT) {
+        Some(ep) => format!("{base}&endpoint={}", crate::file_open::encode_uri_component_simple(ep)),
+        None => base,
+    }
+}
+
+/// Clear any stale hit-rects from Party Game lobby controls when leaving the lobby.
+pub fn forget_lobby_controls(ctx: &egui::Context) {
+    forget_rects(ctx, LOBBY_CONTROL_IDS.iter().copied());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Primary,
+    Secondary,
+    Emerald,
+}
+
+#[derive(Clone)]
+struct CopyFeedback {
+    message: &'static str,
+    until: f64,
+}
+
+fn join_link_error_id() -> egui::Id {
+    egui::Id::unique("komaphone-rooms-join-link-error")
+}
+
+fn copy_feedback_id() -> egui::Id {
+    egui::Id::unique("komaphone-rooms-copy-feedback")
+}
+
+fn get_join_link_error(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|data| data.get_temp::<String>(join_link_error_id()))
+}
+
+fn set_join_link_error(ctx: &egui::Context, error: Option<String>) {
+    ctx.data_mut(|data| match error {
+        Some(msg) => {
+            data.insert_temp(join_link_error_id(), msg);
+        }
+        None => data.remove::<String>(join_link_error_id()),
+    });
+}
+
+fn set_copy_feedback(ctx: &egui::Context, message: &'static str, now: f64) {
+    ctx.data_mut(|data| data.insert_temp(copy_feedback_id(), CopyFeedback { message, until: now + 2.5 }));
+}
+
+fn active_copy_feedback(ctx: &egui::Context, now: f64) -> Option<&'static str> {
+    let feedback = ctx.data(|data| data.get_temp::<CopyFeedback>(copy_feedback_id()))?;
+    if now <= feedback.until {
+        let remaining = (feedback.until - now).clamp(0.05, 2.5);
+        ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+        Some(feedback.message)
+    } else {
+        ctx.data_mut(|data| data.remove::<CopyFeedback>(copy_feedback_id()));
+        None
+    }
+}
+
+fn sanitize_secret_error(err: String, secrets: &[&str], fallback: &str) -> String {
+    if secrets.iter().any(|secret| !secret.is_empty() && err.contains(secret)) { fallback.to_owned() } else { err }
+}
+
 fn run(app: &mut PhotocraftApp, id: &str, params: Value) {
     if let Err(error) = app.run(id, params) {
         app.ui.status = error;
     }
 }
-pub(crate) fn button(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, id: &str, params: Value) {
-    let response = ui.add_enabled(app.session.is_enabled(id), egui::Button::new(label));
-    crate::komaphone_workspace::remember(ui, id, &response);
+
+fn cmd_button(app: &mut PhotocraftApp, ui: &mut Ui, label: &str, id: &str, params: Value, tone: ButtonTone, tokens: &Tokens) {
+    let enabled = app.session.is_enabled(id);
+    let response = ui.add_enabled(enabled, styled_button_widget(label, tone, tokens));
+    remember(ui, id, &response);
     if response.clicked() {
         run(app, id, params);
         if id == "komaphone.room.openDraft" {
@@ -88,243 +231,1156 @@ pub(crate) fn button(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, id
         }
     }
 }
-pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if !app.ui.rooms.open {
-        return;
+
+fn emerald_button_fill(tokens: &Tokens) -> Color32 {
+    if tokens.kind.is_dark() { Color32::from_rgb(0x1D, 0x7A, 0x4A) } else { semantic_emerald(tokens) }
+}
+
+fn emerald_button_text() -> Color32 {
+    Color32::WHITE
+}
+
+fn styled_button_widget<'a>(label: &'a str, tone: ButtonTone, tokens: &Tokens) -> egui::Button<'a> {
+    let (text, fill, border) = match tone {
+        ButtonTone::Primary => (RichText::new(label).strong().size(12.5).color(tokens.primary_text), tokens.primary_bg, tokens.primary_bg),
+        ButtonTone::Secondary => (RichText::new(label).size(12.5).color(tokens.text), tokens.field, tokens.field_border),
+        ButtonTone::Emerald => (RichText::new(label).strong().size(12.5).color(emerald_button_text()), emerald_button_fill(tokens), semantic_emerald(tokens)),
+    };
+    egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(CARD_RADIUS)).min_size(vec2(0.0, 28.0))
+}
+
+fn primary_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
+    ui.add(styled_button_widget(label, ButtonTone::Primary, tokens))
+}
+
+fn secondary_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
+    ui.add(styled_button_widget(label, ButtonTone::Secondary, tokens))
+}
+
+fn status_dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+}
+
+fn matte_card(ui: &mut Ui, width: f32, min_height: f32, border: Color32, tokens: &Tokens, content: impl FnOnce(&mut Ui, f32)) {
+    let pad_x = 16.0;
+    let pad_y = 14.0;
+    let inner_w = (width - pad_x * 2.0).max(1.0);
+    egui::Frame::NONE
+        .fill(tokens.card)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::symmetric(pad_x as i8, pad_y as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            if min_height > pad_y * 2.0 {
+                ui.set_min_height(min_height - pad_y * 2.0);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                content(ui, inner_w);
+            });
+        });
+}
+
+fn badge_chip(ui: &mut Ui, label: &str, fill: Color32, border: Color32, text_color: Color32, dot: Option<Color32>) {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.0), text_color);
+    let pad_x = 7.0;
+    let dot_d = 6.0;
+    let gap = 5.0;
+    let dot_extra = if dot.is_some() { dot_d + gap } else { 0.0 };
+    let size = vec2(pad_x * 2.0 + dot_extra + galley.size().x, 20.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let mut x = rect.left() + pad_x;
+        if let Some(color) = dot {
+            p.circle_filled(pos2(x + dot_d * 0.5, rect.center().y), 2.8, color);
+            x += dot_d + gap;
+        }
+        p.galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, text_color);
     }
-    let mut open = true;
-    egui::Window::new("Party Game").id(egui::Id::unique("komaphone-rooms")).open(&mut open).default_width(650.0).default_height(560.0).max_height(640.0).show(
-        ctx,
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Private games for two or three players").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let response = ui.button("Solo Drawing").on_hover_text("Return to Solo Drawing with your open drawings");
-                    crate::komaphone_workspace::remember(ui, "workspace.return", &response);
-                    crate::komaphone_workspace::remember(ui, "rooms.workroom", &response);
-                    if response.clicked() {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
+}
+
+/// Dedicated 48 px custom-titlebar-integrated Party Game top bar matching `komaphone_home::top_bar`.
+pub fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
+    let tokens = Tokens::get(ui.ctx());
+    let (caption_left, caption_right) = crate::titlebar::reserved(app, ui.ctx());
+    egui::Panel::top("komaphone-rooms-header")
+        .exact_size(crate::titlebar::bar_height(app, ui.ctx(), 48.0))
+        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(Margin::symmetric(12, 0)))
+        .show(ui, |ui| {
+            let full = ui.max_rect();
+            crate::zoom_field::set_title_bar_rect(ui.ctx(), full);
+            ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, tokens.separator));
+
+            let left_end = ui
+                .horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if caption_left > 0.0 {
+                        ui.add_space(caption_left);
+                    }
+                    let home_btn =
+                        crate::komaphone_workspace::home_back_button(ui, true).on_hover_text("Return to Komaphone Home without closing open drawings");
+                    remember(ui, "rooms.home", &home_btn);
+                    if home_btn.clicked() {
+                        crate::komaphone_workspace::open_home(app);
+                    }
+                    ui.label(RichText::new("Party Game").strong().size(15.0).color(tokens.text));
+                    ui.add_space(4.0);
+                    let solo_btn = secondary_button(ui, "Solo Drawing", &tokens).on_hover_text("Return to Solo Drawing with your open drawings");
+                    remember(ui, "workspace.return", &solo_btn);
+                    remember(ui, "rooms.workroom", &solo_btn);
+                    if solo_btn.clicked() {
                         crate::komaphone_workspace::open_workroom(app);
                     }
-                });
+                    ui.cursor().left()
+                })
+                .inner;
+
+            let right_edge = if caption_right > 0.0 { full.right() - caption_right - 8.0 } else { full.right() };
+            let right_rect = Rect::from_min_max(pos2(left_end.min(right_edge), full.top()), pos2(right_edge, full.bottom()));
+            let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)));
+            right_ui.spacing_mut().item_spacing.x = 8.0;
+            crate::komaphone_account::pill(app, &mut right_ui);
+            let right_start = right_ui.cursor().right();
+
+            let drag_l = (left_end + 6.0).min(right_start);
+            let drag_r = (right_start - 6.0).max(drag_l);
+            let drag_rect = Rect::from_x_y_ranges(drag_l..=drag_r, full.y_range());
+            ui.ctx().data_mut(|data| data.insert_temp(crate::titlebar::modal_drag_area_id(), drag_rect));
+            if drag_rect.width() > 4.0 {
+                let drag_resp = ui.interact(drag_rect, egui::Id::unique("komaphone-rooms-drag"), Sense::click_and_drag());
+                if drag_resp.drag_started() && app.custom_titlebar {
+                    crate::titlebar::start_os_move(ui.ctx());
+                }
+                if drag_resp.double_clicked() && app.custom_titlebar {
+                    let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+            }
+            if app.custom_titlebar {
+                crate::titlebar::caption_buttons(app, ui, full);
+            }
+        });
+}
+
+/// Full-window centered Krita-matte Party Game lobby body (scroll-safe for narrow viewports).
+pub fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
+    let tokens = Tokens::get(ui.ctx());
+    let bg = ui.max_rect();
+    ui.painter().rect_filled(bg, 0.0, tokens.canvas);
+
+    egui::ScrollArea::vertical().id_salt("komaphone-rooms-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        let avail_w = ui.available_width().max(1.0);
+        let pad_x = if avail_w >= 860.0 { 24.0 } else { 12.0 };
+        let content_w = (avail_w - pad_x * 2.0).clamp(1.0, MAX_CONTENT_WIDTH);
+        let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
+        let top_pad = if avail_w >= 1400.0 {
+            28.0
+        } else if avail_w >= 1000.0 {
+            18.0
+        } else {
+            12.0
+        };
+
+        ui.add_space(top_pad);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(side_pad);
+            ui.allocate_ui_with_layout(vec2(content_w, ui.available_height().max(1.0)), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                lobby_body(app, ui, content_w, &tokens);
             });
-            ui.label("Your local drawings stay saved when the service is unavailable.");
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let tokens = Tokens::get(ctx);
+        });
+        ui.add_space(18.0);
+    });
+}
+
+/// Backward-compatible full-window wrapper for callers that invoke `komaphone_rooms::window` directly.
+pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !app.ui.rooms.open {
+        forget_lobby_controls(ctx);
+        return;
+    }
+    let tokens = Tokens::get(ctx);
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("komaphone-rooms"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .default_size(screen.size())
+        .constrain_to(screen)
+        .movable(false)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            ui.painter().rect_filled(screen, 0.0, tokens.canvas);
+            let mut root = ui.new_child(egui::UiBuilder::new().max_rect(screen).layout(Layout::top_down(Align::Min)));
+            top_bar(app, &mut root);
+            if !app.ui.rooms.open {
+                forget_lobby_controls(ctx);
+                return;
+            }
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tokens.canvas)).show(&mut root, |ui| {
+                show(app, ui);
+            });
+        });
+}
+
+fn lobby_body(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tokens: &Tokens) {
+    let status = app.session.rooms.status.clone();
+    let submission_error = app.session.rooms.submission_error().map(str::to_owned);
+    let needs_account_card = !status.paired || status.signing_in || status.relocation.is_some() || (status.hosted && !status.signed_in) || !status.polling;
+    let has_status_notice = status.blocked || status.error.is_some() || submission_error.is_some() || status.notice.is_some() || status.pending > 0;
+
+    if needs_account_card {
+        let border = if status.relocation.is_some() || (status.paired && !status.polling) || (status.hosted && !status.signed_in && status.paired) {
+            tokens.warning
+        } else {
+            tokens.card_border
+        };
+        matte_card(ui, content_w, 0.0, border, tokens, |ui, _| {
+            if !status.paired && !status.signing_in && status.relocation.is_none() {
+                ui.label(RichText::new("Sign in to play Party Game").strong().size(16.0).color(tokens.text));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Private games for two or three players. Your local drawings stay saved when the service is unavailable.")
+                        .size(12.5)
+                        .color(tokens.text_dim),
+                );
+                if app.ui.rooms.pending_room_invite.is_some() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("An invite link is ready — sign in below to join the room.").size(12.0).color(tokens.text));
+                }
+                ui.add_space(10.0);
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 connection(app, ui);
-                let status = app.session.rooms.status.clone();
-                let submission_error = app.session.rooms.submission_error().map(str::to_owned);
-                if let Some(error) = status.error.as_ref() {
-                    ui.colored_label(tokens.text, error);
-                }
-                if let Some(sub_error) = submission_error.as_ref() {
-                    if status.error.as_ref() != Some(sub_error) {
-                        ui.colored_label(tokens.text, sub_error);
-                    }
-                    button(app, ui, "Dismiss", "komaphone.room.dismissError", json!({}));
-                }
-                if let Some(notice) = status.notice.as_ref() {
-                    ui.label(RichText::new(notice).color(tokens.text_dim));
-                }
-                if status.pending > 0 {
-                    ui.label(format!("{} request(s) waiting for service confirmation", status.pending));
-                }
-                if status.blocked {
-                    button(app, ui, "Retry pending request", "komaphone.room.retry", json!({}));
-                    button(app, ui, "Keep rejected work and refresh", "komaphone.room.retainRejected", json!({}));
-                }
-                if let Some(room) = status.room {
-                    room_view(app, ui, &room);
-                } else if status.paired {
-                    create_join(app, ui);
-                }
             });
-        },
-    );
-    app.ui.rooms.open &= open;
+        });
+        ui.add_space(12.0);
+    } else {
+        quiet_account_strip(app, ui, content_w, tokens);
+        ui.add_space(10.0);
+    }
+
+    if has_status_notice {
+        let is_alert = status.blocked || status.error.is_some() || submission_error.is_some();
+        let border = if is_alert { tokens.danger } else { tokens.card_border };
+        matte_card(ui, content_w, 0.0, border, tokens, |ui, _| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(error) = status.error.as_ref() {
+                ui.horizontal_wrapped(|ui| {
+                    status_dot(ui, tokens.danger);
+                    ui.label(RichText::new(error).size(12.5).color(tokens.text));
+                });
+            }
+            if let Some(sub_error) = submission_error.as_ref() {
+                if status.error.as_ref() != Some(sub_error) {
+                    ui.horizontal_wrapped(|ui| {
+                        status_dot(ui, tokens.danger);
+                        ui.label(RichText::new(sub_error).size(12.5).color(tokens.text));
+                    });
+                }
+                cmd_button(app, ui, "Dismiss", "komaphone.room.dismissError", json!({}), ButtonTone::Secondary, tokens);
+            }
+            if let Some(notice) = status.notice.as_ref() {
+                ui.label(RichText::new(notice).size(12.0).color(tokens.text_dim));
+            }
+            if status.pending > 0 {
+                ui.label(RichText::new(format!("{} request(s) waiting for service confirmation", status.pending)).size(12.0).color(tokens.text_dim));
+            }
+            if status.blocked {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    cmd_button(app, ui, "Retry pending request", "komaphone.room.retry", json!({}), ButtonTone::Primary, tokens);
+                    cmd_button(app, ui, "Keep rejected work and refresh", "komaphone.room.retainRejected", json!({}), ButtonTone::Secondary, tokens);
+                });
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    if let Some(room) = status.room {
+        forget_rects(ui.ctx(), ["rooms.join.link", "rooms.join.linkSubmit"]);
+        set_join_link_error(ui.ctx(), None);
+        room_view(app, ui, &room, content_w, tokens);
+    } else if status.paired {
+        forget_rects(ui.ctx(), ["rooms.invite.copyLink", "rooms.invite.copySecret", "rooms.copyId"]);
+        create_join(app, ui, content_w, tokens);
+    } else {
+        forget_rects(
+            ui.ctx(),
+            [
+                "rooms.join.link",
+                "rooms.join.linkSubmit",
+                "rooms.invite.copyLink",
+                "rooms.invite.copySecret",
+                "rooms.copyId",
+                "rooms.mode.animation",
+                "rooms.mode.corpse",
+            ],
+        );
+    }
 }
-fn connection(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    crate::komaphone_account::connection_controls(app, ui);
-}
-fn options(ui: &mut egui::Ui, state: &mut RoomUi) {
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut state.corpse, false, "Animation");
-        ui.selectable_value(&mut state.corpse, true, "Exquisite Corpse");
-        if !state.corpse {
-            ui.add(egui::DragValue::new(&mut state.rotations).range(1..=4).suffix(" rotations"));
+
+fn quiet_account_strip(app: &PhotocraftApp, ui: &mut Ui, content_w: f32, tokens: &Tokens) {
+    let status = &app.session.rooms.status;
+    let (status_text, dot_color) = if status.connected {
+        ("Connected", semantic_emerald(tokens))
+    } else if status.room.is_none() && status.pending == 0 && status.error.is_none() {
+        (if status.hosted { "Signed in · ready" } else { "Ready" }, semantic_emerald(tokens))
+    } else {
+        ("Service unavailable · reconnecting", tokens.warning)
+    };
+    let name = status.profile.as_ref().map(|p| p.display_name.as_str()).filter(|n| !n.is_empty()).unwrap_or("Your profile");
+
+    ui.allocate_ui_with_layout(vec2(content_w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(name).strong().size(12.5).color(tokens.text));
+        status_dot(ui, dot_color);
+        ui.label(RichText::new(status_text).size(12.5).color(tokens.text_dim));
+        if content_w >= 680.0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("Your local drawings stay saved when the service is unavailable.").size(11.5).color(tokens.text_dim));
+            });
         }
     });
-    if state.corpse {
-        ui.label("Three parts per creature. With two players, the head author also draws the legs.");
+}
+
+fn connection(app: &mut PhotocraftApp, ui: &mut Ui) {
+    crate::komaphone_account::connection_controls(app, ui);
+}
+
+fn option_params(state: &RoomUi) -> Value {
+    let rotations = state.rotations.clamp(1, 4);
+    let minutes = state.minutes.clamp(1, 60);
+    json!({
+        "mode": if state.corpse { json!({"kind":"exquisite_corpse"}) } else { json!({"kind":"animation","rotations":rotations}) },
+        "timer_ms": state.timed.then_some(u64::from(minutes) * 60_000)
+    })
+}
+
+fn create_join(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tokens: &Tokens) {
+    ui.label(RichText::new("Private games for two or three players").strong().size(18.0).color(tokens.text));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Start a room for Animation or Exquisite Corpse, or join a friend with a private invite link.").size(12.5).color(tokens.text_dim));
+    ui.add_space(14.0);
+
+    let gap = 16.0;
+    if content_w >= 720.0 {
+        let col_w = (content_w - gap) * 0.5;
+        let min_h = 368.0;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            create_room_card(app, ui, col_w, min_h, tokens);
+            join_room_card(app, ui, col_w, min_h, tokens);
+        });
+    } else {
+        create_room_card(app, ui, content_w, 0.0, tokens);
+        ui.add_space(gap);
+        join_room_card(app, ui, content_w, 0.0, tokens);
     }
-    ui.horizontal(|ui| {
+}
+
+fn create_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: f32, tokens: &Tokens) {
+    matte_card(ui, width, min_height, tokens.card_border, tokens, |ui, inner_w| {
+        ui.label(RichText::new("Create a room").strong().size(15.5).color(tokens.text));
+        ui.add_space(3.0);
+        ui.label(RichText::new("Choose a mode and invite one or two friends.").size(12.0).color(tokens.text_dim));
+        ui.add_space(12.0);
+
+        mode_options(ui, &mut app.ui.rooms, inner_w, tokens);
+        ui.add_space(16.0);
+
+        let params = option_params(&app.ui.rooms);
+        cmd_button(app, ui, "Create room", "komaphone.room.create", params, ButtonTone::Primary, tokens);
+    });
+}
+
+fn mode_options(ui: &mut Ui, state: &mut RoomUi, inner_w: f32, tokens: &Tokens) {
+    state.rotations = state.rotations.clamp(1, 4);
+    state.minutes = state.minutes.clamp(1, 60);
+
+    let gap = 10.0;
+    if inner_w >= 340.0 {
+        let card_w = (inner_w - gap) * 0.5;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let anim = mode_card(ui, card_w, !state.corpse, "Animation", "Pass frames around to build short loops.", false, tokens);
+            remember(ui, "rooms.mode.animation", &anim);
+            if anim.clicked() {
+                state.corpse = false;
+            }
+            let corpse = mode_card(ui, card_w, state.corpse, "Exquisite Corpse", "Draw head, torso, and legs from a seam.", true, tokens);
+            remember(ui, "rooms.mode.corpse", &corpse);
+            if corpse.clicked() {
+                state.corpse = true;
+            }
+        });
+    } else {
+        let anim = mode_card(ui, inner_w, !state.corpse, "Animation", "Pass frames around to build short loops.", false, tokens);
+        remember(ui, "rooms.mode.animation", &anim);
+        if anim.clicked() {
+            state.corpse = false;
+        }
+        ui.add_space(gap);
+        let corpse = mode_card(ui, inner_w, state.corpse, "Exquisite Corpse", "Draw head, torso, and legs from a seam.", true, tokens);
+        remember(ui, "rooms.mode.corpse", &corpse);
+        if corpse.clicked() {
+            state.corpse = true;
+        }
+    }
+
+    ui.add_space(12.0);
+    if !state.corpse {
+        ui.allocate_ui_with_layout(vec2(inner_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Rotations").size(12.5).color(tokens.text));
+            let dec = ui
+                .add_enabled(state.rotations > 1, styled_button_widget("-", ButtonTone::Secondary, tokens).min_size(vec2(26.0, 26.0)))
+                .on_hover_text("Fewer rotations");
+            if dec.clicked() {
+                state.rotations = state.rotations.saturating_sub(1).max(1);
+            }
+            let suffix = if state.rotations == 1 { " rotation" } else { " rotations" };
+            ui.add(egui::DragValue::new(&mut state.rotations).range(1..=4).suffix(suffix));
+            let inc = ui
+                .add_enabled(state.rotations < 4, styled_button_widget("+", ButtonTone::Secondary, tokens).min_size(vec2(26.0, 26.0)))
+                .on_hover_text("More rotations");
+            if inc.clicked() {
+                state.rotations = state.rotations.saturating_add(1).min(4);
+            }
+        });
+    } else {
+        ui.allocate_ui_with_layout(vec2(inner_w, 30.0), Layout::top_down(Align::Min), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Three parts per creature. With two players, the head author also draws the legs.").size(12.0).color(tokens.text_dim),
+                )
+                .wrap(),
+            );
+        });
+    }
+
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.checkbox(&mut state.timed, "Round timer");
         if state.timed {
             ui.add(egui::DragValue::new(&mut state.minutes).range(1..=60).suffix(" min"));
         } else {
-            ui.label("Untimed · submit when ready");
+            ui.label(RichText::new("Untimed · submit when ready").size(12.0).color(tokens.text_dim));
         }
     });
 }
-fn option_params(state: &RoomUi) -> Value {
-    json!({"mode":if state.corpse {json!({"kind":"exquisite_corpse"})} else {json!({"kind":"animation","rotations":state.rotations})},"timer_ms":state.timed.then_some(u64::from(state.minutes)*60_000)})
-}
-fn create_join(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    ui.separator();
-    ui.strong("Create a room");
-    options(ui, &mut app.ui.rooms);
-    button(app, ui, "Create room", "komaphone.room.create", option_params(&app.ui.rooms));
-    ui.separator();
-    ui.strong("Join a friend");
-    egui::Grid::new("room-join").num_columns(2).show(ui, |ui| {
-        let label = ui.label("Room ID");
-        ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.room_id).char_limit(32)).labelled_by(label.id);
-        ui.end_row();
-        let label = ui.label("Private invitation");
-        ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.invitation).password(true).char_limit(64)).labelled_by(label.id);
-        ui.end_row();
-    });
-    let response = ui.add_enabled(app.session.is_enabled("komaphone.room.join"), egui::Button::new("Join room"));
-    crate::komaphone_workspace::remember(ui, "komaphone.room.join", &response);
-    if response.clicked() {
-        let invitation = std::mem::take(&mut app.ui.rooms.invitation);
-        run(app, "komaphone.room.join", json!({"room":app.ui.rooms.room_id,"invitation":invitation}));
-    }
-}
-fn room_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: &RoomView) {
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(match room.phase {
-            Phase::Lobby => "Lobby",
-            Phase::Drawing => "Drawing",
-            Phase::Transfer => "Finishing submissions",
-            Phase::Reveal => "Game finished",
-            Phase::Archived => "Archived game",
-        });
-        if ui.button("Copy room ID").clicked() {
-            ui.ctx().copy_text(room.id.as_str().into());
-        }
-    });
-    let actor = app.session.rooms.status.profile.as_ref().map(|p| p.id);
-    let moderator = actor == Some(room.moderator);
-    for member in &room.members {
-        ui.horizontal(|ui| {
-            ui.label(&member.participant.display_name);
-            if member.participant.id == room.moderator {
-                ui.weak("Host");
-            }
-            ui.label(if member.connected { "Connected" } else { "Disconnected" });
-            if room.phase == Phase::Lobby {
-                ui.label(if member.ready { "Ready" } else { "Not ready" });
-            }
-        });
-    }
-    for member in &room.waiting {
-        ui.label(format!("{} · waiting for next game", member.participant.display_name));
-    }
-    if let Some(reason) = room.paused {
-        let reason = match reason {
-            photocraft_engine::party::room::PauseReason::Moderator => "Paused by the host",
-            photocraft_engine::party::room::PauseReason::Disconnected => "Waiting for a disconnected player",
-            photocraft_engine::party::room::PauseReason::Restart => "Service restarted — waiting for the host to resume",
+
+fn mode_card(ui: &mut Ui, width: f32, selected: bool, title: &str, subtitle: &str, is_corpse: bool, tokens: &Tokens) -> Response {
+    let pad = 10.0;
+    let preview_h = 66.0;
+    let height = pad * 2.0 + preview_h + 8.0 + 18.0 + 3.0 + 30.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(120.0), height), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
+
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            tokens.pressed
+        } else if resp.hovered() && !selected {
+            tokens.hover
+        } else {
+            tokens.field
         };
-        ui.label(reason);
+        let border = if selected || resp.has_focus() {
+            Stroke::new(1.5, tokens.accent)
+        } else if resp.hovered() {
+            Stroke::new(1.0, tokens.field_border)
+        } else {
+            Stroke::new(1.0, tokens.card_border)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(CARD_RADIUS), fill, border, StrokeKind::Inside);
+
+        let inner = rect.shrink(pad);
+        let preview_rect = Rect::from_min_size(inner.min, vec2(inner.width(), preview_h));
+        if is_corpse {
+            paint_corpse_mode_preview(painter, preview_rect, tokens);
+        } else {
+            paint_animation_mode_preview(painter, preview_rect, tokens);
+        }
+
+        let title_top = preview_rect.bottom() + 8.0;
+        let indicator_d = 12.0;
+        let radio_center = pos2(inner.right() - indicator_d * 0.5, title_top + 9.0);
+        if selected {
+            painter.circle_filled(radio_center, 5.5, tokens.accent);
+            painter.circle_filled(radio_center, 2.2, tokens.primary_text);
+        } else {
+            painter.circle_stroke(radio_center, 5.0, Stroke::new(1.2, tokens.field_border));
+        }
+
+        let title_rect = Rect::from_min_size(pos2(inner.left(), title_top), vec2((inner.width() - indicator_d - 6.0).max(20.0), 18.0));
+        let mut title_ui = ui.new_child(egui::UiBuilder::new().max_rect(title_rect).layout(Layout::left_to_right(Align::Center)));
+        title_ui.set_clip_rect(title_rect);
+        title_ui.add(egui::Label::new(RichText::new(title).strong().size(13.0).color(tokens.text)).selectable(false).truncate());
+
+        let sub_rect = Rect::from_min_max(pos2(inner.left(), title_top + 21.0), inner.max);
+        let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(sub_rect).layout(Layout::top_down(Align::Min)));
+        sub_ui.set_clip_rect(sub_rect);
+        sub_ui.add(egui::Label::new(RichText::new(subtitle).size(11.5).color(tokens.text_dim)).selectable(false).wrap());
     }
-    phase_controls(app, ui, room, moderator);
-    if !moderator && room.members.iter().any(|m| m.participant.id == room.moderator && !m.connected) {
-        button(app, ui, "Claim host role", "komaphone.room.claim", json!({}));
-    }
-    if moderator {
-        invitation_controls(app, ui);
-    }
-    button(app, ui, "Leave room", "komaphone.room.leave", json!({}));
+    resp
 }
-fn phase_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: &RoomView, moderator: bool) {
-    if room.phase == Phase::Lobby {
-        lobby_controls(app, ui, room, moderator);
-    } else if matches!(room.phase, Phase::Drawing | Phase::Transfer) {
-        drawing_controls(app, ui, room, moderator);
-    } else {
-        if !room.reveal.is_empty() && ui.button("View finished game").clicked() {
-            app.ui.rooms.view_reveal = true;
-            app.ui.rooms.open = false;
-            app.ui.komaphone.enabled = true;
-        }
-        if moderator {
-            button(app, ui, "Archive game", "komaphone.room.archive", json!({}));
-            button(app, ui, "Next game", "komaphone.room.next", json!({}));
-        }
-    }
+
+fn paper_surface(tokens: &Tokens) -> Color32 {
+    if tokens.kind.is_dark() { Color32::from_rgb(0xEC, 0xEC, 0xE8) } else { Color32::WHITE }
 }
-fn lobby_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: &RoomView, moderator: bool) {
-    let mode = match room.mode {
-        photocraft_engine::party::Mode::Animation { rotations } => format!("Animation · {rotations} {}", if rotations == 1 { "rotation" } else { "rotations" }),
-        photocraft_engine::party::Mode::ExquisiteCorpse => "Exquisite Corpse".into(),
-    };
-    ui.label(format!("{mode} · {}", room.timer_ms.map_or("Untimed".into(), |ms| format!("{} second rounds", ms / 1000))));
-    if room.mode == photocraft_engine::party::Mode::ExquisiteCorpse {
-        ui.label("With two players, the head author also draws the legs.");
-    }
-    if moderator {
-        ui.collapsing("Change game options", |ui| {
-            options(ui, &mut app.ui.rooms);
-            button(app, ui, "Apply options", "komaphone.room.options", option_params(&app.ui.rooms));
-        });
-    }
-    let ready = room.members.iter().find(|m| Some(m.participant.id) == app.session.rooms.status.profile.as_ref().map(|p| p.id)).is_some_and(|m| m.ready);
-    ui.horizontal_wrapped(|ui| {
-        button(app, ui, if ready { "Not ready" } else { "Ready" }, "komaphone.room.ready", json!({"ready":!ready}));
-        if moderator {
-            button(app, ui, "Start game", "komaphone.room.start", json!({}));
-        }
-    });
+
+fn ink_color() -> Color32 {
+    Color32::from_rgb(0x2A, 0x2D, 0x34)
 }
-fn drawing_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, room: &RoomView, moderator: bool) {
-    ui.label(format!("Round {}", u16::from(room.round) + 1));
-    if let Some(assignment) = &room.assignment {
-        ui.label(if assignment.submitted { "Submission accepted" } else { "Waiting for your submission" });
-        if !assignment.submitted {
-            ui.horizontal_wrapped(|ui| {
-                button(app, ui, "Open assigned drawing", "komaphone.room.openDraft", json!({}));
-                button(app, ui, "Submit saved drawing", "komaphone.room.submit", json!({"note":crate::komaphone_game_view::submission_note(app,room)}));
-            });
+
+/// Painted 3-frame animation strip preview (pure vector, zero Unicode glyphs).
+fn paint_animation_mode_preview(painter: &egui::Painter, rect: Rect, tokens: &Tokens) {
+    painter.rect(rect, CornerRadius::same(CHIP_RADIUS), tokens.chrome, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+    let inner = rect.shrink2(vec2(8.0, 9.0));
+    let gap = 6.0;
+    let frame_w = ((inner.width() - gap * 2.0) / 3.0).max(16.0);
+    let frame_h = inner.height().max(16.0);
+    let paper = paper_surface(tokens);
+    let ink = ink_color();
+    let ghost = Color32::from_rgba_unmultiplied(42, 45, 52, 75);
+
+    // Subtle filmstrip sprocket ticks along top and bottom rails.
+    for edge_y in [rect.top() + 3.5, rect.bottom() - 5.5] {
+        let mut x = rect.left() + 8.0;
+        while x + 4.0 <= rect.right() - 8.0 {
+            painter.rect_filled(Rect::from_min_size(pos2(x, edge_y), vec2(4.0, 2.0)), 0.0, tokens.card_border);
+            x += 10.0;
         }
     }
-    if moderator {
-        ui.horizontal_wrapped(|ui| {
-            if room.paused.is_some() {
-                button(app, ui, "Resume", "komaphone.room.resume", json!({}));
-            } else {
-                button(app, ui, "Pause", "komaphone.room.pause", json!({}));
-            }
-            button(app, ui, "End and keep incomplete game", "komaphone.room.end", json!({"reason":"Host ended the game"}));
-        });
-        for member in room.members.iter().filter(|m| !m.connected) {
-            button(
-                app,
-                ui,
-                &format!("Skip {} with placeholder", member.participant.display_name),
-                "komaphone.room.skip",
-                json!({"participant":member.participant.id,"reason":"Host skipped disconnected participant"}),
+
+    let ball_offsets = [(-0.18_f32, 0.20_f32), (0.0, -0.18), (0.18, 0.14)];
+    for (i, &(ox, oy)) in ball_offsets.iter().enumerate() {
+        let x0 = inner.left() + (frame_w + gap) * i as f32;
+        let fr = Rect::from_min_size(pos2(x0, inner.top()), vec2(frame_w, frame_h));
+        painter.rect(fr, CornerRadius::same(2), paper, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+        let c = fr.center();
+        let r = (frame_h * 0.14).clamp(3.0, 6.0);
+        // Ground line.
+        let floor_y = fr.bottom() - frame_h * 0.22;
+        painter.hline(fr.left() + 4.0..=fr.right() - 4.0, floor_y, Stroke::new(1.0, tokens.card_border));
+        // Onion-skin ghost of previous frame on frames 2 and 3.
+        if let Some(&(px, py)) = i.checked_sub(1).and_then(|prev| ball_offsets.get(prev)) {
+            painter.circle_stroke(pos2(c.x + px * frame_w, c.y + py * frame_h), r, Stroke::new(1.0, ghost));
+        }
+        let pos = pos2(c.x + ox * frame_w, c.y + oy * frame_h);
+        let color = if i == 1 { tokens.accent } else { ink };
+        painter.circle_filled(pos, r, color);
+        if i == 1 {
+            painter.line(
+                vec![pos2(c.x - frame_w * 0.22, floor_y - 2.0), pos2(c.x, pos.y + r + 2.0), pos2(c.x + frame_w * 0.22, floor_y - 2.0)],
+                Stroke::new(1.0, tokens.accent),
             );
         }
     }
-    crate::komaphone_game_view::note_editor(app, ui, room);
 }
-fn invitation_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        button(app, ui, "Create private invitation", "komaphone.room.invite", json!({"expires_in_ms":3_600_000,"uses":2}));
-        if let Some(invitation) = app.session.rooms.invitation()
-            && ui.button("Copy invitation").clicked()
-        {
-            ui.ctx().copy_text(invitation.secret.clone());
+
+/// Painted 3-part Exquisite Corpse head/torso/legs preview (pure vector, zero Unicode glyphs).
+fn paint_corpse_mode_preview(painter: &egui::Painter, rect: Rect, tokens: &Tokens) {
+    painter.rect(rect, CornerRadius::same(CHIP_RADIUS), tokens.chrome, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+    let inner = rect.shrink2(vec2(10.0, 6.0));
+    let strip_w = (inner.width() * 0.34).clamp(36.0, 56.0);
+    let show_labels = inner.width() >= strip_w + 54.0;
+    let strip_left = if show_labels { inner.center().x - (strip_w + 46.0) * 0.5 } else { inner.center().x - strip_w * 0.5 };
+    let gap = 2.0;
+    let band_h = ((inner.height() - gap * 2.0) / 3.0).max(10.0);
+    let paper = paper_surface(tokens);
+    let ink = ink_color();
+
+    let labels = ["Head", "Torso", "Legs"];
+    for (i, label) in labels.iter().enumerate() {
+        let y0 = inner.top() + (band_h + gap) * i as f32;
+        let br = Rect::from_min_size(pos2(strip_left, y0), vec2(strip_w, band_h));
+        painter.rect(br, CornerRadius::same(1), paper, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+        let c = br.center();
+        let s = band_h.min(strip_w) * 0.36;
+        match i {
+            0 => {
+                painter.circle_stroke(pos2(c.x, c.y - s * 0.05), s * 0.85, Stroke::new(1.3, ink));
+                painter.circle_filled(pos2(c.x - s * 0.28, c.y - s * 0.15), 1.2, ink);
+                painter.circle_filled(pos2(c.x + s * 0.28, c.y - s * 0.15), 1.2, ink);
+            }
+            1 => {
+                let torso = Rect::from_center_size(c, vec2(s * 1.4, s * 1.25));
+                painter.rect_stroke(torso, CornerRadius::same(2), Stroke::new(1.3, ink), StrokeKind::Middle);
+                painter.line_segment([pos2(torso.left(), c.y - 1.0), pos2(torso.left() - s * 0.65, c.y + 3.0)], Stroke::new(1.2, ink));
+                painter.line_segment([pos2(torso.right(), c.y - 1.0), pos2(torso.right() + s * 0.65, c.y + 3.0)], Stroke::new(1.2, ink));
+            }
+            _ => {
+                painter.line(vec![pos2(c.x - s * 0.45, br.top() + 2.0), pos2(c.x - s * 0.55, br.bottom() - 3.0)], Stroke::new(1.3, ink));
+                painter.line(vec![pos2(c.x + s * 0.45, br.top() + 2.0), pos2(c.x + s * 0.55, br.bottom() - 3.0)], Stroke::new(1.3, ink));
+            }
         }
-        if let Some(id) = app.session.rooms.status.invitation_id {
-            button(app, ui, "Revoke invitation", "komaphone.room.revoke", json!({"invitation_id":id}));
+        if i < 2 {
+            let seam_y = br.bottom() + gap * 0.5;
+            painter.hline(br.left() - 2.0..=br.right() + 2.0, seam_y, Stroke::new(1.2, tokens.accent));
+        }
+        if show_labels {
+            painter.text(pos2(br.right() + 8.0, c.y), egui::Align2::LEFT_CENTER, label, FontId::proportional(10.0), tokens.text_dim);
+        }
+    }
+}
+
+fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: f32, tokens: &Tokens) {
+    matte_card(ui, width, min_height, tokens.card_border, tokens, |ui, inner_w| {
+        ui.label(RichText::new("Join a friend").strong().size(15.5).color(tokens.text));
+        ui.add_space(3.0);
+        ui.label(RichText::new("Paste a private room invite link or enter the details manually.").size(12.0).color(tokens.text_dim));
+        ui.add_space(12.0);
+
+        if let Some(invite) = app.ui.rooms.pending_room_invite.clone() {
+            let mut clear_invite = false;
+            egui::Frame::NONE
+                .fill(tokens.field)
+                .stroke(Stroke::new(1.0, tokens.accent_border))
+                .corner_radius(CornerRadius::same(CARD_RADIUS))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width((inner_w - 20.0).max(1.0));
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(styled_button_widget("Clear", ButtonTone::Secondary, tokens).min_size(vec2(0.0, 22.0)))
+                                .on_hover_text("Clear loaded invite link")
+                                .clicked()
+                            {
+                                clear_invite = true;
+                            }
+                            let text_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(vec2(text_w, 1.0), Layout::top_down(Align::Min), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new("Invite link loaded — review and click Join room.").size(12.0).color(tokens.text)).wrap(),
+                                );
+                                if let Some(ep) = invite.endpoint.as_deref().filter(|ep| *ep != DEFAULT_ENDPOINT)
+                                    && let Some(clean) = sanitize_endpoint_display(ep)
+                                {
+                                    ui.add_space(2.0);
+                                    let note = if app.session.rooms.status.endpoint.as_deref().is_some_and(|cur| cur != ep) {
+                                        format!("Service: {clean} (differs from current sign-in)")
+                                    } else {
+                                        format!("Service: {clean}")
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(note).size(11.0).color(tokens.text_dim)).wrap());
+                                }
+                            });
+                        });
+                    });
+                });
+            if clear_invite {
+                app.ui.rooms.pending_room_invite = None;
+                app.ui.rooms.invitation.clear();
+            }
+            ui.add_space(12.0);
+        }
+
+        let link_label = ui.label(RichText::new("Invite link").size(12.5).color(tokens.text));
+        ui.add_space(4.0);
+        let join_enabled = app.session.is_enabled("komaphone.room.join");
+        let btn_w = 104.0;
+        let gap = 8.0;
+        let input_w = (inner_w - btn_w - gap).max(120.0);
+        let mut submit_link = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let link_resp = ui
+                .add_sized(
+                    [input_w, 28.0],
+                    egui::TextEdit::singleline(&mut app.ui.rooms.join_link)
+                        .hint_text("Paste komaphone://room/... link")
+                        .char_limit(crate::file_open::MAX_DEEP_LINK_BYTES),
+                )
+                .labelled_by(link_label.id);
+            remember(ui, "rooms.join.link", &link_resp);
+            if link_resp.changed() {
+                set_join_link_error(ui.ctx(), None);
+            }
+            if join_enabled && link_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_link = true;
+            }
+            let link_tone = if app.ui.rooms.pending_room_invite.is_none() { ButtonTone::Primary } else { ButtonTone::Secondary };
+            let btn = ui.add_enabled(join_enabled, styled_button_widget("Join by link", link_tone, tokens).min_size(vec2(btn_w, 28.0)));
+            remember(ui, "rooms.join.linkSubmit", &btn);
+            if btn.clicked() {
+                submit_link = true;
+            }
+        });
+
+        if submit_link {
+            let raw = std::mem::take(&mut app.ui.rooms.join_link);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                set_join_link_error(ui.ctx(), Some("Paste a komaphone://room/... link to join.".into()));
+            } else {
+                match crate::file_open::parse_komaphone_room_uri(trimmed) {
+                    Ok(parsed) => {
+                        set_join_link_error(ui.ctx(), None);
+                        app.ui.rooms.room_id = parsed.room_id.clone();
+                        app.ui.rooms.invitation.clear();
+                        app.ui.rooms.pending_room_invite = None;
+                        let secret = parsed.invitation;
+                        if let Err(error) = app.run("komaphone.room.join", json!({"room": parsed.room_id, "invitation": secret})) {
+                            let safe = sanitize_secret_error(error, &[trimmed, &secret], "Could not join that room. Check the invite link and try again.");
+                            app.ui.status = safe.clone();
+                            app.ui.status_error = true;
+                            set_join_link_error(ui.ctx(), Some(safe));
+                        }
+                    }
+                    Err(err) => {
+                        let safe = sanitize_secret_error(err, &[trimmed], "Invalid room invite link. Check it and try again.");
+                        set_join_link_error(ui.ctx(), Some(safe));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = get_join_link_error(ui.ctx()) {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                status_dot(ui, tokens.danger);
+                ui.add(egui::Label::new(RichText::new(err).size(12.0).color(tokens.text)).wrap());
+            });
+        }
+
+        ui.add_space(14.0);
+        let sep_y = ui.cursor().top();
+        ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + inner_w, sep_y, Stroke::new(1.0, tokens.separator));
+        ui.add_space(12.0);
+
+        ui.label(RichText::new("Or enter Room ID and invitation manually").size(12.0).color(tokens.text_dim));
+        ui.add_space(8.0);
+
+        let label_w = ui.painter().layout_no_wrap("Private invitation".into(), egui::TextStyle::Body.resolve(ui.style()), tokens.text).size().x.ceil();
+        let field_w = (inner_w - label_w - 12.0).max(120.0);
+        egui::Grid::new("room-join").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            let label = ui.label("Room ID");
+            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.room_id).char_limit(32).desired_width(field_w)).labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("Private invitation");
+            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.invitation).password(true).char_limit(64).desired_width(field_w)).labelled_by(label.id);
+            ui.end_row();
+        });
+
+        ui.add_space(14.0);
+        let manual_tone = if app.ui.rooms.pending_room_invite.is_some() { ButtonTone::Primary } else { ButtonTone::Secondary };
+        let response = ui.add_enabled(join_enabled, styled_button_widget("Join room", manual_tone, tokens));
+        remember(ui, "komaphone.room.join", &response);
+        if response.clicked() {
+            let invitation = std::mem::take(&mut app.ui.rooms.invitation);
+            app.ui.rooms.pending_room_invite = None;
+            set_join_link_error(ui.ctx(), None);
+            if let Err(error) = app.run("komaphone.room.join", json!({"room": app.ui.rooms.room_id, "invitation": invitation})) {
+                let safe = sanitize_secret_error(error, &[&invitation], "Could not join that room. Check the Room ID and invitation.");
+                app.ui.status = safe;
+                app.ui.status_error = true;
+            }
         }
     });
-    ui.weak("Invitations expire after one hour. Share the service address, room ID and invitation privately.");
+}
+
+fn room_view(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, content_w: f32, tokens: &Tokens) {
+    let actor = app.session.rooms.status.profile.as_ref().map(|p| p.id);
+    let moderator = actor == Some(room.moderator);
+    let gap = 16.0;
+
+    if content_w >= 720.0 {
+        let left_w = ((content_w - gap) * 0.56).round();
+        let right_w = (content_w - gap - left_w).max(240.0);
+        let has_invite = app.session.rooms.status.invitation_id.is_some() || app.session.rooms.invitation().is_some_and(|inv| inv.room == room.id);
+        let min_h = if has_invite { 436.0 } else { 392.0 };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            game_phase_card(app, ui, room, moderator, left_w, min_h, tokens);
+            players_invite_card(app, ui, room, right_w, min_h, tokens);
+        });
+    } else {
+        game_phase_card(app, ui, room, moderator, content_w, 0.0, tokens);
+        ui.add_space(gap);
+        players_invite_card(app, ui, room, content_w, 0.0, tokens);
+    }
+}
+
+fn mode_summary(room: &RoomView) -> String {
+    let mode = match room.mode {
+        Mode::Animation { rotations } => format!("Animation · {rotations} {}", if rotations == 1 { "rotation" } else { "rotations" }),
+        Mode::ExquisiteCorpse => "Exquisite Corpse".into(),
+    };
+    let timer = match room.timer_ms {
+        None => "Untimed".into(),
+        Some(ms) if ms >= 60_000 && ms.is_multiple_of(60_000) => format!("{} min rounds", ms / 60_000),
+        Some(ms) => format!("{} second rounds", ms / 1000),
+    };
+    format!("{mode} · {timer}")
+}
+
+fn game_phase_card(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, width: f32, min_height: f32, tokens: &Tokens) {
+    matte_card(ui, width, min_height, tokens.card_border, tokens, |ui, inner_w| {
+        let (phase_label, phase_dot) = match room.phase {
+            Phase::Lobby => ("Lobby", tokens.accent),
+            Phase::Drawing => ("Drawing", if room.paused.is_some() { tokens.warning } else { semantic_emerald(tokens) }),
+            Phase::Transfer => ("Finishing submissions", tokens.warning),
+            Phase::Reveal => ("Game finished", tokens.accent),
+            Phase::Archived => ("Archived game", tokens.text_dim),
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            status_dot(ui, phase_dot);
+            ui.label(RichText::new(phase_label).strong().size(17.5).color(tokens.text));
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new(mode_summary(room)).size(12.5).color(tokens.text_dim));
+        if room.mode == Mode::ExquisiteCorpse && room.phase == Phase::Lobby {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new("With two players, the head author also draws the legs.").size(12.0).color(tokens.text_dim)).wrap());
+        }
+
+        if let Some(reason) = room.paused {
+            ui.add_space(10.0);
+            let text = match reason {
+                PauseReason::Moderator => "Paused by the host",
+                PauseReason::Disconnected => "Waiting for a disconnected player",
+                PauseReason::Restart => "Service restarted — waiting for the host to resume",
+            };
+            egui::Frame::NONE
+                .fill(tokens.field)
+                .stroke(Stroke::new(1.0, tokens.warning))
+                .corner_radius(CornerRadius::same(CARD_RADIUS))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width((inner_w - 20.0).max(1.0));
+                    ui.horizontal_wrapped(|ui| {
+                        status_dot(ui, tokens.warning);
+                        ui.label(RichText::new(text).size(12.5).color(tokens.text));
+                    });
+                });
+        }
+
+        ui.add_space(14.0);
+        phase_controls(app, ui, room, moderator, inner_w, tokens);
+    });
+}
+
+fn phase_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, inner_w: f32, tokens: &Tokens) {
+    if room.phase == Phase::Lobby {
+        lobby_controls(app, ui, room, moderator, inner_w, tokens);
+        return;
+    }
+    forget_rects(ui.ctx(), ["rooms.mode.animation", "rooms.mode.corpse"]);
+    if matches!(room.phase, Phase::Drawing | Phase::Transfer) {
+        drawing_controls(app, ui, room, moderator, tokens);
+    } else {
+        ui.label(
+            RichText::new(if room.phase == Phase::Reveal { "Everyone's drawings are ready to view." } else { "This game has been archived." })
+                .size(12.5)
+                .color(tokens.text_dim),
+        );
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if !room.reveal.is_empty() && primary_button(ui, "View finished game", tokens).clicked() {
+                app.ui.rooms.view_reveal = true;
+                app.ui.rooms.open = false;
+                app.ui.komaphone.enabled = true;
+            }
+            if moderator {
+                cmd_button(app, ui, "Archive game", "komaphone.room.archive", json!({}), ButtonTone::Secondary, tokens);
+                cmd_button(app, ui, "Next game", "komaphone.room.next", json!({}), ButtonTone::Secondary, tokens);
+            }
+        });
+    }
+}
+
+fn lobby_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, inner_w: f32, tokens: &Tokens) {
+    let mut options_open = false;
+    if moderator {
+        ui.collapsing("Change game options", |ui| {
+            options_open = true;
+            ui.add_space(6.0);
+            mode_options(ui, &mut app.ui.rooms, (inner_w - 22.0).max(200.0), tokens);
+            ui.add_space(10.0);
+            let params = option_params(&app.ui.rooms);
+            cmd_button(app, ui, "Apply options", "komaphone.room.options", params, ButtonTone::Secondary, tokens);
+            ui.add_space(4.0);
+        });
+        ui.add_space(12.0);
+    }
+    if !options_open {
+        forget_rects(ui.ctx(), ["rooms.mode.animation", "rooms.mode.corpse"]);
+    }
+
+    let actor = app.session.rooms.status.profile.as_ref().map(|p| p.id);
+    let ready = room.members.iter().find(|m| Some(m.participant.id) == actor).is_some_and(|m| m.ready);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        let ready_label = if ready { "Not ready" } else { "Ready" };
+        let ready_enabled = app.session.is_enabled("komaphone.room.ready");
+        let ready_widget = if ready {
+            egui::Button::new(RichText::new(ready_label).size(12.5).color(tokens.text))
+                .fill(tokens.field)
+                .stroke(Stroke::new(1.0, semantic_emerald(tokens)))
+                .corner_radius(CornerRadius::same(CARD_RADIUS))
+                .min_size(vec2(0.0, 28.0))
+        } else {
+            styled_button_widget(ready_label, ButtonTone::Emerald, tokens)
+        };
+        let ready_resp = ui.add_enabled(ready_enabled, ready_widget);
+        remember(ui, "komaphone.room.ready", &ready_resp);
+        if ready_resp.clicked() {
+            run(app, "komaphone.room.ready", json!({"ready": !ready}));
+        }
+        if moderator {
+            cmd_button(app, ui, "Start game", "komaphone.room.start", json!({}), ButtonTone::Primary, tokens);
+        }
+    });
+    if room.members.len() < 2 {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Invite at least one friend to start.").size(11.5).color(tokens.text_dim));
+    }
+}
+
+fn drawing_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, tokens: &Tokens) {
+    ui.label(RichText::new(format!("Round {}", u16::from(room.round) + 1)).strong().size(14.5).color(tokens.text));
+    ui.add_space(6.0);
+    if let Some(assignment) = &room.assignment {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if assignment.submitted {
+                status_dot(ui, semantic_emerald(tokens));
+                ui.label(RichText::new("Submission accepted").size(12.5).color(tokens.text));
+            } else {
+                status_dot(ui, tokens.accent);
+                ui.label(RichText::new("Waiting for your submission").size(12.5).color(tokens.text_dim));
+            }
+        });
+        if !assignment.submitted {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                cmd_button(app, ui, "Open assigned drawing", "komaphone.room.openDraft", json!({}), ButtonTone::Primary, tokens);
+                let note = crate::komaphone_game_view::submission_note(app, room);
+                cmd_button(app, ui, "Submit Drawing", "komaphone.room.submit", json!({"note": note}), ButtonTone::Emerald, tokens);
+            });
+        }
+    }
+    ui.add_space(8.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        crate::komaphone_game_view::note_editor(app, ui, room);
+    });
+    if moderator {
+        ui.add_space(12.0);
+        ui.label(RichText::new("Host controls").strong().size(12.0).color(tokens.text_dim));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if room.paused.is_some() {
+                cmd_button(app, ui, "Resume", "komaphone.room.resume", json!({}), ButtonTone::Primary, tokens);
+            } else {
+                cmd_button(app, ui, "Pause", "komaphone.room.pause", json!({}), ButtonTone::Secondary, tokens);
+            }
+            cmd_button(app, ui, "End and keep incomplete game", "komaphone.room.end", json!({"reason":"Host ended the game"}), ButtonTone::Secondary, tokens);
+        });
+        let disconnected: Vec<_> = room.members.iter().filter(|m| !m.connected).collect();
+        if !disconnected.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for member in disconnected {
+                    cmd_button(
+                        app,
+                        ui,
+                        &format!("Skip {} with placeholder", member.participant.display_name),
+                        "komaphone.room.skip",
+                        json!({"participant": member.participant.id, "reason": "Host skipped disconnected participant"}),
+                        ButtonTone::Secondary,
+                        tokens,
+                    );
+                }
+            });
+        }
+    }
+}
+
+fn players_invite_card(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, width: f32, min_height: f32, tokens: &Tokens) {
+    let actor = app.session.rooms.status.profile.as_ref().map(|p| p.id);
+    let moderator = actor == Some(room.moderator);
+    matte_card(ui, width, min_height, tokens.card_border, tokens, |ui, inner_w| {
+        ui.horizontal(|ui| {
+            ui.set_width(inner_w);
+            ui.label(RichText::new("Players").strong().size(15.5).color(tokens.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                badge_chip(ui, &format!("{}/3", room.members.len()), tokens.field, tokens.card_border, tokens.text_dim, None);
+            });
+        });
+        ui.add_space(10.0);
+
+        for member in &room.members {
+            let is_self = actor == Some(member.participant.id);
+            let is_host = member.participant.id == room.moderator;
+            member_row(ui, inner_w, member, room.phase, is_self, is_host, tokens);
+            ui.add_space(6.0);
+        }
+
+        if room.phase == Phase::Lobby {
+            for _ in room.members.len()..photocraft_engine::party::MAX_PLAYERS {
+                egui::Frame::NONE
+                    .fill(tokens.canvas)
+                    .stroke(Stroke::new(1.0, tokens.card_border))
+                    .corner_radius(CornerRadius::same(CARD_RADIUS))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_w - 20.0).max(1.0));
+                        ui.label(RichText::new("Open slot — invite a friend").size(12.0).color(tokens.text_dim));
+                    });
+                ui.add_space(6.0);
+            }
+        }
+
+        for member in &room.waiting {
+            ui.add_space(2.0);
+            ui.label(RichText::new(format!("{} · waiting for next game", member.participant.display_name)).size(12.0).color(tokens.text_dim));
+        }
+
+        ui.add_space(10.0);
+        let sep_y = ui.cursor().top();
+        ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + inner_w, sep_y, Stroke::new(1.0, tokens.separator));
+        ui.add_space(12.0);
+
+        invitation_controls(app, ui, room, moderator, tokens);
+
+        ui.add_space(14.0);
+        let footer_sep_y = ui.cursor().top();
+        ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + inner_w, footer_sep_y, Stroke::new(1.0, tokens.separator));
+        ui.add_space(12.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if !moderator && room.members.iter().any(|m| m.participant.id == room.moderator && !m.connected) {
+                cmd_button(app, ui, "Claim host role", "komaphone.room.claim", json!({}), ButtonTone::Secondary, tokens);
+            }
+            cmd_button(app, ui, "Leave room", "komaphone.room.leave", json!({}), ButtonTone::Secondary, tokens);
+        });
+    });
+}
+
+fn member_row(ui: &mut Ui, inner_w: f32, member: &MemberView, phase: Phase, is_self: bool, is_host: bool, tokens: &Tokens) {
+    let emerald = semantic_emerald(tokens);
+    egui::Frame::NONE
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.card_border))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let row_w = (inner_w - 20.0).max(1.0);
+            ui.allocate_ui_with_layout(vec2(row_w, 24.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if phase == Phase::Lobby {
+                    if member.ready {
+                        badge_chip(ui, "Ready", tokens.card, emerald, tokens.text, Some(emerald));
+                    } else {
+                        badge_chip(ui, "Not ready", tokens.card, tokens.card_border, tokens.text_dim, None);
+                    }
+                }
+                ui.label(RichText::new(if member.connected { "Connected" } else { "Disconnected" }).size(11.5).color(tokens.text_dim));
+                if is_host {
+                    badge_chip(ui, "Host", tokens.card, tokens.accent_border, tokens.text, None);
+                }
+                if is_self {
+                    ui.label(RichText::new("You").size(11.0).color(tokens.text_dim));
+                }
+                let left_w = ui.available_width().max(32.0);
+                ui.allocate_ui_with_layout(vec2(left_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    status_dot(ui, if member.connected { emerald } else { tokens.warning });
+                    let name = RichText::new(&member.participant.display_name).size(12.5).color(tokens.text);
+                    let name = if is_self { name.strong() } else { name };
+                    ui.add(egui::Label::new(name).truncate()).on_hover_text(&member.participant.display_name);
+                });
+            });
+        });
+}
+
+fn invitation_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, tokens: &Tokens) {
+    let now = ui.input(|i| i.time);
+    ui.label(RichText::new("Private invitation").strong().size(13.5).color(tokens.text));
+    ui.add_space(8.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        if moderator {
+            cmd_button(
+                app,
+                ui,
+                "Create private invitation",
+                "komaphone.room.invite",
+                json!({"expires_in_ms": 3_600_000, "uses": 2}),
+                ButtonTone::Secondary,
+                tokens,
+            );
+            if let Some(invitation) = app.session.rooms.invitation().filter(|inv| inv.room == room.id) {
+                let copy_link = primary_button(ui, "Copy invite link", tokens);
+                remember(ui, "rooms.invite.copyLink", &copy_link);
+                if copy_link.clicked() {
+                    let uri = format_room_invite_uri(room.id.as_str(), &invitation.secret, app.session.rooms.status.endpoint.as_deref());
+                    ui.ctx().copy_text(uri);
+                    set_copy_feedback(ui.ctx(), "Invite link copied", now);
+                }
+                let copy_secret = secondary_button(ui, "Copy invitation", tokens);
+                remember(ui, "rooms.invite.copySecret", &copy_secret);
+                if copy_secret.clicked() {
+                    ui.ctx().copy_text(invitation.secret.clone());
+                    set_copy_feedback(ui.ctx(), "Invitation copied", now);
+                }
+            } else {
+                forget_rects(ui.ctx(), ["rooms.invite.copyLink", "rooms.invite.copySecret"]);
+            }
+        } else {
+            forget_rects(ui.ctx(), ["rooms.invite.copyLink", "rooms.invite.copySecret"]);
+        }
+
+        let copy_id = secondary_button(ui, "Copy room ID", tokens);
+        remember(ui, "rooms.copyId", &copy_id);
+        if copy_id.clicked() {
+            ui.ctx().copy_text(room.id.as_str().into());
+            set_copy_feedback(ui.ctx(), "Room ID copied", now);
+        }
+
+        if moderator && let Some(id) = app.session.rooms.status.invitation_id {
+            cmd_button(app, ui, "Revoke invitation", "komaphone.room.revoke", json!({"invitation_id": id}), ButtonTone::Secondary, tokens);
+        }
+    });
+
+    if let Some(feedback) = active_copy_feedback(ui.ctx(), now) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            status_dot(ui, semantic_emerald(tokens));
+            ui.label(RichText::new(feedback).size(11.5).color(tokens.text_dim));
+        });
+    }
+
+    if moderator {
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("Invitations expire after one hour. Share the link, or the room ID and invitation, privately.").size(11.5).color(tokens.text_dim),
+            )
+            .wrap(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -529,5 +1585,269 @@ mod account_tests {
             assert!(!h.get_by_label("Reconnect").accesskit_node().is_disabled());
             h.render().unwrap().save(directory.join(format!("paused-reconnect-{width}-{height}-pending-{pending}.png"))).unwrap();
         }
+    }
+
+    #[test]
+    fn format_room_invite_uri_round_trips_and_omits_default_endpoint() {
+        let room_id = "0123456789abcdef0123456789abcdef";
+        let secret = "c".repeat(64);
+
+        let no_ep = format_room_invite_uri(room_id, &secret, None);
+        assert_eq!(no_ep, format!("komaphone://room/{room_id}?invite={secret}"));
+        let parsed = crate::file_open::parse_komaphone_room_uri(&no_ep).unwrap();
+        assert_eq!((parsed.room_id.as_str(), parsed.invitation.as_str(), parsed.endpoint.as_deref()), (room_id, secret.as_str(), None));
+
+        let default_ep = format_room_invite_uri(room_id, &secret, Some(DEFAULT_ENDPOINT));
+        assert_eq!(default_ep, no_ep, "default hosted endpoint must be omitted");
+
+        let custom_ep = format_room_invite_uri(room_id, &secret, Some("http://127.0.0.1:43127"));
+        assert!(custom_ep.ends_with("&endpoint=http%3A%2F%2F127.0.0.1%3A43127"), "{custom_ep}");
+        let parsed_custom = crate::file_open::parse_komaphone_room_uri(&custom_ep).unwrap();
+        assert_eq!(parsed_custom.endpoint.as_deref(), Some("http://127.0.0.1:43127"));
+    }
+
+    #[test]
+    fn join_link_and_pending_room_invite_are_redacted_in_debug_and_skipped_in_serde() {
+        let secret = "SECRET-JOIN-LINK-TOKEN-554433";
+        let state = RoomUi {
+            join_link: format!("komaphone://room/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?invite={secret}"),
+            pending_room_invite: Some(crate::file_open::DeepLinkRoom {
+                room_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                invitation: "SECRET-PENDING-ROOM-889900".into(),
+                endpoint: Some("https://komaphone.example.org".into()),
+            }),
+            ..RoomUi::default()
+        };
+        let saved = serde_json::to_string(&state).unwrap();
+        let debug = format!("{state:?}");
+        for s in [secret, "SECRET-PENDING-ROOM-889900"] {
+            assert!(!saved.contains(s), "serde must skip {s}");
+            assert!(!debug.contains(s), "Debug must redact {s}: {debug}");
+        }
+        assert!(debug.contains("join_link: \"<redacted>\""), "{debug}");
+        let restored: RoomUi = serde_json::from_str(&saved).unwrap();
+        assert!(restored.join_link.is_empty());
+        assert!(restored.pending_room_invite.is_none());
+    }
+
+    #[test]
+    fn is_lobby_active_checks_enabled_open_and_excludes_world_and_canvas() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        assert!(!is_lobby_active(&app));
+        app.ui.komaphone.enabled = true;
+        assert!(!is_lobby_active(&app));
+        app.ui.rooms.open = true;
+        assert!(is_lobby_active(&app));
+        app.ui.world.open = true;
+        assert!(!is_lobby_active(&app));
+        app.ui.world.open = false;
+        app.ui.canvas.open = true;
+        assert!(!is_lobby_active(&app));
+    }
+
+    #[test]
+    fn full_window_lobby_fits_without_clipping_at_1280_and_1600_and_forgets_controls() {
+        for size in [vec2(1280.0, 720.0), vec2(1600.0, 900.0)] {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            app.ui.komaphone.enabled = true;
+            app.ui.rooms.open = true;
+            app.custom_titlebar = true;
+            app.session.rooms.status = serde_json::from_value(json!({
+                "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": false, "pending": 0,
+                "endpoint": DEFAULT_ENDPOINT,
+                "profile": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}
+            }))
+            .unwrap();
+            app.ui.rooms.pending_room_invite = Some(crate::file_open::DeepLinkRoom {
+                room_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                invitation: "SECRET_SHOULD_NEVER_SHOW".into(),
+                endpoint: Some("https://relay.example.org".into()),
+            });
+
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+            let viewport = Rect::from_min_size(egui::Pos2::ZERO, size);
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    top_bar(&mut app, ui);
+                    let t = Tokens::get(ui.ctx());
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| show(&mut app, ui));
+                });
+                out.textures_delta.clear();
+            }
+
+            for id in [
+                "rooms.home",
+                "rooms.workroom",
+                "workspace.return",
+                "account.pill",
+                "rooms.mode.animation",
+                "rooms.mode.corpse",
+                "komaphone.room.create",
+                "rooms.join.link",
+                "rooms.join.linkSubmit",
+                "komaphone.room.join",
+            ] {
+                let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing `{id}` at {size:?}"));
+                assert!(viewport.contains_rect(rect), "control `{id}` clipped at {size:?}: {rect:?}");
+            }
+            let pill = crate::komaphone_workspace::control_rect(&ctx, "account.pill").unwrap();
+            assert!(pill.right() <= size.x - 138.0, "account pill overlaps caption buttons at {size:?}: {pill:?}");
+
+            // In-room Lobby state fits cleanly too.
+            app.session.rooms.status.room = Some(
+                serde_json::from_value(json!({
+                    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "revision": 1, "epoch": 1, "phase": "lobby", "round": 0,
+                    "mode": {"kind": "animation", "rotations": 2},
+                    "timer_ms": null,
+                    "moderator": "11111111111111111111111111111111",
+                    "members": [
+                        {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": false}
+                    ],
+                    "waiting": [], "paused": null, "deadline_ms": null, "assignment": null, "reveal": []
+                }))
+                .unwrap(),
+            );
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    top_bar(&mut app, ui);
+                    let t = Tokens::get(ui.ctx());
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| show(&mut app, ui));
+                });
+                out.textures_delta.clear();
+            }
+            for id in ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "rooms.copyId", "komaphone.room.leave"] {
+                let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing in-room `{id}` at {size:?}"));
+                assert!(viewport.contains_rect(rect), "in-room `{id}` clipped at {size:?}: {rect:?}");
+            }
+            assert!(crate::komaphone_workspace::control_rect(&ctx, "rooms.join.link").is_none());
+
+            forget_lobby_controls(&ctx);
+            for id in LOBBY_CONTROL_IDS {
+                assert!(crate::komaphone_workspace::control_rect(&ctx, id).is_none(), "control `{id}` was not forgotten");
+            }
+        }
+    }
+
+    #[test]
+    fn lobby_renders_across_all_themes_and_emerald_button_meets_contrast() {
+        fn rel_lum(c: Color32) -> f32 {
+            let lin = |v: u8| {
+                let s = f32::from(v) / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f32 {
+            let (la, lb) = (rel_lum(a), rel_lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        for kind in crate::theme::ThemeKind::ALL {
+            let tokens = Tokens::for_kind(kind);
+            let ratio = contrast(emerald_button_text(), emerald_button_fill(&tokens));
+            assert!(ratio >= 4.5, "emerald button contrast too low for {kind:?}: {ratio:.2}");
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            app.ui.komaphone.enabled = true;
+            app.ui.rooms.open = true;
+            app.ui.theme = kind;
+            app.session.rooms.status.paired = true;
+            app.session.rooms.status.hosted = true;
+            app.session.rooms.status.signed_in = true;
+            app.session.rooms.status.polling = true;
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, kind);
+            let mut out =
+                ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), ..Default::default() }, |ui| {
+                    top_bar(&mut app, ui);
+                    egui::CentralPanel::default().show(ui, |ui| show(&mut app, ui));
+                });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn join_by_link_clears_secret_and_hides_pending_invite_secret() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.enable_rooms(directory.path().join("rooms.sqlite3"), Default::default()).unwrap();
+        app.ui.komaphone.enabled = true;
+        app.ui.rooms.open = true;
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": true, "pending": 0,
+            "endpoint": DEFAULT_ENDPOINT,
+            "profile": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}
+        }))
+        .unwrap();
+        let secret = "SECRET_PENDING_INVITE_ABC123";
+        app.ui.rooms.pending_room_invite = Some(crate::file_open::DeepLinkRoom {
+            room_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            invitation: secret.into(),
+            endpoint: Some("https://relay.example.org".into()),
+        });
+        app.ui.rooms.join_link = format!("komaphone://room/not-a-hex-id?invite={secret}");
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut PhotocraftApp| window(app, ui.ctx()), app);
+        h.run_steps(3);
+
+        assert!(h.query_by_label("Invite link loaded — review and click Join room.").is_some());
+        assert!(h.query_by_label(secret).is_none());
+
+        h.get_by_label("Join by link").click();
+        h.run_steps(2);
+        assert!(h.state().ui.rooms.join_link.is_empty(), "join_link must be cleared after submit");
+        let err = get_join_link_error(&h.ctx).expect("invalid room link shows inline error");
+        assert!(!err.contains(secret), "inline error must never leak secret: {err}");
+        assert!(!h.state().ui.status.contains(secret));
+
+        // Valid link with 64-hex secret dispatches komaphone.room.join (making rooms busy) and clears join_link.
+        let valid_secret = "d".repeat(64);
+        h.state_mut().ui.rooms.join_link = format!("komaphone://room/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?invite={valid_secret}");
+        h.run_steps(2);
+        h.get_by_label("Join by link").click();
+        h.run_steps(2);
+        assert!(h.state().ui.rooms.join_link.is_empty());
+        assert!(h.state().ui.rooms.pending_room_invite.is_none());
+        assert!(h.state().session.rooms.busy(), "valid Join by link dispatches komaphone.room.join");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn drawing_phase_lobby_exposes_submit_drawing_without_fabricating_peer_submitted_flags() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.rooms.open = true;
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": true, "pending": 0,
+            "endpoint": DEFAULT_ENDPOINT,
+            "profile": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"},
+            "room": {
+                "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "revision": 4, "epoch": 1, "phase": "drawing", "round": 1,
+                "mode": {"kind": "exquisite_corpse"},
+                "timer_ms": 300000,
+                "moderator": "11111111111111111111111111111111",
+                "members": [
+                    {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": true},
+                    {"participant": {"id": "33333333333333333333333333333333", "device": "44444444444444444444444444444444", "display_name": "Alex"}, "connected": true, "ready": false}
+                ],
+                "waiting": [], "paused": null, "deadline_ms": null,
+                "assignment": {
+                    "assignment": {"id": {"game": "55555555555555555555555555555555", "chain": 0, "round": 1}, "player": "11111111111111111111111111111111", "project": "66666666666666666666666666666666"},
+                    "submitted": false,
+                    "reference": null
+                },
+                "reveal": []
+            }
+        }))
+        .unwrap();
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut PhotocraftApp| window(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Drawing").is_some());
+        assert!(h.query_by_label("Open assigned drawing").is_some());
+        assert!(h.query_by_label("Submit Drawing").is_some());
+        assert!(h.query_by_label("Submitted").is_none(), "must never fabricate per-peer submitted badges from MemberView");
     }
 }

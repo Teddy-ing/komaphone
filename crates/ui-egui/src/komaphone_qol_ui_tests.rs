@@ -476,14 +476,18 @@ fn run_qol011_frame(ctx: &egui::Context, app: &mut PhotocraftApp, time: f64, eve
                 crate::komaphone_canvas::show(app, ui);
             } else {
                 komaphone_workspace::chrome(app, ui);
+                let lobby_active = crate::komaphone_rooms::is_lobby_active(app);
+                let reveal_active = crate::komaphone_game_view::has_reveal(app);
                 let home_active = komaphone_workspace::is_home_active(app);
-                if !app.ui.gallery.open && !crate::komaphone_game_view::has_reveal(app) && !home_active {
+                if !lobby_active && !app.ui.gallery.open && !reveal_active && !home_active {
                     crate::komaphone_game_view::reference_panel(app, ui);
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
-                    if app.ui.gallery.open {
+                    if lobby_active {
+                        crate::komaphone_rooms::show(app, ui);
+                    } else if app.ui.gallery.open {
                         crate::komaphone_gallery::show(app, ui);
-                    } else if crate::komaphone_game_view::has_reveal(app) {
+                    } else if reveal_active {
                         crate::komaphone_game_view::reveal(app, ui);
                     } else if home_active {
                         komaphone_workspace::home(app, ui);
@@ -623,16 +627,16 @@ fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_an
     // 3. Shared Canvases -> Workroom (signed-out routes through inline sign-in gate, then opens once connected).
     assert_qol011_shared_canvases_roundtrip(&ctx, &mut app, &click, &next_time, doc_count_before, active_id);
 
-    // 4. Party (Private room) opened over Gallery -> Workroom button in Private room closes BOTH and returns to Workroom.
+    // 4. Full-window Party Lobby opened from Gallery replaces Gallery cleanly; Solo Drawing button returns to Workroom.
     click(&mut app, "workspace.gallery");
     click(&mut app, "workspace.room");
-    assert!(app.ui.gallery.open && app.ui.rooms.open);
+    assert!(!app.ui.gallery.open && app.ui.rooms.open);
     click(&mut app, "rooms.workroom");
     assert!(!app.ui.rooms.open && !app.ui.gallery.open);
     assert_eq!(app.session.documents().len(), doc_count_before);
     assert_eq!(app.session.active().unwrap().doc.id, active_id);
 
-    // 5. Reveal phase -> Workroom dismisses reveal cleanly while keeping open documents intact and not unlocking submitted content.
+    // 5. Full-window Reveal phase strips drawing header chrome; Return to my local drawings dismisses reveal cleanly while keeping open documents intact.
     let room = app.session.rooms.status.room.as_mut().unwrap();
     room.phase = Phase::Reveal;
     room.reveal = vec![RevealedEntry::Missing {
@@ -641,7 +645,9 @@ fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_an
     }];
     app.ui.rooms.view_reveal = true;
     assert!(crate::komaphone_game_view::has_reveal(&app));
-    click(&mut app, "workspace.workroom");
+    run_qol011_frame(&ctx, &mut app, next_time(), vec![]);
+    assert!(komaphone_workspace::control_rect(&ctx, "workspace.workroom").is_none());
+    click(&mut app, "reveal.returnHome");
     assert!(!crate::komaphone_game_view::has_reveal(&app));
     assert_eq!(app.session.active().unwrap().doc.id, active_id);
 

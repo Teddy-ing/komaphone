@@ -51,6 +51,7 @@ pub mod komaphone_corpse;
 pub mod komaphone_gallery;
 pub mod komaphone_game_view;
 pub mod komaphone_home;
+pub mod komaphone_reveal;
 pub mod komaphone_rooms;
 pub mod komaphone_stroke_draft;
 pub mod komaphone_time;

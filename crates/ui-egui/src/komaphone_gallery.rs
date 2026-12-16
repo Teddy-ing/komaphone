@@ -181,6 +181,8 @@ fn remember(ui: &egui::Ui, id: &str, response: &egui::Response) {
 pub fn open(app: &mut PhotocraftApp) {
     app.ui.gallery.open = true;
     app.ui.komaphone.home_open = false;
+    app.ui.rooms.open = false;
+    app.ui.rooms.view_reveal = false;
     app.ui.gallery.confirm_empty_trash = false;
     app.ui.gallery.confirm_delete = None;
     if !app.session.gallery.busy() {
@@ -201,9 +203,10 @@ pub(crate) fn prune_textures(app: &PhotocraftApp, ctx: &egui::Context) {
     let mut allowed = Vec::new();
     if app.ui.gallery.open {
         allowed.extend(app.session.gallery.thumbnails.keys().map(|(id, draft)| egui::Id::unique(("gallery-thumb", id.as_str(), *draft))));
-        if app.session.gallery.active.is_some() && app.session.gallery.image.is_some() {
-            allowed.push(egui::Id::unique("gallery-preview"));
-        }
+    }
+    let keep_preview = app.ui.gallery.open || (crate::komaphone_game_view::has_reveal(app) && app.ui.rooms.reveal_timelapse_active);
+    if keep_preview && app.session.gallery.active.is_some() && app.session.gallery.image.is_some() {
+        allowed.push(egui::Id::unique("gallery-preview"));
     }
     let mut home_allowed = Vec::new();
     if crate::komaphone_workspace::is_home_active(app) {
@@ -254,6 +257,34 @@ pub(crate) fn thumbnail_texture(app: &PhotocraftApp, ctx: &egui::Context, id: &P
     let image = app.session.gallery.thumbnails.get(&(*id, draft))?;
     let revision = app.session.gallery.items.iter().find(|item| item.id == *id && item.draft == draft).map_or(0, |item| item.revision);
     Some(texture_in_ctx(ctx, "home-gallery-texture-keys", egui::Id::unique(("home-thumb", id.as_str(), draft)), revision, image))
+}
+/// Cached preview texture handle for the active gallery entry, shared with inline party reveal
+/// timelapse and pruned automatically by [`prune_textures`] once both views close or evict it.
+pub(crate) fn preview_texture(app: &PhotocraftApp, ctx: &egui::Context) -> Option<TextureHandle> {
+    app.session.gallery.active.as_ref()?;
+    let image = app.session.gallery.image.as_ref()?;
+    let expected_len = usize::try_from(image.width).ok()?.checked_mul(usize::try_from(image.height).ok()?)?.checked_mul(4)?;
+    if image.width == 0 || image.height == 0 || image.rgba.len() != expected_len {
+        return None;
+    }
+    Some(texture_in_ctx(ctx, "gallery-texture-keys", egui::Id::unique("gallery-preview"), app.session.gallery.image_revision, image))
+}
+/// Find the saved (non-draft, non-trashed) gallery entry matching a revealed party game, if any.
+pub(crate) fn find_saved_game(app: &PhotocraftApp, game: photocraft_engine::party::GameId) -> Option<ProjectId> {
+    let expected = ProjectId::new(game.as_str()).ok()?;
+    if app.session.gallery.items.iter().any(|item| item.id == expected && !item.draft && !item.trashed && app.session.gallery_item_allowed(item)) {
+        return Some(expected);
+    }
+    app.session
+        .gallery
+        .active
+        .as_ref()
+        .filter(|active| {
+            !app.session.gallery.active_draft
+                && active.game() == Some(game)
+                && !app.session.gallery.items.iter().any(|item| item.id == active.id && !item.draft && item.trashed)
+        })
+        .map(|active| active.id)
 }
 
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {

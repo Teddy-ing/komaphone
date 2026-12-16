@@ -163,6 +163,7 @@ pub fn is_home_active(app: &PhotocraftApp) -> bool {
         && !app.ui.world.open
         && !app.ui.canvas.open
         && !app.ui.gallery.open
+        && !crate::komaphone_rooms::is_lobby_active(app)
         && !crate::komaphone_game_view::has_reveal(app)
         && (app.session.documents().is_empty() || app.ui.komaphone.home_open)
 }
@@ -187,6 +188,30 @@ pub fn home(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::komaphone_home::show(app, ui);
 }
 
+const HEADER_ONLY_CONTROL_IDS: &[&str] = &[
+    "workspace.home",
+    "workspace.workroom",
+    "workspace.room",
+    "workspace.gallery",
+    "workspace.canvases",
+    "workspace.worlds",
+    "komaphone.project.new",
+    "workspace.saveToGallery",
+    "file.placeEmbedded",
+    "edit.undo",
+    "edit.redo",
+    "workspace.advanced",
+];
+
+fn forget_all_drawing_controls(ctx: &egui::Context) {
+    crate::komaphone_home::forget_drawing_controls(ctx);
+    forget_rects(ctx, ["workspace.advanced", "workspace.gallery", "file.placeEmbedded"]);
+}
+
+fn forget_header_only_controls(ctx: &egui::Context) {
+    forget_rects(ctx, HEADER_ONLY_CONTROL_IDS.iter().copied());
+}
+
 /// Draws curated chrome around the unmodified document canvas. Call once before the central
 /// canvas panel. Shared dialogs, brush pickers and editor overlays still render afterward.
 pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -194,23 +219,72 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         PhotocraftApp::setup_context(ui.ctx(), app.ui.theme);
     }
     sync_home_state(app);
+    if crate::komaphone_rooms::is_lobby_active(app) {
+        crate::komaphone_home::forget_home_controls(ui.ctx());
+        forget_all_drawing_controls(ui.ctx());
+        crate::komaphone_game_view::forget_party_controls(ui.ctx());
+        crate::komaphone_reveal::forget_controls(ui.ctx());
+        crate::komaphone_rooms::top_bar(app, ui);
+        drafts_window(app, ui.ctx());
+        if !crate::komaphone_rooms::is_lobby_active(app) {
+            crate::komaphone_rooms::forget_lobby_controls(ui.ctx());
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    crate::komaphone_rooms::forget_lobby_controls(ui.ctx());
+    if crate::komaphone_game_view::has_reveal(app) && !app.ui.gallery.open {
+        crate::komaphone_home::forget_home_controls(ui.ctx());
+        forget_all_drawing_controls(ui.ctx());
+        crate::komaphone_game_view::forget_party_controls(ui.ctx());
+        crate::komaphone_reveal::top_bar(app, ui);
+        drafts_window(app, ui.ctx());
+        if !crate::komaphone_game_view::has_reveal(app) || app.ui.gallery.open {
+            crate::komaphone_reveal::forget_controls(ui.ctx());
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+    crate::komaphone_reveal::forget_controls(ui.ctx());
     if is_home_active(app) {
         crate::komaphone_home::forget_drawing_controls(ui.ctx());
+        crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_home::top_bar(app, ui);
         drafts_window(app, ui.ctx());
-        crate::komaphone_rooms::window(app, ui.ctx());
+        if !is_home_active(app) {
+            crate::komaphone_home::forget_home_controls(ui.ctx());
+            ui.ctx().request_repaint();
+        }
         return;
     }
     crate::komaphone_home::forget_home_controls(ui.ctx());
-    header(app, ui);
-    if is_home_active(app) {
-        crate::komaphone_home::forget_drawing_controls(ui.ctx());
-        ui.ctx().request_repaint();
-        return;
-    }
-    if app.ui.gallery.open {
-        crate::komaphone_rooms::window(app, ui.ctx());
-        return;
+    if crate::komaphone_game_view::is_active_party_drawing(app) && !app.ui.gallery.open {
+        forget_header_only_controls(ui.ctx());
+        crate::komaphone_game_view::party_banner(app, ui);
+        if crate::komaphone_rooms::is_lobby_active(app) {
+            forget_all_drawing_controls(ui.ctx());
+            crate::komaphone_game_view::forget_party_controls(ui.ctx());
+            ui.ctx().request_repaint();
+            return;
+        }
+    } else {
+        crate::komaphone_game_view::forget_party_controls(ui.ctx());
+        header(app, ui);
+        if is_home_active(app) {
+            crate::komaphone_home::forget_drawing_controls(ui.ctx());
+            crate::komaphone_game_view::forget_party_controls(ui.ctx());
+            ui.ctx().request_repaint();
+            return;
+        }
+        if crate::komaphone_rooms::is_lobby_active(app) {
+            forget_all_drawing_controls(ui.ctx());
+            crate::komaphone_game_view::forget_party_controls(ui.ctx());
+            ui.ctx().request_repaint();
+            return;
+        }
+        if app.ui.gallery.open {
+            return;
+        }
     }
     if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && app.ui.transform.is_none() {
         brush_options(app, ui);
@@ -222,7 +296,6 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     sidebar(app, ui);
     drafts_window(app, ui.ctx());
     properties_window(app, ui.ctx());
-    crate::komaphone_rooms::window(app, ui.ctx());
 }
 
 /// Ensure `app.ui.tool` is represented in the Workroom's curated `TOOLS` rail so returning from
@@ -435,6 +508,8 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     remember(ui, "workspace.room", &response);
                     if response.clicked() {
                         if crate::komaphone_account::is_signed_in_or_paired(app) || app.session.rooms.status.room.is_some() {
+                            app.ui.gallery.open = false;
+                            app.ui.komaphone.home_open = false;
                             app.ui.rooms.open = true;
                         } else {
                             crate::komaphone_account::open_sign_in_gate(

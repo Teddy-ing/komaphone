@@ -2,7 +2,9 @@
 //! sequential reveals. Artwork remains in the engine/service; this module paints granted textures
 //! and keeps only viewer navigation and transient drag/input state.
 use crate::{canvas::ViewXform, theme::Tokens};
-use egui::{Align2, Color32, CursorIcon, FontId, Key, Mesh, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Vec2, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Mesh, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureId, Vec2, pos2, vec2,
+};
 use photocraft_engine::doc::{DocId, Document};
 use photocraft_engine::party::room::RoomView;
 use photocraft_engine::party::{AssetHash, GameId};
@@ -25,13 +27,19 @@ pub enum CorpseHeightAction {
     Apply { height: u32, allow_crop: bool },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CorpseUi {
     pub game: Option<GameId>,
     pub chain: u8,
     /// Viewer-only mask. It never modifies or exports an artwork buffer.
     pub visible_parts: u8,
+    /// Viewer-only reveal zoom (`0.0` = auto-fit to stage viewport, else clamped to `0.05..=4.0`).
+    #[serde(skip)]
+    pub reveal_zoom: f32,
+    /// Viewer-only reveal pan offset in viewport points from the centered stage origin.
+    #[serde(skip)]
+    pub reveal_pan: [f32; 2],
     /// Active bottom-edge resize drag preview (never persisted or serialized).
     #[serde(skip)]
     pub height_drag: Option<CorpseHeightDrag>,
@@ -54,6 +62,8 @@ impl Default for CorpseUi {
             game: None,
             chain: 0,
             visible_parts: 1,
+            reveal_zoom: 0.0,
+            reveal_pan: [0.0, 0.0],
             height_drag: None,
             draft_height: BAND_HEIGHT,
             draft_height_sync: None,
@@ -63,12 +73,18 @@ impl Default for CorpseUi {
     }
 }
 impl CorpseUi {
-    /// Switch to another creature chain, restarting sequential reveal at the head.
+    /// Switch to another creature chain, restarting sequential reveal at the head and resetting zoom/pan.
     pub fn select_chain(&mut self, chain: u8) {
         if self.chain != chain {
             self.chain = chain;
             self.visible_parts = 1;
+            self.reset_reveal_view();
         }
+    }
+    /// Reset reveal pan and zoom back to automatic viewport-fit.
+    pub fn reset_reveal_view(&mut self) {
+        self.reveal_zoom = 0.0;
+        self.reveal_pan = [0.0, 0.0];
     }
     pub fn cancel_height_drag(&mut self) {
         self.height_drag = None;
@@ -76,15 +92,24 @@ impl CorpseUi {
 }
 
 pub fn seam_caption(ui: &mut egui::Ui, round: u8, missing: bool, current_height: u32) {
+    let tokens = Tokens::get(ui.ctx());
     ui.strong(format!("Draw the {}", corpse::part_name(round).to_lowercase()));
     if round == 0 {
-        ui.label("Draw down to the bottom edge so the next player can connect the torso.");
+        ui.label(RichText::new("Draw down to the bottom edge so the next player can connect the torso.").small().color(tokens.text_dim));
     } else if missing {
-        ui.label("The preceding part was not submitted. Draw your part independently; the reveal will label the missing part.");
+        ui.label(
+            RichText::new("The preceding part was not submitted. Draw your part independently; the reveal will label the missing part.")
+                .small()
+                .color(tokens.text_dim),
+        );
     } else {
-        ui.label(format!("Match the locked 24 px strip above your drawing. Only your {WIDTH} × {current_height} segment is submitted."));
+        ui.label(
+            RichText::new(format!("Match the locked 24 px strip above your drawing. Only your {WIDTH} × {current_height} segment is submitted."))
+                .small()
+                .color(tokens.text_dim),
+        );
         if round == 1 {
-            ui.label("Draw down to the bottom edge so the next player can connect the legs.");
+            ui.label(RichText::new("Draw down to the bottom edge so the next player can connect the legs.").small().color(tokens.text_dim));
         }
     }
 }
@@ -160,46 +185,64 @@ pub fn segment_height_controls(
     }
 
     let tokens = Tokens::get(ui.ctx());
+    let crop_scroll_id = egui::Id::unique("komaphone-corpse-crop-scrolled");
     if let Some(pending) = state.pending_crop_height {
         let safe_min = corpse::safe_min_height(doc);
         if !enabled || pending >= safe_min {
             state.pending_crop_height = None;
+            ui.ctx().data_mut(|data| data.remove::<u32>(crop_scroll_id));
         } else {
             let trimmed = safe_min.saturating_sub(pending);
             let mut action = None;
-            egui::Frame::new().fill(tokens.card).stroke(Stroke::new(1.0, tokens.warning)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                ui.colored_label(tokens.warning, "Confirm crop");
-                ui.label(format!("Artwork reaches {safe_min} px. Shrinking to {pending} px removes {trimmed} px at the bottom (undoable with Ctrl+Z)."));
-                ui.horizontal_wrapped(|ui| {
-                    let confirm = ui.button("Crop & resize");
-                    crate::komaphone_workspace::remember(ui, "corpse.height.confirmCrop", &confirm);
-                    if confirm.clicked() {
-                        state.pending_crop_height = None;
-                        state.height_notice = None;
-                        action = Some(CorpseHeightAction::Apply { height: pending, allow_crop: true });
-                    }
-                    if safe_min < current {
-                        let fit = ui.button(format!("Keep artwork ({safe_min} px)"));
-                        crate::komaphone_workspace::remember(ui, "corpse.height.fitArtwork", &fit);
-                        if fit.clicked() {
-                            state.draft_height = safe_min;
+            let frame_resp =
+                egui::Frame::new().fill(tokens.card).stroke(Stroke::new(1.0, tokens.warning)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().max(1.0));
+                    ui.colored_label(tokens.warning, "Confirm crop");
+                    ui.label(
+                        RichText::new(format!(
+                            "Artwork reaches {safe_min} px. Shrinking to {pending} px removes {trimmed} px at the bottom (undoable with Ctrl+Z)."
+                        ))
+                        .small(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        let confirm = ui.button("Crop & resize");
+                        crate::komaphone_workspace::remember(ui, "corpse.height.confirmCrop", &confirm);
+                        if confirm.clicked() {
                             state.pending_crop_height = None;
                             state.height_notice = None;
-                            action = Some(CorpseHeightAction::Apply { height: safe_min, allow_crop: false });
+                            action = Some(CorpseHeightAction::Apply { height: pending, allow_crop: true });
                         }
-                    }
-                    let cancel = ui.button("Cancel");
-                    crate::komaphone_workspace::remember(ui, "corpse.height.cancelCrop", &cancel);
-                    if cancel.clicked() {
-                        state.draft_height = current;
-                        state.pending_crop_height = None;
-                    }
+                        if safe_min < current {
+                            let fit = ui.button(format!("Keep artwork ({safe_min} px)"));
+                            crate::komaphone_workspace::remember(ui, "corpse.height.fitArtwork", &fit);
+                            if fit.clicked() {
+                                state.draft_height = safe_min;
+                                state.pending_crop_height = None;
+                                state.height_notice = None;
+                                action = Some(CorpseHeightAction::Apply { height: safe_min, allow_crop: false });
+                            }
+                        }
+                        let cancel = ui.button("Cancel");
+                        crate::komaphone_workspace::remember(ui, "corpse.height.cancelCrop", &cancel);
+                        if cancel.clicked() {
+                            state.draft_height = current;
+                            state.pending_crop_height = None;
+                        }
+                    });
                 });
-            });
+            let last_scrolled = ui.ctx().data(|data| data.get_temp::<u32>(crop_scroll_id));
+            if last_scrolled != Some(pending) {
+                frame_resp.response.scroll_to_me(Some(egui::Align::Max));
+                ui.ctx().data_mut(|data| data.insert_temp(crop_scroll_id, pending));
+            }
             if action.is_some() {
+                ui.ctx().data_mut(|data| data.remove::<u32>(crop_scroll_id));
                 return action;
             }
         }
+    } else {
+        ui.ctx().data_mut(|data| data.remove::<u32>(crop_scroll_id));
     }
 
     if let Some(notice) = &state.height_notice {
@@ -474,10 +517,231 @@ pub fn seam_overlay(painter: &egui::Painter, xf: &ViewXform, texture: TextureId)
     painter.line_segment([corners[3], corners[2]], Stroke::new(1.0, tokens.accent_border));
 }
 
+const MIN_REVEAL_ZOOM: f32 = 0.05;
+const MAX_REVEAL_ZOOM: f32 = 4.0;
+const REVEAL_ZOOM_STEP: f32 = 1.25;
+const REVEAL_SIDE_PANEL_WIDTH: f32 = 248.0;
+const REVEAL_STAGE_PAD: f32 = 12.0;
+
 fn tracked_choice(ui: &mut egui::Ui, value: &mut u8, next: u8, label: &str, control: &str) {
-    let response = ui.selectable_value(value, next, label);
+    let tokens = Tokens::get(ui.ctx());
+    let selected = *value == next;
+    let fill = if selected { tokens.primary_bg } else { tokens.field };
+    let border = if selected { tokens.accent_border } else { tokens.field_border };
+    let text_color = if selected { tokens.primary_text } else { tokens.text };
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(text_color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(vec2(0.0, 26.0)),
+    );
     crate::komaphone_workspace::remember(ui, control, &response);
+    if response.clicked() {
+        *value = next;
+    }
 }
+
+fn reveal_zoom_button(ui: &mut egui::Ui, label: &str, control: &str, enabled: bool, active: bool, tokens: &Tokens) -> egui::Response {
+    let fill = if active { tokens.primary_bg } else { tokens.field };
+    let border = if active { tokens.accent_border } else { tokens.field_border };
+    let color = if !enabled {
+        tokens.text_dim
+    } else if active {
+        tokens.primary_text
+    } else {
+        tokens.text
+    };
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(12.0).color(color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(3))
+            .min_size(vec2(26.0, 24.0)),
+    );
+    crate::komaphone_workspace::remember(ui, control, &response);
+    response
+}
+
+fn reveal_fit_scale(inner_size: Vec2, total_height: u32) -> f32 {
+    let stage_w = inner_size.x.max(1.0);
+    let stage_h = inner_size.y.max(1.0);
+    let total_h = total_height.max(1) as f32;
+    (stage_w / WIDTH as f32).min(stage_h / total_h).clamp(MIN_REVEAL_ZOOM, 1.0)
+}
+
+fn clamp_reveal_pan(pan: [f32; 2], inner_size: Vec2, art_size: Vec2) -> [f32; 2] {
+    let px = if pan[0].is_finite() { pan[0] } else { 0.0 };
+    let py = if pan[1].is_finite() { pan[1] } else { 0.0 };
+    let max_x = ((art_size.x - inner_size.x.max(1.0)) * 0.5).max(0.0);
+    let max_y = ((art_size.y - inner_size.y.max(1.0)) * 0.5).max(0.0);
+    [px.clamp(-max_x, max_x), py.clamp(-max_y, max_y)]
+}
+
+fn sanitize_reveal_view(state: &mut CorpseUi) {
+    if !state.reveal_zoom.is_finite() || state.reveal_zoom <= 0.0 {
+        state.reveal_zoom = 0.0;
+    } else {
+        state.reveal_zoom = state.reveal_zoom.clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM);
+    }
+    if !state.reveal_pan[0].is_finite() {
+        state.reveal_pan[0] = 0.0;
+    }
+    if !state.reveal_pan[1].is_finite() {
+        state.reveal_pan[1] = 0.0;
+    }
+}
+
+fn reveal_stage_dimensions(available_size: Vec2) -> (bool, Vec2) {
+    let avail_w = available_size.x.max(1.0);
+    let avail_h = available_size.y.max(1.0);
+    let wide = avail_w >= 820.0;
+    let gap = 12.0;
+    if wide {
+        let stage_w = (avail_w - REVEAL_SIDE_PANEL_WIDTH - gap).max(320.0);
+        let stage_h = avail_h.max(240.0);
+        (true, vec2(stage_w, stage_h))
+    } else {
+        let stage_w = avail_w;
+        let stage_h = (avail_h - 140.0).max(200.0);
+        (false, vec2(stage_w, stage_h))
+    }
+}
+
+fn render_credits_card(ui: &mut egui::Ui, chain: &corpse::CorpseChain, visible_parts: u8, heights: [u32; 3], total_height: u32, tokens: &Tokens) {
+    egui::Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, tokens.card_border)).corner_radius(CornerRadius::same(4)).inner_margin(Margin::same(12)).show(
+        ui,
+        |ui| {
+            ui.set_min_width(ui.available_width().max(1.0));
+            ui.label(RichText::new("Credits & Dimensions").strong().size(13.0).color(tokens.text));
+            ui.add_space(6.0);
+            for part in chain.parts.iter().take(usize::from(visible_parts)) {
+                ui.label(RichText::new(format!("{} · {}", corpse::part_name(part.assignment.round), part.author_name)).size(12.5).color(tokens.text));
+                ui.label(RichText::new(format!("{WIDTH} × {} px", part.height)).small().color(tokens.text_dim));
+                if let Some(reason) = &part.missing {
+                    ui.label(RichText::new(format!("Missing: {reason}")).small().color(tokens.warning));
+                }
+                ui.add_space(4.0);
+            }
+            let hidden = 3usize.saturating_sub(usize::from(visible_parts));
+            if hidden > 0 {
+                let noun = if hidden == 1 { "part" } else { "parts" };
+                ui.label(RichText::new(format!("{hidden} {noun} hidden — use the steps above to reveal.")).small().color(tokens.text_dim));
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!("{WIDTH} × {total_height} ({} + {} + {}) · credits stay outside artwork", heights[0], heights[1], heights[2]))
+                    .small()
+                    .color(tokens.text_dim),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("Scroll to zoom, drag to pan.").small().color(tokens.text_dim));
+        },
+    );
+}
+
+fn paint_reveal_stage(
+    ui: &mut egui::Ui,
+    stage_size: Vec2,
+    chain: &corpse::CorpseChain,
+    state: &mut CorpseUi,
+    texture: &mut impl FnMut(AssetHash) -> Option<(TextureId, Vec2)>,
+    tokens: &Tokens,
+) -> Rect {
+    let heights = chain.parts.each_ref().map(|part| part.height);
+    let total_height = chain.total_height().max(1);
+    let (stage_rect, stage_resp) = ui.allocate_exact_size(stage_size, Sense::click_and_drag());
+    let inner_size = vec2((stage_rect.width() - REVEAL_STAGE_PAD * 2.0).max(1.0), (stage_rect.height() - REVEAL_STAGE_PAD * 2.0).max(1.0));
+    let fit_scale = reveal_fit_scale(inner_size, total_height);
+    let mut effective = if state.reveal_zoom <= 0.0 { fit_scale } else { state.reveal_zoom.clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM) };
+
+    if stage_resp.hovered() {
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        let factor = if zoom_delta.is_finite() && (zoom_delta - 1.0).abs() > f32::EPSILON {
+            zoom_delta
+        } else if scroll_y.is_finite() && scroll_y.abs() > 0.1 {
+            (1.0 + scroll_y * 0.0015).clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        if (factor - 1.0).abs() > f32::EPSILON {
+            let next = (effective * factor).clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM);
+            if (next - effective).abs() > 1e-5 {
+                let ratio = next / effective.max(MIN_REVEAL_ZOOM);
+                if let Some(pointer) = stage_resp.hover_pos() {
+                    let rel = pointer - stage_rect.center();
+                    state.reveal_pan[0] = (state.reveal_pan[0] - rel.x) * ratio + rel.x;
+                    state.reveal_pan[1] = (state.reveal_pan[1] - rel.y) * ratio + rel.y;
+                } else {
+                    state.reveal_pan[0] *= ratio;
+                    state.reveal_pan[1] *= ratio;
+                }
+                state.reveal_zoom = next;
+                effective = next;
+            }
+        }
+    }
+
+    let art_size = vec2(WIDTH as f32 * effective, total_height as f32 * effective);
+    if stage_resp.dragged_by(egui::PointerButton::Primary) {
+        let delta = stage_resp.drag_delta();
+        if delta.is_finite() {
+            state.reveal_pan[0] += delta.x;
+            state.reveal_pan[1] += delta.y;
+        }
+    }
+    state.reveal_pan = clamp_reveal_pan(state.reveal_pan, inner_size, art_size);
+    let pannable = art_size.x > inner_size.x + 0.5 || art_size.y > inner_size.y + 0.5;
+    if pannable {
+        if stage_resp.dragged_by(egui::PointerButton::Primary) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if stage_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+    }
+
+    let art_center = stage_rect.center() + vec2(state.reveal_pan[0], state.reveal_pan[1]);
+    let art_rect = Rect::from_center_size(art_center, art_size);
+
+    let frame_painter = ui.painter_at(stage_rect);
+    frame_painter.rect(stage_rect, CornerRadius::same(4), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+
+    let painter = ui.painter_at(stage_rect.shrink(1.0));
+    painter.rect_filled(art_rect, 0.0, tokens.canvas);
+    let bands = band_rects(art_rect, heights);
+    for (index, part) in chain.parts.iter().enumerate() {
+        let band = bands[index];
+        if index >= usize::from(state.visible_parts) {
+            painter.rect_filled(band, 0.0, tokens.card);
+            if index > 0 {
+                painter.hline(band.x_range(), band.top(), Stroke::new(1.0, tokens.card_border));
+            }
+            painter.text(band.center(), Align2::CENTER_CENTER, "Not revealed yet", FontId::proportional(13.0), tokens.text_dim);
+        } else if let Some(image) = part.image {
+            if let Some((id, dimensions)) = texture(image.hash) {
+                if dimensions == vec2(WIDTH as f32, part.height as f32) {
+                    painter.image(id, band, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                } else {
+                    painter.text(band.center(), Align2::CENTER_CENTER, "Invalid part dimensions", FontId::proportional(13.0), tokens.text);
+                }
+            } else {
+                painter.text(band.center(), Align2::CENTER_CENTER, "Loading saved part…", FontId::proportional(13.0), tokens.text_dim);
+            }
+        } else {
+            painter.text(band.center(), Align2::CENTER_CENTER, "Missing submission", FontId::proportional(13.0), tokens.text);
+        }
+    }
+    painter.rect_stroke(art_rect, 0.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Outside);
+    art_rect
+}
+
+#[derive(Clone, Copy)]
+#[cfg(test)]
+struct LastRevealArtRect(Rect);
 
 /// Full and part-by-part views use precisely adjacent rectangles proportional to each
 /// accepted segment height. Missing labels and authors are UI metadata, so they cannot
@@ -497,18 +761,55 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
         state.select_chain(0);
     }
     state.visible_parts = state.visible_parts.clamp(1, 3);
+    sanitize_reveal_view(state);
+
+    let tokens = Tokens::get(ui.ctx());
     let mut selected_chain = state.chain;
+
+    let preview_chain = corpse::reveal_chain(room, selected_chain).ok();
+    let preview_total_h = preview_chain.as_ref().map_or(BAND_HEIGHT * 3, |c| c.total_height().max(1));
+    let est_avail = vec2(ui.available_width(), (ui.available_height() - 36.0).max(1.0));
+    let (_, est_stage) = reveal_stage_dimensions(est_avail);
+    let est_inner = vec2((est_stage.x - REVEAL_STAGE_PAD * 2.0).max(1.0), (est_stage.y - REVEAL_STAGE_PAD * 2.0).max(1.0));
+    let est_fit = reveal_fit_scale(est_inner, preview_total_h);
+    let est_effective = if state.reveal_zoom <= 0.0 { est_fit } else { state.reveal_zoom.clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM) };
+
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         for index in 0..room.members.len().min(3) {
             tracked_choice(ui, &mut selected_chain, index as u8, &format!("Creature {}", index + 1), &format!("corpse.chain.{index}"));
         }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        tracked_choice(ui, &mut state.visible_parts, 1, "1. Head", "corpse.reveal.head");
+        tracked_choice(ui, &mut state.visible_parts, 2, "2. + Torso", "corpse.reveal.torso");
+        tracked_choice(ui, &mut state.visible_parts, 3, "3. Full Creature", "corpse.reveal.full");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let zoom_in = reveal_zoom_button(ui, "+", "corpse.reveal.zoomIn", est_effective < MAX_REVEAL_ZOOM - 1e-4, false, &tokens);
+            let pct = format!("{}%", (est_effective * 100.0).round() as u32);
+            ui.add_sized([44.0, 24.0], egui::Label::new(RichText::new(pct).size(12.0).color(tokens.text_dim)));
+            let zoom_out = reveal_zoom_button(ui, "-", "corpse.reveal.zoomOut", est_effective > MIN_REVEAL_ZOOM + 1e-4, false, &tokens);
+            let fit = reveal_zoom_button(ui, "Fit", "corpse.reveal.fit", true, state.reveal_zoom <= 0.0, &tokens);
+            if fit.clicked() {
+                state.reset_reveal_view();
+            } else if zoom_in.clicked() {
+                let next = (est_effective * REVEAL_ZOOM_STEP).clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM);
+                let ratio = next / est_effective.max(MIN_REVEAL_ZOOM);
+                state.reveal_pan = [state.reveal_pan[0] * ratio, state.reveal_pan[1] * ratio];
+                state.reveal_zoom = next;
+            } else if zoom_out.clicked() {
+                let next = (est_effective / REVEAL_ZOOM_STEP).clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM);
+                let ratio = next / est_effective.max(MIN_REVEAL_ZOOM);
+                state.reveal_pan = [state.reveal_pan[0] * ratio, state.reveal_pan[1] * ratio];
+                state.reveal_zoom = next;
+            }
+        });
     });
     state.select_chain(selected_chain);
-    ui.horizontal_wrapped(|ui| {
-        tracked_choice(ui, &mut state.visible_parts, 1, "Head", "corpse.reveal.head");
-        tracked_choice(ui, &mut state.visible_parts, 2, "Add torso", "corpse.reveal.torso");
-        tracked_choice(ui, &mut state.visible_parts, 3, "Full creature", "corpse.reveal.full");
-    });
+    ui.add_space(8.0);
+
     let chain = match corpse::reveal_chain(room, state.chain) {
         Ok(chain) => chain,
         Err(error) => {
@@ -518,40 +819,29 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
     };
     let heights = chain.parts.each_ref().map(|part| part.height);
     let total_height = chain.total_height().max(1);
-    let tokens = Tokens::get(ui.ctx());
-    let width = ui.available_width().clamp(1.0, 300.0);
-    let size = vec2(width, width * total_height as f32 / WIDTH as f32);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, tokens.canvas);
-    let bands = band_rects(rect, heights);
-    for (index, part) in chain.parts.iter().enumerate() {
-        let band = bands[index];
-        if index >= usize::from(state.visible_parts) {
-            painter.rect_filled(band, 0.0, tokens.card);
-            painter.text(band.center(), Align2::CENTER_CENTER, "Not revealed yet", FontId::proportional(13.0), tokens.text_dim);
-        } else if let Some(image) = part.image {
-            if let Some((id, dimensions)) = texture(image.hash) {
-                if dimensions == vec2(WIDTH as f32, part.height as f32) {
-                    painter.image(id, band, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                } else {
-                    painter.text(band.center(), Align2::CENTER_CENTER, "Invalid part dimensions", FontId::proportional(13.0), tokens.text);
-                }
-            } else {
-                painter.text(band.center(), Align2::CENTER_CENTER, "Loading saved part…", FontId::proportional(13.0), tokens.text_dim);
-            }
-        } else {
-            painter.text(band.center(), Align2::CENTER_CENTER, "Missing submission", FontId::proportional(13.0), tokens.text);
-        }
-    }
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Outside);
-    for part in chain.parts.iter().take(usize::from(state.visible_parts)) {
-        ui.label(format!("{} · {}", corpse::part_name(part.assignment.round), part.author_name));
-        if let Some(reason) = &part.missing {
-            ui.weak(format!("Missing: {reason}"));
-        }
-    }
-    ui.weak(format!("{WIDTH} × {total_height} ({} + {} + {}) · credits stay outside artwork", heights[0], heights[1], heights[2]));
+    let (wide, stage_size) = reveal_stage_dimensions(ui.available_size());
+    let art_rect = if wide {
+        let mut rect = Rect::NOTHING;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            rect = paint_reveal_stage(ui, stage_size, &chain, state, texture, &tokens);
+            ui.allocate_ui_with_layout(vec2(REVEAL_SIDE_PANEL_WIDTH, stage_size.y), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_salt("corpse-reveal-credits").auto_shrink([false, true]).show(ui, |ui| {
+                    render_credits_card(ui, &chain, state.visible_parts, heights, total_height, &tokens);
+                });
+            });
+        });
+        rect
+    } else {
+        let rect = paint_reveal_stage(ui, stage_size, &chain, state, texture, &tokens);
+        ui.add_space(8.0);
+        render_credits_card(ui, &chain, state.visible_parts, heights, total_height, &tokens);
+        rect
+    };
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("corpse-last-reveal-art-rect"), LastRevealArtRect(art_rect)));
+    #[cfg(not(test))]
+    let _ = art_rect;
 }
 
 fn band_rects(rect: Rect, heights: [u32; 3]) -> [Rect; 3] {
@@ -638,5 +928,119 @@ mod tests {
             let center_doc = xf.to_doc(g.rect.center());
             assert!(center_doc[1] > 512.0, "handle center must sit below bottom edge (doc_y={})", center_doc[1]);
         }
+    }
+
+    fn fixture_corpse_room(heights: [u32; 3]) -> RoomView {
+        use photocraft_engine::party::room::{Assignment, MemberView, Phase, RevealedEntry};
+        use photocraft_engine::party::{DeviceId, Mode, Participant, ParticipantId, ProjectId, RoomId};
+        let game = GameId::new(&"c".repeat(32)).unwrap();
+        let members: Vec<MemberView> = (0..3u8)
+            .map(|i| MemberView {
+                participant: Participant {
+                    id: ParticipantId::new(&format!("{:032x}", i + 1)).unwrap(),
+                    device: DeviceId::new(&format!("{:032x}", i + 11)).unwrap(),
+                    display_name: format!("Artist {}", i + 1),
+                },
+                connected: true,
+                ready: true,
+            })
+            .collect();
+        let mut reveal_entries = Vec::new();
+        for chain in 0..3u8 {
+            for (round, &h) in heights.iter().enumerate() {
+                let round = round as u8;
+                let project = ProjectId::new(&format!("{:032x}", 200 + u16::from(chain) * 10 + u16::from(round))).unwrap();
+                let assignment = Assignment {
+                    id: photocraft_engine::party::AssignmentId { game, chain, round },
+                    player: members[usize::from((chain + round) % 3)].participant.id,
+                    project,
+                };
+                if h == BAND_HEIGHT {
+                    reveal_entries.push(RevealedEntry::Missing { assignment, reason: "Fixture".into() });
+                } else {
+                    let hash = AssetHash::new(&format!("{:064x}", u16::from(chain) * 10 + u16::from(round) + 1)).unwrap();
+                    let image = photocraft_engine::party::AssetRef { hash, bytes: 16 };
+                    let ckpt =
+                        photocraft_engine::party::CheckpointRef { id: photocraft_engine::party::CheckpointId::new(project.as_str()).unwrap(), asset: image };
+                    reveal_entries.push(RevealedEntry::Artwork {
+                        assignment,
+                        revision: 1,
+                        image,
+                        checkpoint: ckpt,
+                        replay: Box::new(photocraft_engine::party::ReplayRef {
+                            id: photocraft_engine::party::ReplayId::new(project.as_str()).unwrap(),
+                            manifest: None,
+                            baseline: ckpt,
+                            end_event: None,
+                            event_count: 0,
+                            duration_ms: 0,
+                        }),
+                        assets: vec![image],
+                        extent: Some(photocraft_engine::party::ImageExtent { width: WIDTH, height: h }),
+                    });
+                }
+            }
+        }
+        RoomView {
+            id: RoomId::new(&"d".repeat(32)).unwrap(),
+            revision: 5,
+            epoch: 3,
+            phase: Phase::Reveal,
+            round: 2,
+            mode: Mode::ExquisiteCorpse,
+            timer_ms: None,
+            moderator: members[0].participant.id,
+            members,
+            waiting: vec![],
+            paused: None,
+            deadline_ms: None,
+            assignment: None,
+            reveal: reveal_entries,
+        }
+    }
+
+    #[test]
+    fn reveal_is_uncapped_above_300px_at_1600x900_and_auto_fits_6144px_creature() {
+        let ctx = egui::Context::default();
+        crate::PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+
+        let standard = fixture_corpse_room([512, 512, 512]);
+        let mut state = CorpseUi::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| reveal(ui, &standard, &mut state, &mut |_| None));
+        })
+        .textures_delta
+        .clear();
+        let art = ctx.data(|d| d.get_temp::<LastRevealArtRect>(egui::Id::unique("corpse-last-reveal-art-rect"))).unwrap().0;
+        assert!(art.width() > 300.0, "expected uncapped 1024x1536 reveal width > 300 px at 1600x900, got {}", art.width());
+        assert!(art.height() <= viewport.height(), "1024x1536 should fit vertically: {art:?}");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.reveal.fit").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.reveal.zoomIn").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.reveal.zoomOut").is_some());
+
+        let tall = fixture_corpse_room([2048, 2048, 2048]);
+        let mut tall_state = CorpseUi::default();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| reveal(ui, &tall, &mut tall_state, &mut |_| None));
+        })
+        .textures_delta
+        .clear();
+        let tall_art = ctx.data(|d| d.get_temp::<LastRevealArtRect>(egui::Id::unique("corpse-last-reveal-art-rect"))).unwrap().0;
+        assert!(tall_art.width() >= 1.0 && tall_art.height() <= viewport.height(), "1024x6144 must fit cleanly without vertical clipping: {tall_art:?}");
+        assert!(viewport.contains_rect(tall_art), "tall creature must stay inside viewport: {tall_art:?}");
+    }
+
+    #[test]
+    fn select_chain_resets_reveal_zoom_and_pan() {
+        let mut state = CorpseUi { chain: 0, visible_parts: 3, reveal_zoom: 2.0, reveal_pan: [120.0, -340.0], ..Default::default() };
+        state.select_chain(0);
+        assert_eq!(state.reveal_zoom, 2.0);
+        assert_eq!(state.reveal_pan, [120.0, -340.0]);
+        state.select_chain(1);
+        assert_eq!(state.chain, 1);
+        assert_eq!(state.visible_parts, 1);
+        assert_eq!(state.reveal_zoom, 0.0);
+        assert_eq!(state.reveal_pan, [0.0, 0.0]);
     }
 }

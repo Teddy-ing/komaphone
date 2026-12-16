@@ -334,6 +334,7 @@ impl PhotocraftApp {
         // In Full Screen Mode, Tab shows the menu bar, options bar, toolbar and dock (#6760).
         let tabbed_in = !chrome && self.ui.panels.full_screen_chrome;
         crate::komaphone_account::sync_post_sign_in(self);
+        crate::komaphone_game_view::sync_round_lifecycle(self, ctx.input(|i| i.time));
         if self.ui.world.open {
             crate::komaphone_world::show(self, ui);
             crate::paint_mouse::show_picker(self, &ctx);
@@ -341,15 +342,19 @@ impl PhotocraftApp {
             crate::komaphone_canvas::show(self, ui);
         } else if self.ui.komaphone.enabled && (chrome || tabbed_in) {
             crate::komaphone_workspace::chrome(self, ui);
+            let lobby_active = crate::komaphone_rooms::is_lobby_active(self);
+            let reveal_active = crate::komaphone_game_view::has_reveal(self);
             let home_active = crate::komaphone_workspace::is_home_active(self);
-            if !self.ui.gallery.open && !crate::komaphone_game_view::has_reveal(self) && !home_active {
+            if !lobby_active && !self.ui.gallery.open && !reveal_active && !home_active {
                 crate::komaphone_game_view::reference_panel(self, ui);
             }
             let t = theme::Tokens::get(&ctx);
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
-                if self.ui.gallery.open {
+                if lobby_active {
+                    crate::komaphone_rooms::show(self, ui);
+                } else if self.ui.gallery.open {
                     crate::komaphone_gallery::show(self, ui);
-                } else if crate::komaphone_game_view::has_reveal(self) {
+                } else if reveal_active {
                     crate::komaphone_game_view::reveal(self, ui);
                 } else if home_active {
                     crate::komaphone_workspace::home(self, ui);
@@ -357,6 +362,10 @@ impl PhotocraftApp {
                     canvas::document_area(self, ui);
                 }
             });
+            if !lobby_active && !self.ui.gallery.open && !reveal_active && !home_active {
+                crate::komaphone_game_view::waiting_overlay(self, &ctx);
+                crate::komaphone_game_view::round_cue_overlay(self, &ctx);
+            }
         } else {
             if !self.ui.komaphone.enabled && self.session.local_projects.available() && chrome {
                 crate::komaphone_workspace::advanced_return(self, ui);

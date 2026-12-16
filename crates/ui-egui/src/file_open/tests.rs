@@ -1191,3 +1191,147 @@ fn os_event_open_routes_komaphone_uri_without_touching_local_documents() {
     let account_dbg = format!("{:?}", app.ui.account);
     assert!(!account_dbg.contains("ABCD-EFGH"), "AccountUi Debug must redact invite secrets (HIC-09): {account_dbg}");
 }
+
+#[test]
+fn parse_komaphone_room_uri_accepts_query_and_path_forms() {
+    let room_id = "0123456789abcdef0123456789abcdef";
+    let secret_64 = "f".repeat(64);
+
+    let query_ep = parse_komaphone_room_uri(&format!("komaphone://room/{room_id}?invite={secret_64}&endpoint=https%3A%2F%2Fkomaphone.example.org")).unwrap();
+    assert_eq!(query_ep.room_id, room_id);
+    assert_eq!(query_ep.invitation, secret_64);
+    assert_eq!(query_ep.endpoint.as_deref(), Some("https://komaphone.example.org"));
+
+    let reversed = parse_komaphone_room_uri(&format!("KOMAPHONE://ROOM/{room_id}?endpoint=http://127.0.0.1:43127/&invite=room_sec_1")).unwrap();
+    assert_eq!(reversed.room_id, room_id);
+    assert_eq!(reversed.invitation, "room_sec_1");
+    assert_eq!(reversed.endpoint.as_deref(), Some("http://127.0.0.1:43127"));
+
+    let path_plain = parse_komaphone_room_uri(&format!("komaphone://room/{room_id}/path_secret_42")).unwrap();
+    assert_eq!(path_plain.room_id, room_id);
+    assert_eq!(path_plain.invitation, "path_secret_42");
+    assert_eq!(path_plain.endpoint, None);
+
+    let path_ep = parse_komaphone_room_uri(&format!("komaphone://room/{room_id}/{secret_64}?endpoint=https%3A%2F%2Frelay.example.org:8443")).unwrap();
+    assert_eq!(path_ep.room_id, room_id);
+    assert_eq!(path_ep.invitation, secret_64);
+    assert_eq!(path_ep.endpoint.as_deref(), Some("https://relay.example.org:8443"));
+}
+
+#[test]
+fn parse_komaphone_room_uri_rejects_invalid_uris_and_redacts_debug() {
+    let room_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let secret = "TOP_SECRET_ROOM_INVITE_777";
+    let parsed = parse_komaphone_room_uri(&format!("komaphone://room/{room_id}?invite={secret}")).unwrap();
+    let dbg = format!("{parsed:?}");
+    assert!(!dbg.contains(secret), "DeepLinkRoom Debug must redact invitation: {dbg}");
+    assert!(dbg.contains("invitation: \"<redacted>\""), "unexpected Debug format: {dbg}");
+    assert!(dbg.contains(room_id));
+
+    let too_long_secret = format!("komaphone://room/{room_id}?invite={}", "a".repeat(65));
+    let over_max_uri = format!("komaphone://room/{room_id}?invite=ok&endpoint=https://{}.example.org", "a".repeat(500));
+    let upper_id = format!("komaphone://room/{}?invite=ok", "A".repeat(32));
+    let zero_id = format!("komaphone://room/{}?invite=ok", "0".repeat(32));
+    let short_id = "komaphone://room/abcdef?invite=ok".to_owned();
+    let non_hex_id = format!("komaphone://room/{}?invite=ok", "g".repeat(32));
+    let cases = [
+        String::new(),
+        format!("https://komaphone.example.org/room/{room_id}?invite={secret}"),
+        format!("komaphone://join/{room_id}?invite={secret}"),
+        "komaphone://room/".to_owned(),
+        format!("komaphone://room/{room_id}"),
+        format!("komaphone://room/{room_id}/"),
+        format!("komaphone://room/{room_id}?"),
+        format!("komaphone://room/{room_id}?invite="),
+        format!("komaphone://room/{room_id}?endpoint=https://komaphone.example.org"),
+        format!("komaphone://room/{room_id}/{secret}/extra"),
+        format!("komaphone://room/{room_id}/{secret}?invite=second"),
+        format!("komaphone://room/{room_id}?invite={secret}&invite=second"),
+        format!("komaphone://room/{room_id}?invite={secret}&foo=bar"),
+        format!("komaphone://room/{room_id}?invite={secret}&endpoint=https://a.example.org&endpoint=https://b.example.org"),
+        format!("komaphone://room/{room_id}?invite={secret}&endpoint=http://remote.example.com"),
+        format!("komaphone://room/{room_id}?invite={secret}#frag"),
+        format!("komaphone://room/{room_id}?invite=bad..{secret}"),
+        format!("komaphone://room/{room_id}?invite=bad\\{secret}"),
+        format!("komaphone://room/{room_id}?invite=bad@{secret}"),
+        format!("komaphone://user@{room_id}/{secret}"),
+        format!("komaphone://room/{room_id}?invite=bad {secret}"),
+        format!("komaphone://room/{room_id}?invite=bad\n{secret}"),
+        format!("komaphone://room/{room_id}/?invite={secret}"),
+        format!("komaphone://room/{room_id}?invite={secret}&malformed"),
+        too_long_secret,
+        over_max_uri,
+        upper_id,
+        zero_id,
+        short_id,
+        non_hex_id,
+    ];
+    for bad in &cases {
+        let err = parse_komaphone_room_uri(bad).unwrap_err();
+        assert!(!err.contains(secret), "error must never leak secret for {bad:?}: {err}");
+    }
+}
+
+#[test]
+fn open_komaphone_uri_room_routes_signed_out_and_signed_in_without_leaking_secret() {
+    let room_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let secret = "SECRET_PARTY_CAPABILITY_999";
+    let uri = format!("komaphone://room/{room_id}?invite={secret}&endpoint=https%3A%2F%2Fkomaphone.example.org");
+
+    // Signed out: stores pending_room_invite, opens sign-in gate with PartyGame { join_code: true }.
+    let (mut app, _) = app_with(Vec::new());
+    app.ui.chrome.home = Some(1);
+    app.open_komaphone_uri(&uri).unwrap();
+    assert!(app.ui.komaphone.enabled);
+    assert_eq!(app.ui.chrome.home, None);
+    assert!(!app.ui.rooms.open, "signed-out room invite waits for sign-in gate");
+    assert!(app.ui.account.modal_open);
+    assert_eq!(app.ui.account.post_sign_in, Some(crate::komaphone_account::PostSignInTarget::PartyGame { join_code: true }));
+    let notice = app.ui.account.gate_notice.as_deref().unwrap_or("");
+    assert_eq!(notice, "Sign in with Google to join this private Party Game room.");
+    assert!(!notice.contains(secret));
+    assert_eq!(app.ui.rooms.room_id, room_id);
+    assert_eq!(app.ui.rooms.invitation, secret);
+    let pending = app.ui.rooms.pending_room_invite.as_ref().unwrap();
+    assert_eq!(pending.room_id, room_id);
+    assert_eq!(pending.invitation, secret);
+    assert_eq!(pending.endpoint.as_deref(), Some("https://komaphone.example.org"));
+    assert!(!format!("{:?}", app.ui).contains(secret), "UiState Debug must redact room invite secret");
+    assert!(!serde_json::to_string(&app.ui).unwrap().contains(secret), "UiState serde must skip room invite secret");
+    assert!(!app.ui.status.contains(secret));
+
+    // Signed in: opens Party Game lobby directly and closes Home/Gallery/World/Canvas when safe.
+    let (mut signed_in, _) = app_with(Vec::new());
+    signed_in.session.rooms.status.paired = true;
+    signed_in.session.rooms.status.hosted = true;
+    signed_in.session.rooms.status.signed_in = true;
+    signed_in.ui.komaphone.home_open = true;
+    signed_in.ui.gallery.open = true;
+    signed_in.ui.world.open = true;
+    signed_in.ui.canvas.open = true;
+    signed_in.ui.chrome.home = Some(2);
+    signed_in.open_komaphone_uri(&uri).unwrap();
+    assert!(signed_in.ui.komaphone.enabled);
+    assert_eq!(signed_in.ui.chrome.home, None);
+    assert!(signed_in.ui.rooms.open);
+    assert!(!signed_in.ui.komaphone.home_open);
+    assert!(!signed_in.ui.gallery.open);
+    assert!(!signed_in.ui.world.open);
+    assert!(!signed_in.ui.canvas.open);
+    assert!(!signed_in.ui.account.modal_open);
+    assert_eq!(signed_in.ui.rooms.room_id, room_id);
+    assert_eq!(signed_in.ui.rooms.invitation, secret);
+    assert!(signed_in.ui.rooms.pending_room_invite.is_some());
+    assert!(!format!("{:?}", signed_in.ui).contains(secret));
+    assert!(!signed_in.ui.status.contains(secret));
+
+    // Case-insensitive scheme/host and invalid URI error safety.
+    let (mut upper, _) = app_with(Vec::new());
+    upper.open_komaphone_uri(&format!("KOMAPHONE://ROOM/{room_id}/{secret}")).unwrap();
+    assert!(upper.ui.account.modal_open);
+    assert_eq!(upper.ui.rooms.invitation, secret);
+
+    let err = upper.open_komaphone_uri(&format!("komaphone://room/bad-id?invite={secret}")).unwrap_err();
+    assert!(!err.contains(secret));
+    assert!(!upper.ui.rooms.open);
+}

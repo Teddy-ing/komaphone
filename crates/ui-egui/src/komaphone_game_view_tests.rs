@@ -323,7 +323,11 @@ fn submission_error_renders_in_reference_panel_and_room_window_until_dismissed()
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
         |ui, app: &mut PhotocraftApp| {
             crate::komaphone_workspace::chrome(app, ui);
-            reference_panel(app, ui);
+            if crate::komaphone_rooms::is_lobby_active(app) {
+                egui::CentralPanel::default().show(ui, |ui| crate::komaphone_rooms::show(app, ui));
+            } else {
+                reference_panel(app, ui);
+            }
         },
         app,
     );
@@ -380,12 +384,16 @@ fn capture_submission_error_ui_fixtures() {
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_pixels_per_point(1.0).wgpu().build_ui_state(
         |ui, app: &mut PhotocraftApp| {
             crate::komaphone_workspace::chrome(app, ui);
-            reference_panel(app, ui);
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Assigned Exquisite Corpse canvas (1024 × 512 · Saved locally)");
+            if crate::komaphone_rooms::is_lobby_active(app) {
+                egui::CentralPanel::default().show(ui, |ui| crate::komaphone_rooms::show(app, ui));
+            } else {
+                reference_panel(app, ui);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Assigned Exquisite Corpse canvas (1024 × 512 · Saved locally)");
+                    });
                 });
-            });
+            }
         },
         app,
     );
@@ -570,13 +578,13 @@ fn verify_corpse_sequential_switch(h: &mut egui_kittest::Harness<'_, PhotocraftA
     assert!(h.state().ui.rooms.requested_notes.is_none());
 
     // Progress Creature 1 sequentially: Head -> Add torso -> Full creature.
-    h.get_by_label("Add torso").click();
+    h.get_by_label("2. + Torso").click();
     h.run_steps(2);
     assert_eq!((h.state().ui.rooms.corpse_view.chain, h.state().ui.rooms.corpse_view.visible_parts), (0, 2));
     assert!(h.query_by_label("Torso and arms · Bob").is_some());
     assert!(h.query_by_label(c1_legs).is_none());
 
-    h.get_by_label("Full creature").click();
+    h.get_by_label("3. Full Creature").click();
     h.run_steps(2);
     assert_eq!((h.state().ui.rooms.corpse_view.chain, h.state().ui.rooms.corpse_view.visible_parts), (0, 3));
     assert!(h.query_by_label(c1_legs).is_some());
@@ -595,7 +603,7 @@ fn verify_corpse_sequential_switch(h: &mut egui_kittest::Harness<'_, PhotocraftA
     assert!(h.query_by_label(c2_legs).is_none());
 
     // Creature 2 progresses Head -> Add torso cleanly.
-    h.get_by_label("Add torso").click();
+    h.get_by_label("2. + Torso").click();
     h.run_steps(2);
     assert_eq!((h.state().ui.rooms.corpse_view.chain, h.state().ui.rooms.corpse_view.visible_parts), (1, 2));
     assert!(h.query_by_label(c2_torso).is_some());
@@ -617,7 +625,7 @@ fn verify_corpse_rapid_and_game_switch(h: &mut egui_kittest::Harness<'_, Photocr
     assert_eq!((h.state().ui.rooms.corpse_view.chain, h.state().ui.rooms.corpse_view.visible_parts), (next_chain, 1));
     assert!(h.query_by_label(next_head).is_some());
     assert!(h.query_by_label(next_torso).is_none());
-    h.get_by_label("Full creature").click();
+    h.get_by_label("3. Full Creature").click();
     h.run_steps(2);
     assert_eq!((h.state().ui.rooms.corpse_view.chain, h.state().ui.rooms.corpse_view.visible_parts), (next_chain, 3));
     assert!(h.query_by_label(next_legs).is_some());
@@ -629,7 +637,7 @@ fn verify_corpse_rapid_and_game_switch(h: &mut egui_kittest::Harness<'_, Photocr
         &[("Creature 2", 1), ("Creature 1", 0), ("Creature 2", 1), ("Creature 1", 0)]
     };
     for &(label, expected_chain) in sequence {
-        h.get_by_label("Add torso").click();
+        h.get_by_label("2. + Torso").click();
         h.run_steps(1);
         assert_eq!(h.state().ui.rooms.corpse_view.visible_parts, 2);
         h.get_by_label(label).click();
@@ -646,7 +654,7 @@ fn verify_corpse_rapid_and_game_switch(h: &mut egui_kittest::Harness<'_, Photocr
     // Switching to a different revealed game resets chain=0 and visible_parts=1.
     h.get_by_label("Creature 2").click();
     h.run_steps(1);
-    h.get_by_label("Full creature").click();
+    h.get_by_label("3. Full Creature").click();
     h.run_steps(1);
     assert_eq!((h.state().ui.rooms.corpse_view.chain, h.state().ui.rooms.corpse_view.visible_parts), (1, 3));
     let (other_room, other_images) = corpse_room_with_artwork(players + 10, players);
@@ -733,9 +741,9 @@ fn capture_qol002_corpse_reveal_ui_fixtures() {
     );
     PhotocraftApp::setup_context(&h2.ctx, crate::theme::ThemeKind::Studio);
     h2.run_steps(4);
-    h2.get_by_label("Add torso").click();
+    h2.get_by_label("2. + Torso").click();
     h2.run_steps(3);
-    h2.get_by_label("Full creature").click();
+    h2.get_by_label("3. Full Creature").click();
     h2.run_steps(4);
     assert_eq!((h2.state().ui.rooms.corpse_view.chain, h2.state().ui.rooms.corpse_view.visible_parts), (0, 3));
     h2.render().unwrap().save(out_dir.join("after-01-2p-creature1-full.png")).unwrap();
@@ -745,12 +753,12 @@ fn capture_qol002_corpse_reveal_ui_fixtures() {
     assert_eq!((h2.state().ui.rooms.corpse_view.chain, h2.state().ui.rooms.corpse_view.visible_parts), (1, 1));
     h2.render().unwrap().save(out_dir.join("after-02-2p-creature2-reset-head.png")).unwrap();
 
-    h2.get_by_label("Add torso").click();
+    h2.get_by_label("2. + Torso").click();
     h2.run_steps(4);
     assert_eq!((h2.state().ui.rooms.corpse_view.chain, h2.state().ui.rooms.corpse_view.visible_parts), (1, 2));
     h2.render().unwrap().save(out_dir.join("after-03-2p-creature2-torso.png")).unwrap();
 
-    h2.get_by_label("Full creature").click();
+    h2.get_by_label("3. Full Creature").click();
     h2.run_steps(4);
     assert_eq!((h2.state().ui.rooms.corpse_view.chain, h2.state().ui.rooms.corpse_view.visible_parts), (1, 3));
     h2.render().unwrap().save(out_dir.join("after-04-2p-creature2-full.png")).unwrap();
@@ -775,11 +783,11 @@ fn capture_qol002_corpse_reveal_ui_fixtures() {
     );
     PhotocraftApp::setup_context(&h3.ctx, crate::theme::ThemeKind::Studio);
     h3.run_steps(4);
-    h3.get_by_label("Full creature").click();
+    h3.get_by_label("3. Full Creature").click();
     h3.run_steps(3);
     h3.get_by_label("Creature 2").click();
     h3.run_steps(3);
-    h3.get_by_label("Add torso").click();
+    h3.get_by_label("2. + Torso").click();
     h3.run_steps(3);
     assert_eq!((h3.state().ui.rooms.corpse_view.chain, h3.state().ui.rooms.corpse_view.visible_parts), (1, 2));
     h3.get_by_label("Creature 3").click();
@@ -787,7 +795,7 @@ fn capture_qol002_corpse_reveal_ui_fixtures() {
     assert_eq!((h3.state().ui.rooms.corpse_view.chain, h3.state().ui.rooms.corpse_view.visible_parts), (2, 1));
     h3.render().unwrap().save(out_dir.join("after-05-3p-creature3-reset-head.png")).unwrap();
 
-    h3.get_by_label("Full creature").click();
+    h3.get_by_label("3. Full Creature").click();
     h3.run_steps(3);
     h3.get_by_label("Creature 1").click();
     h3.run_steps(4);

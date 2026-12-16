@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 pub const MAX_DEEP_LINK_BYTES: usize = 512;
 const MAX_ENDPOINT_BYTES: usize = 256;
+const MAX_ROOM_INVITATION_BYTES: usize = 64;
 
 /// Parsed `komaphone://join/<CODE_OR_TOKEN>[?endpoint=<https_or_loopback_url>]` launch URI.
 /// Debug output redacts `code_or_token` so secrets are never written to logs.
@@ -27,8 +28,28 @@ impl fmt::Debug for DeepLinkJoin {
     }
 }
 
+/// Parsed `komaphone://room/<ROOM_ID>?invite=<SECRET>[&endpoint=<https_or_loopback_url>]` or
+/// `komaphone://room/<ROOM_ID>/<SECRET>[?endpoint=<https_or_loopback_url>]` launch URI.
+/// Debug output redacts `invitation` so secrets are never written to logs (`HIC-09`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeepLinkRoom {
+    pub room_id: String,
+    pub invitation: String,
+    pub endpoint: Option<String>,
+}
+
+impl fmt::Debug for DeepLinkRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeepLinkRoom").field("room_id", &self.room_id).field("invitation", &"<redacted>").field("endpoint", &self.endpoint).finish()
+    }
+}
+
 pub fn is_komaphone_uri(raw: &str) -> bool {
     raw.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("komaphone://"))
+}
+
+fn is_komaphone_room_uri(raw: &str) -> bool {
+    raw.get(..17).is_some_and(|prefix| prefix.eq_ignore_ascii_case("komaphone://room/"))
 }
 
 pub fn encode_uri_component_simple(raw: &str) -> String {
@@ -198,6 +219,83 @@ pub fn parse_komaphone_join_uri(raw: &str) -> Result<DeepLinkJoin, String> {
         }
     }
     Ok(DeepLinkJoin { code_or_token: code_or_token.to_owned(), endpoint })
+}
+
+pub fn parse_komaphone_room_uri(raw: &str) -> Result<DeepLinkRoom, String> {
+    if raw.is_empty() || raw.len() > MAX_DEEP_LINK_BYTES {
+        return Err("komaphone:// URI is empty or exceeds 512 bytes".into());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("komaphone:// URI contains control or whitespace characters".into());
+    }
+    if raw.contains('#') || raw.contains("..") || raw.contains('\\') {
+        return Err("komaphone:// URI contains disallowed characters".into());
+    }
+    let Some(after_scheme) = raw.get(12..).filter(|_| is_komaphone_uri(raw)) else {
+        return Err("Unsupported URI scheme".into());
+    };
+    let (authority_and_path, query) = match after_scheme.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (after_scheme, None),
+    };
+    if authority_and_path.contains('@') {
+        return Err("Credentials are not allowed in komaphone:// URIs".into());
+    }
+    let Some((host, path)) = authority_and_path.split_once('/') else {
+        return Err("komaphone:// room URI must have the form komaphone://room/<ROOM_ID>?invite=<SECRET>".into());
+    };
+    if !host.eq_ignore_ascii_case("room") {
+        return Err("Unsupported komaphone:// action".into());
+    }
+    let (room_id, mut invitation) = match path.split_once('/') {
+        Some((id, path_secret)) => {
+            if path_secret.contains('/') {
+                return Err("Invalid path in komaphone:// room URI".into());
+            }
+            (id, Some(path_secret))
+        }
+        None => (path, None),
+    };
+    photocraft_engine::party::RoomId::new(room_id).map_err(|_| "Invalid room ID in komaphone:// room URI".to_owned())?;
+    let mut endpoint = None;
+    if let Some(q) = query {
+        if q.is_empty() {
+            return Err("Empty query string in komaphone:// URI".into());
+        }
+        for pair in q.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return Err("Malformed query parameter in komaphone:// URI".into());
+            };
+            match key {
+                "invite" => {
+                    if invitation.is_some() {
+                        return Err("Duplicate invite parameter in komaphone:// room URI".into());
+                    }
+                    invitation = Some(value);
+                }
+                "endpoint" => {
+                    if endpoint.is_some() {
+                        return Err("Duplicate endpoint parameter in komaphone:// URI".into());
+                    }
+                    endpoint = Some(validate_endpoint_url(value)?);
+                }
+                _ => return Err("Unsupported query parameter in komaphone:// URI".into()),
+            }
+        }
+    }
+    let Some(secret) = invitation else {
+        return Err("Missing invite parameter in komaphone:// room URI".into());
+    };
+    if secret.is_empty()
+        || secret.len() > MAX_ROOM_INVITATION_BYTES
+        || secret.contains('/')
+        || secret.contains('?')
+        || secret.contains('@')
+        || !secret.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("Invalid room invitation in komaphone:// room URI".into());
+    }
+    Ok(DeepLinkRoom { room_id: room_id.to_owned(), invitation: secret.to_owned(), endpoint })
 }
 
 /// A request from the operating system, delivered by the platform shell through
@@ -378,6 +476,49 @@ impl PhotocraftApp {
     /// open in name order ([`natural_cmp`]: `File_2` before `File_10`), and their tabs keep that
     /// order however long each takes to open in the background (#3248). Returns how many opened.
     pub fn open_komaphone_uri(&mut self, uri: &str) -> Result<(), String> {
+        if is_komaphone_room_uri(uri) {
+            let room = parse_komaphone_room_uri(uri)?;
+            if crate::komaphone_account::is_signed_in_or_paired(self) {
+                if self.ui.world.open && self.ui.world.unfinished() {
+                    let msg = "Save or retry the unfinished stroke before opening Party Game.".to_owned();
+                    self.ui.world.message = Some(msg.clone());
+                    return Err(msg);
+                }
+                if self.ui.canvas.open && self.ui.canvas.has_uncommitted_drawing() {
+                    let msg = "Save the unfinished local stroke before opening Party Game.".to_owned();
+                    self.ui.canvas.message = Some(msg.clone());
+                    return Err(msg);
+                }
+                if self.ui.canvas.open && self.session.canvases.flight.is_some() {
+                    let _ = self.run("komaphone.canvas.flight", serde_json::json!({"state":"cancel"}));
+                }
+                self.ui.rooms.room_id = room.room_id.clone();
+                self.ui.rooms.invitation = room.invitation.clone();
+                self.ui.rooms.pending_room_invite = Some(room);
+                self.ui.rooms.join_link.clear();
+                self.ui.komaphone.enabled = true;
+                self.ui.chrome.home = None;
+                self.ui.komaphone.home_open = false;
+                self.ui.world.open = false;
+                self.ui.canvas.open = false;
+                self.ui.gallery.open = false;
+                self.ui.rooms.view_reveal = false;
+                self.ui.rooms.open = true;
+            } else {
+                self.ui.rooms.room_id = room.room_id.clone();
+                self.ui.rooms.invitation = room.invitation.clone();
+                self.ui.rooms.pending_room_invite = Some(room);
+                self.ui.rooms.join_link.clear();
+                self.ui.komaphone.enabled = true;
+                self.ui.chrome.home = None;
+                crate::komaphone_account::open_sign_in_gate(
+                    self,
+                    Some(crate::komaphone_account::PostSignInTarget::PartyGame { join_code: true }),
+                    Some("Sign in with Google to join this private Party Game room.".into()),
+                );
+            }
+            return Ok(());
+        }
         let join = parse_komaphone_join_uri(uri)?;
         if self.session.worlds.connected() {
             crate::komaphone_world::open(self);

@@ -386,9 +386,8 @@ fn qol005_full_photocraft_layer_options_work_in_komaphone_workspace() {
 
 #[test]
 fn qol005_empty_locked_multi_layer_and_save_reopen_persistence() {
-    // 1. No-document empty state in Komaphone workspace: toolbar-free Home Hub hides the Layers
-    //    sidebar, and when the Layers sidebar renders with zero open documents (e.g. Reveal view),
-    //    its flyout disables document-dependent layer actions.
+    // 1. No-document empty state in Komaphone workspace: full-window Home Hub, Reveal, and Party
+    //    Lobby all suppress the Layers sidebar, and document-dependent layer commands stay disabled.
     {
         let mut h = komaphone_harness(Session::new(), vec2(1280.0, 720.0), 1.0);
         assert!(komaphone_workspace::is_home_active(h.state()));
@@ -427,14 +426,18 @@ fn qol005_empty_locked_multi_layer_and_save_reopen_persistence() {
         h.run_steps(4);
 
         assert!(!komaphone_workspace::is_home_active(h.state()));
+        assert!(crate::komaphone_game_view::has_reveal(h.state()));
         assert!(h.state().session.active().is_none());
         assert!(crate::layer_row_ui::recorded(&h.ctx).is_empty());
-        let menu_pos = komaphone_workspace::control_rect(&h.ctx, "layers.menu").expect("flyout visible").center();
-        click_at(&mut h, menu_pos, PointerButton::Primary, Modifiers::NONE);
-        assert!(h.get_by_label("New Layer…").accesskit_node().is_disabled());
-        assert!(h.get_by_label("Flatten Image").accesskit_node().is_disabled());
-        h.key_press(Key::Escape);
-        h.run_steps(2);
+        assert!(komaphone_workspace::control_rect(&h.ctx, "layers.menu").is_none(), "Full-window Reveal suppresses Layers panel");
+        assert!(!h.state().session.is_enabled("layer.new.layer"));
+        assert!(!h.state().session.is_enabled("layer.flattenImage"));
+
+        h.state_mut().ui.rooms.open = true;
+        h.run_steps(4);
+        assert!(crate::komaphone_rooms::is_lobby_active(h.state()));
+        assert!(crate::layer_row_ui::recorded(&h.ctx).is_empty());
+        assert!(komaphone_workspace::control_rect(&h.ctx, "layers.menu").is_none(), "Full-window Party Lobby suppresses Layers panel");
     }
 
     // 2. Durable local-store save & reopen across sessions with multi-layer state, drag order,
