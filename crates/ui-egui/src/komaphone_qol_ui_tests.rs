@@ -231,13 +231,9 @@ fn qol003_sidebar_collapse_expands_canvas_preserves_state_and_avoids_spurious_st
     let mut time = 0.0;
     let size = Vec2::new(1280.0, 720.0);
 
-    // Simple Mode starts with the right dock collapsed (`simple_dock_open == false`).
-    assert!(!app.ui.komaphone.studio_mode);
-    assert!(!app.ui.world.simple_dock_open);
-    assert!(!crate::komaphone_world::is_right_dock_visible(&app));
-
-    // Studio Mode honors `!sidebar_collapsed` (default expanded) with the right dock and Layers/Colors/World tabs.
-    app.ui.komaphone.studio_mode = true;
+    // Komaphone is Studio-only: right dock starts expanded (`!sidebar_collapsed`) with Layers/Colors/World tabs.
+    assert!(app.ui.komaphone.studio_mode);
+    assert!(crate::komaphone_world::is_right_dock_visible(&app));
     run_world_frame(&mut app, &ctx, size, 1.0, time, vec![]);
     time += 0.05;
     run_world_frame(&mut app, &ctx, size, 1.0, time, vec![]);
@@ -658,8 +654,11 @@ fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_an
     assert_eq!(app.session.active().unwrap().doc.id, active_id);
     assert!(app.session.active().unwrap().doc.selection.is_some(), "selection preserved across Gallery roundtrip");
 
-    // 2. Local Canvases -> Workroom.
-    click(&mut app, "workspace.canvases");
+    // 2. Local Canvases UI entry point is removed from the Workroom header, while opening the underlying
+    //    surface programmatically still returns cleanly to Workroom without discarding open documents.
+    assert!(komaphone_workspace::control_rect(&ctx, "workspace.canvases").is_none());
+    crate::komaphone_canvas::open(&mut app);
+    run_qol011_frame(&ctx, &mut app, next_time(), vec![]);
     assert!(app.ui.canvas.open);
     click(&mut app, "workspace.workroom");
     assert!(!app.ui.canvas.open);

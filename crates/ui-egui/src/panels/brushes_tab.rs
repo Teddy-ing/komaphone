@@ -1068,18 +1068,34 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(6.0);
-    let acts = preset_list(ui, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, responsive_list_layout(ui));
+    let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
+    let (visible_count, acts) = {
+        let filtered_presets: Vec<BrushPreset>;
+        let visible_presets: &[BrushPreset] = if hide_blenders {
+            filtered_presets = app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).cloned().collect();
+            &filtered_presets
+        } else {
+            &app.session.tools.presets
+        };
+        let count = visible_presets.len();
+        let acts = preset_list(ui, visible_presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, responsive_list_layout(ui));
+        (count, acts)
+    };
     apply(app, acts);
     ui.add_space(4.0);
     widgets::hairline(ui);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(crate::i18n::trn(crate::i18n::current(), app.session.tools.presets.len() as u64, "{n} preset", "{n} presets")).color(t.text_faint),
-        );
+        ui.label(RichText::new(crate::i18n::trn(crate::i18n::current(), visible_count as u64, "{n} preset", "{n} presets")).color(t.text_faint));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // The current preset by identity: editing the brush after picking must not deselect it.
-            let current = app.session.tools.current_preset.clone().filter(|n| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)));
+            let current = app.session.tools.current_preset.clone().filter(|n| {
+                app.session
+                    .tools
+                    .presets
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(n) && (!hide_blenders || !crate::komaphone_workspace::is_blender_preset(p)))
+            });
             if ui.add_enabled_ui(current.is_some(), |ui| icons::button(ui, "trash", 24.0, false, "Delete brush")).inner.clicked()
                 && let Some(name) = current
             {

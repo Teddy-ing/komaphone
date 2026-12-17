@@ -12,7 +12,7 @@ use egui::{
 };
 use photocraft_engine::canvases::Flight;
 use photocraft_engine::scene::shared::{WorldLayer, review::Interval, tours::TourPlayback};
-use photocraft_paint::{MAX_BRUSH_SIZE, SmudgeMode, SmudgeSettings, TipShape};
+use photocraft_paint::{MAX_BRUSH_SIZE, TipShape};
 use serde_json::{Value, json};
 
 use crate::komaphone_account::{PostSignInTarget, open_sign_in_gate, semantic_emerald};
@@ -21,9 +21,9 @@ use crate::theme::{self, Tokens};
 use crate::{PhotocraftApp, Tool, icons, widgets};
 
 use super::{
-    BLENDER_PRESET_BUTTONS, CanvasId, WorldDockTab, WorldLineCap, WorldLineOptions, WorldLineStyle, WorldTool, active_world_tool, can_retry_unfinished,
-    fly_to_peer_camera, is_right_dock_visible, line, panels, refresh_locked_width_from_brush, retry_unfinished, reviewing, run, scene, select_world_tool_kind,
-    set_right_dock_visible, sync_line_lock_width, sync_lock_width, sync_world_tool,
+    CanvasId, WorldDockTab, WorldLineCap, WorldLineOptions, WorldLineStyle, WorldTool, active_world_tool, can_retry_unfinished, fly_to_peer_camera,
+    is_right_dock_visible, line, panels, retry_unfinished, reviewing, run, scene, select_world_tool_kind, set_right_dock_visible, sync_line_lock_width,
+    sync_lock_width, sync_world_tool,
 };
 
 pub(super) const HEADER_HEIGHT: f32 = 44.0;
@@ -32,22 +32,17 @@ pub(super) const LEFT_RAIL_WIDTH: f32 = 44.0;
 const CONTROL_RADIUS: u8 = 4;
 const CHIP_RADIUS: u8 = 3;
 const CONTROL_HEIGHT: f32 = 24.0;
-const MODE_TOGGLE_WIDTH: f32 = 108.0;
 const SLIDER_MAX_BRUSH_SIZE: f32 = 500.0;
 const DEFAULT_BRUSH_SIZE: f32 = 20.0;
 
 const SYNC_POPUP_ID: &str = "world-sync-popover";
 const PEERS_POPUP_ID: &str = "world-peers-popover";
-const BLENDER_TUNE_POPUP_ID: &str = "world-blender-tune-popup";
 const LINE_STYLE_POPUP_ID: &str = "world-line-style-popup";
 const LINE_ARROWS_POPUP_ID: &str = "world-line-arrows-popup";
 const HUD_LAYERS_POPUP_ID: &str = "world-hud-layers-popover";
 const HUD_BOOKMARKS_POPUP_ID: &str = "world-hud-bookmarks-popover";
 const TOAST_DISMISSED_ID: &str = "world-toast-dismissed";
 const TRANSPORT_WIDTH_ID: &str = "world-transport-width";
-
-pub(super) const BLENDER_TUNE_CONTROL_IDS: [&str; 5] =
-    ["world.blender.strength", "world.blender.blurStrength", "world.blender.radius", "world.blender.colorRate", "world.blender.allLayers"];
 
 const BRUSH_VALUE_IDS: [&str; 4] = ["world.width", "world.opacity", "world.brush.lockWidth", "world.lockWidth"];
 const STUDIO_BRUSH_ONLY_IDS: [&str; 5] = ["world.brush.preset", "world.brush.presets", "world.brush.settings", "world.flow", "world.hardness"];
@@ -59,16 +54,8 @@ const LINE_ARROW_POPUP_IDS: [&str; 5] =
     ["world.line.arrowStart", "world.line.arrowEnd", "world.line.arrowWidth", "world.line.arrowLength", "world.line.arrowConcavity"];
 const TRANSPORT_IDS: [&str; 6] =
     ["world.transport.pill", "world.transport.playPause", "world.transport.exit", "world.transport.scrub", "world.transport.speed", "world.transport.markSeen"];
-const ALL_TOOL_IDS: [&str; 8] = [
-    "world.tool.brush",
-    "world.tool.pencil",
-    "world.tool.eraser",
-    "world.tool.blender",
-    "world.tool.fill",
-    "world.tool.line",
-    "world.tool.eyedropper",
-    "world.tool.pan",
-];
+const ALL_TOOL_IDS: [&str; 7] =
+    ["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
 const REVIEW_SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 
 /// Matte deterministic avatar colors chosen for >= 4.5:1 contrast with white initials on all themes.
@@ -155,17 +142,10 @@ struct DropdownSpec<'a> {
 #[derive(Clone, Copy)]
 struct TopBarLeft<'a> {
     active_name: Option<&'a str>,
+    active_revision: Option<u64>,
     sync: &'a SyncInfo,
     unseen: u64,
     name_max_w: f32,
-}
-
-#[derive(Clone, Copy)]
-struct HeaderSpans {
-    left_end: f32,
-    center_left: f32,
-    center_right: f32,
-    right_start: f32,
 }
 
 // ------------------------------------------------------------------ 1. Top Spatial Header
@@ -177,6 +157,7 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
     let sync = compute_sync_info(app, &tokens);
     let connected = app.session.worlds.connected();
     let active_name = if connected { app.session.worlds.active.as_ref().map(|a| a.info.name.clone()) } else { None };
+    let active_revision = if connected { app.session.worlds.active.as_ref().map(|a| a.canonical.revision) } else { None };
     let unseen = unseen_change_count(app);
     let peers = if connected { collect_remote_peers(app) } else { Vec::new() };
     let margin = Margin::symmetric(8, 0);
@@ -206,7 +187,7 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                     if caption_left > 0.0 {
                         ui.add_space(caption_left);
                     }
-                    top_bar_left(app, ui, TopBarLeft { active_name: active_name.as_deref(), sync: &sync, unseen, name_max_w }, &tokens);
+                    top_bar_left(app, ui, TopBarLeft { active_name: active_name.as_deref(), active_revision, sync: &sync, unseen, name_max_w }, &tokens);
                     ui.cursor().left()
                 })
                 .inner;
@@ -218,8 +199,7 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
             top_bar_right(app, &mut right_ui, &peers, compact, connected && active_name.is_some(), &tokens);
             let right_start = right_ui.cursor().right();
 
-            let (center_left, center_right) = top_bar_center(app, ui, full, left_end, right_start);
-            top_bar_drag_spacers(app, ui, full, HeaderSpans { left_end, center_left, center_right, right_start });
+            top_bar_drag_spacer(app, ui, full, left_end, right_start);
 
             if app.custom_titlebar {
                 crate::titlebar::caption_buttons(app, ui, full);
@@ -228,7 +208,7 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
 }
 
 fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, tokens: &Tokens) {
-    let TopBarLeft { active_name, sync, unseen, name_max_w } = info;
+    let TopBarLeft { active_name, active_revision, sync, unseen, name_max_w } = info;
     let visual_enabled = !app.ui.world.has_stranded_draft() && ui.is_enabled();
     let home_resp = home_back_button(ui, visual_enabled).on_hover_text("Return to Komaphone Home without closing open drawings");
     remember(ui, "world.home", &home_resp);
@@ -288,6 +268,18 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
         }
     } else {
         forget_rect(ui.ctx(), "world.unseenBadge");
+    }
+
+    if let Some(rev) = active_revision {
+        let label = format!("Rev {rev}");
+        let rev_color = tokens.accessible_meta_on(tokens.chrome);
+        let resp = ui
+            .add(egui::Label::new(RichText::new(&label).font(theme::mono(11.0)).color(rev_color)).sense(Sense::hover()).selectable(false))
+            .on_hover_text(format!("Current canvas revision ({rev})"));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+        remember(ui, "world.revision", &resp);
+    } else {
+        forget_rect(ui.ctx(), "world.revision");
     }
 }
 
@@ -514,44 +506,19 @@ fn peer_popover_row(app: &mut PhotocraftApp, ui: &mut Ui, peer: &PeerEntry, toke
     });
 }
 
-fn top_bar_center(app: &mut PhotocraftApp, ui: &mut Ui, full: Rect, left_end: f32, right_start: f32) -> (f32, f32) {
-    let min_x = (left_end + 8.0).min(right_start);
-    let max_x = (right_start - 8.0).max(min_x);
-    let avail = max_x - min_x;
-    let desired_left = (full.center().x - MODE_TOGGLE_WIDTH * 0.5).clamp(min_x, (max_x - MODE_TOGGLE_WIDTH).max(min_x));
-    let center_rect = Rect::from_min_max(pos2(desired_left, full.top()), pos2((desired_left + avail).min(max_x), full.bottom()));
-    let mut center_ui = ui.new_child(UiBuilder::new().max_rect(center_rect).layout(Layout::left_to_right(Align::Center)));
-    center_ui.shrink_clip_rect(center_rect);
-    crate::komaphone_studio::mode_toggle(app, &mut center_ui);
-    (desired_left, center_ui.cursor().left().min(max_x))
-}
-
-fn top_bar_drag_spacers(app: &PhotocraftApp, ui: &mut Ui, full: Rect, spans: HeaderSpans) {
-    let make_gap = |a: f32, b: f32| {
-        let l = a + 4.0;
-        let r = b - 4.0;
-        (r > l + 4.0).then(|| Rect::from_min_max(pos2(l, full.top()), pos2(r, full.bottom())))
-    };
-    let gap_l = make_gap(spans.left_end, spans.center_left);
-    let gap_r = make_gap(spans.center_right, spans.right_start);
-    let modal_drag = match (gap_l, gap_r) {
-        (Some(l), Some(r)) if l.width() >= r.width() => l,
-        (Some(_), Some(r)) => r,
-        (Some(l), None) => l,
-        (None, Some(r)) => r,
-        (None, None) => Rect::NOTHING,
-    };
-    ui.ctx().data_mut(|data| data.insert_temp::<Rect>(crate::titlebar::modal_drag_area_id(), modal_drag));
-    for (salt, rect) in [("komaphone-world-drag-l", gap_l), ("komaphone-world-drag-r", gap_r)] {
-        if let Some(rect) = rect {
-            let response = ui.interact(rect, Id::unique(salt), Sense::click_and_drag());
-            if response.drag_started() && app.custom_titlebar {
-                crate::titlebar::start_os_move(ui.ctx());
-            }
-            if response.double_clicked() && app.custom_titlebar {
-                let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
-                ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-            }
+fn top_bar_drag_spacer(app: &PhotocraftApp, ui: &mut Ui, full: Rect, left_end: f32, right_start: f32) {
+    let l = left_end + 4.0;
+    let r = right_start - 4.0;
+    let gap = (r > l + 4.0).then(|| Rect::from_min_max(pos2(l, full.top()), pos2(r, full.bottom())));
+    ui.ctx().data_mut(|data| data.insert_temp::<Rect>(crate::titlebar::modal_drag_area_id(), gap.unwrap_or(Rect::NOTHING)));
+    if let Some(rect) = gap {
+        let response = ui.interact(rect, Id::unique("komaphone-world-drag"), Sense::click_and_drag());
+        if response.drag_started() && app.custom_titlebar {
+            crate::titlebar::start_os_move(ui.ctx());
+        }
+        if response.double_clicked() && app.custom_titlebar {
+            let maximized = ui.ctx().input(|input| input.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         }
     }
 }
@@ -566,7 +533,6 @@ pub(super) fn left_tool_rail(app: &mut PhotocraftApp, ui: &mut Ui) {
         return;
     }
     sync_world_tool(app);
-    let studio_mode = enforce_world_mode_tool(app, ui.ctx());
     let tokens = Tokens::get(ui.ctx());
     let margin = Margin::symmetric(6, 8);
     let idle = !app.ui.world.unfinished();
@@ -584,7 +550,6 @@ pub(super) fn left_tool_rail(app: &mut PhotocraftApp, ui: &mut Ui) {
                     (WorldTool::Brush, "brush", "world.tool.brush", "Brush (B)", "Brush"),
                     (WorldTool::Pencil, "pencil", "world.tool.pencil", "Pencil", "Pencil"),
                     (WorldTool::Eraser, "eraser", "world.tool.eraser", "Eraser (E)", "Eraser"),
-                    (WorldTool::Blender, "droplet", "world.tool.blender", "Color Smudge / Blender (M)", "Blender"),
                     (WorldTool::Fill, "paint-bucket", "world.tool.fill", "Paint Bucket Fill (G)", "Fill"),
                     (
                         WorldTool::Line,
@@ -596,9 +561,6 @@ pub(super) fn left_tool_rail(app: &mut PhotocraftApp, ui: &mut Ui) {
                     (WorldTool::Eyedropper, "pipette", "world.tool.eyedropper", "Eyedropper / Pick color (I, or Alt+click)", "Pick color"),
                     (WorldTool::Pan, "hand", "world.tool.pan", "Pan canvas (or hold Space)", "Pan"),
                 ] {
-                    if target == WorldTool::Blender && !studio_mode {
-                        continue;
-                    }
                     let selected = wtool == target;
                     let can_use = visual_idle && (target == WorldTool::Pan || visual_editing);
                     let resp = paint_icon_button(ui, vec2(32.0, 30.0), icon_name, 16.0, ButtonState { selected, enabled: can_use }, &tokens);
@@ -694,20 +656,6 @@ fn rail_history_button(app: &mut PhotocraftApp, ui: &mut Ui, action: (&str, &str
     }
 }
 
-fn enforce_world_mode_tool(app: &mut PhotocraftApp, ctx: &Context) -> bool {
-    let studio_mode = app.ui.komaphone.studio_mode;
-    if !studio_mode {
-        if app.ui.world.tool == WorldTool::Blender && !app.ui.world.unfinished() {
-            select_world_tool_kind(app, WorldTool::Brush);
-        }
-        forget_rect(ctx, "world.tool.blender");
-        if app.ui.world.tool != WorldTool::Blender {
-            forget_blender_controls(ctx);
-        }
-    }
-    studio_mode
-}
-
 // ------------------------------------------------------------------ 3. Floating HUD Overlays
 
 /// Floating matte `Order::Middle` HUD pills over the active Shared Canvas area.
@@ -720,13 +668,7 @@ pub(super) fn floating_overlays(app: &mut PhotocraftApp, ctx: &Context, canvas_r
         return;
     };
 
-    let studio_mode = app.ui.komaphone.studio_mode;
-    let simple_pill_rect = if studio_mode {
-        studio_brush_pill(app, ctx, canvas_rect);
-        None
-    } else {
-        simple_brush_pill(app, ctx, canvas_rect)
-    };
+    studio_brush_pill(app, ctx, canvas_rect);
 
     app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(MAX_BRUSH_SIZE));
     app.ui.world.tools.color = app.session.tools.foreground;
@@ -734,7 +676,7 @@ pub(super) fn floating_overlays(app: &mut PhotocraftApp, ctx: &Context, canvas_r
     let spatial_rect = spatial_hud_pill(app, ctx, canvas_rect, &snapshot);
 
     let transport_rect = if let Some(ref transport) = snapshot.transport {
-        Some(transport_pill(app, ctx, canvas_rect, transport, simple_pill_rect, spatial_rect))
+        Some(transport_pill(app, ctx, canvas_rect, transport, spatial_rect))
     } else {
         forget_rects(ctx, TRANSPORT_IDS.iter().copied());
         ctx.data_mut(|d| d.remove::<f32>(Id::unique(TRANSPORT_WIDTH_ID)));
@@ -745,8 +687,7 @@ pub(super) fn floating_overlays(app: &mut PhotocraftApp, ctx: &Context, canvas_r
         reopen_dock_handle(app, ctx, canvas_rect);
     }
 
-    let floor_y =
-        [transport_rect, simple_pill_rect, Some(spatial_rect)].into_iter().flatten().map(|r| r.top() - 8.0).fold(canvas_rect.bottom() - 10.0, f32::min);
+    let floor_y = [transport_rect, Some(spatial_rect)].into_iter().flatten().map(|r| r.top() - 8.0).fold(canvas_rect.bottom() - 10.0, f32::min);
     transient_toast(app, ctx, canvas_rect, floor_y);
 }
 
@@ -757,103 +698,19 @@ pub(super) fn floating_toast_only(app: &mut PhotocraftApp, ctx: &Context, bounds
     }
 }
 
-fn simple_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) -> Option<Rect> {
-    forget_rects(ctx, STUDIO_BRUSH_ONLY_IDS.iter().copied());
-    forget_blender_controls(ctx);
-    forget_rect(ctx, "world.fill.antiAlias");
-
-    let wtool = app.ui.world.tool;
-    let visual_editing = !app.ui.world.has_stranded_draft() && !reviewing(app);
-    let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
-    match wtool {
-        WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender => {
-            forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
-            forget_line_controls(ctx);
-            let anchor = PillAnchor {
-                id: "world-simple-pill",
-                pivot: Align2::LEFT_BOTTOM,
-                pos: pos2(canvas_rect.left() + 10.0, canvas_rect.bottom() - 10.0),
-                bounds: canvas_rect,
-                margin: Margin::symmetric(10, 5),
-            };
-            let (rect, ()) = floating_pill_area(app, ctx, anchor, |app, ui, tokens| {
-                ui.horizontal(|ui| {
-                    ui.set_height(CONTROL_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let before = app.session.tools.brush.clone();
-                    let mut brush = before.clone();
-                    let size_changed = size_control(ui, "world-simple-size", 92.0, &mut brush.size, visual_editing, tokens);
-                    widgets::vline(ui, 18.0);
-                    ui.add(egui::Label::new(RichText::new("Opac").size(11.5).color(tokens.text_dim)).selectable(false));
-                    percent_field(ui, &mut brush.opacity, "world.opacity", "Brush opacity", visual_editing);
-                    widgets::vline(ui, 18.0);
-                    let locked = app.ui.world.tools.lock_width;
-                    let toggled = paint_lock_width_toggle(ui, locked, visual_editing, tokens);
-                    commit_world_brush(app, ui.ctx(), &before, &brush, brush_idle);
-                    sync_lock_width(app, brush_idle, if toggled { !locked } else { locked }, toggled, size_changed);
-                });
-            });
-            Some(rect)
-        }
-        WorldTool::Fill => {
-            forget_rects(ctx, BRUSH_VALUE_IDS.iter().copied());
-            forget_line_controls(ctx);
-            let anchor = PillAnchor {
-                id: "world-simple-pill",
-                pivot: Align2::LEFT_BOTTOM,
-                pos: pos2(canvas_rect.left() + 10.0, canvas_rect.bottom() - 10.0),
-                bounds: canvas_rect,
-                margin: Margin::symmetric(10, 5),
-            };
-            let (rect, ()) = floating_pill_area(app, ctx, anchor, |app, ui, tokens| {
-                ui.horizontal(|ui| {
-                    ui.set_height(CONTROL_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    fill_options_row(app, ui, visual_editing, false, tokens);
-                });
-            });
-            Some(rect)
-        }
-        WorldTool::Line => {
-            forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
-            let anchor = PillAnchor {
-                id: "world-simple-pill",
-                pivot: Align2::LEFT_BOTTOM,
-                pos: pos2(canvas_rect.left() + 10.0, canvas_rect.bottom() - 10.0),
-                bounds: canvas_rect,
-                margin: Margin::symmetric(10, 5),
-            };
-            let (rect, ()) = floating_pill_area(app, ctx, anchor, |app, ui, tokens| {
-                ui.horizontal(|ui| {
-                    ui.set_height(CONTROL_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    line_options_row(app, ui, 88.0, ButtonState { selected: brush_idle, enabled: visual_editing }, false, tokens);
-                });
-            });
-            Some(rect)
-        }
-        WorldTool::Eyedropper | WorldTool::Pan => {
-            forget_rects(ctx, BRUSH_VALUE_IDS.iter().copied());
-            forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
-            forget_line_controls(ctx);
-            None
-        }
-    }
-}
-
 fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) {
-    let wtool = app.ui.world.tool;
+    let wtool = if app.ui.world.tool == WorldTool::Blender { WorldTool::Brush } else { app.ui.world.tool };
     if matches!(wtool, WorldTool::Eyedropper | WorldTool::Pan) {
         forget_rects(ctx, BRUSH_VALUE_IDS.iter().chain(STUDIO_BRUSH_ONLY_IDS.iter()).chain(FILL_OPTION_IDS.iter()).copied());
-        forget_blender_controls(ctx);
         forget_line_controls(ctx);
         return;
     }
     let visual_editing = !app.ui.world.has_stranded_draft() && !reviewing(app);
     let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
-    let tight = canvas_rect.width() < 860.0;
+    let canvas_w = canvas_rect.width();
+    let tight = canvas_w < 860.0;
     let preset_w = if tight { 86.0 } else { 124.0 };
-    let slider_w = if tight { 72.0 } else { 84.0 };
+    let slider_w = if tight { 60.0 } else { 84.0 };
     let anchor = PillAnchor {
         id: "world-studio-pill",
         pivot: Align2::CENTER_TOP,
@@ -866,28 +723,19 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
             ui.set_height(CONTROL_HEIGHT);
             ui.spacing_mut().item_spacing.x = 4.0;
             match wtool {
-                WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser => {
+                WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender => {
                     forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
-                    forget_blender_controls(ctx);
                     forget_line_controls(ctx);
-                    studio_standard_brush_row(app, ui, preset_w, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
-                }
-                WorldTool::Blender => {
-                    forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
-                    forget_rects(ctx, ["world.flow", "world.hardness"]);
-                    forget_line_controls(ctx);
-                    studio_blender_row(app, ui, preset_w, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
+                    studio_standard_brush_row(app, ui, canvas_w, preset_w, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
                 }
                 WorldTool::Fill => {
                     forget_rects(ctx, BRUSH_VALUE_IDS.iter().chain(STUDIO_BRUSH_ONLY_IDS.iter()).copied());
-                    forget_blender_controls(ctx);
                     forget_line_controls(ctx);
-                    fill_options_row(app, ui, visual_editing, true, tokens);
+                    fill_options_row(app, ui, visual_editing, tokens);
                 }
                 WorldTool::Line => {
                     forget_rects(ctx, STUDIO_BRUSH_ONLY_IDS.iter().chain(FILL_OPTION_IDS.iter()).copied());
-                    forget_blender_controls(ctx);
-                    line_options_row(app, ui, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, true, tokens);
+                    line_options_row(app, ui, slider_w, tight, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
                 }
                 WorldTool::Eyedropper | WorldTool::Pan => {}
             }
@@ -895,8 +743,9 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
     });
 }
 
-fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, preset_w: f32, slider_w: f32, state: ButtonState, tokens: &Tokens) {
+fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32, preset_w: f32, slider_w: f32, state: ButtonState, tokens: &Tokens) {
     let (idle, visual_editing) = (state.selected, state.enabled);
+    let compact = canvas_w < 860.0;
     preset_dropdown_button(app, ui, preset_w, idle, visual_editing, tokens);
     widgets::vline(ui, 18.0);
 
@@ -927,141 +776,22 @@ fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, preset_w: f32
     widgets::vline(ui, 18.0);
 
     let locked = app.ui.world.tools.lock_width;
-    let toggled = paint_lock_width_toggle(ui, locked, visual_editing, tokens);
+    let toggled = paint_lock_width_toggle(ui, locked, compact, visual_editing, tokens);
     widgets::vline(ui, 18.0);
-    f5_settings_button(app, ui, idle, visual_editing, tokens);
+    f5_settings_button(app, ui, canvas_w, idle, visual_editing, tokens);
 
     commit_world_brush(app, ui.ctx(), &before, &brush, idle);
     sync_lock_width(app, idle, if toggled { !locked } else { locked }, toggled, size_changed);
 }
 
-fn studio_blender_row(app: &mut PhotocraftApp, ui: &mut Ui, preset_w: f32, slider_w: f32, state: ButtonState, tokens: &Tokens) {
-    let (idle, visual_editing) = (state.selected, state.enabled);
-    preset_dropdown_button(app, ui, preset_w, idle, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
-
-    let before = app.session.tools.brush.clone();
-    let mut brush = before.clone();
-    let mut smudge = brush.smudge.unwrap_or_default();
-    let size_changed = size_control(ui, "world-studio-blender-size", slider_w, &mut brush.size, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
-
-    ui.add(egui::Label::new(RichText::new("Opac").size(11.5).color(tokens.text_dim)).selectable(false));
-    percent_field(ui, &mut brush.opacity, "world.opacity", "Blender opacity", visual_editing);
-    widgets::vline(ui, 18.0);
-
-    let current_preset = app.session.tools.current_preset.as_deref();
-    let mut picked_preset: Option<&str> = None;
-    for (preset_name, control_id, tooltip) in BLENDER_PRESET_BUTTONS {
-        let selected = current_preset.is_some_and(|c| c.eq_ignore_ascii_case(preset_name));
-        let resp = paint_pill_button(ui, blender_short_label(preset_name), selected, visual_editing, tokens);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, visual_editing, selected, preset_name));
-        let resp = attach_tooltip(resp, tooltip, visual_editing);
-        remember(ui, control_id, &resp);
-        if visual_editing && resp.clicked() && idle {
-            picked_preset = Some(preset_name);
-        }
-    }
-
-    let smudge_changed = blender_tune_popover(ui, &mut smudge, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
-    let locked = app.ui.world.tools.lock_width;
-    let toggled = paint_lock_width_toggle(ui, locked, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
-    f5_settings_button(app, ui, idle, visual_editing, tokens);
-
-    if let Some(preset_name) = picked_preset {
-        app.ui.world.message = None;
-        let _ = app.run("tools.setBrush", json!({"preset": preset_name}));
-        refresh_locked_width_from_brush(app);
-    } else if idle {
-        if smudge_changed || brush.smudge.is_none() {
-            brush.smudge = Some(smudge);
-        }
-        commit_world_brush(app, ui.ctx(), &before, &brush, true);
-    }
-    sync_lock_width(app, idle, if toggled { !locked } else { locked }, toggled, size_changed);
-}
-
-fn blender_tune_popover(ui: &mut Ui, smudge: &mut SmudgeSettings, visual_editing: bool, tokens: &Tokens) -> bool {
-    let popup_id = Id::unique(BLENDER_TUNE_POPUP_ID);
-    let open = Popup::is_id_open(ui.ctx(), popup_id);
-    let tune_resp = paint_dropdown_pill(
-        ui,
-        DropdownSpec { label: "Tune", icon: None, max_width: 58.0, active: open, enabled: visual_editing, text_color: tokens.text },
-        tokens,
-    );
-    tune_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_editing, "Tune blender"));
-    let tune_resp = attach_tooltip(tune_resp, "Adjust Blender strength, blur, radius, color rate, and all-layers sampling", visual_editing);
-    remember(ui, "world.blender.tune", &tune_resp);
-
-    let mut changed = false;
-    let mut shown = false;
-    if visual_editing {
-        Popup::from_toggle_button_response(&tune_resp)
-            .id(popup_id)
-            .align(RectAlign::BOTTOM_START)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .frame(popup_frame(ui, Margin::same(10), tokens))
-            .show(|ui| {
-                shown = true;
-                ui.set_min_width(214.0);
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                let mode_name = match smudge.mode {
-                    SmudgeMode::Blur => "Blur",
-                    SmudgeMode::Dulling => "Dulling",
-                    SmudgeMode::Smearing => "Smearing",
-                };
-                ui.add(egui::Label::new(RichText::new(format!("Mode: {mode_name}")).color(tokens.text_dim).size(11.5)).selectable(false));
-                changed |= tune_percent_row(ui, "Strength", &mut smudge.smudge_length, 0.5, "world.blender.strength", tokens);
-                let mut blur = smudge.effective_blur_strength();
-                if tune_percent_row(ui, "Blur", &mut blur, 0.0, "world.blender.blurStrength", tokens) {
-                    smudge.blur_strength = Some(blur);
-                    changed = true;
-                }
-                changed |= tune_percent_row(ui, "Radius", &mut smudge.smudge_radius, 0.5, "world.blender.radius", tokens);
-                changed |= tune_percent_row(ui, "Color", &mut smudge.color_rate, 0.0, "world.blender.colorRate", tokens);
-                let all_resp =
-                    widgets::checkbox(ui, &mut smudge.sample_all_layers, "All layers").on_hover_text("Sample colors from all visible layers when blending");
-                remember(ui, "world.blender.allLayers", &all_resp);
-                changed |= all_resp.changed();
-            });
-    } else {
-        Popup::close_id(ui.ctx(), popup_id);
-    }
-    if !shown {
-        forget_rects(ui.ctx(), BLENDER_TUNE_CONTROL_IDS.iter().copied());
-    }
-    changed
-}
-
-fn tune_percent_row(ui: &mut Ui, label: &'static str, value: &mut f32, reset: f32, control_id: &str, tokens: &Tokens) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (lr, _) = ui.allocate_exact_size(vec2(54.0, 20.0), Sense::hover());
-        ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(11.5), tokens.text_dim);
-        let spec = SliderSpec { label, min: 0.0, max: 1.0, curve: None, reset: Some(reset), wheel_step: Some(0.02), enabled: true };
-        let s_resp = paint_horizontal_slider(ui, ui.scope_id().with(("world-tune", label)), 90.0, value, spec, tokens);
-        let mut pct = value.clamp(0.0, 1.0) * 100.0;
-        let d_resp = widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", 44.0, 20.0).accessible_name(format!("{label} value"));
-        if d_resp.changed() {
-            *value = (pct / 100.0).clamp(0.0, 1.0);
-        }
-        changed = s_resp.changed() || d_resp.changed();
-        remember(ui, control_id, &s_resp.union(d_resp));
-    });
-    changed
-}
-
-fn line_options_row(app: &mut PhotocraftApp, ui: &mut Ui, slider_w: f32, state: ButtonState, studio: bool, tokens: &Tokens) {
+fn line_options_row(app: &mut PhotocraftApp, ui: &mut Ui, slider_w: f32, compact: bool, state: ButtonState, tokens: &Tokens) {
     let (idle, visual_editing) = (state.selected, state.enabled);
     let mut opts = app.ui.world.line;
     opts.sanitize();
     let before = opts;
     let size_changed = size_control_with(
         ui,
-        if studio { "world-studio-line-size" } else { "world-simple-line-size" },
+        "world-studio-line-size",
         slider_w,
         &mut opts.weight,
         ("Line size", "Line size value", line::DEFAULT_LINE_WEIGHT),
@@ -1073,18 +803,12 @@ fn line_options_row(app: &mut PhotocraftApp, ui: &mut Ui, slider_w: f32, state: 
     percent_field(ui, &mut opts.opacity, "world.opacity", "Line opacity", visual_editing);
     widgets::vline(ui, 18.0);
 
-    if studio {
-        line_style_popover(ui, &mut opts, visual_editing, true, tokens);
-        line_arrows_popover(ui, &mut opts, visual_editing, tokens);
-    } else {
-        Popup::close_id(ui.ctx(), Id::unique(LINE_ARROWS_POPUP_ID));
-        forget_rect(ui.ctx(), "world.line.arrows");
-        line_style_popover(ui, &mut opts, visual_editing, false, tokens);
-    }
+    line_style_popover(ui, &mut opts, visual_editing, tokens);
+    line_arrows_popover(ui, &mut opts, visual_editing, tokens);
 
     widgets::vline(ui, 18.0);
     let locked = app.ui.world.tools.lock_width;
-    let toggled = paint_lock_width_toggle(ui, locked, visual_editing, tokens);
+    let toggled = paint_lock_width_toggle(ui, locked, compact, visual_editing, tokens);
     if idle {
         opts.sanitize();
         if opts != before {
@@ -1095,44 +819,30 @@ fn line_options_row(app: &mut PhotocraftApp, ui: &mut Ui, slider_w: f32, state: 
     sync_line_lock_width(app, idle, if toggled { !locked } else { locked }, toggled, size_changed);
 }
 
-fn line_style_popover(ui: &mut Ui, opts: &mut WorldLineOptions, visual_editing: bool, studio: bool, tokens: &Tokens) {
+fn line_style_popover(ui: &mut Ui, opts: &mut WorldLineOptions, visual_editing: bool, tokens: &Tokens) {
     let popup_id = Id::unique(LINE_STYLE_POPUP_ID);
     let open = Popup::is_id_open(ui.ctx(), popup_id);
-    let resp = if studio {
-        let r = paint_dropdown_pill(
-            ui,
-            DropdownSpec {
-                label: opts.style.label(),
-                icon: None,
-                max_width: 78.0,
-                active: open || opts.style != WorldLineStyle::Solid || opts.cap != WorldLineCap::Round,
-                enabled: visual_editing,
-                text_color: tokens.text,
-            },
-            tokens,
-        );
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_editing, "Line style"));
-        attach_tooltip(r, "Choose line pattern (Solid, Dashed, Dotted) and endpoint caps", visual_editing)
-    } else {
-        let r = paint_icon_button(
-            ui,
-            vec2(26.0, CONTROL_HEIGHT),
-            "settings",
-            14.0,
-            ButtonState { selected: open || opts.has_custom_style(), enabled: visual_editing },
-            tokens,
-        );
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_editing, "Line options"));
-        attach_tooltip(r, "Line pattern, endpoint caps, and arrowheads", visual_editing)
-    };
+    let r = paint_dropdown_pill(
+        ui,
+        DropdownSpec {
+            label: opts.style.label(),
+            icon: None,
+            max_width: 78.0,
+            active: open || opts.style != WorldLineStyle::Solid || opts.cap != WorldLineCap::Round,
+            enabled: visual_editing,
+            text_color: tokens.text,
+        },
+        tokens,
+    );
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_editing, "Line style"));
+    let resp = attach_tooltip(r, "Choose line pattern (Solid, Dashed, Dotted) and endpoint caps", visual_editing);
     remember(ui, "world.line.style", &resp);
 
     let mut shown = false;
     if visual_editing {
-        let align = if studio { RectAlign::BOTTOM_START } else { RectAlign::TOP_START };
         Popup::from_toggle_button_response(&resp)
             .id(popup_id)
-            .align(align)
+            .align(RectAlign::BOTTOM_START)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .frame(popup_frame(ui, Margin::same(10), tokens))
             .show(|ui| {
@@ -1177,20 +887,12 @@ fn line_style_popover(ui: &mut Ui, opts: &mut WorldLineOptions, visual_editing: 
                         }
                     }
                 });
-
-                if !studio {
-                    widgets::hairline(ui);
-                    line_arrows_body(ui, opts, tokens);
-                }
             });
     } else {
         Popup::close_id(ui.ctx(), popup_id);
     }
     if !shown {
         forget_rects(ui.ctx(), LINE_STYLE_POPUP_IDS.iter().copied());
-        if !studio {
-            forget_rects(ui.ctx(), LINE_ARROW_POPUP_IDS.iter().copied());
-        }
     }
 }
 
@@ -1265,12 +967,11 @@ fn line_arrows_body(ui: &mut Ui, opts: &mut WorldLineOptions, tokens: &Tokens) {
     row(ui, "Concavity", &mut opts.arrow_concavity, 0.0..=100.0, "%", "world.line.arrowConcavity", "Arrowhead concavity");
 }
 
-fn fill_options_row(app: &mut PhotocraftApp, ui: &mut Ui, visual_editing: bool, studio: bool, tokens: &Tokens) {
-    let tol_text = if studio { "Tolerance" } else { "Tol" };
-    let tol_label = ui.add(egui::Label::new(RichText::new(tol_text).size(11.5).color(tokens.text_dim)).selectable(false));
+fn fill_options_row(app: &mut PhotocraftApp, ui: &mut Ui, visual_editing: bool, tokens: &Tokens) {
+    let tol_label = ui.add(egui::Label::new(RichText::new("Tolerance").size(11.5).color(tokens.text_dim)).selectable(false));
     let mut tol_f = f32::from(app.ui.world.fill_tolerance);
     let spec = SliderSpec { label: "Fill tolerance", min: 0.0, max: 255.0, curve: None, reset: Some(32.0), wheel_step: Some(1.0), enabled: visual_editing };
-    let s_resp = paint_horizontal_slider(ui, ui.scope_id().with("world-fill-tol"), if studio { 76.0 } else { 70.0 }, &mut tol_f, spec, tokens);
+    let s_resp = paint_horizontal_slider(ui, ui.scope_id().with("world-fill-tol"), 76.0, &mut tol_f, spec, tokens);
     if s_resp.changed() {
         app.ui.world.fill_tolerance = tol_f.round().clamp(0.0, 255.0) as u8;
     }
@@ -1281,9 +982,8 @@ fn fill_options_row(app: &mut PhotocraftApp, ui: &mut Ui, visual_editing: bool, 
     remember(ui, "world.fill.tolerance", &s_resp.union(d_resp));
 
     widgets::vline(ui, 18.0);
-    let exp_text = if studio { "Expand" } else { "Exp" };
     let exp_label = ui
-        .add(egui::Label::new(RichText::new(exp_text).size(11.5).color(tokens.text_dim)).selectable(false))
+        .add(egui::Label::new(RichText::new("Expand").size(11.5).color(tokens.text_dim)).selectable(false))
         .on_hover_text("Expand fill under anti-aliased outlines (0-2 px)");
     let exp_resp = ui
         .add_enabled(visual_editing, egui::DragValue::new(&mut app.ui.world.fill_expand).range(0..=2).speed(0.1).suffix(" px"))
@@ -1291,14 +991,12 @@ fn fill_options_row(app: &mut PhotocraftApp, ui: &mut Ui, visual_editing: bool, 
         .accessible_name("Fill expand pixels");
     remember(ui, "world.fill.expand", &exp_resp);
 
-    if studio {
-        widgets::vline(ui, 18.0);
-        let aa_resp = ui
-            .add_enabled_ui(visual_editing, |ui| widgets::checkbox(ui, &mut app.ui.world.fill_anti_alias, "AA"))
-            .inner
-            .on_hover_text("Anti-alias: smooth fill edges");
-        remember(ui, "world.fill.antiAlias", &aa_resp);
-    }
+    widgets::vline(ui, 18.0);
+    let aa_resp = ui
+        .add_enabled_ui(visual_editing, |ui| widgets::checkbox(ui, &mut app.ui.world.fill_anti_alias, "AA"))
+        .inner
+        .on_hover_text("Anti-alias: smooth fill edges");
+    remember(ui, "world.fill.antiAlias", &aa_resp);
 
     widgets::vline(ui, 18.0);
     let all_resp = ui
@@ -1330,11 +1028,23 @@ fn preset_dropdown_button(app: &mut PhotocraftApp, ui: &mut Ui, max_width: f32, 
     }
 }
 
-fn f5_settings_button(app: &mut PhotocraftApp, ui: &mut Ui, idle: bool, visual_editing: bool, tokens: &Tokens) {
+fn brush_settings_label(canvas_w: f32) -> &'static str {
+    if canvas_w >= 860.0 {
+        "Brush Settings (F5)"
+    } else if canvas_w >= 740.0 {
+        "Brush Settings"
+    } else {
+        "Settings"
+    }
+}
+
+fn f5_settings_button(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32, idle: bool, visual_editing: bool, tokens: &Tokens) {
     let open = app.ui.panels.brush_settings;
-    let resp = paint_pill_button(ui, "F5", open, visual_editing, tokens);
+    let label = brush_settings_label(canvas_w);
+    let tip = if open { "Close Brush Settings (F5)" } else { "Open Brush Settings (F5)" };
+    let resp = paint_pill_button(ui, label, open, visual_editing, tokens);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, visual_editing, open, "Brush Settings"));
-    let resp = attach_tooltip(resp, "Open Brush Settings (F5)", visual_editing);
+    let resp = attach_tooltip(resp, tip, visual_editing);
     remember(ui, "world.brush.settings", &resp);
     if visual_editing && resp.clicked() && idle {
         app.ui.panels.brush_settings = !open;
@@ -1381,11 +1091,26 @@ fn percent_field(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, vis
     remember(ui, control_id, &resp);
 }
 
-fn paint_lock_width_toggle(ui: &mut Ui, locked: bool, enabled: bool, tokens: &Tokens) -> bool {
-    let size = vec2(72.0, CONTROL_HEIGHT);
+fn lock_width_label(locked: bool, compact: bool) -> &'static str {
+    match (locked, compact) {
+        (true, false) => "Size: Canvas",
+        (false, false) => "Size: Screen",
+        (true, true) => "Canvas",
+        (false, true) => "Screen",
+    }
+}
+
+fn paint_lock_width_toggle(ui: &mut Ui, locked: bool, compact: bool, enabled: bool, tokens: &Tokens) -> bool {
+    let label = lock_width_label(locked, compact);
+    let font = FontId::proportional(11.0);
+    let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), tokens.text).size().x;
+    let pad_l = 6.0;
+    let icon_w = 12.0;
+    let gap = 4.0;
+    let pad_r = 7.0;
+    let size = vec2(pad_l + icon_w + gap + text_w + pad_r, CONTROL_HEIGHT);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let label = if locked { "Canvas" } else { "Screen" };
     if ui.is_rect_visible(rect) {
         let (fill, border, ink) = if !enabled {
             (tokens.field, tokens.card_border, tokens.text_faint)
@@ -1399,16 +1124,17 @@ fn paint_lock_width_toggle(ui: &mut Ui, locked: bool, enabled: bool, tokens: &To
             (tokens.field, tokens.field_border, tokens.text)
         };
         ui.painter().rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
-        let icon_rect = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top()), vec2(12.0, rect.height()));
+        let icon_rect = Rect::from_min_size(pos2(rect.left() + pad_l, rect.top()), vec2(icon_w, rect.height()));
         icons::paint(ui, icon_rect, if locked { "lock" } else { "lock-open" }, 11.5, ink);
-        ui.painter().text(pos2(icon_rect.right() + 4.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), ink);
+        ui.painter().text(pos2(icon_rect.right() + gap, rect.center().y), Align2::LEFT_CENTER, label, font, ink);
     }
+    let accessible = if locked { "Size: Canvas" } else { "Size: Screen" };
     let tip = if locked {
-        "Canvas width lock: stroke stays fixed in canvas coordinates while zooming. Click for Screen width."
+        "Stroke size locked to canvas: width stays fixed on the artwork as you zoom. Click for Size: Screen."
     } else {
-        "Screen width: stroke stays the same size on screen while zooming. Click to lock to Canvas width."
+        "Stroke size matches screen: width stays the same size on your monitor as you zoom. Click for Size: Canvas."
     };
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, locked, label));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, locked, accessible));
     let resp = attach_tooltip(resp, tip, enabled);
     remember(ui, "world.brush.lockWidth", &resp);
     remember(ui, "world.lockWidth", &resp);
@@ -1720,14 +1446,7 @@ fn hud_bookmarks_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, bookmarks: &
     }
 }
 
-fn transport_pill(
-    app: &mut PhotocraftApp,
-    ctx: &Context,
-    canvas_rect: Rect,
-    transport: &ActiveTransport,
-    simple_rect: Option<Rect>,
-    spatial_rect: Rect,
-) -> Rect {
+fn transport_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect, transport: &ActiveTransport, spatial_rect: Rect) -> Rect {
     let default_w: f32 = match transport {
         ActiveTransport::Review(_) => 440.0,
         ActiveTransport::Tour { .. } => 330.0,
@@ -1736,14 +1455,8 @@ fn transport_pill(
     let est_w = ctx.data(|d| d.get_temp::<f32>(Id::unique(TRANSPORT_WIDTH_ID))).unwrap_or(default_w).max(default_w);
     let cx = canvas_rect.center().x;
     let half = est_w * 0.5 + 8.0;
-    let collides_left = simple_rect.is_some_and(|r| r.right() > cx - half);
     let collides_right = spatial_rect.left() < cx + half;
-    let bottom_y = if collides_left || collides_right {
-        let lowest = simple_rect.map_or(spatial_rect.top(), |r| r.top().min(spatial_rect.top()));
-        (lowest - 8.0).max(canvas_rect.top() + 52.0)
-    } else {
-        canvas_rect.bottom() - 10.0
-    };
+    let bottom_y = if collides_right { (spatial_rect.top() - 8.0).max(canvas_rect.top() + 52.0) } else { canvas_rect.bottom() - 10.0 };
 
     let dock_visible = is_right_dock_visible(app);
     let anchor =
@@ -2060,26 +1773,23 @@ pub(super) fn disconnected_or_empty_state(app: &mut PhotocraftApp, ui: &mut Ui) 
     if !app.session.worlds.connected() {
         forget_rect(ui.ctx(), "world.empty.gallery");
         if !app.ui.world.canvas_gallery_open {
-            forget_rects(ui.ctx(), ["world.name", "komaphone.world.create", "world.local"]);
+            forget_rects(ui.ctx(), ["world.name", "komaphone.world.create"]);
         }
         disconnected_card(app, ui, &tokens);
     } else {
-        forget_rects(ui.ctx(), ["world.disconnected.signIn", "world.disconnected.localCanvases"]);
+        forget_rect(ui.ctx(), "world.disconnected.signIn");
         empty_canvas_card(app, ui, &tokens);
     }
 }
 
 fn disconnected_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     let primary_stroke = if tokens.bevel { tokens.field_border } else { tokens.primary_bg };
-    let visual_enabled = !app.ui.world.has_stranded_draft();
-    centered_card(ui, 420.0, 216.0, tokens, |ui, inner_w| {
+    centered_card(ui, 420.0, 176.0, tokens, |ui, inner_w| {
         ui.add(egui::Label::new(RichText::new("Sign in to open Shared Canvases").size(17.0).strong().color(tokens.text)).wrap().selectable(false));
         ui.add(
             egui::Label::new(
-                RichText::new(
-                    "Sign in with Google to create or collaborate on shared deep-zoom canvases. Your Local Infinite Canvases remain available offline anytime.",
-                )
-                .color(tokens.text_dim),
+                RichText::new("Sign in with Google to create or collaborate on shared deep-zoom canvases. Solo Drawing remains available offline anytime.")
+                    .color(tokens.text_dim),
             )
             .wrap()
             .selectable(false),
@@ -2096,26 +1806,13 @@ fn disconnected_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
         if sign_in_resp.clicked() {
             open_sign_in_gate(app, Some(PostSignInTarget::SharedCanvases), None);
         }
-        let local_resp = ui.add_enabled(
-            visual_enabled,
-            egui::Button::new(RichText::new("Open Local Infinite Canvases (offline)").color(tokens.text))
-                .fill(tokens.field)
-                .stroke(Stroke::new(1.0, tokens.field_border))
-                .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                .min_size(vec2(inner_w, 30.0)),
-        );
-        remember(ui, "world.disconnected.localCanvases", &local_resp);
-        if local_resp.clicked() && !app.ui.world.unfinished() {
-            app.ui.world.open = false;
-            crate::komaphone_canvas::open(app);
-        }
     });
 }
 
 fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     let primary_stroke = if tokens.bevel { tokens.field_border } else { tokens.primary_bg };
     let visual_enabled = !app.ui.world.has_stranded_draft();
-    centered_card(ui, 440.0, 248.0, tokens, |ui, inner_w| {
+    centered_card(ui, 440.0, 210.0, tokens, |ui, inner_w| {
         ui.add(egui::Label::new(RichText::new("Choose or create a Shared Canvas").size(17.0).strong().color(tokens.text)).wrap().selectable(false));
         ui.add(
             egui::Label::new(RichText::new("Open an existing canvas, start a new one with friends, or accept an invitation.").color(tokens.text_dim))
@@ -2171,21 +1868,6 @@ fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
         if submit_create && visual_enabled {
             create_canvas(app);
         }
-        let local_resp = ui.add_enabled(
-            visual_enabled,
-            egui::Button::new(RichText::new("Local Infinite Canvases").color(tokens.text))
-                .fill(tokens.field)
-                .stroke(Stroke::new(1.0, tokens.field_border))
-                .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                .min_size(vec2(inner_w, 28.0)),
-        );
-        if !app.ui.world.canvas_gallery_open {
-            remember(ui, "world.local", &local_resp);
-        }
-        if local_resp.clicked() && !app.ui.world.unfinished() {
-            app.ui.world.open = false;
-            crate::komaphone_canvas::open(app);
-        }
     });
 }
 
@@ -2239,6 +1921,7 @@ pub(super) fn forget_hud_controls(ctx: &Context) {
             "world.activeName",
             "world.syncPill",
             "world.unseenBadge",
+            "world.revision",
             "world.peers",
             "world.share",
             "world.peerLabels",
@@ -2247,10 +1930,8 @@ pub(super) fn forget_hud_controls(ctx: &Context) {
             "world.toast",
             "world.toast.dismiss",
             "world.disconnected.signIn",
-            "world.disconnected.localCanvases",
             "world.empty.gallery",
             "world.name",
-            "world.local",
             "world.return",
             "world.invitePreview.join",
             "world.invitePreview.cancel",
@@ -2270,7 +1951,6 @@ pub(super) fn forget_canvas_controls(ctx: &Context) {
     forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
     forget_line_controls(ctx);
     forget_rects(ctx, TRANSPORT_IDS.iter().copied());
-    forget_blender_controls(ctx);
     forget_hud_layer_popover_controls(ctx);
     forget_rects(
         ctx,
@@ -2299,13 +1979,6 @@ pub(super) fn forget_canvas_controls(ctx: &Context) {
     );
     Popup::close_id(ctx, Id::unique(HUD_LAYERS_POPUP_ID));
     Popup::close_id(ctx, Id::unique(HUD_BOOKMARKS_POPUP_ID));
-}
-
-fn forget_blender_controls(ctx: &Context) {
-    forget_rects(ctx, BLENDER_PRESET_BUTTONS.iter().map(|(_, id, _)| *id));
-    forget_rect(ctx, "world.blender.tune");
-    forget_rects(ctx, BLENDER_TUNE_CONTROL_IDS.iter().copied());
-    Popup::close_id(ctx, Id::unique(BLENDER_TUNE_POPUP_ID));
 }
 
 fn forget_line_controls(ctx: &Context) {
@@ -2447,17 +2120,6 @@ fn compute_sync_info(app: &PhotocraftApp, tokens: &Tokens) -> SyncInfo {
     };
 
     SyncInfo { pill_label, dot_color, full_status, pending, has_conflict, active_canvas }
-}
-
-fn blender_short_label(preset_name: &str) -> &str {
-    match preset_name {
-        "Blender Blur" => "Blur",
-        "Blender Basic" => "Basic",
-        "Blender Knife Edge" => "Knife",
-        "Blender Textured Soft" => "Soft",
-        "Blender Rake" => "Rake",
-        _ => preset_name,
-    }
 }
 
 fn format_speed(speed: f64) -> String {

@@ -4,8 +4,8 @@
 //! Invite codes and tokens are masked on entry and never logged (`HIC-09`).
 use super::{PhotocraftApp, Tokens, Value, button, json, panels, remember, run, scene};
 use crate::komaphone_workspace::forget_rects;
-use egui::{Align, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_primary_button, matte_primary_button_enabled, matte_secondary_button, paint_segment};
+use egui::{Align, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_primary_button, matte_primary_button_enabled, matte_secondary_button};
 
 const MIN_CARD_WIDTH: f32 = 164.0;
 const GRID_GAP: f32 = 10.0;
@@ -13,9 +13,8 @@ const CARD_HEIGHT: f32 = 150.0;
 const GRID_VIRTUALIZE_ROW_THRESHOLD: usize = 6;
 const MAX_INVITE_INPUT_CHARS: usize = 3072;
 
-const GALLERY_UNIQUE_IDS: [&str; 8] = [
+const GALLERY_UNIQUE_IDS: [&str; 7] = [
     "world.canvasGallery.close",
-    "world.gallery.shared",
     "world.section.trash",
     "world.section.accept",
     "world.invitation",
@@ -61,7 +60,6 @@ pub(super) fn forget_modal_rects(ctx: &egui::Context) {
         ctx,
         [
             "world.return",
-            "world.local",
             "world.name",
             "world.section.restore",
             "world.disconnected.signIn",
@@ -94,7 +92,6 @@ pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
 #[derive(Default)]
 struct GalleryHeaderActions {
     close: bool,
-    open_local: bool,
     open_solo: bool,
 }
 
@@ -110,7 +107,7 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ui.set_width((modal_w - 32.0).max(240.0));
         ui.spacing_mut().item_spacing.y = 8.0;
 
-        gallery_header(ui, modal_w, idle, &tokens, &mut actions);
+        gallery_header(ui, idle, &tokens, &mut actions);
         crate::widgets::hairline(ui);
 
         if !app.session.worlds.connected() {
@@ -147,11 +144,7 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         actions.close = true;
     }
 
-    if actions.open_local && idle && !app.ui.world.unfinished() {
-        app.ui.world.canvas_gallery_open = false;
-        app.ui.world.open = false;
-        crate::komaphone_canvas::open(app);
-    } else if actions.open_solo && idle && !app.ui.world.unfinished() {
+    if actions.open_solo && idle && !app.ui.world.unfinished() {
         app.ui.world.canvas_gallery_open = false;
         crate::komaphone_workspace::open_workroom(app);
     } else if actions.close {
@@ -159,36 +152,10 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-fn gallery_header(ui: &mut egui::Ui, modal_w: f32, idle: bool, tokens: &Tokens, actions: &mut GalleryHeaderActions) {
+fn gallery_header(ui: &mut egui::Ui, idle: bool, tokens: &Tokens, actions: &mut GalleryHeaderActions) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add(egui::Label::new(RichText::new("Canvases").font(crate::theme::semibold(15.5)).color(tokens.text)).selectable(false));
-
-        let local_label = if modal_w < 540.0 { "Local" } else { "Local Infinite Canvases" };
-        let font = FontId::proportional(11.5);
-        let shared_w = ui.painter().layout_no_wrap("Shared".to_owned(), font.clone(), tokens.text).size().x + 18.0;
-        let local_w = ui.painter().layout_no_wrap(local_label.to_owned(), font, tokens.text).size().x + 18.0;
-        let pill_w = shared_w + local_w + 5.0;
-        let (outer, outer_resp) = ui.allocate_exact_size(vec2(pill_w, 24.0), Sense::hover());
-        let inner = outer.shrink(2.0);
-        let shared_rect = Rect::from_min_size(inner.min, vec2(shared_w, inner.height()));
-        let local_rect = Rect::from_min_max(pos2(shared_rect.right() + 1.0, inner.top()), inner.max);
-        let shared_resp = ui.interact(shared_rect, outer_resp.id.with("shared"), Sense::click());
-        let local_resp = ui.interact(local_rect, outer_resp.id.with("local"), if idle { Sense::click() } else { Sense::hover() });
-        if ui.is_rect_visible(outer) {
-            ui.painter().rect(outer, CornerRadius::same(CONTROL_RADIUS), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
-            paint_segment(ui, shared_rect, &shared_resp, "Shared", true, true, tokens);
-            paint_segment(ui, local_rect, &local_resp, local_label, false, idle, tokens);
-        }
-        shared_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, true, "Shared Canvases"));
-        local_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, idle, false, "Local Infinite Canvases"));
-        let local_resp = local_resp.on_hover_text("Open Local Infinite Canvases (offline)");
-        let local_resp = if idle { local_resp.on_hover_cursor(CursorIcon::PointingHand) } else { local_resp };
-        remember(ui, "world.gallery.shared", &shared_resp);
-        remember(ui, "world.local", &local_resp);
-        if idle && local_resp.clicked() {
-            actions.open_local = true;
-        }
+        ui.add(egui::Label::new(RichText::new("Shared Canvases").font(crate::theme::semibold(15.5)).color(tokens.text)).selectable(false));
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;

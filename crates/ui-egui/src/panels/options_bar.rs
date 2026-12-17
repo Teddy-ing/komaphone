@@ -143,7 +143,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         if matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser) {
                             crate::symmetry_ui::menu(app, ui);
                         }
-                        if tool == Tool::Brush && b.smudge.is_some() {
+                        if !crate::komaphone_workspace::hides_blender_ui(app) && tool == Tool::Brush && b.smudge.is_some() {
                             widgets::vline(ui, 22.0);
                             let badge = ui
                                 .add(egui::Button::new(RichText::new("Blender").color(t.accent).size(11.5)).selected(true))

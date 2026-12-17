@@ -40,9 +40,18 @@ impl std::fmt::Debug for RedactedInput {
     }
 }
 
+fn default_studio_mode() -> bool {
+    true
+}
+
+fn deserialize_studio_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let _legacy = bool::deserialize(deserializer)?;
+    Ok(true)
+}
+
 /// Serializable view state, embedded in `UiState`. Native Komaphone enables the workspace;
 /// reusable editor hosts retain their existing layout until they explicitly select it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceState {
     pub enabled: bool,
@@ -74,8 +83,9 @@ pub struct WorkspaceState {
     /// document while `home_open` is true immediately transitions into Solo Drawing.
     #[serde(skip)]
     pub last_active_doc: Option<photocraft_doc::DocId>,
-    /// Adaptive drawing chrome mode: `false` = Simple Mode (default), `true` = Studio Mode.
-    #[serde(default)]
+    /// Legacy adaptive drawing chrome flag. Komaphone is Studio-only; older persisted states
+    /// storing `false` deserialize safely and always resolve to `true`.
+    #[serde(default = "default_studio_mode", deserialize_with = "deserialize_studio_mode")]
     pub studio_mode: bool,
     /// Active Studio Mode right-sidebar top tab: `false` = Color, `true` = Swatches.
     #[serde(default)]
@@ -83,6 +93,28 @@ pub struct WorkspaceState {
     /// Krita-style right-click Quick Wheel state and persisted recent colors / favorites.
     #[serde(default)]
     pub quick_wheel: crate::komaphone_quick_wheel::QuickWheelState,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            drafts_open: false,
+            rename_layer: None,
+            rename_document: None,
+            layer_name: String::new(),
+            properties_open: false,
+            home_open: false,
+            saving_to_gallery: false,
+            quick_join: RedactedInput::default(),
+            quick_join_error: None,
+            home_gallery_requested: false,
+            last_active_doc: None,
+            studio_mode: true,
+            studio_swatches_tab: false,
+            quick_wheel: crate::komaphone_quick_wheel::QuickWheelState::default(),
+        }
+    }
 }
 
 /// Tools deliberately visible without a flyout or a keyboard shortcut.
@@ -202,7 +234,6 @@ const HEADER_ONLY_CONTROL_IDS: &[&str] = &[
     "workspace.workroom",
     "workspace.room",
     "workspace.gallery",
-    "workspace.canvases",
     "workspace.worlds",
     "komaphone.project.new",
     "workspace.saveToGallery",
@@ -236,6 +267,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if ui.ctx().data(|data| data.get_temp::<Tokens>(egui::Id::unique("photocraft-theme"))).is_none() {
         PhotocraftApp::setup_context(ui.ctx(), app.ui.theme);
     }
+    app.ui.komaphone.studio_mode = true;
     sync_home_state(app);
     if crate::komaphone_rooms::is_lobby_active(app) {
         crate::komaphone_home::forget_home_controls(ui.ctx());
@@ -318,38 +350,78 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             close_quick_wheel_if_open(app, ui.ctx());
         }
     }
-    crate::komaphone_studio::forget_mode_controls(ui.ctx(), app.ui.komaphone.studio_mode);
-    if !app.ui.komaphone.studio_mode {
-        crate::komaphone_studio::simple_options_bar(app, ui);
-        footer(app, ui);
-        crate::komaphone_studio::simple_tools_rail(app, ui);
-        crate::komaphone_studio::simple_sidebar(app, ui);
-    } else {
-        if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && app.ui.transform.is_none() {
-            crate::komaphone_studio::studio_options_bar(app, ui);
-        } else {
-            panels::options_bar(app, ui);
-        }
-        footer(app, ui);
-        crate::komaphone_studio::studio_tools_rail(app, ui);
-        crate::komaphone_studio::studio_sidebar(app, ui);
+    if !editing_in_progress(app) {
+        sanitize_komaphone_brush(app);
     }
+    if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && app.ui.transform.is_none() {
+        crate::komaphone_studio::studio_options_bar(app, ui);
+    } else {
+        panels::options_bar(app, ui);
+    }
+    footer(app, ui);
+    crate::komaphone_studio::studio_tools_rail(app, ui);
+    crate::komaphone_studio::studio_sidebar(app, ui);
     drafts_window(app, ui.ctx());
     properties_window(app, ui.ctx());
 }
 
-/// Ensure `app.ui.tool` is represented in the active Workroom rail (`SIMPLE_TOOLS` in Simple Mode,
-/// `TOOLS` in Studio Mode) so returning from Advanced workspace never leaves an unsupported tool's
-/// options bar orphaned with zero rail highlight.
+/// Returns `true` when `preset` belongs to the hidden `Blenders` group or enables Color Smudge.
+pub(crate) fn is_blender_preset(preset: &photocraft_paint::BrushPreset) -> bool {
+    preset.group.eq_ignore_ascii_case("Blenders") || preset.brush.smudge.is_some()
+}
+
+/// Returns `true` when Komaphone is currently presenting its drawing shell (Solo, Party, or
+/// Shared Canvas) rather than the upstream `Advanced` workspace.
+pub(crate) fn hides_blender_ui(app: &PhotocraftApp) -> bool {
+    app.ui.komaphone.enabled || app.ui.world.open
+}
+
+/// Maps any saved or active Color Smudge / Blender tool or preset cleanly back to `Brush` while
+/// inside Komaphone. Leaves the `Advanced` workspace untouched.
+pub(crate) fn sanitize_komaphone_brush(app: &mut PhotocraftApp) {
+    if !hides_blender_ui(app) {
+        return;
+    }
+    if app.ui.tool == Tool::Smudge {
+        crate::tool_memory::select(app, Tool::Brush);
+        crate::paint_mouse::sync_tool_brush(app);
+    }
+    let has_blender_preset = app
+        .session
+        .tools
+        .current_preset
+        .as_deref()
+        .is_some_and(|name| app.session.tools.presets.iter().any(|p| p.name.eq_ignore_ascii_case(name) && is_blender_preset(p)));
+    if app.session.tools.brush.smudge.is_some() || has_blender_preset {
+        if has_blender_preset
+            && let Some(fallback) =
+                app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case("Hard Round") && !is_blender_preset(p)).map(|p| p.name.clone())
+            && app.run("tools.setBrush", json!({ "preset": fallback })).is_ok()
+        {
+            return;
+        }
+        let before = app.session.tools.brush.clone();
+        let mut after = before.clone();
+        after.smudge = None;
+        if before != after {
+            crate::brush_panel::commit(app, &before, &after);
+        }
+        if has_blender_preset {
+            app.session.tools.current_preset = None;
+        }
+    }
+}
+
+/// Ensure `app.ui.tool` is represented in the Studio Workroom rail (`TOOLS`) and carries no
+/// Blender/smudge state, so returning from `Advanced` never leaves an unsupported tool active.
 pub(crate) fn ensure_workroom_tool(app: &mut PhotocraftApp) {
-    let valid = if app.ui.komaphone.studio_mode {
-        TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool)
-    } else {
-        crate::komaphone_studio::SIMPLE_TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool)
-    };
+    app.ui.komaphone.studio_mode = true;
+    let valid = TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool);
     if !valid {
         crate::tool_memory::select(app, Tool::Brush);
     }
+    crate::paint_mouse::sync_tool_brush(app);
+    sanitize_komaphone_brush(app);
 }
 
 /// A discoverable route back from the unchanged Advanced editor.
@@ -578,11 +650,6 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     if response.clicked() {
                         crate::komaphone_gallery::open(app);
                     }
-                    let response = ui.button("Local Canvases").on_hover_text("Open Local Infinite Canvases (offline)");
-                    remember(ui, "workspace.canvases", &response);
-                    if response.clicked() {
-                        crate::komaphone_canvas::open(app);
-                    }
                     let response = ui.button("Shared Canvases");
                     remember(ui, "workspace.worlds", &response);
                     if response.clicked() {
@@ -652,9 +719,6 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
             right_ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
             crate::komaphone_account::pill(app, &mut right_ui);
-            if !app.ui.gallery.open {
-                crate::komaphone_studio::mode_toggle(app, &mut right_ui);
-            }
             let right_start = right_ui.cursor().right();
             let drag_l = (left_end + 4.0).min(right_start);
             let drag_r = (right_start - 4.0).max(drag_l);
@@ -925,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn solo_header_fits_1280x720_with_mode_toggle_account_pill_and_captions() {
+    fn solo_header_fits_1280x720_with_account_pill_and_captions() {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let caption_left_edge = 1280.0 - crate::titlebar::BUTTON_WIDTH * 3.0 - 6.0;
         for signed_in in [false, true] {
@@ -950,8 +1014,9 @@ mod tests {
                 .textures_delta
                 .clear();
             }
+            assert!(control_rect(&ctx, "komaphone.mode.toggle").is_none(), "Simple/Studio toggle must be removed");
+            assert!(control_rect(&ctx, "workspace.canvases").is_none(), "Local Canvases header button must be removed");
             let mut ids: Vec<&str> = HEADER_ONLY_CONTROL_IDS.to_vec();
-            ids.push("komaphone.mode.toggle");
             ids.push("account.pill");
             let rects: Vec<(&str, egui::Rect)> =
                 ids.iter().map(|id| (*id, control_rect(&ctx, id).unwrap_or_else(|| panic!("missing header rect {id} (signed_in={signed_in})")))).collect();
@@ -969,18 +1034,39 @@ mod tests {
     }
 
     #[test]
-    fn ensure_workroom_tool_respects_simple_and_studio_modes() {
+    fn studio_only_deserializes_legacy_studio_mode_false_and_sanitizes_blender() {
+        let legacy: super::WorkspaceState = serde_json::from_value(json!({"enabled": true, "studio_mode": false})).unwrap();
+        assert!(legacy.studio_mode, "legacy studio_mode=false must resolve to Studio");
+        let missing: super::WorkspaceState = serde_json::from_value(json!({"enabled": true})).unwrap();
+        assert!(missing.studio_mode, "missing studio_mode must default to Studio");
+
         let mut app = PhotocraftApp::new(Session::new(), Services::default());
         app.ui.komaphone.enabled = true;
-        app.ui.komaphone.studio_mode = true;
+        app.ui.komaphone.studio_mode = false;
         app.ui.tool = Tool::Lasso;
         ensure_workroom_tool(&mut app);
-        assert_eq!(app.ui.tool, Tool::Lasso, "Studio Mode retains Lasso");
-        app.ui.komaphone.studio_mode = false;
-        ensure_workroom_tool(&mut app);
-        assert_eq!(app.ui.tool, Tool::Brush, "Simple Mode maps unsupported Lasso to Brush");
+        assert!(app.ui.komaphone.studio_mode, "Komaphone is always Studio-only");
+        assert_eq!(app.ui.tool, Tool::Lasso, "Studio rail retains Lasso");
+
         app.ui.tool = Tool::MagicWand;
         ensure_workroom_tool(&mut app);
         assert_eq!(app.ui.tool, Tool::Brush);
+
+        app.ui.tool = Tool::Smudge;
+        ensure_workroom_tool(&mut app);
+        assert_eq!(app.ui.tool, Tool::Brush, "Smudge must map cleanly back to Brush in Komaphone");
+
+        app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
+        assert!(app.session.tools.brush.smudge.is_some());
+        ensure_workroom_tool(&mut app);
+        assert_eq!(app.ui.tool, Tool::Brush);
+        assert!(app.session.tools.brush.smudge.is_none(), "Blender preset smudge must be cleared in Komaphone");
+        assert_eq!(app.session.tools.current_preset.as_deref(), Some("Hard Round"));
+
+        // Advanced workspace retains Blender presets untouched.
+        app.ui.komaphone.enabled = false;
+        app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
+        super::sanitize_komaphone_brush(&mut app);
+        assert!(app.session.tools.brush.smudge.is_some(), "Advanced workspace must keep Blender brush untouched");
     }
 }

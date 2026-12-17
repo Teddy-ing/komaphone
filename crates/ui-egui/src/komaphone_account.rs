@@ -1,8 +1,9 @@
 //! Decoupled Google Sign-In / Account Pill and Inline Sign-In Gate.
 //! All account and room mutations use the existing engine command seam.
+use crate::PhotocraftApp;
 use crate::komaphone_workspace::{forget_rect, remember};
-use crate::{PhotocraftApp, theme::Tokens};
-use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use crate::theme::{self, ThemeKind, Tokens};
+use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -210,8 +211,20 @@ fn popover_id() -> egui::Id {
     egui::Id::unique("komaphone-account-popover")
 }
 
-/// Persistent top-right Google Sign-In / Account Pill rendered consistently across
-/// Home Hub, Solo Drawing, Gallery, and Shared Canvases.
+fn theme_hover_id() -> egui::Id {
+    egui::Id::unique("komaphone-account-theme-hover")
+}
+
+fn forget_popover_controls(ctx: &egui::Context) {
+    forget_rect(ctx, "account.popover.signIn");
+    for kind in ThemeKind::ALL {
+        forget_rect(ctx, &format!("account.theme.{}", kind.id()));
+    }
+    ctx.data_mut(|d| d.remove::<Option<ThemeKind>>(theme_hover_id()));
+}
+
+/// Persistent top-right Account / Theme Pill rendered consistently across
+/// Home Hub, Solo Drawing, Party Game, Gallery, Reveal, and Shared Canvases.
 pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let tokens = Tokens::get(ui.ctx());
     let status = app.session.rooms.status.clone();
@@ -219,8 +232,9 @@ pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
     if status.signing_in {
         egui::Popup::close_id(ui.ctx(), popup_id);
+        forget_popover_controls(ui.ctx());
         app.ui.account.popover_open = false;
-        let response = paint_status_pill(ui, &tokens, "Signing in…", "Signing in…", tokens.accent, false, false)
+        let response = paint_status_pill(ui, &tokens, "Signing in…", "Signing in…", Some(tokens.accent), false, false)
             .on_hover_text("Finish signing in with Google in your browser — click to view or cancel");
         remember(ui, "account.pill", &response);
         remember(ui, "komaphone.account.pill", &response);
@@ -233,34 +247,26 @@ pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
 
     let has_account = status.paired || status.relocation.is_some() || app.session.worlds.connected();
-    if !has_account {
-        egui::Popup::close_id(ui.ctx(), popup_id);
-        app.ui.account.popover_open = false;
-        let response = ui
-            .add(matte_secondary_button(&tokens, "Sign in with Google").min_size(vec2(0.0, 26.0)))
-            .on_hover_text("Sign in with Google for Party Games and Shared Canvases");
-        remember(ui, "account.pill", &response);
-        remember(ui, "komaphone.account.pill", &response);
-        if response.clicked() {
-            open_sign_in_gate(app, None, None);
-        }
-        return;
-    }
-
-    let full_name = status.profile.as_ref().map(|p| p.display_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(if status.relocation.is_some() {
-        "Account move"
-    } else {
-        "Account"
-    });
-    let short_name = truncate_label(full_name, 18);
-    let (status_text, dot_color) = connection_summary(app, &tokens);
     let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let response = paint_status_pill(ui, &tokens, &short_name, full_name, dot_color, true, is_open).on_hover_text(format!("{full_name} · {status_text}"));
+    let response = if has_account {
+        let full_name = status.profile.as_ref().map(|p| p.display_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(if status.relocation.is_some() {
+            "Account move"
+        } else {
+            "Account"
+        });
+        let short_name = truncate_label(full_name, 18);
+        let (status_text, dot_color) = connection_summary(app, &tokens);
+        paint_status_pill(ui, &tokens, &short_name, full_name, Some(dot_color), true, is_open)
+            .on_hover_text(format!("{full_name} · {status_text} (account & theme)"))
+    } else {
+        paint_status_pill(ui, &tokens, "Sign in", "Sign in", None, true, is_open).on_hover_text("Sign in with Google or choose a theme")
+    };
     remember(ui, "account.pill", &response);
     remember(ui, "komaphone.account.pill", &response);
 
     if app.ui.account.modal_open {
         egui::Popup::close_id(ui.ctx(), popup_id);
+        forget_popover_controls(ui.ctx());
         app.ui.account.popover_open = false;
         return;
     }
@@ -271,19 +277,29 @@ pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(12));
 
+    let mut shown = false;
     egui::Popup::from_toggle_button_response(&response)
         .id(popup_id)
         .align(egui::RectAlign::BOTTOM_END)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .frame(popup_frame)
         .show(|ui| {
+            shown = true;
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_min_width(248.0);
-                ui.set_max_width(300.0);
-                account_popover_body(app, ui, &tokens);
+                ui.set_min_width(260.0);
+                ui.set_max_width(304.0);
+                if has_account {
+                    forget_rect(ui.ctx(), "account.popover.signIn");
+                    account_popover_body(app, ui, &tokens);
+                } else {
+                    signed_out_popover_body(app, ui, &tokens);
+                }
             });
         });
 
+    if !shown {
+        forget_popover_controls(ui.ctx());
+    }
     app.ui.account.popover_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 }
 
@@ -292,17 +308,16 @@ fn paint_status_pill(
     tokens: &Tokens,
     display_text: &str,
     accessible_label: &str,
-    dot_color: Color32,
+    dot_color: Option<Color32>,
     show_chevron: bool,
     open: bool,
 ) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
+    let font = FontId::proportional(12.5);
     let galley = ui.painter().layout_no_wrap(display_text.to_owned(), font, tokens.text);
     let pad_x = 9.0;
-    let dot_gap = 7.0;
-    let dot_w = 7.0;
-    let chevron_extra = if show_chevron { 12.0 } else { 0.0 };
-    let width = (pad_x + galley.size().x + dot_gap + dot_w + chevron_extra + pad_x).max(64.0);
+    let dot_extra = if dot_color.is_some() { 14.0 } else { 0.0 };
+    let chevron_extra = if show_chevron { 13.0 } else { 0.0 };
+    let width = (pad_x + galley.size().x + dot_extra + chevron_extra + pad_x).max(64.0);
     let height = 26.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label));
@@ -326,8 +341,10 @@ fn paint_status_pill(
     let text_w = galley.size().x;
     painter.galley(text_pos, galley, tokens.text);
 
-    let dot_center = pos2(rect.left() + pad_x + text_w + dot_gap + dot_w * 0.5, rect.center().y);
-    painter.circle_filled(dot_center, 3.5, dot_color);
+    if let Some(color) = dot_color {
+        let dot_center = pos2(rect.left() + pad_x + text_w + 10.5, rect.center().y);
+        painter.circle_filled(dot_center, 3.5, color);
+    }
 
     if show_chevron {
         let c = pos2(rect.right() - pad_x - 3.5, rect.center().y);
@@ -338,6 +355,123 @@ fn paint_status_pill(
     }
 
     response
+}
+
+fn signed_out_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
+    let meta_color = accessible_card_meta(tokens);
+    ui.label(RichText::new("Not signed in").strong().color(tokens.text));
+    ui.add_space(2.0);
+    ui.label(RichText::new("Solo Drawing works offline anytime.").small().color(meta_color));
+    ui.add_space(8.0);
+    let sign_in = ui.add(matte_primary_button(tokens, "Sign in with Google").min_size(vec2(ui.available_width(), 28.0)));
+    remember(ui, "account.popover.signIn", &sign_in);
+    if sign_in.clicked() {
+        ui.close();
+        open_sign_in_gate(app, None, None);
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+    theme_picker_section(app, ui, tokens);
+}
+
+fn accessible_card_meta(tokens: &Tokens) -> Color32 {
+    tokens.accessible_meta_on(tokens.card)
+}
+
+fn theme_selection_ring(tokens: &Tokens) -> Color32 {
+    if theme::contrast_ratio(tokens.accent, tokens.card) >= 3.0 {
+        tokens.accent
+    } else if theme::contrast_ratio(tokens.accent_border, tokens.card) >= 3.0 {
+        tokens.accent_border
+    } else {
+        tokens.text
+    }
+}
+
+fn theme_picker_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
+    let meta_color = accessible_card_meta(tokens);
+    let ring_color = theme_selection_ring(tokens);
+    let current = app.ui.theme;
+    let prev_hovered = ui.ctx().data(|d| d.get_temp::<Option<ThemeKind>>(theme_hover_id())).flatten();
+    let preview_label = prev_hovered.unwrap_or(current).label();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Theme").size(12.0).strong().color(tokens.text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(preview_label).size(11.0).color(meta_color)).selectable(false).truncate());
+        });
+    });
+    ui.add_space(4.0);
+
+    let mut next_hovered: Option<ThemeKind> = None;
+    let mut picked: Option<ThemeKind> = None;
+    for (group_idx, (heading, options)) in
+        [("Dark", crate::prefs_ui::DARK_THEME_OPTIONS), ("Light", crate::prefs_ui::LIGHT_THEME_OPTIONS)].into_iter().enumerate()
+    {
+        if group_idx > 0 {
+            ui.add_space(5.0);
+        }
+        ui.label(RichText::new(heading).size(10.5).color(meta_color));
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for &(_, kind) in options {
+                let selected = current == kind;
+                let resp = paint_theme_swatch(ui, kind, selected, tokens, ring_color);
+                if resp.hovered() || resp.has_focus() {
+                    next_hovered = Some(kind);
+                }
+                if resp.clicked() {
+                    picked = Some(kind);
+                }
+            }
+        });
+    }
+
+    if next_hovered != prev_hovered {
+        ui.ctx().data_mut(|d| d.insert_temp(theme_hover_id(), next_hovered));
+        ui.ctx().request_repaint();
+    }
+    if let Some(kind) = picked {
+        let ctx = ui.ctx().clone();
+        app.set_theme(&ctx, kind);
+    }
+}
+
+fn paint_theme_swatch(ui: &mut egui::Ui, kind: ThemeKind, selected: bool, tokens: &Tokens, ring_color: Color32) -> egui::Response {
+    let palette = Tokens::for_kind(kind);
+    let label = kind.label();
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let inner = rect.shrink(3.0);
+        painter.rect_filled(inner, CornerRadius::same(2), palette.dock);
+        painter.rect_filled(Rect::from_min_size(inner.min, vec2(inner.width(), 5.0)), CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, palette.chrome);
+        painter.rect_filled(
+            Rect::from_min_size(pos2(inner.left(), inner.top() + 5.0), vec2(5.0, (inner.height() - 5.0).max(0.0))),
+            CornerRadius { nw: 0, ne: 0, sw: 2, se: 0 },
+            palette.card,
+        );
+        painter.circle_filled(inner.right_bottom() - vec2(5.5, 5.5), 2.8, palette.accent);
+        painter.rect_stroke(inner, CornerRadius::same(2), Stroke::new(1.0, palette.card_border), StrokeKind::Inside);
+
+        let outer_stroke = if selected {
+            Stroke::new(2.0, ring_color)
+        } else if resp.hovered() {
+            Stroke::new(1.0, tokens.text_dim)
+        } else {
+            Stroke::new(1.0, tokens.card_border)
+        };
+        painter.rect_stroke(rect.shrink(1.0), CornerRadius::same(3), outer_stroke, StrokeKind::Inside);
+        if resp.has_focus() {
+            painter.rect_stroke(rect.expand(1.0), CornerRadius::same(4), Stroke::new(1.5, ring_color), StrokeKind::Outside);
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
+    let resp = resp.on_hover_text(label).on_hover_cursor(CursorIcon::PointingHand);
+    remember(ui, &format!("account.theme.{}", kind.id()), &resp);
+    resp
 }
 
 fn account_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
@@ -395,6 +529,10 @@ fn account_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tok
                 ui.close();
             }
         });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        theme_picker_section(app, ui, tokens);
         return;
     }
 
@@ -484,9 +622,15 @@ fn account_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tok
         open_sign_in_gate(app, None, None);
     }
 
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(6.0);
+    theme_picker_section(app, ui, tokens);
+
     if status.signed_in {
+        ui.add_space(6.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         if cmd_button(app, ui, tokens, "Sign out", "komaphone.account.signOut", json!({}), false) {
             ui.close();
         }
@@ -499,7 +643,6 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     if !app.ui.account.modal_open {
         forget_rect(ctx, "account.modal.close");
-        forget_rect(ctx, "account.modal.localCanvases");
         return;
     }
 
@@ -507,7 +650,7 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let status = app.session.rooms.status.clone();
     let target = app.ui.account.post_sign_in;
     let gate_notice = app.ui.account.gate_notice.clone();
-    let show_local_fallback = matches!(target, Some(PostSignInTarget::SharedCanvases | PostSignInTarget::DeepLinkInvite));
+    let is_shared_target = matches!(target, Some(PostSignInTarget::SharedCanvases | PostSignInTarget::DeepLinkInvite));
     let sanitized_invite_endpoint = if matches!(target, Some(PostSignInTarget::DeepLinkInvite)) {
         app.ui.world.pending_invite_endpoint.as_deref().and_then(sanitize_endpoint_display)
     } else {
@@ -530,7 +673,6 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     let action_error = app.ui.account.action_error.clone();
     let mut dismiss = false;
-    let mut open_local_canvases = false;
 
     let modal_resp = egui::Modal::new(egui::Id::unique("komaphone-account-gate")).frame(modal_frame).backdrop_color(tokens.scrim).show(ctx, |ui| {
         ui.set_min_width(360.0);
@@ -568,7 +710,7 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             ui.label(RichText::new(notice).color(tokens.text_dim));
         }
-        if show_local_fallback && is_signed_in_or_paired(app) && !app.session.worlds.connected() {
+        if is_shared_target && is_signed_in_or_paired(app) && !app.session.worlds.connected() {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -583,15 +725,6 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ui.separator();
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if show_local_fallback {
-                let local_resp = ui.add(matte_secondary_button(&tokens, "Open Local Infinite Canvases (offline)"));
-                remember(ui, "account.modal.localCanvases", &local_resp);
-                if local_resp.clicked() {
-                    open_local_canvases = true;
-                }
-            } else {
-                forget_rect(ui.ctx(), "account.modal.localCanvases");
-            }
             let close_label = if target.is_some() || status.signing_in { "Cancel" } else { "Close" };
             let close_resp = ui.add(matte_secondary_button(&tokens, close_label));
             remember(ui, "account.modal.close", &close_resp);
@@ -605,20 +738,7 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         dismiss = true;
     }
 
-    if open_local_canvases {
-        let was_deep_link = matches!(app.ui.account.post_sign_in, Some(PostSignInTarget::DeepLinkInvite));
-        app.ui.account.modal_open = false;
-        app.ui.account.post_sign_in = None;
-        app.ui.account.gate_notice = None;
-        app.ui.account.action_error = None;
-        if was_deep_link && !app.session.rooms.status.signing_in {
-            app.ui.world.pending_deep_link = None;
-            app.ui.world.pending_invite_endpoint = None;
-            app.ui.world.accept_code.clear();
-        }
-        app.ui.world.open = false;
-        crate::komaphone_canvas::open(app);
-    } else if dismiss {
+    if dismiss {
         let was_deep_link = matches!(app.ui.account.post_sign_in, Some(PostSignInTarget::DeepLinkInvite));
         app.ui.account.modal_open = false;
         app.ui.account.post_sign_in = None;
@@ -996,7 +1116,7 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(crate::komaphone_workspace::control_rect(&ctx, "account.modal.close").is_some());
-        assert!(crate::komaphone_workspace::control_rect(&ctx, "account.modal.localCanvases").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "account.modal.localCanvases").is_none());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.account.signIn").is_some());
 
         // Closing modal forgets modal-only control rects.
@@ -1065,7 +1185,7 @@ mod tests {
         assert!(!h2.state().ui.account.modal_open);
         assert!(h2.state().ui.world.pending_deep_link.is_some(), "in-flight sign-in keeps pending deep link");
 
-        // 3. Open Local Infinite Canvases (offline) closes gate and opens local canvases.
+        // 3. Sign-in gate omits Local Infinite Canvases UI entry point.
         let mut app3 = test_app();
         app3.ui.world.open = true;
         open_sign_in_gate(&mut app3, Some(PostSignInTarget::SharedCanvases), None);
@@ -1077,34 +1197,78 @@ mod tests {
             app3,
         );
         h3.run_steps(3);
-        h3.get_by_label("Open Local Infinite Canvases (offline)").click();
-        h3.run_steps(2);
-        assert!(!h3.state().ui.account.modal_open);
-        assert!(h3.state().ui.account.post_sign_in.is_none());
-        assert!(!h3.state().ui.world.open);
-        assert!(h3.state().ui.canvas.open);
+        assert!(h3.query_by_label("Open Local Infinite Canvases (offline)").is_none());
+        assert!(crate::komaphone_workspace::control_rect(&h3.ctx, "account.modal.localCanvases").is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn pill_opens_gate_when_signed_out_and_popover_when_paired() {
+    fn pill_opens_theme_popover_when_signed_out_and_account_popover_when_paired() {
         use egui_kittest::kittest::Queryable;
+        use std::sync::{Arc, Mutex};
 
-        // Signed-out click opens gate.
-        let app = test_app();
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 720.0)).build_ui_state(
+        // Signed-out click opens popover with 14 themes + Sign in with Google button.
+        let saved: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let saved_sink = Arc::clone(&saved);
+        let mut app = PhotocraftApp::new(
+            photocraft_engine::Session::new(),
+            crate::Services {
+                save_prefs: Some(Box::new(move |json| {
+                    if let Ok(mut guard) = saved_sink.lock() {
+                        guard.push(json.to_owned());
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        );
+        app.ui.komaphone.enabled = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(
             |ui, app: &mut PhotocraftApp| {
-                egui::CentralPanel::default().show(ui, |ui| pill(app, ui));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| pill(app, ui));
+                });
                 modal(app, ui.ctx());
+                crate::prefs_ui::tick(app, ui.ctx());
             },
             app,
         );
         h.run_steps(2);
-        h.get_by_label("Sign in with Google").click();
-        h.run_steps(2);
-        assert!(h.state().ui.account.modal_open);
+        assert!(!h.state().ui.account.popover_open);
+        h.get_by_label("Sign in").click();
+        h.run_steps(3);
+        assert!(h.state().ui.account.popover_open);
+        assert!(!h.state().ui.account.modal_open);
+        assert!(h.query_by_label("Not signed in").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.popover.signIn").is_some());
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        for kind in ThemeKind::ALL {
+            let id = format!("account.theme.{}", kind.id());
+            let r = crate::komaphone_workspace::control_rect(&h.ctx, &id).unwrap_or_else(|| panic!("missing swatch {id}"));
+            assert!(vp.contains_rect(r), "swatch {id} clipped at 1280x720: {r:?}");
+        }
 
-        // Paired/signed-in paused account pill opens popover with Reconnect & Sign out.
+        // Switching theme updates app state, prefs, and persists via save_prefs while keeping popover open.
+        saved.lock().unwrap().clear();
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, ThemeKind::SolarizedDark.label()).click();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.theme, ThemeKind::SolarizedDark);
+        assert_eq!(h.state().session.prefs().interface.theme.name(), ThemeKind::SolarizedDark.id());
+        assert!(h.state().ui.account.popover_open, "picking a theme keeps popover open for browsing");
+        assert!(
+            saved.lock().unwrap().iter().any(|s| s.contains(ThemeKind::SolarizedDark.id())),
+            "theme change must persist via save_prefs: {:?}",
+            saved.lock().unwrap()
+        );
+
+        // Clicking Sign in with Google inside the popover opens the Sign-In Gate modal and forgets theme rects.
+        h.get_by_label("Sign in with Google").click();
+        h.run_steps(3);
+        assert!(h.state().ui.account.modal_open);
+        assert!(!h.state().ui.account.popover_open);
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.theme.pro").is_none());
+
+        // Paired/signed-in paused account pill opens popover with Reconnect, Sign out, and all 14 themes.
         let mut paired = test_app();
         paired.session.rooms.status = serde_json::from_value(json!({
             "hosted": true,
@@ -1120,18 +1284,45 @@ mod tests {
             }
         }))
         .unwrap();
-        let mut h2 = egui_kittest::Harness::builder().with_size(vec2(1000.0, 720.0)).build_ui_state(
+        let mut h2 = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(
             |ui, app: &mut PhotocraftApp| {
-                egui::CentralPanel::default().show(ui, |ui| pill(app, ui));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| pill(app, ui));
+                });
             },
             paired,
         );
         h2.run_steps(2);
         h2.get_by_label("Maya").click();
-        h2.run_steps(2);
+        h2.run_steps(3);
         assert!(h2.state().ui.account.popover_open);
         assert!(h2.query_by_label("Connection paused").is_some());
         assert!(h2.query_by_label("Reconnect").is_some());
         assert!(h2.query_by_label("Sign out").is_some());
+        for kind in ThemeKind::ALL {
+            assert!(crate::komaphone_workspace::control_rect(&h2.ctx, &format!("account.theme.{}", kind.id())).is_some());
+        }
+    }
+
+    #[test]
+    fn theme_picker_covers_all_14_themes_and_meets_contrast() {
+        let mut seen = std::collections::BTreeSet::new();
+        for &(_, kind) in crate::prefs_ui::DARK_THEME_OPTIONS.iter().chain(crate::prefs_ui::LIGHT_THEME_OPTIONS.iter()) {
+            assert!(seen.insert(kind.id()), "duplicate theme {}", kind.id());
+        }
+        assert_eq!(crate::prefs_ui::DARK_THEME_OPTIONS.len(), 7);
+        assert_eq!(crate::prefs_ui::LIGHT_THEME_OPTIONS.len(), 7);
+        assert_eq!(seen.len(), ThemeKind::ALL.len());
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        for kind in ThemeKind::ALL {
+            assert!(seen.contains(kind.id()), "missing theme {} in picker", kind.id());
+            let tokens = Tokens::for_kind(kind);
+            assert!(theme::contrast_ratio(super::accessible_card_meta(&tokens), tokens.card) >= 4.5, "{kind:?} meta contrast < 4.5");
+            assert!(theme::contrast_ratio(super::theme_selection_ring(&tokens), tokens.card) >= 3.0, "{kind:?} ring contrast < 3.0");
+            app.set_theme(&ctx, kind);
+            assert_eq!(app.ui.theme, kind);
+            assert_eq!(app.session.prefs().interface.theme.name(), kind.id());
+        }
     }
 }

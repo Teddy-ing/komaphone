@@ -38,37 +38,12 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     let mut room_controls = [
         "account.pill",
         "komaphone.account.pill",
+        "account.popover.signIn",
         "account.modal.close",
-        "account.modal.localCanvases",
-        "komaphone.mode.toggle",
-        "komaphone.mode.simple",
-        "komaphone.mode.studio",
-        "simple.slider.size",
-        "simple.slider.opacity",
-        "simple.brush.ink",
-        "simple.brush.marker",
-        "simple.brush.pencil",
-        "simple.brush.soft",
-        "simple.brush.airbrush",
-        "simple.brush.blender",
-        "simple.brush.eraser",
-        "simple.fill.tolerance",
-        "simple.fill.contiguous",
-        "simple.layer.add",
-        "simple.layer.up",
-        "simple.layer.down",
-        "simple.layer.delete",
-        "simple.layer.opacity",
         "studio.brush.size",
         "studio.brush.opacity",
         "studio.brush.hardness",
         "studio.brush.smoothing",
-        "studio.blender.blur",
-        "studio.blender.basic",
-        "studio.blender.knifeEdge",
-        "studio.blender.texturedSoft",
-        "studio.blender.rake",
-        "studio.blender.tune",
         "studio.color.fg",
         "studio.color.bg",
         "studio.color.swap",
@@ -116,8 +91,6 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "workspace.zoom",
         "workspace.dimensions",
         "home.gallery",
-        "home.canvases",
-        "workspace.canvases",
         "home.worlds",
         "home.updates",
         "workspace.worlds",
@@ -128,16 +101,14 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.sync.retry",
         "world.sync.copyRetained",
         "world.unseenBadge",
+        "world.revision",
         "world.peers",
         "world.share",
-        "world.local",
         "world.return",
-        "world.gallery.shared",
         "world.canvasGallery.close",
         "world.shareModal.close",
         "world.empty.gallery",
         "world.disconnected.signIn",
-        "world.disconnected.localCanvases",
         "world.sidebar.toggle",
         "world.dock.tab.layers",
         "world.dock.tab.colors",
@@ -145,7 +116,6 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.dock.openGallery",
         "world.dock.openShare",
         "world.sidebar.signIn",
-        "world.sidebar.localCanvases",
         "world.peerLabels",
         "world.hud.layer",
         "world.hud.bookmarks",
@@ -201,7 +171,6 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.tool.brush",
         "world.tool.pencil",
         "world.tool.eraser",
-        "world.tool.blender",
         "world.tool.fill",
         "world.tool.line",
         "world.tool.eyedropper",
@@ -212,17 +181,6 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.layer.opacity",
         "world.layer.rename",
         "world.layer.rename.input",
-        "world.blender.strength",
-        "world.blender.blurStrength",
-        "world.blender.radius",
-        "world.blender.colorRate",
-        "world.blender.allLayers",
-        "world.blender.tune",
-        "world.blender.preset.blur",
-        "world.blender.preset.basic",
-        "world.blender.preset.knifeEdge",
-        "world.blender.preset.texturedSoft",
-        "world.blender.preset.rake",
         "world.fill.tolerance",
         "world.fill.expand",
         "world.fill.antiAlias",
@@ -463,6 +421,12 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     .into_iter()
     .filter_map(|id| crate::komaphone_workspace::control_rect(ctx, id).map(|rect| (id.to_owned(), json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]))))
     .collect::<serde_json::Map<String, Value>>();
+    for kind in crate::theme::ThemeKind::ALL {
+        let id = format!("account.theme.{}", kind.id());
+        if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+            room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+        }
+    }
     for item in &app.session.gallery.items {
         for id in [format!("gallery.item.{}", item.id.as_str()), format!("gallery.item.{}.{}", item.id.as_str(), if item.draft { "draft" } else { "original" })]
         {
@@ -539,7 +503,6 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     });
     let mut world_ui = json!(app.ui.world);
     world_ui["frameSamples"] = json!(app.ui.world.tools.frame_samples);
-    world_ui["simpleDockOpen"] = json!(app.ui.world.simple_dock_open);
     world_ui["canvasGalleryOpen"] = json!(app.ui.world.canvas_gallery_open);
     world_ui["shareModalOpen"] = json!(app.ui.world.share_modal_open);
     world_ui["rightDockVisible"] = json!(crate::komaphone_world::is_right_dock_visible(app));

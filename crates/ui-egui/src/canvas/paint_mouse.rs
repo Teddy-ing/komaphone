@@ -363,9 +363,16 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         let before = app.session.tools.brush.clone();
         let mut b = before.clone();
+        let filtered_presets: Vec<_>;
+        let presets: &[_] = if crate::komaphone_workspace::hides_blender_ui(app) {
+            filtered_presets = app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).cloned().collect();
+            &filtered_presets
+        } else {
+            &app.session.tools.presets
+        };
         let list = &mut app.ui.brush_picker_list;
         let frame = egui::Frame::popup(ui.style())
-            .show(ui, |ui| crate::brush_picker::body(ui, &mut b, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), list, content));
+            .show(ui, |ui| crate::brush_picker::body(ui, &mut b, presets, app.session.tools.current_preset.as_deref(), list, content));
         let actual_overhead = (frame.response.rect.size() - content).max(chrome_pad);
         ui.ctx().data_mut(|d| d.insert_temp(overhead_id, actual_overhead));
         let picks = frame.inner;
@@ -382,7 +389,7 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if app.ui.world.open && brush_edited {
             app.ui.world.message = None;
             if preset_picked {
-                crate::komaphone_world::on_world_preset_picked(app, &before);
+                crate::komaphone_world::on_world_preset_picked(app);
             } else {
                 crate::komaphone_world::refresh_locked_width_from_brush(app);
             }

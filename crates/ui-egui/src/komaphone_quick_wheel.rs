@@ -26,12 +26,12 @@ use egui::{
     Role, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use photocraft_color::convert::{hsb_to_rgb, rgb_to_hsb};
-use photocraft_engine::paint::{BrushPreset, MAX_BRUSH_SIZE, SmudgeSettings};
+use photocraft_engine::paint::{BrushPreset, MAX_BRUSH_SIZE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::color_panel_ui::{rgb32, set_color, triangle_sv};
-use crate::komaphone_workspace::{forget_rects, remember_rect};
+use crate::komaphone_workspace::{forget_rects, is_blender_preset, remember_rect};
 use crate::komaphone_world::{WorldTool, refresh_locked_width_from_brush, select_world_tool_kind};
 use crate::theme::Tokens;
 use crate::{PhotocraftApp, Tool, brush_panel, brush_picker, canvas_popup, color_hud, icons, paint_mouse, tool_memory, widgets};
@@ -160,7 +160,7 @@ enum SlotKind {
     Ink,
     Chalk,
     Airbrush,
-    Blender,
+    Watercolor,
     Eraser,
     Custom,
 }
@@ -181,7 +181,7 @@ const DEFAULT_SLOTS: [DefaultSlot; FAVORITE_SLOT_COUNT] = [
     DefaultSlot { name: "Ink", short: "Ink", query: "Ink", icon: "pen-tool", kind: SlotKind::Ink },
     DefaultSlot { name: "Chalk", short: "Chalk", query: "Chalk", icon: "sparkles", kind: SlotKind::Chalk },
     DefaultSlot { name: "Airbrush", short: "Air", query: "Airbrush", icon: "cloud", kind: SlotKind::Airbrush },
-    DefaultSlot { name: "Blender", short: "Blend", query: "Blender Basic", icon: "droplet", kind: SlotKind::Blender },
+    DefaultSlot { name: "Watercolor", short: "Water", query: "Watercolor Wash", icon: "droplet", kind: SlotKind::Watercolor },
     DefaultSlot { name: "Eraser", short: "Erase", query: "Eraser", icon: "eraser", kind: SlotKind::Eraser },
 ];
 
@@ -190,7 +190,6 @@ struct ResolvedSlot {
     short_label: String,
     icon: &'static str,
     preset_name: Option<String>,
-    is_smudge: bool,
     kind: SlotKind,
     active: bool,
 }
@@ -782,20 +781,22 @@ fn update_circle_hover(state: &mut QuickWheelState, ctx: &Context, hover_pos: Op
     }
 }
 
-fn resolve_preset(presets: &[BrushPreset], query: &str) -> Option<(String, bool)> {
-    if let Some(p) = presets.iter().find(|p| p.name.eq_ignore_ascii_case(query)) {
-        return Some((p.name.clone(), p.brush.smudge.is_some()));
+fn resolve_preset(presets: &[BrushPreset], query: &str) -> Option<String> {
+    if let Some(p) = presets.iter().find(|p| !is_blender_preset(p) && p.name.eq_ignore_ascii_case(query)) {
+        return Some(p.name.clone());
     }
     let needle = query.to_ascii_lowercase();
-    presets.iter().find(|p| p.name.to_ascii_lowercase().contains(&needle)).map(|p| (p.name.clone(), p.brush.smudge.is_some()))
+    presets.iter().find(|p| !is_blender_preset(p) && p.name.to_ascii_lowercase().contains(&needle)).map(|p| p.name.clone())
 }
 
 fn infer_icon(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.contains("eras") {
         "eraser"
-    } else if lower.contains("blend") || lower.contains("smudg") || lower.contains("blur") {
+    } else if lower.contains("water") {
         "droplet"
+    } else if lower.contains("oil") || lower.contains("gouache") {
+        "palette"
     } else if lower.contains("pencil") {
         "pencil"
     } else if lower.contains("ink") || lower.contains("pen") || lower.contains("callig") {
@@ -813,7 +814,10 @@ fn infer_icon(name: &str) -> &'static str {
 
 fn resolve_slot(app: &PhotocraftApp, target: QuickWheelTarget, index: usize) -> ResolvedSlot {
     let presets = &app.session.tools.presets;
-    let custom = app.ui.komaphone.quick_wheel.favorites.get(index).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let custom = app.ui.komaphone.quick_wheel.favorites.get(index).map(|s| s.trim()).filter(|s| !s.is_empty()).filter(|name| {
+        !presets.iter().any(|p| p.name.eq_ignore_ascii_case(name) && is_blender_preset(p))
+            && !(name.to_ascii_lowercase().contains("blender") && resolve_preset(presets, name).is_none())
+    });
     let (full_name, short_label, query, icon, kind) = if let Some(name) = custom {
         let short = name.split_whitespace().next().unwrap_or(name);
         (name.to_owned(), short.to_owned(), name, infer_icon(name), SlotKind::Custom)
@@ -821,16 +825,12 @@ fn resolve_slot(app: &PhotocraftApp, target: QuickWheelTarget, index: usize) -> 
         let def = DEFAULT_SLOTS.get(index).copied().unwrap_or(DEFAULT_SLOTS[0]);
         (def.name.to_owned(), def.short.to_owned(), def.query, def.icon, def.kind)
     };
-    let (preset_name, is_smudge) = match resolve_preset(presets, query) {
-        Some((name, smudge)) => (Some(name), smudge || kind == SlotKind::Blender),
-        None => (None, kind == SlotKind::Blender),
-    };
-    let display_name = if kind == SlotKind::Blender { preset_name.clone().unwrap_or(full_name) } else { full_name };
-    let active = is_slot_active(app, target, kind, is_smudge, preset_name.as_deref(), query);
-    ResolvedSlot { full_name: display_name, short_label, icon, preset_name, is_smudge, kind, active }
+    let preset_name = resolve_preset(presets, query);
+    let active = is_slot_active(app, target, kind, preset_name.as_deref(), query);
+    ResolvedSlot { full_name, short_label, icon, preset_name, kind, active }
 }
 
-fn is_slot_active(app: &PhotocraftApp, target: QuickWheelTarget, kind: SlotKind, is_smudge: bool, preset_name: Option<&str>, query: &str) -> bool {
+fn is_slot_active(app: &PhotocraftApp, target: QuickWheelTarget, kind: SlotKind, preset_name: Option<&str>, query: &str) -> bool {
     let current = app.session.tools.current_preset.as_deref();
     let matches_preset = || match preset_name {
         Some(name) => current.is_some_and(|c| c.eq_ignore_ascii_case(name)),
@@ -844,14 +844,6 @@ fn is_slot_active(app: &PhotocraftApp, target: QuickWheelTarget, kind: SlotKind,
         SlotKind::Pencil => match target {
             QuickWheelTarget::Document => app.ui.tool == Tool::Pencil,
             QuickWheelTarget::World => app.ui.world.tool == WorldTool::Pencil,
-        },
-        SlotKind::Blender => match target {
-            QuickWheelTarget::Document => app.ui.tool == Tool::Brush && app.session.tools.brush.smudge.is_some(),
-            QuickWheelTarget::World => app.ui.world.tool == WorldTool::Blender,
-        },
-        SlotKind::Custom if is_smudge => match target {
-            QuickWheelTarget::Document => app.ui.tool == Tool::Brush && app.session.tools.brush.smudge.is_some() && matches_preset(),
-            QuickWheelTarget::World => app.ui.world.tool == WorldTool::Blender && matches_preset(),
         },
         _ => match target {
             QuickWheelTarget::Document => app.ui.tool == Tool::Brush && app.session.tools.brush.smudge.is_none() && matches_preset(),
@@ -879,8 +871,6 @@ fn apply_slot(app: &mut PhotocraftApp, target: QuickWheelTarget, index: usize) {
             let world_tool = match slot.kind {
                 SlotKind::Eraser => WorldTool::Eraser,
                 SlotKind::Pencil => WorldTool::Pencil,
-                SlotKind::Blender => WorldTool::Blender,
-                SlotKind::Custom if slot.is_smudge => WorldTool::Blender,
                 _ => WorldTool::Brush,
             };
             select_world_tool_kind(app, world_tool);
@@ -891,6 +881,7 @@ fn apply_slot(app: &mut PhotocraftApp, target: QuickWheelTarget, index: usize) {
     if !applied_preset {
         apply_slot_fallback(app, slot.kind);
     }
+    crate::komaphone_workspace::sanitize_komaphone_brush(app);
 
     if target == QuickWheelTarget::World {
         app.ui.world.message = None;
@@ -945,10 +936,13 @@ fn apply_slot_fallback(app: &mut PhotocraftApp, kind: SlotKind) {
             after.flow = 0.15;
             after.smudge = None;
         }
-        SlotKind::Blender => {
-            after.size = 40.0;
-            after.hardness = 0.35;
-            after.smudge = Some(SmudgeSettings::default());
+        SlotKind::Watercolor => {
+            after.size = 110.0;
+            after.hardness = 0.0;
+            after.opacity = 1.0;
+            after.flow = 0.35;
+            after.wet_edges = true;
+            after.smudge = None;
         }
         SlotKind::Eraser | SlotKind::Custom => return,
     }
@@ -1370,5 +1364,31 @@ mod tests {
         assert!(!back.open && !back.rmb_held && !back.flicked && !back.consumed_dismiss_press);
         assert_eq!(back.recent_colors, vec![[0.2, 0.4, 0.8]]);
         assert_eq!(back.favorites, vec!["Ink Pen".to_owned()]);
+    }
+
+    #[test]
+    fn quick_wheel_excludes_blenders_and_replaces_saved_blender_favorite() {
+        let mut app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        for (i, def) in DEFAULT_SLOTS.iter().enumerate() {
+            assert!(!def.name.to_ascii_lowercase().contains("blend"), "slot {i} must not be a blender: {}", def.name);
+            let resolved = super::resolve_slot(&app, super::QuickWheelTarget::Document, i);
+            if let Some(name) = resolved.preset_name.as_deref() {
+                let preset = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).expect("preset exists");
+                assert!(!crate::komaphone_workspace::is_blender_preset(preset), "slot {i} resolved to blender preset {name}");
+            }
+        }
+        let slot6 = super::resolve_slot(&app, super::QuickWheelTarget::Document, 6);
+        assert_eq!(slot6.short_label, "Water");
+        assert_eq!(slot6.preset_name.as_deref(), Some("Watercolor Wash"));
+
+        // Saved custom favorite pointing at a Blender preset falls back to slot 6's default and selects Brush.
+        app.ui.komaphone.quick_wheel.favorites = vec![String::new(); FAVORITE_SLOT_COUNT];
+        app.ui.komaphone.quick_wheel.favorites[6] = "Blender Basic".into();
+        let fallback = super::resolve_slot(&app, super::QuickWheelTarget::World, 6);
+        assert_eq!(fallback.preset_name.as_deref(), Some("Watercolor Wash"));
+        super::apply_slot(&mut app, super::QuickWheelTarget::Document, 6);
+        assert_eq!(app.ui.tool, crate::Tool::Brush);
+        assert!(app.session.tools.brush.smudge.is_none());
     }
 }

@@ -126,10 +126,6 @@ impl WorldLineOptions {
         self.arrow_start || self.arrow_end
     }
 
-    pub(crate) fn has_custom_style(self) -> bool {
-        self.style != WorldLineStyle::Solid || self.cap != WorldLineCap::Round || self.has_arrows()
-    }
-
     /// True when this line is represented losslessly as a 2-point `Edit::AddStroke` (`brush: None`).
     pub(crate) fn uses_stroke(self) -> bool {
         self.style == WorldLineStyle::Solid && self.cap == WorldLineCap::Round && !self.has_arrows()
@@ -682,7 +678,7 @@ mod tests {
         assert_eq!(opts.style, WorldLineStyle::Solid);
         assert_eq!(opts.cap, WorldLineCap::Round);
         assert!(opts.uses_stroke());
-        assert!(!opts.has_custom_style());
+        assert!(!opts.has_arrows());
         assert_eq!(opts.arrows_label(), "Arrows");
 
         opts.weight = f32::NAN;

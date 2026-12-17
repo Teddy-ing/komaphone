@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, Vec2, pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use photocraft_color::BlendMode;
 use photocraft_doc::LayerId;
@@ -30,9 +30,7 @@ use photocraft_engine::scene::{
 use photocraft_engine::world_brush::to_stroke_brush;
 use photocraft_engine::worlds::{Account, Canvas, Viewer};
 use photocraft_ui_egui::canvas::ViewXform;
-use photocraft_ui_egui::komaphone_corpse::CorpseHeightDrag;
 use photocraft_ui_egui::komaphone_quick_wheel::{self, QuickWheelTarget};
-use photocraft_ui_egui::komaphone_studio;
 use photocraft_ui_egui::komaphone_workspace;
 use photocraft_ui_egui::komaphone_world::WorldTool;
 use photocraft_ui_egui::state::ColorPanelMode;
@@ -47,9 +45,6 @@ const WINDOWS_CAPTION_WIDTH: f32 = 138.0;
 const PARTY_BANNER_HEIGHT: f32 = 44.0;
 const SOLO_HEADER_HEIGHT: f32 = 42.0;
 const FOOTER_HEIGHT: f32 = 46.0;
-const SIMPLE_RAIL_WIDTH: f32 = 84.0;
-const SIMPLE_OPTIONS_HEIGHT: f32 = 36.0;
-const SIMPLE_SIDEBAR_WIDTH: f32 = 268.0;
 const STUDIO_RAIL_WIDTH: f32 = 50.0;
 const STUDIO_OPTIONS_HEIGHT: f32 = 38.0;
 const STUDIO_SIDEBAR_WIDTH: f32 = 284.0;
@@ -61,7 +56,6 @@ const SOLO_HEADER_IDS: &[&str] = &[
     "workspace.workroom",
     "workspace.room",
     "workspace.gallery",
-    "workspace.canvases",
     "workspace.worlds",
     "komaphone.project.new",
     "workspace.saveToGallery",
@@ -69,38 +63,13 @@ const SOLO_HEADER_IDS: &[&str] = &[
     "edit.undo",
     "edit.redo",
     "workspace.advanced",
-    "komaphone.mode.toggle",
     "account.pill",
-];
-
-const SIMPLE_BRUSH_IDS: &[&str] = &[
-    "simple.brush.ink",
-    "simple.brush.marker",
-    "simple.brush.pencil",
-    "simple.brush.soft",
-    "simple.brush.airbrush",
-    "simple.brush.blender",
-    "simple.brush.eraser",
 ];
 
 const STUDIO_ACTION_IDS: &[&str] = &["edit.freeTransform", "select.deselect", "view.fitOnScreen", "view.actualPixels"];
 
-const STUDIO_BLENDER_IDS: &[&str] =
-    &["studio.blender.blur", "studio.blender.basic", "studio.blender.knifeEdge", "studio.blender.texturedSoft", "studio.blender.rake", "studio.blender.tune"];
-
-const WORLD_TOOL_IDS_SIMPLE: &[&str] =
-    &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.eyedropper", "world.tool.pan"];
-
-const WORLD_BLENDER_PRESET_IDS: &[&str] = &[
-    "world.blender.preset.blur",
-    "world.blender.preset.basic",
-    "world.blender.preset.knifeEdge",
-    "world.blender.preset.texturedSoft",
-    "world.blender.preset.rake",
-];
-
-const WORLD_BLENDER_TUNE_IDS: &[&str] =
-    &["world.blender.strength", "world.blender.blurStrength", "world.blender.radius", "world.blender.colorRate", "world.blender.allLayers"];
+const WORLD_TOOL_IDS: &[&str] =
+    &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
 
 fn offline_update_stub() -> photocraft_engine::updates_cmds::CheckFn {
     Box::new(|| {
@@ -190,23 +159,6 @@ fn click_control(harness: &mut Wave3Harness, size: Vec2, id: &str) {
     harness.run_steps(4);
 }
 
-fn drag_primary(harness: &mut Wave3Harness, from: Pos2, to: Pos2) {
-    pointer_btn(harness, from, PointerButton::Primary, true, Modifiers::NONE);
-    let mid = from.lerp(to, 0.5);
-    harness.event(Event::PointerMoved(mid));
-    harness.step();
-    harness.event(Event::PointerMoved(to));
-    harness.step();
-    pointer_btn(harness, to, PointerButton::Primary, false, Modifiers::NONE);
-    harness.run_steps(3);
-}
-
-fn double_click_pos(harness: &mut Wave3Harness, pos: Pos2) {
-    click_pos(harness, pos);
-    click_pos(harness, pos);
-    harness.run_steps(4);
-}
-
 fn require_rect(ctx: &egui::Context, size: Vec2, id: &str) -> Rect {
     let rect = komaphone_workspace::control_rect(ctx, id).unwrap_or_else(|| panic!("missing control `{id}` at {size:?}"));
     assert!(viewport_rect(size).contains_rect(rect), "control `{id}` clipped outside {size:?}: {rect:?}");
@@ -236,65 +188,6 @@ fn assert_no_pairwise_overlap(ctx: &egui::Context, size: Vec2, ids: &[&str], all
             assert!(inter.width() <= 0.1 || inter.height() <= 0.1, "controls overlap at {size:?}: `{a_id}` ({a:?}) vs `{b_id}` ({b:?}) intersection={inter:?}");
         }
     }
-}
-
-fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
-    fn visit(shape: &Shape, out: &mut Vec<String>) {
-        match shape {
-            Shape::Text(text) => out.push(text.galley.text().to_owned()),
-            Shape::Vec(list) => {
-                for item in list {
-                    visit(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in shapes {
-        visit(&clipped.shape, &mut out);
-    }
-    out
-}
-
-fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
-    fn visit(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
-        match shape {
-            Shape::Text(text) => out.push((text.galley.text().to_owned(), text.visual_bounding_rect().intersect(clip))),
-            Shape::Vec(list) => {
-                for item in list {
-                    visit(item, clip, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in shapes {
-        visit(&clipped.shape, clipped.clip_rect, &mut out);
-    }
-    out
-}
-
-fn collect_colored_mesh_bounds(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
-    fn visit(shape: &Shape, out: &mut Vec<Rect>) {
-        match shape {
-            Shape::Mesh(mesh) if mesh.texture_id == TextureId::default() && mesh.vertices.len() >= 3 => {
-                out.push(mesh.calc_bounds());
-            }
-            Shape::Vec(list) => {
-                for item in list {
-                    visit(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for clipped in shapes {
-        visit(&clipped.shape, &mut out);
-    }
-    out
 }
 
 fn read_active_layer_rgba(app: &PhotocraftApp) -> Vec<[f32; 4]> {
@@ -560,44 +453,37 @@ fn solo_canvas_center(app: &PhotocraftApp, doc_xy: [f32; 2]) -> Pos2 {
 
 // ========================================================================= 1. Mode Toggle, Mid-Stroke Guard & Lossless Switching
 
-fn assert_mode_toggle_headers_at_size(size: Vec2) {
+fn assert_studio_only_headers_at_size(size: Vec2) {
     let caption_left = size.x - WINDOWS_CAPTION_WIDTH;
 
-    // 1a. Solo header (captions + long display name) and default Simple Mode.
+    // 1a. Solo header (captions + long display name) and Studio-only default.
     let (harness, _tmp) = build_harness(size, false, false, false, |app| {
         open_solo_doc(app, 640, 480, "white");
         set_signed_in_profile(app, make_participant(0, "BartholomewTheThirdLong"), true);
     });
-    assert!(!harness.state().ui.komaphone.studio_mode, "Simple Mode must be default");
+    assert!(harness.state().ui.komaphone.studio_mode, "Komaphone must be Studio-only");
     for id in SOLO_HEADER_IDS {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.top() >= 0.0 && r.bottom() <= SOLO_HEADER_HEIGHT + 0.5, "solo `{id}` outside header at {size:?}: {r:?}");
         assert!(r.right() <= caption_left + 0.05, "solo `{id}` hits captions at {size:?}: {r:?}");
     }
     assert_left_to_right(&harness.ctx, size, SOLO_HEADER_IDS, -0.05);
-    assert_left_to_right(&harness.ctx, size, &["komaphone.mode.simple", "komaphone.mode.studio"], 0.0);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.mode.toggle").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "workspace.canvases").is_none());
 
     // 1b. Party Banner (44 px, 3 players + timer + Corpse presets).
     let (harness, _tmp) = build_harness(size, false, true, true, |app| {
         setup_active_corpse_round(app, ["BartholomewLong", "ClementineLong", "AlexandriaLong"]);
     });
-    let party_ids = [
-        "party.backToRoom",
-        "corpse.preset.256",
-        "corpse.preset.512",
-        "corpse.preset.1024",
-        "party.refDrawer.toggle",
-        "komaphone.mode.toggle",
-        "komaphone.room.submit",
-        "account.pill",
-    ];
+    let party_ids =
+        ["party.backToRoom", "corpse.preset.256", "corpse.preset.512", "corpse.preset.1024", "party.refDrawer.toggle", "komaphone.room.submit", "account.pill"];
     for id in party_ids {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.top() >= 0.0 && r.bottom() <= PARTY_BANNER_HEIGHT + 0.5, "party `{id}` outside 44px banner at {size:?}: {r:?}");
         assert!(r.right() <= caption_left + 0.05, "party `{id}` hits captions at {size:?}: {r:?}");
     }
     assert_left_to_right(&harness.ctx, size, &party_ids, -0.05);
-    assert_left_to_right(&harness.ctx, size, &["komaphone.mode.simple", "komaphone.mode.studio"], 0.0);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.mode.toggle").is_none());
 
     // 1c. Shared Canvas `world-heading` (Option B 44 px header; collapsed dock + locked + hidden layers + long display name).
     let (mut harness, _tmp) = build_harness(size, false, false, false, |app| {
@@ -614,7 +500,7 @@ fn assert_mode_toggle_headers_at_size(size: Vec2) {
             },
         );
     });
-    let world_ids = ["world.home", "world.canvasMenu", "world.syncPill", "komaphone.mode.toggle", "world.share", "account.pill"];
+    let world_ids = ["world.home", "world.canvasMenu", "world.syncPill", "world.revision", "world.share", "account.pill"];
     for id in world_ids {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.top() >= 0.0 && r.bottom() <= WORLD_HEADER_HEIGHT + 0.5, "world `{id}` outside header at {size:?}: {r:?}");
@@ -622,261 +508,39 @@ fn assert_mode_toggle_headers_at_size(size: Vec2) {
     }
     assert_eq!(require_rect(&harness.ctx, size, "world.activeName"), require_rect(&harness.ctx, size, "world.canvasMenu"));
     assert_left_to_right(&harness.ctx, size, &world_ids, -0.05);
-    assert_left_to_right(&harness.ctx, size, &["komaphone.mode.simple", "komaphone.mode.studio"], 0.0);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.mode.toggle").is_none());
     // Active-layer quick popover lives in the bottom-right spatial HUD while the right dock is hidden.
     let hud_layer = require_rect(&harness.ctx, size, "world.hud.layer");
     assert_eq!(require_rect(&harness.ctx, size, "world.activeLayerBadge"), hud_layer);
     assert!(hud_layer.top() > size.y * 0.5 && hud_layer.right() <= size.x, "world.hud.layer must sit in bottom-right HUD: {hud_layer:?}");
-    // Solo Drawing (`world.return`) and Local Canvases (`world.local`) live inside the Canvas Gallery modal (`world.canvasMenu`).
+    // Solo Drawing (`world.return`) lives inside the Canvas Gallery modal; Local Canvases tab is removed.
     click_control(&mut harness, size, "world.canvasMenu");
     require_rect(&harness.ctx, size, "world.return");
-    require_rect(&harness.ctx, size, "world.local");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.local").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.gallery.shared").is_none());
 }
 
 #[test]
-fn mode_toggle_headers_guard_and_lossless_switching() {
+fn studio_only_headers_and_fx_layer_preservation() {
     for size in [vec2(1280.0, 720.0), vec2(1600.0, 900.0)] {
-        assert_mode_toggle_headers_at_size(size);
+        assert_studio_only_headers_at_size(size);
     }
 
-    // 1d. Mid-stroke guard: `live_stroke`, `editing_in_progress`, `brush_resize`, `world.unfinished()`.
+    // Legacy `studio_mode = false` on startup resolves to Studio without mutating layers/masks/blends/effects.
     let size = vec2(1280.0, 720.0);
     let (mut harness, _tmp) = build_harness(size, false, false, false, |app| {
-        open_solo_doc(app, 640, 480, "white");
-    });
-    assert!(komaphone_studio::can_switch_mode(harness.state()));
-
-    // Active `live_stroke` on Solo canvas blocks switching.
-    let c = solo_canvas_center(harness.state(), [320.0, 240.0]);
-    pointer_btn(&mut harness, c, PointerButton::Primary, true, Modifiers::NONE);
-    harness.event(Event::PointerMoved(c + vec2(20.0, 10.0)));
-    harness.step();
-    assert!(!komaphone_studio::can_switch_mode(harness.state()), "active live_stroke must block mode switch");
-    komaphone_studio::set_studio_mode(harness.state_mut(), true);
-    assert!(!harness.state().ui.komaphone.studio_mode, "set_studio_mode must refuse during live_stroke");
-    pointer_btn(&mut harness, c + vec2(20.0, 10.0), PointerButton::Primary, false, Modifiers::NONE);
-    harness.run_steps(3);
-    assert!(komaphone_studio::can_switch_mode(harness.state()), "guard clears after stroke release");
-
-    // Active `editing_in_progress` (corpse height drag) blocks switching.
-    let doc_id = harness.state().session.active().expect("doc").doc.id;
-    harness.state_mut().ui.rooms.corpse_view.height_drag = Some(CorpseHeightDrag {
-        doc_id,
-        start_height: 480,
-        safe_min: 128,
-        preview_height: 480,
-        grab_offset_doc_y_tenths: 0,
-        clamped_by_artwork: false,
-        clamped_by_limit: None,
-    });
-    assert!(!komaphone_studio::can_switch_mode(harness.state()), "editing_in_progress must block mode switch");
-    harness.state_mut().ui.rooms.corpse_view.height_drag = None;
-    assert!(komaphone_studio::can_switch_mode(harness.state()));
-
-    // Active `brush_resize` on Solo canvas (`Alt+Right-drag`) blocks switching.
-    pointer_btn(&mut harness, c, PointerButton::Secondary, true, Modifiers::ALT);
-    harness.event(Event::ModifiersChanged(Modifiers::ALT));
-    harness.event(Event::PointerMoved(c + vec2(18.0, 0.0)));
-    harness.step();
-    assert!(!komaphone_studio::can_switch_mode(harness.state()), "active brush_resize must block mode switch");
-    pointer_btn(&mut harness, c + vec2(18.0, 0.0), PointerButton::Secondary, false, Modifiers::ALT);
-    harness.event(Event::ModifiersChanged(Modifiers::NONE));
-    harness.run_steps(3);
-    assert!(komaphone_studio::can_switch_mode(harness.state()), "guard clears after brush_resize release");
-
-    // Active `world.unfinished()` blocks switching.
-    let (mut world_harness, _tmp) = build_harness(size, false, false, false, |app| {
-        setup_world_canvas(
-            app,
-            WorldFixture {
-                name: "Guard World",
-                collapsed: false,
-                locked_layer0: false,
-                hidden_layers: 0,
-                display_name: "Maya",
-                with_strokes: false,
-                worlds_path: None,
-            },
-        );
-    });
-    let wc = require_rect(&world_harness.ctx, size, "world.drawing").center();
-    pointer_btn(&mut world_harness, wc, PointerButton::Primary, true, Modifiers::NONE);
-    world_harness.event(Event::PointerMoved(wc + vec2(24.0, 12.0)));
-    world_harness.step();
-    assert!(!komaphone_studio::can_switch_mode(world_harness.state()), "world.unfinished() must block mode switch");
-    komaphone_studio::set_studio_mode(world_harness.state_mut(), true);
-    assert!(!world_harness.state().ui.komaphone.studio_mode);
-    pointer_btn(&mut world_harness, wc + vec2(24.0, 12.0), PointerButton::Primary, false, Modifiers::NONE);
-    world_harness.run_steps(2);
-    // Without a worlds worker backing `komaphone.world.stroke`, the draft remains unfinished and still blocks switching.
-    assert!(!komaphone_studio::can_switch_mode(world_harness.state()), "unsubmitted world draft must keep mode switch blocked");
-
-    // 1e. Lossless switching: Studio -> Simple maps Lasso -> Brush without mutating brush size/opacity or layers/masks/blends/effects.
-    let (mut harness, _tmp) = build_harness(size, false, false, false, |app| {
         setup_solo_with_fx_layers(app);
-        app.ui.komaphone.studio_mode = true;
+        app.ui.komaphone.studio_mode = false;
         app.run("tools.setBrush", json!({ "brush": { "size": 37.0, "opacity": 0.64, "hardness": 0.45 } })).expect("set brush");
     });
+    assert!(harness.state().ui.komaphone.studio_mode);
     let doc_before = harness.state().session.active().expect("doc").doc.clone();
     click_control(&mut harness, size, "tool.Lasso");
     assert_eq!(harness.state().ui.tool, Tool::Lasso);
-
-    click_control(&mut harness, size, "komaphone.mode.simple");
-    assert!(!harness.state().ui.komaphone.studio_mode);
-    assert_eq!(harness.state().ui.tool, Tool::Brush, "Studio -> Simple must map Lasso to Brush");
-    assert!((harness.state().session.tools.brush.size - 37.0).abs() < 1e-4, "brush size mutated on switch");
-    assert!((harness.state().session.tools.brush.opacity - 0.64).abs() < 1e-4, "brush opacity mutated on switch");
-    assert_eq!(harness.state().session.active().expect("doc").doc, doc_before, "document mutated entering Simple Mode");
-
-    click_control(&mut harness, size, "komaphone.mode.studio");
-    assert!(harness.state().ui.komaphone.studio_mode);
-    let doc_after = &harness.state().session.active().expect("doc").doc;
-    assert_eq!(doc_after, &doc_before, "document mutated returning to Studio Mode");
-    let fx_layer = doc_after.layers.iter().find(|l| l.name == "Multiply Glow").expect("fx layer preserved");
+    let fx_layer = doc_before.layers.iter().find(|l| l.name == "Multiply Glow").expect("fx layer preserved");
     assert_eq!(fx_layer.blend, BlendMode::Multiply);
     assert!(fx_layer.mask.is_some());
     assert!(!fx_layer.effects.items.is_empty());
-}
-
-// ========================================================================= 2. Simple Mode
-
-fn assert_simple_mode_at_size(size: Vec2) {
-    let (mut harness, _tmp) = build_harness(size, false, false, false, |app| {
-        setup_solo_with_fx_layers(app);
-    });
-    assert!(!harness.state().ui.komaphone.studio_mode);
-
-    // 84 px left rail: 6 tools visible & clickable; Studio-only tools forgotten; NO S/M/L dots or left color swatches.
-    let mut rail_ids = Vec::new();
-    for &(tool, label) in komaphone_studio::SIMPLE_TOOLS {
-        let id = format!("tool.{label}");
-        let r = require_rect(&harness.ctx, size, &id);
-        assert!(r.left() >= 0.0 && r.right() <= SIMPLE_RAIL_WIDTH + 0.5, "`{id}` outside 84px rail at {size:?}: {r:?}");
-        click_control(&mut harness, size, &id);
-        assert_eq!(harness.state().ui.tool, tool, "clicking `{id}` failed at {size:?}");
-        rail_ids.push(id);
-    }
-    click_control(&mut harness, size, "tool.Brush");
-
-    for forbidden in ["tool.Lasso", "tool.Zoom", "tool.Select", "studio.color.fg", "studio.color.bg", "studio.color.swap", "edit.freeTransform"] {
-        assert!(komaphone_workspace::control_rect(&harness.ctx, forbidden).is_none(), "`{forbidden}` leaked into Simple Mode at {size:?}");
-    }
-    let left_texts: Vec<String> = collect_text_rects(&harness.output().shapes)
-        .into_iter()
-        .filter(|(_, r)| r.right() <= SIMPLE_RAIL_WIDTH + 1.0 && r.top() > 70.0)
-        .map(|(t, _)| t)
-        .collect();
-    for forbidden_txt in ["S", "M", "L"] {
-        assert!(!left_texts.iter().any(|t| t == forbidden_txt), "legacy S/M/L dot `{forbidden_txt}` present in Simple rail: {left_texts:?}");
-    }
-
-    // Vertical Size & Opacity sliders inside 84 px rail, respond to drag, double-click resets (20 px / 100%).
-    let size_r = require_rect(&harness.ctx, size, "simple.slider.size");
-    let opac_r = require_rect(&harness.ctx, size, "simple.slider.opacity");
-    assert!(size_r.right() <= SIMPLE_RAIL_WIDTH + 0.5 && opac_r.right() <= SIMPLE_RAIL_WIDTH + 0.5);
-    assert!(size_r.bottom() <= size.y - FOOTER_HEIGHT + 0.5 && opac_r.bottom() <= size.y - FOOTER_HEIGHT + 0.5);
-    assert!(size_r.height() > size_r.width() && opac_r.height() > opac_r.width(), "sliders must be vertical");
-    let rail_refs: Vec<&str> = rail_ids.iter().map(String::as_str).chain(["simple.slider.size", "simple.slider.opacity"]).collect();
-    assert_no_pairwise_overlap(&harness.ctx, size, &rail_refs, &[]);
-
-    drag_primary(&mut harness, pos2(size_r.center().x, size_r.bottom() - 8.0), pos2(size_r.center().x, size_r.top() + size_r.height() * 0.25));
-    let dragged_size = harness.state().session.tools.brush.size;
-    assert!(dragged_size > 100.0, "dragging size slider upward must raise brush size at {size:?}, got {dragged_size}");
-    double_click_pos(&mut harness, size_r.center());
-    assert!(
-        (harness.state().session.tools.brush.size - 20.0).abs() < 0.5,
-        "double-click size must reset to 20 px, got {}",
-        harness.state().session.tools.brush.size
-    );
-
-    drag_primary(&mut harness, pos2(opac_r.center().x, opac_r.top() + 8.0), pos2(opac_r.center().x, opac_r.top() + opac_r.height() * 0.75));
-    let dragged_opac = harness.state().session.tools.brush.opacity;
-    assert!(dragged_opac < 0.5, "dragging opacity slider downward must lower opacity at {size:?}, got {dragged_opac}");
-    double_click_pos(&mut harness, opac_r.center());
-    assert!(
-        (harness.state().session.tools.brush.opacity - 1.0).abs() < 0.02,
-        "double-click opacity must reset to 100%, got {}",
-        harness.state().session.tools.brush.opacity
-    );
-
-    // 36 px quick-brush bar (`simple.brush.*` + `brush.presets`) switches real brushes cleanly.
-    let mut bar_ids: Vec<&str> = SIMPLE_BRUSH_IDS.to_vec();
-    bar_ids.push("brush.presets");
-    let bar_top = SOLO_HEADER_HEIGHT;
-    let bar_bottom = SOLO_HEADER_HEIGHT + SIMPLE_OPTIONS_HEIGHT;
-    for &id in &bar_ids {
-        let r = require_rect(&harness.ctx, size, id);
-        assert!(r.top() >= bar_top - 0.5 && r.bottom() <= bar_bottom + 0.5, "`{id}` outside 36px bar at {size:?}: {r:?}");
-    }
-    assert_left_to_right(&harness.ctx, size, &bar_ids, 2.0);
-    click_control(&mut harness, size, "simple.brush.ink");
-    let ink_preset = harness.state().session.tools.current_preset.clone();
-    click_control(&mut harness, size, "simple.brush.soft");
-    let soft_preset = harness.state().session.tools.current_preset.clone();
-    assert_ne!(ink_preset, soft_preset, "clicking Ink vs Soft quick-brush must switch preset");
-    click_control(&mut harness, size, "simple.brush.blender");
-    assert!(harness.state().session.tools.brush.smudge.is_some(), "Blender quick-brush must activate smudge");
-    click_control(&mut harness, size, "simple.brush.eraser");
-    assert_eq!(harness.state().ui.tool, Tool::Eraser);
-
-    // Fill, Eyedropper, and Pan rows render cleanly inside the same 36 px bar.
-    click_control(&mut harness, size, "tool.Fill");
-    for id in ["simple.fill.tolerance", "simple.fill.contiguous"] {
-        let r = require_rect(&harness.ctx, size, id);
-        assert!(r.top() >= bar_top - 0.5 && r.bottom() <= bar_bottom + 0.5, "fill `{id}` outside 36px bar: {r:?}");
-    }
-    click_control(&mut harness, size, "tool.Pick color");
-    let pick_texts = collect_shape_texts(&harness.output().shapes);
-    assert!(pick_texts.iter().any(|t| t.contains("sample color")), "missing Eyedropper hint text");
-    click_control(&mut harness, size, "tool.Pan");
-    let fit_r = require_rect(&harness.ctx, size, "view.fitOnScreen");
-    assert!(fit_r.top() >= bar_top - 0.5 && fit_r.bottom() <= bar_bottom + 0.5, "Pan fit view outside 36px bar: {fit_r:?}");
-
-    assert_simple_sidebar_at_size(&harness, size);
-}
-
-fn assert_simple_sidebar_at_size(harness: &Wave3Harness, size: Vec2) {
-    // 268 px right sidebar: Color Wheel mesh, Swatches, slim Layers with `"FX"` badge; NO Party Round card in Solo.
-    let side_left = size.x - SIMPLE_SIDEBAR_WIDTH;
-    let meshes = collect_colored_mesh_bounds(&harness.output().shapes);
-    assert!(meshes.iter().any(|r| r.left() >= side_left - 1.0 && r.width() >= 60.0), "missing Color Wheel mesh in Simple sidebar at {size:?}");
-    for id in ["layers.menu", "simple.layer.add", "simple.layer.up", "simple.layer.down", "simple.layer.delete", "simple.layer.opacity"] {
-        let r = require_rect(&harness.ctx, size, id);
-        assert!(r.left() >= side_left - 1.0 && r.right() <= size.x + 0.5, "sidebar `{id}` outside 268px panel at {size:?}: {r:?}");
-        assert!(r.bottom() <= size.y - FOOTER_HEIGHT + 0.5, "sidebar `{id}` overflowed footer at {size:?}: {r:?}");
-    }
-    let side_texts: Vec<String> =
-        collect_text_rects(&harness.output().shapes).into_iter().filter(|(_, r)| r.left() >= side_left - 1.0).map(|(t, _)| t).collect();
-    for expected in ["Color", "Swatches", "Layers", "FX", "Multiply Glow"] {
-        assert!(side_texts.iter().any(|t| t == expected), "missing `{expected}` in Simple sidebar at {size:?}: {side_texts:?}");
-    }
-    assert!(!side_texts.iter().any(|t| t.contains("Rd 2:") || t.contains("Exquisite Corpse")), "Party Round card must be omitted in Solo Simple");
-}
-
-#[test]
-fn simple_mode_layout_sliders_quick_brushes_and_sidebar() {
-    for size in [vec2(1280.0, 720.0), vec2(1600.0, 900.0)] {
-        assert_simple_mode_at_size(size);
-    }
-
-    // Party mode Simple sidebar includes compact Round card above Color Wheel AND keeps Layers visible above the footer.
-    let size = vec2(1280.0, 720.0);
-    let (harness, _tmp) = build_harness(size, false, true, true, |app| {
-        setup_active_corpse_round(app, ["Maya", "Alex", "Sam"]);
-    });
-    let side_left = size.x - SIMPLE_SIDEBAR_WIDTH;
-    let side_texts = collect_text_rects(&harness.output().shapes);
-    let card_title =
-        side_texts.iter().find(|(t, r)| r.left() >= side_left && t == "Exquisite Corpse · Rd 2: Torso").map(|(_, r)| *r).expect("missing Party Round card");
-    let color_hdr = side_texts.iter().find(|(t, r)| r.left() >= side_left && t == "Color").map(|(_, r)| *r).expect("missing Color heading");
-    assert!(card_title.bottom() < color_hdr.top(), "Round card must sit above Color heading");
-    let party_layers_menu = require_rect(&harness.ctx, size, "layers.menu");
-    let party_layers_opac = require_rect(&harness.ctx, size, "simple.layer.opacity");
-    assert!(party_layers_menu.bottom() <= size.y - FOOTER_HEIGHT + 0.5, "Party Simple layers header clipped by footer: {party_layers_menu:?}");
-    assert!(
-        party_layers_opac.bottom() <= size.y - FOOTER_HEIGHT - 24.0,
-        "Party Simple layers list has no room for layer rows above footer: {party_layers_opac:?}"
-    );
 }
 
 // ========================================================================= 3. Studio Mode
@@ -919,32 +583,20 @@ fn studio_mode_rail_options_bar_blender_strip_and_dock() {
         assert_left_to_right(&harness.ctx, size, &std_ids, 0.0);
         let canvas_top_before = harness.state().last_canvas_rect.top();
         let rail_top_before = require_rect(&harness.ctx, size, "tool.Brush").top();
+        assert!(harness.query_by_label("Brush Settings").is_some(), "Brush Settings button must be discoverable at {size:?}");
 
-        // Activating Blender (`Blender Basic`) renders inline 5-pill strip & `Tune` popover inside exact same 38 px height (zero jump).
+        // Applying a legacy Blender preset is sanitized back to Hard Round with zero Blender strip or jump.
         harness.state_mut().run("tools.setBrush", json!({ "preset": "Blender Basic" })).expect("Blender Basic");
         harness.run_steps(4);
+        assert!(harness.state().session.tools.brush.smudge.is_none());
+        assert_eq!(harness.state().session.tools.current_preset.as_deref(), Some("Hard Round"));
         let canvas_top_after = harness.state().last_canvas_rect.top();
         let rail_top_after = require_rect(&harness.ctx, size, "tool.Brush").top();
-        assert!((canvas_top_before - canvas_top_after).abs() < 0.01, "Studio options bar jumped on Blender: {canvas_top_before} vs {canvas_top_after}");
-        assert!((rail_top_before - rail_top_after).abs() < 0.01, "Studio rail shifted on Blender: {rail_top_before} vs {rail_top_after}");
-        let mut blender_row = vec!["brush.presets", "studio.brush.size", "studio.brush.opacity"];
-        blender_row.extend_from_slice(STUDIO_BLENDER_IDS);
-        blender_row.push("brush.settings");
-        for &id in &blender_row {
-            let r = require_rect(&harness.ctx, size, id);
-            assert!(r.top() >= bar_top - 0.5 && r.bottom() <= bar_bottom + 0.5, "blender `{id}` outside 38px bar at {size:?}: {r:?}");
+        assert!((canvas_top_before - canvas_top_after).abs() < 0.01, "Studio options bar jumped: {canvas_top_before} vs {canvas_top_after}");
+        assert!((rail_top_before - rail_top_after).abs() < 0.01, "Studio rail shifted: {rail_top_before} vs {rail_top_after}");
+        for removed in ["brush.blenders", "studio.blender.basic", "studio.blender.tune", "simple.slider.size"] {
+            assert!(komaphone_workspace::control_rect(&harness.ctx, removed).is_none(), "removed `{removed}` appeared");
         }
-        assert_left_to_right(&harness.ctx, size, &blender_row, 0.0);
-        assert!(komaphone_workspace::control_rect(&harness.ctx, "studio.brush.hardness").is_none());
-        assert!(komaphone_workspace::control_rect(&harness.ctx, "studio.brush.smoothing").is_none());
-
-        click_control(&mut harness, size, "studio.blender.tune");
-        let tune_texts = collect_shape_texts(&harness.output().shapes);
-        for expected in ["Strength", "Blur", "Radius", "Color", "All layers"] {
-            assert!(tune_texts.iter().any(|t| t == expected), "missing `{expected}` in Studio Tune popover: {tune_texts:?}");
-        }
-        harness.key_press(Key::Escape);
-        harness.run_steps(2);
 
         // 284 px right dock: `Color | Swatches` segmented tab, Wheel/Cube switch, and full Layers (`layers.menu`).
         let dock_left = size.x - STUDIO_SIDEBAR_WIDTH;
@@ -1170,45 +822,19 @@ fn shared_canvas_wave3_parity_and_alt_right_drag_resize() {
         app.ui.world.tool = WorldTool::Blender;
     });
 
-    // 5a. Simple Mode hides `world.tool.blender` and maps idle Blender -> Brush.
-    assert_eq!(harness.state().ui.world.tool, WorldTool::Brush, "Simple Mode must map idle WorldTool::Blender -> Brush");
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.tool.blender").is_none(), "Blender tool must be hidden in Simple Mode");
-    for id in WORLD_TOOL_IDS_SIMPLE {
+    // 5a. Studio-only shell hides `world.tool.blender` and maps legacy idle Blender -> Brush.
+    assert!(harness.state().ui.komaphone.studio_mode);
+    assert_eq!(harness.state().ui.world.tool, WorldTool::Brush, "must map idle WorldTool::Blender -> Brush");
+    for removed in ["world.tool.blender", "world.blender.preset.basic", "world.blender.tune", "komaphone.mode.toggle"] {
+        assert!(komaphone_workspace::control_rect(&harness.ctx, removed).is_none(), "`{removed}` must be hidden");
+    }
+    for id in WORLD_TOOL_IDS {
         require_rect(&harness.ctx, size, id);
     }
     let draw_brush = require_rect(&harness.ctx, size, "world.drawing");
     assert!((draw_brush.top() - WORLD_HEADER_HEIGHT).abs() <= 0.5, "expected 44pt header with zero stacked toolbar, draw.top={}", draw_brush.top());
     assert!((draw_brush.left() - WORLD_LEFT_RAIL_WIDTH).abs() <= 0.5, "expected 44pt left tool rail, draw.left={}", draw_brush.left());
-
-    // 5b. Studio Mode exposes all 7 tools; Brush -> Blender keeps canvas top constant at 44.0 pt and Blender presets on one floating pill row.
-    click_control(&mut harness, size, "komaphone.mode.studio");
-    assert!(harness.state().ui.komaphone.studio_mode);
-    for id in WORLD_TOOL_IDS_SIMPLE.iter().copied().chain(["world.tool.blender"]) {
-        require_rect(&harness.ctx, size, id);
-    }
-    click_control(&mut harness, size, "world.tool.blender");
-    assert_eq!(harness.state().ui.world.tool, WorldTool::Blender);
-    let draw_blender = require_rect(&harness.ctx, size, "world.drawing");
-    assert!((draw_blender.top() - draw_brush.top()).abs() < 0.01, "World canvas top jumped on Blender: {draw_brush:?} vs {draw_blender:?}");
-
-    let mut preset_top: Option<f32> = None;
-    for id in WORLD_BLENDER_PRESET_IDS {
-        let r = require_rect(&harness.ctx, size, id);
-        assert!(r.top() >= draw_blender.top() && r.bottom() <= draw_blender.bottom(), "inline preset `{id}` outside floating canvas pill: {r:?}");
-        let row_y = *preset_top.get_or_insert(r.top());
-        assert!((r.top() - row_y).abs() < 0.5, "inline preset `{id}` wrapped onto a second row: {r:?} vs {row_y}");
-    }
-    require_rect(&harness.ctx, size, "world.blender.tune");
-    for id in WORLD_BLENDER_TUNE_IDS {
-        assert!(komaphone_workspace::control_rect(&harness.ctx, id).is_none(), "tune control `{id}` must stay inside popover until opened");
-    }
-    click_control(&mut harness, size, "world.blender.tune");
-    for id in WORLD_BLENDER_TUNE_IDS {
-        require_rect(&harness.ctx, size, id);
-    }
-    // Close popover by clicking outside (on header empty space or pressing Escape).
-    harness.key_press(Key::Escape);
-    harness.run_steps(3);
+    let draw_blender = draw_brush;
 
     // 5c. Plain right-click on Shared Canvas opens Quick Wheel (`QuickWheelTarget::World`); flick to slot 0 (Hard Round) switches back to Brush.
     let wc = draw_blender.center();
@@ -1230,7 +856,7 @@ fn shared_canvas_wave3_parity_and_alt_right_drag_resize() {
 
     pointer_btn(&mut harness, wc, PointerButton::Secondary, true, Modifiers::ALT);
     assert!(!harness.state().ui.komaphone.quick_wheel.open, "Alt+Right-drag must NOT open Quick Wheel");
-    assert!(!komaphone_studio::can_switch_mode(harness.state()), "world brush_resize must block mode switch");
+    assert!(harness.state().ui.world.is_resizing_brush(), "Alt+Right-drag must start world brush_resize");
     harness.event(Event::ModifiersChanged(Modifiers::ALT));
     harness.event(Event::PointerMoved(wc + vec2(20.0, 50.0)));
     harness.step();
@@ -1241,16 +867,16 @@ fn shared_canvas_wave3_parity_and_alt_right_drag_resize() {
     pointer_btn(&mut harness, wc + vec2(20.0, 50.0), PointerButton::Secondary, false, Modifiers::ALT);
     harness.event(Event::ModifiersChanged(Modifiers::NONE));
     harness.run_steps(3);
-    assert!(komaphone_studio::can_switch_mode(harness.state()), "world brush_resize must clear on release");
+    assert!(!harness.state().ui.world.is_resizing_brush(), "world brush_resize must clear on release");
 
     // Start again and verify `PointerGone` clears cleanly.
     let size_after_release = harness.state().session.tools.brush.size;
     pointer_btn(&mut harness, wc, PointerButton::Secondary, true, Modifiers::ALT);
-    assert!(!komaphone_studio::can_switch_mode(harness.state()));
+    assert!(harness.state().ui.world.is_resizing_brush());
     harness.event(Event::PointerGone);
     harness.event(Event::ModifiersChanged(Modifiers::NONE));
     harness.run_steps(3);
-    assert!(komaphone_studio::can_switch_mode(harness.state()), "world brush_resize must clear on PointerGone");
+    assert!(!harness.state().ui.world.is_resizing_brush(), "world brush_resize must clear on PointerGone");
     harness.event(Event::PointerMoved(wc + vec2(80.0, 0.0)));
     harness.step();
     assert!((harness.state().session.tools.brush.size - size_after_release).abs() < 1e-4, "motion after PointerGone must not resize brush");
@@ -1267,7 +893,7 @@ fn shared_canvas_wave3_parity_and_alt_right_drag_resize() {
     assert!(!harness.state().ui.komaphone.quick_wheel.open);
     let fg = harness.state().session.tools.foreground;
     assert!(fg[0] > 0.9 && fg[1] > 0.9 && fg[2] > 0.9, "Alt+Left-click eyedropper must sample visible paper/pixel, got {fg:?}");
-    assert!(komaphone_studio::can_switch_mode(harness.state()), "Alt+Left-click eyedropper must not leave an unfinished stroke");
+    assert!(!harness.state().ui.world.unfinished(), "Alt+Left-click eyedropper must not leave an unfinished stroke");
 }
 
 // ========================================================================= Visual QA Offscreen Screenshot Capture

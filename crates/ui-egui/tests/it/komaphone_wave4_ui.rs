@@ -40,7 +40,6 @@ use photocraft_engine::worlds::{Account, Canvas, Viewer};
 use photocraft_ui_egui::control::{self, ControlRequest};
 use photocraft_ui_egui::komaphone_account::PostSignInTarget;
 use photocraft_ui_egui::komaphone_gallery::{CompletedFilter, GallerySection};
-use photocraft_ui_egui::komaphone_studio;
 use photocraft_ui_egui::komaphone_workspace;
 use photocraft_ui_egui::komaphone_world::{WorldDockTab, WorldTool};
 use photocraft_ui_egui::theme::ThemeKind;
@@ -63,34 +62,12 @@ const OLD_VERTICAL_CHROME: f32 = 42.0 + 62.0 + 50.0;
 const OLD_SIDEBAR_EXPANDED: f32 = 260.0;
 const OLD_SIDEBAR_COLLAPSED: f32 = 32.0;
 
-const WORLD_HEADER_IDS: &[&str] = &["world.home", "world.canvasMenu", "world.syncPill", "komaphone.mode.toggle", "world.share", "account.pill"];
+const WORLD_HEADER_IDS: &[&str] = &["world.home", "world.canvasMenu", "world.syncPill", "world.revision", "world.share", "account.pill"];
 
-const WORLD_TOOLS_SIMPLE: &[&str] =
+const WORLD_TOOLS: &[&str] =
     &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
 
-const WORLD_TOOLS_STUDIO: &[&str] = &[
-    "world.tool.brush",
-    "world.tool.pencil",
-    "world.tool.eraser",
-    "world.tool.blender",
-    "world.tool.fill",
-    "world.tool.line",
-    "world.tool.eyedropper",
-    "world.tool.pan",
-];
-
 const WORLD_RAIL_EXTRAS: &[&str] = &["world.color", "world.color.bg", "world.color.swap", "komaphone.world.undo", "komaphone.world.redo"];
-
-const WORLD_BLENDER_PRESET_IDS: &[&str] = &[
-    "world.blender.preset.blur",
-    "world.blender.preset.basic",
-    "world.blender.preset.knifeEdge",
-    "world.blender.preset.texturedSoft",
-    "world.blender.preset.rake",
-];
-
-const WORLD_BLENDER_TUNE_IDS: &[&str] =
-    &["world.blender.strength", "world.blender.blurStrength", "world.blender.radius", "world.blender.colorRate", "world.blender.allLayers"];
 
 const WORLD_LINE_STYLE_IDS: &[&str] =
     &["world.line.style.solid", "world.line.style.dashed", "world.line.style.dotted", "world.line.cap.round", "world.line.cap.flat", "world.line.cap.square"];
@@ -476,7 +453,6 @@ fn setup_world(app: &mut PhotocraftApp, cfg: WorldSetup<'_>) -> WorldIds {
     app.ui.komaphone.studio_mode = cfg.studio_mode;
     app.ui.world.open = true;
     app.ui.world.sidebar_collapsed = cfg.collapsed;
-    app.ui.world.simple_dock_open = false;
     WorldIds { owner, canvas: cid, peer_profiles }
 }
 
@@ -696,30 +672,28 @@ fn assert_option_b_chrome_at_size(size: Vec2) {
     assert_eq!(require_rect(&harness.ctx, size, "world.activeName"), require_rect(&harness.ctx, size, "world.canvasMenu"));
     assert_left_to_right(&harness.ctx, size, WORLD_HEADER_IDS, 0.0);
 
-    // Simple mode: 7 visible tools (incl. world.tool.line, Blender hidden/forgotten), right dock hidden by default.
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.tool.blender").is_none(), "Blender must be hidden in Simple mode");
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.layers").is_none(), "right dock must default hidden in Simple mode");
-    assert_world_rail_fits(&harness.ctx, size, WORLD_TOOLS_SIMPLE);
+    // Studio-only: 7 visible tools (incl. world.tool.line; Blender hidden/forgotten), right dock open by default.
+    assert!(harness.state().ui.komaphone.studio_mode);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.tool.blender").is_none(), "Blender must be hidden");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.mode.toggle").is_none(), "mode toggle must be hidden");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.layers").is_some(), "right dock defaults open");
+    assert_world_rail_fits(&harness.ctx, size, WORLD_TOOLS);
 
-    let draw_simple = require_rect(&harness.ctx, size, "world.drawing");
-    assert!((draw_simple.left() - WORLD_LEFT_RAIL_WIDTH).abs() <= 0.5, "draw_simple.left={}", draw_simple.left());
-    assert!((draw_simple.top() - WORLD_HEADER_HEIGHT).abs() <= 0.5, "draw_simple.top={}", draw_simple.top());
-    assert!((draw_simple.right() - size.x).abs() <= 0.5, "draw_simple.right={}", draw_simple.right());
-    let simple_area = draw_simple.width() * draw_simple.height();
     let old_expanded_area = (size.x - OLD_SIDEBAR_EXPANDED) * (size.y - OLD_VERTICAL_CHROME);
     let old_collapsed_area = (size.x - OLD_SIDEBAR_COLLAPSED) * (size.y - OLD_VERTICAL_CHROME);
-    assert!(simple_area > old_collapsed_area * 1.12, "Simple area must reclaim >12% vs old collapsed at {size:?}: {simple_area} vs {old_collapsed_area}");
-    assert!(simple_area > old_expanded_area * 1.30, "Simple area must reclaim >30% vs old expanded at {size:?}: {simple_area} vs {old_expanded_area}");
 
-    // Simple bottom-left brush pill & bottom-right spatial HUD & collapsed right-dock reopen handle.
-    let simple_pill_ids = ["world.width", "world.opacity", "world.brush.lockWidth"];
-    for &id in &simple_pill_ids {
-        let r = require_rect(&harness.ctx, size, id);
-        assert!(r.top() > size.y * 0.75 && r.left() > WORLD_LEFT_RAIL_WIDTH, "simple `{id}` should be bottom-left over canvas: {r:?}");
-    }
-    assert_same_row(&harness.ctx, size, &simple_pill_ids, 2.0);
-    assert_left_to_right(&harness.ctx, size, &simple_pill_ids, 0.0);
-    assert_eq!(require_rect(&harness.ctx, size, "world.brush.lockWidth"), require_rect(&harness.ctx, size, "world.lockWidth"));
+    // Collapsing the dock reveals full canvas, bottom-right spatial HUD layer badge, and reopen handle.
+    click_control(&mut harness, size, "world.sidebar.toggle");
+    let draw_collapsed = require_rect(&harness.ctx, size, "world.drawing");
+    assert!((draw_collapsed.left() - WORLD_LEFT_RAIL_WIDTH).abs() <= 0.5, "draw_collapsed.left={}", draw_collapsed.left());
+    assert!((draw_collapsed.top() - WORLD_HEADER_HEIGHT).abs() <= 0.5, "draw_collapsed.top={}", draw_collapsed.top());
+    assert!((draw_collapsed.right() - size.x).abs() <= 0.5, "draw_collapsed.right={}", draw_collapsed.right());
+    let collapsed_area = draw_collapsed.width() * draw_collapsed.height();
+    assert!(
+        collapsed_area > old_collapsed_area * 1.12,
+        "Collapsed area must reclaim >12% vs old collapsed at {size:?}: {collapsed_area} vs {old_collapsed_area}"
+    );
+    assert!(collapsed_area > old_expanded_area * 1.30, "Collapsed area must reclaim >30% vs old expanded at {size:?}: {collapsed_area} vs {old_expanded_area}");
 
     let spatial_ids = ["world.hud.layer", "world.hud.bookmarks", "komaphone.world.home", "world.zoom"];
     for &id in &spatial_ids {
@@ -730,43 +704,19 @@ fn assert_option_b_chrome_at_size(size: Vec2) {
     assert_eq!(require_rect(&harness.ctx, size, "world.dimensions"), require_rect(&harness.ctx, size, "world.zoom"));
     assert_same_row(&harness.ctx, size, &spatial_ids, 2.0);
     assert_left_to_right(&harness.ctx, size, &spatial_ids, 0.0);
-    assert!(
-        require_rect(&harness.ctx, size, "world.brush.lockWidth").right() + 12.0 < require_rect(&harness.ctx, size, "world.hud.layer").left(),
-        "simple pill and spatial HUD must not collide at {size:?}"
-    );
     let reopen = require_rect(&harness.ctx, size, "world.sidebar.toggle");
     assert!(reopen.right() >= size.x - 16.0 && reopen.top() >= WORLD_HEADER_HEIGHT + 40.0, "reopen handle mispositioned at {size:?}: {reopen:?}");
 
-    // Simple Mode: switching to WorldTool::Line shows clean bottom-left options pill & upward popover.
+    // Re-open right dock and inspect Line & Brush top-center pills.
+    click_control(&mut harness, size, "world.sidebar.toggle");
     click_control(&mut harness, size, "world.tool.line");
     assert_eq!(harness.state().ui.world.tool, WorldTool::Line);
-    let simple_line_ids = ["world.width", "world.opacity", "world.line.style", "world.brush.lockWidth"];
-    assert_same_row(&harness.ctx, size, &simple_line_ids, 2.0);
-    assert_left_to_right(&harness.ctx, size, &simple_line_ids, 0.0);
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.line.arrows").is_none(), "Simple Line merges arrows into style popover");
-    assert!(
-        require_rect(&harness.ctx, size, "world.brush.lockWidth").right() + 12.0 < require_rect(&harness.ctx, size, "world.hud.layer").left(),
-        "Simple Line pill overlaps spatial HUD at {size:?}"
-    );
-    click_control(&mut harness, size, "world.line.style");
-    for &id in WORLD_LINE_STYLE_IDS.iter().chain(WORLD_LINE_ARROW_IDS.iter()) {
-        require_rect(&harness.ctx, size, id);
-    }
-    harness.key_press(Key::Escape);
-    harness.run_steps(3);
-    // Click outside popup to close if Escape did not dismiss popup.
-    click_pos(&mut harness, pos2(draw_simple.center().x, draw_simple.center().y - 120.0));
-    harness.run_steps(3);
-    harness.state_mut().ui.world.message = None;
-
     assert_studio_option_b_at_size(&mut harness, size, old_expanded_area, old_collapsed_area);
 }
 
 fn assert_studio_option_b_at_size(harness: &mut Wave4Harness, size: Vec2, old_expanded_area: f32, old_collapsed_area: f32) {
-    // Studio Mode: 8 visible tools (incl. Blender & Line), right dock open by default.
-    click_control(harness, size, "komaphone.mode.studio");
     assert!(harness.state().ui.komaphone.studio_mode);
-    assert_world_rail_fits(&harness.ctx, size, WORLD_TOOLS_STUDIO);
+    assert_world_rail_fits(&harness.ctx, size, WORLD_TOOLS);
     assert!(komaphone_workspace::control_rect(&harness.ctx, "world.hud.layer").is_none(), "HUD layer button hides while right dock is open");
 
     let draw_studio_open = require_rect(&harness.ctx, size, "world.drawing");
@@ -788,8 +738,20 @@ fn assert_studio_option_b_at_size(harness: &mut Wave4Harness, size: Vec2, old_ex
     }
     assert_same_row(&harness.ctx, size, &studio_line_ids, 2.0);
     assert_left_to_right(&harness.ctx, size, &studio_line_ids, 0.0);
+    click_control(harness, size, "world.line.style");
+    for &id in WORLD_LINE_STYLE_IDS {
+        require_rect(&harness.ctx, size, id);
+    }
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    click_control(harness, size, "world.line.arrows");
+    for &id in WORLD_LINE_ARROW_IDS {
+        require_rect(&harness.ctx, size, id);
+    }
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
 
-    // Studio Brush pill.
+    // Studio Brush pill (with `Size: Screen` / `Brush Settings (F5)` fitting cleanly on one row).
     click_control(harness, size, "world.tool.brush");
     for &id in ["world.line.style", "world.line.arrows"].iter().chain(WORLD_LINE_STYLE_IDS.iter()) {
         assert!(komaphone_workspace::control_rect(&harness.ctx, id).is_none(), "stale Line control `{id}` after switching to Brush");
@@ -800,37 +762,17 @@ fn assert_studio_option_b_at_size(harness: &mut Wave4Harness, size: Vec2, old_ex
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.left() >= draw_studio_open.left() && r.right() <= draw_studio_open.right(), "Studio Brush `{id}` clipped at {size:?}: {r:?}");
     }
+    assert_eq!(require_rect(&harness.ctx, size, "world.brush.lockWidth"), require_rect(&harness.ctx, size, "world.lockWidth"));
     assert_same_row(&harness.ctx, size, &studio_brush_ids, 2.0);
     assert_left_to_right(&harness.ctx, size, &studio_brush_ids, 0.0);
-
-    // Studio Blender pill: inline 5-pill strip + Tune + Canvas/Screen lock, all single row.
-    click_control(harness, size, "world.tool.blender");
-    assert_eq!(harness.state().ui.world.tool, WorldTool::Blender);
-    let mut studio_blender_ids = vec!["world.brush.preset", "world.width", "world.opacity"];
-    studio_blender_ids.extend_from_slice(WORLD_BLENDER_PRESET_IDS);
-    studio_blender_ids.extend_from_slice(&["world.blender.tune", "world.brush.lockWidth", "world.brush.settings"]);
-    for &id in &studio_blender_ids {
-        let r = require_rect(&harness.ctx, size, id);
-        assert!(
-            r.left() >= draw_studio_open.left() && r.right() <= draw_studio_open.right(),
-            "Studio Blender `{id}` clipped against dock/rail at {size:?}: {r:?} vs {draw_studio_open:?}"
-        );
-    }
-    assert_same_row(&harness.ctx, size, &studio_blender_ids, 2.0);
-    assert_left_to_right(&harness.ctx, size, &studio_blender_ids, 0.0);
+    let brush_texts = collect_shape_texts(&harness.output().shapes);
+    assert!(brush_texts.iter().any(|t| t == "Brush Settings (F5)"), "missing Brush Settings (F5) label at {size:?}");
+    assert!(brush_texts.iter().any(|t| t == "Size: Screen" || t == "Size: Canvas"), "missing Size: Screen/Canvas label at {size:?}");
 
     // Toggle Canvas/Screen width lock.
     let was_locked = harness.state().ui.world.tools.lock_width;
     click_control(harness, size, "world.brush.lockWidth");
     assert_ne!(harness.state().ui.world.tools.lock_width, was_locked, "Canvas/Screen lock button must toggle lock_width");
-
-    // Open Blender Tune popover.
-    click_control(harness, size, "world.blender.tune");
-    for &id in WORLD_BLENDER_TUNE_IDS {
-        require_rect(&harness.ctx, size, id);
-    }
-    harness.key_press(Key::Escape);
-    harness.run_steps(3);
 
     // Studio w/ dock hidden reclaims full width.
     click_control(harness, size, "world.sidebar.toggle");
@@ -853,7 +795,7 @@ fn shared_canvas_option_b_chrome_line_coexistence_and_occlusion() {
     // and leaving Shared Canvas (`world.open = false`) triggers `forget_controls`.
     let size = vec2(1280.0, 720.0);
     let mut harness = build_harness(size, true, |app| {
-        setup_world(app, WorldSetup { studio_mode: false, remote_peers: 1, hidden_layers: 0b0000_0001, ..Default::default() });
+        setup_world(app, WorldSetup { collapsed: true, remote_peers: 1, hidden_layers: 0b0000_0001, ..Default::default() });
     });
     settle_world_visual(&mut harness);
 
@@ -862,22 +804,21 @@ fn shared_canvas_option_b_chrome_line_coexistence_and_occlusion() {
     let canvas_layer = harness.ctx.layer_id_at(open_pt).expect("canvas layer at center");
 
     let zoom_pt = require_rect(&harness.ctx, size, "world.zoom").center();
-    let lock_rect = require_rect(&harness.ctx, size, "world.brush.lockWidth");
-    // Padding strip inside the Simple floating pill just right of `world.brush.lockWidth` (inside the 10 px frame margin).
-    let simple_pill_pad = pos2(lock_rect.right() + 4.0, lock_rect.center().y);
+    let f5_rect = require_rect(&harness.ctx, size, "world.brush.settings");
+    let studio_pill_pad = pos2(f5_rect.right() + 3.0, f5_rect.center().y);
     let reopen_pt = require_rect(&harness.ctx, size, "world.sidebar.toggle").center();
-    for (label, pt) in [("spatial HUD zoom", zoom_pt), ("simple pill margin", simple_pill_pad), ("reopen handle", reopen_pt)] {
+    for (label, pt) in [("spatial HUD zoom", zoom_pt), ("Studio pill margin", studio_pill_pad), ("reopen handle", reopen_pt)] {
         let hit_layer = harness.ctx.layer_id_at(pt);
         assert_ne!(hit_layer, Some(canvas_layer), "{label} at {pt:?} must have an overlay layer above canvas ({canvas_layer:?})");
     }
 
-    // Dragging on the spatial HUD zoom label & simple pill frame margin must NOT start a canvas stroke draft.
-    assert!(komaphone_studio::can_switch_mode(harness.state()));
-    for pt in [zoom_pt, simple_pill_pad] {
+    // Dragging on the spatial HUD zoom label & Studio pill frame margin must NOT start a canvas stroke draft.
+    assert!(!harness.state().ui.world.unfinished());
+    for pt in [zoom_pt, studio_pill_pad] {
         pointer_btn(&mut harness, pt, PointerButton::Primary, true, Modifiers::NONE);
         harness.event(Event::PointerMoved(pt + vec2(10.0, 0.0)));
         harness.step();
-        assert!(komaphone_studio::can_switch_mode(harness.state()), "pressing/dragging on floating pill at {pt:?} must not start a world stroke");
+        assert!(!harness.state().ui.world.unfinished(), "pressing/dragging on floating pill at {pt:?} must not start a world stroke");
         pointer_btn(&mut harness, pt + vec2(10.0, 0.0), PointerButton::Primary, false, Modifiers::NONE);
         harness.run_steps(2);
     }
@@ -916,12 +857,6 @@ fn shared_canvas_option_b_chrome_line_coexistence_and_occlusion() {
     assert!(!arm_and_check_shot(&mut harness, reopen_pt), "world_probe must NOT issue capture while obscured by reopen dock handle");
     assert!(arm_and_check_shot(&mut harness, open_pt), "world_probe SHOULD issue capture on unobstructed settled canvas point");
 
-    // Verify `Studio` top-center pill also sits above canvas layer and obscures `world_probe`.
-    click_control(&mut harness, size, "komaphone.mode.studio");
-    settle_world_visual(&mut harness);
-    let f5_rect = require_rect(&harness.ctx, size, "world.brush.settings");
-    let studio_pill_pad = pos2(f5_rect.right() + 3.0, f5_rect.center().y);
-    assert_ne!(harness.ctx.layer_id_at(studio_pill_pad), Some(canvas_layer), "Studio pill must sit above canvas layer");
     assert!(!arm_and_check_shot(&mut harness, studio_pill_pad), "world_probe must NOT issue capture while obscured by Studio pill");
 
     // Verify `forget_controls` cleans up rects when leaving Shared Canvas (`world.open = false`).
@@ -938,6 +873,7 @@ fn shared_canvas_option_b_chrome_line_coexistence_and_occlusion() {
         "world.canvasMenu",
         "world.activeName",
         "world.syncPill",
+        "world.revision",
         "world.share",
         "world.tool.brush",
         "world.tool.line",
@@ -978,17 +914,13 @@ fn shared_canvas_right_dock_layers_colors_world_and_transport() {
         );
     });
 
-    // Simple defaults hidden; clicking reopen handle (`«`) shows dock; clicking hide (`»`) hides it.
-    assert!(!harness.state().ui.world.simple_dock_open);
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.layers").is_none());
-    click_control(&mut harness, size, "world.sidebar.toggle");
-    assert!(harness.state().ui.world.simple_dock_open);
+    // Studio-only dock defaults open; clicking hide (`»`) collapses it; clicking reopen (`«`) restores it.
+    assert!(!harness.state().ui.world.sidebar_collapsed);
     require_rect(&harness.ctx, size, "world.dock.tab.layers");
     click_control(&mut harness, size, "world.sidebar.toggle");
-    assert!(!harness.state().ui.world.simple_dock_open);
-
-    // Studio defaults open with `[ Layers | Colors | World ]` tabs.
-    click_control(&mut harness, size, "komaphone.mode.studio");
+    assert!(harness.state().ui.world.sidebar_collapsed);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.layers").is_none());
+    click_control(&mut harness, size, "world.sidebar.toggle");
     assert!(!harness.state().ui.world.sidebar_collapsed);
     assert_eq!(harness.state().ui.world.active_drawer, WorldDockTab::Layers);
     let dock_left = size.x - WORLD_RIGHT_DOCK_WIDTH;
@@ -1100,15 +1032,9 @@ fn assert_hidden_dock_transports_and_empty_states(harness: &mut Wave4Harness, si
         let spatial_top = require_rect(&harness.ctx, size, "world.hud.layer").top();
         let spatial_box = Rect::from_min_max(pos2(spatial_left, spatial_top), pos2(require_rect(&harness.ctx, size, "world.zoom").right(), size.y));
         assert!(!pill.intersects(spatial_box), "{label} transport pill overlaps spatial HUD: {pill:?} vs {spatial_box:?}");
-        if !harness.state().ui.komaphone.studio_mode
-            && let Some(lock_r) = komaphone_workspace::control_rect(&harness.ctx, "world.brush.lockWidth")
-        {
-            assert!(!pill.intersects(lock_r), "{label} transport pill overlaps Simple brush pill: {pill:?} vs {lock_r:?}");
-        }
     };
 
-    // Review transport (test in Simple mode where dock is hidden AND simple pill is bottom-left).
-    click_control(harness, size, "komaphone.mode.simple");
+    // Review transport (dock is already collapsed above so spatial HUD shows active-layer badge too).
     {
         let a = harness.state_mut().session.worlds.active.as_mut().expect("active");
         let end = a.canonical.revision;
@@ -1178,23 +1104,40 @@ fn assert_hidden_dock_transports_and_empty_states(harness: &mut Wave4Harness, si
     harness.state_mut().session.worlds.flight = None;
     harness.state_mut().session.worlds.active = None;
     harness.run_steps(3);
-    for id in ["world.empty.gallery", "world.name", "komaphone.world.create", "world.local"] {
+    for id in ["world.empty.gallery", "world.name", "komaphone.world.create"] {
         require_rect(&harness.ctx, size, id);
     }
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.local").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "world.drawing").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "world.tool.brush").is_none());
 
     // Disconnected state (no account).
     harness.state_mut().session.worlds.account = None;
     harness.run_steps(3);
-    for id in ["world.disconnected.signIn", "world.disconnected.localCanvases"] {
-        require_rect(&harness.ctx, size, id);
-    }
+    require_rect(&harness.ctx, size, "world.disconnected.signIn");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.disconnected.localCanvases").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "world.empty.gallery").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "world.drawing").is_none());
 }
 
 // ========================================================================= 3. Canvas Gallery & Share/Members Modals
+
+fn assert_canvas_gallery_modal_controls(ctx: &egui::Context, size: Vec2) {
+    for id in [
+        "world.return",
+        "world.canvasGallery.close",
+        "world.name",
+        "komaphone.world.create",
+        "komaphone.world.list",
+        "world.section.trash",
+        "world.section.restore",
+        "world.section.accept",
+    ] {
+        require_rect(ctx, size, id);
+    }
+    assert!(komaphone_workspace::control_rect(ctx, "world.gallery.shared").is_none());
+    assert!(komaphone_workspace::control_rect(ctx, "world.local").is_none());
+}
 
 #[test]
 fn shared_canvas_gallery_and_share_modals() {
@@ -1241,20 +1184,7 @@ fn shared_canvas_gallery_and_share_modals() {
     // Open Canvas Gallery via `world.canvasMenu`.
     click_control(&mut harness, size, "world.canvasMenu");
     assert!(harness.state().ui.world.canvas_gallery_open);
-    for id in [
-        "world.gallery.shared",
-        "world.local",
-        "world.return",
-        "world.canvasGallery.close",
-        "world.name",
-        "komaphone.world.create",
-        "komaphone.world.list",
-        "world.section.trash",
-        "world.section.restore",
-        "world.section.accept",
-    ] {
-        require_rect(&harness.ctx, size, id);
-    }
+    assert_canvas_gallery_modal_controls(&harness.ctx, size);
 
     // 6 grid cards: non-overlapping, up to 4 columns.
     let card_rects: Vec<Rect> =
@@ -1538,7 +1468,7 @@ fn assert_gallery_place_picker_flows(harness: &mut Wave4Harness, size: Vec2) {
     assert!(harness.state().ui.world.open);
     assert!(!harness.state().ui.gallery.open);
     assert_eq!(harness.state().ui.world.active_drawer, WorldDockTab::World);
-    assert!(harness.state().ui.world.simple_dock_open);
+    assert!(!harness.state().ui.world.sidebar_collapsed);
     assert!(harness.state().ui.world.source.as_ref().is_some_and(|s| s.frame.is_none()));
 
     // 3) Return to Gallery with 3 canvases (`c1`, `c2`, `c3`, `c1` currently active) and pick `c2`.
@@ -1564,7 +1494,7 @@ fn assert_gallery_place_picker_flows(harness: &mut Wave4Harness, size: Vec2) {
         st.ui.world.open = false;
         st.ui.world.source = None;
         st.ui.world.active_drawer = WorldDockTab::Layers;
-        st.ui.world.simple_dock_open = false;
+        st.ui.world.sidebar_collapsed = true;
         st.ui.gallery.open = true;
     }
     harness.run_steps(4);
@@ -1576,7 +1506,7 @@ fn assert_gallery_place_picker_flows(harness: &mut Wave4Harness, size: Vec2) {
     assert!(harness.state().ui.world.open, "picking a canvas must open Shared Canvases");
     assert!(!harness.state().ui.gallery.open);
     assert_eq!(harness.state().ui.world.active_drawer, WorldDockTab::World, "must switch right dock to World tab");
-    assert!(harness.state().ui.world.simple_dock_open, "must reveal right dock in Simple mode");
+    assert!(!harness.state().ui.world.sidebar_collapsed, "must reveal right dock when placing artwork");
     let src = harness.state().ui.world.source.as_ref().expect("source must be set");
     assert_eq!(src.frame, None, "Place in Shared Canvas must pass frame = None");
     // Prove `komaphone.world.open` selected `c2` (not `c1` or `c3`): `world_edit` checks `selected == Some(canvas)`.

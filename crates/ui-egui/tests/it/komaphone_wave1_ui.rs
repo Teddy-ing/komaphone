@@ -48,7 +48,6 @@ const HOME_VISIBLE_IDS: &[&str] = &[
     "home.worlds",
     "home.new",
     "home.recent.openGallery",
-    "home.canvases",
     "file.placeEmbedded",
     "workspace.advanced",
 ];
@@ -421,10 +420,9 @@ fn toolbar_free_home_hub_at_1280_and_1600() {
         let party_join = komaphone_workspace::control_rect(&harness.ctx, "home.party.join").unwrap();
         assert!(!party_create.intersects(party_join), "party create/join overlap: {party_create:?} vs {party_join:?}");
 
-        let canvases = komaphone_workspace::control_rect(&harness.ctx, "home.canvases").unwrap();
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "home.canvases").is_none(), "home.canvases must be removed");
         let import = komaphone_workspace::control_rect(&harness.ctx, "file.placeEmbedded").unwrap();
         let adv = komaphone_workspace::control_rect(&harness.ctx, "workspace.advanced").unwrap();
-        assert!(!canvases.intersects(import), "footer canvases/import overlap");
         assert!(!import.intersects(updates), "footer import/updates overlap");
         assert!(!updates.intersects(adv), "footer updates/advanced overlap");
 
@@ -506,11 +504,19 @@ fn account_pill_signed_out_and_signed_in_transitions() {
     let size = vec2(1280.0, 720.0);
     let (mut harness, _tmp) = build_harness(size, false, false, false, false, |_| {});
 
-    // Signed-out: banner visible, clicking account.pill opens inline Sign-In modal.
+    // Signed-out: banner visible, clicking account.pill opens popover with 14 themes + Sign in CTA.
     assert!(komaphone_workspace::control_rect(&harness.ctx, "home.banner.signIn").is_some());
     assert!(!harness.state().ui.account.modal_open);
     click_control(&mut harness, size, "account.pill");
-    assert!(harness.state().ui.account.modal_open, "signed-out account.pill click opens inline Sign-In modal");
+    assert!(harness.state().ui.account.popover_open, "signed-out account.pill opens theme/account popover");
+    assert!(!harness.state().ui.account.modal_open);
+    for kind in photocraft_ui_egui::theme::ThemeKind::ALL {
+        let id = format!("account.theme.{}", kind.id());
+        let r = komaphone_workspace::control_rect(&harness.ctx, &id).unwrap_or_else(|| panic!("missing theme swatch `{id}`"));
+        assert!(viewport_rect(size).contains_rect(r), "theme swatch `{id}` clipped: {r:?}");
+    }
+    click_control(&mut harness, size, "account.popover.signIn");
+    assert!(harness.state().ui.account.modal_open, "clicking Sign in with Google inside popover opens inline Sign-In modal");
 
     // Dismiss modal, then sign in/pair with display name "Maya".
     click_control(&mut harness, size, "account.modal.close");
@@ -536,30 +542,15 @@ fn signed_out_open_canvases_gate_local_fallback_and_auto_resume() {
     let size = vec2(1280.0, 720.0);
     let (mut harness, _tmp) = build_harness(size, false, true, false, false, |_| {});
 
-    // 1. Clicking home.worlds while signed out opens inline Sign-In modal (SharedCanvases) with local fallback.
+    // 1. Clicking home.worlds while signed out opens inline Sign-In modal (SharedCanvases) without Local Infinite Canvases fallback.
     click_control(&mut harness, size, "home.worlds");
     assert!(harness.state().ui.account.modal_open);
     assert_eq!(harness.state().ui.account.post_sign_in, Some(PostSignInTarget::SharedCanvases));
     assert!(!harness.state().ui.world.open);
-    assert!(harness.query_by_label("Open Local Infinite Canvases (offline)").is_some());
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "account.modal.localCanvases").is_some());
+    assert!(harness.query_by_label("Open Local Infinite Canvases (offline)").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "account.modal.localCanvases").is_none());
 
-    // 2. Clicking account.modal.localCanvases closes modal and opens Local Infinite Canvases.
-    click_control(&mut harness, size, "account.modal.localCanvases");
-    assert!(!harness.state().ui.account.modal_open);
-    assert!(harness.state().ui.account.post_sign_in.is_none());
-    assert!(harness.state().ui.canvas.open, "local fallback must open Local Infinite Canvases");
-    assert!(!harness.state().ui.world.open);
-
-    // 3. Return Home, click home.worlds while signed out again, then sign in -> auto-resumes Shared Canvases.
-    click_control(&mut harness, size, "canvas.home");
-    assert!(!harness.state().ui.canvas.open);
-    assert!(komaphone_workspace::is_home_active(harness.state()));
-
-    click_control(&mut harness, size, "home.worlds");
-    assert!(harness.state().ui.account.modal_open);
-    assert_eq!(harness.state().ui.account.post_sign_in, Some(PostSignInTarget::SharedCanvases));
-
+    // 2. Completing sign-in auto-resumes Shared Canvases.
     set_signed_in_room_status(harness.state_mut(), "Maya");
     harness.state_mut().session.worlds.account = Some(test_world_account());
     harness.run_steps(4);

@@ -380,18 +380,41 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 // The picked preset is recorded by name (`brush.presets.setCurrent`, identity, so
                 // look-alike duplicates stay distinct), since the engine can't infer it from the
                 // brush afterwards.
-                ui.add_enabled_ui(on, |ui| {
-                    section_body(ui, &mut b, section, &app.session.tools.presets, app.session.tools.current_preset.as_deref(), app.ui.tool)
-                })
-                .inner
-                .inspect(|name| run_or_status(app, "brush.presets.setCurrent", json!({ "name": name })));
+                let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
+                let filtered_presets: Vec<paint::BrushPreset>;
+                let visible_presets: &[paint::BrushPreset] = if hide_blenders {
+                    filtered_presets = app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).cloned().collect();
+                    &filtered_presets
+                } else {
+                    &app.session.tools.presets
+                };
+                ui.add_enabled_ui(on, |ui| section_body(ui, &mut b, section, visible_presets, app.session.tools.current_preset.as_deref(), app.ui.tool))
+                    .inner
+                    .inspect(|name| run_or_status(app, "brush.presets.setCurrent", json!({ "name": name })));
             });
         });
     });
-    ui.add_space(4.0);
-    widgets::hairline(ui);
-    ui.add_space(3.0);
-    color_smudge_section(ui, &mut b);
+    if !crate::komaphone_workspace::hides_blender_ui(app) {
+        ui.add_space(4.0);
+        widgets::hairline(ui);
+        ui.add_space(3.0);
+        color_smudge_section(ui, &mut b);
+    } else {
+        crate::komaphone_workspace::forget_rects(
+            ui.ctx(),
+            [
+                "brushSettings.colorSmudge.enable",
+                "brushSettings.colorSmudge.mode.blur",
+                "brushSettings.colorSmudge.mode.dulling",
+                "brushSettings.colorSmudge.mode.smearing",
+                "brushSettings.colorSmudge.allLayers",
+                "brushSettings.colorSmudge.length",
+                "brushSettings.colorSmudge.radius",
+                "brushSettings.colorSmudge.colorRate",
+                "brushSettings.colorSmudge.blurStrength",
+            ],
+        );
+    }
     ui.add_space(4.0);
     widgets::hairline(ui);
     ui.add_space(4.0);

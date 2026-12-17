@@ -52,7 +52,6 @@ pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
         app.ui.world.retained_visual_drafts.clear();
         app.ui.world.cursor_toast = None;
         app.ui.world.blender_active = false;
-        app.ui.world.simple_dock_open = false;
         app.ui.world.canvas_gallery_open = false;
         app.ui.world.share_modal_open = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -84,7 +83,10 @@ pub enum WorldDockTab {
 pub use line::{WorldLineCap, WorldLineOptions, WorldLineStyle};
 
 /// Active tool in the Shared Canvas workspace.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Blender` is retained as a legacy enum variant only so older callers compile; deserialization,
+/// selection, and sync all map it cleanly back to [`Self::Brush`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum WorldTool {
     #[default]
     Brush,
@@ -95,6 +97,31 @@ pub enum WorldTool {
     Line,
     Eyedropper,
     Pan,
+}
+
+impl<'de> Deserialize<'de> for WorldTool {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum WireWorldTool {
+            Brush,
+            Pencil,
+            Eraser,
+            Blender,
+            Fill,
+            Line,
+            Eyedropper,
+            Pan,
+        }
+        Ok(match WireWorldTool::deserialize(deserializer)? {
+            WireWorldTool::Brush | WireWorldTool::Blender => Self::Brush,
+            WireWorldTool::Pencil => Self::Pencil,
+            WireWorldTool::Eraser => Self::Eraser,
+            WireWorldTool::Fill => Self::Fill,
+            WireWorldTool::Line => Self::Line,
+            WireWorldTool::Eyedropper => Self::Eyedropper,
+            WireWorldTool::Pan => Self::Pan,
+        })
+    }
 }
 
 /// Tool state for the Shared Canvas workspace.
@@ -143,8 +170,6 @@ pub struct WorldUi {
     pub show_peer_labels: bool,
     #[serde(default)]
     pub active_drawer: WorldDockTab,
-    #[serde(skip)]
-    pub simple_dock_open: bool,
     #[serde(skip)]
     pub canvas_gallery_open: bool,
     #[serde(skip)]
@@ -245,7 +270,6 @@ impl std::fmt::Debug for WorldUi {
             .field("sidebar_collapsed", &self.sidebar_collapsed)
             .field("show_peer_labels", &self.show_peer_labels)
             .field("active_drawer", &self.active_drawer)
-            .field("simple_dock_open", &self.simple_dock_open)
             .field("canvas_gallery_open", &self.canvas_gallery_open)
             .field("share_modal_open", &self.share_modal_open)
             .field("tool", &self.tool)
@@ -264,7 +288,6 @@ impl Default for WorldUi {
             sidebar_collapsed: false,
             show_peer_labels: true,
             active_drawer: WorldDockTab::Layers,
-            simple_dock_open: false,
             canvas_gallery_open: false,
             share_modal_open: false,
             tool: WorldTool::Brush,
@@ -357,8 +380,11 @@ pub(crate) struct DrawingSnapshot {
     draft: Option<Box<Draft>>,
 }
 impl WorldUi {
-    pub(crate) fn unfinished(&self) -> bool {
+    pub fn unfinished(&self) -> bool {
         self.draft.is_some() || self.blender_active || self.line_draft.is_some()
+    }
+    pub fn is_resizing_brush(&self) -> bool {
+        self.brush_resize.is_some()
     }
     /// True only while the pointer is actively extending an unsubmitted stroke, blender pass, or line.
     pub(crate) fn is_actively_drawing(&self) -> bool {
@@ -449,19 +475,14 @@ pub(crate) fn can_retry_unfinished(app: &PhotocraftApp) -> bool {
 pub(crate) fn retry_unfinished(app: &mut PhotocraftApp) {
     input::finish(app);
 }
-/// Whether the Shared Canvas right dock is currently visible for the active Simple or Studio mode.
-/// Studio Mode honors `!sidebar_collapsed` (persisted); Simple Mode starts collapsed (`simple_dock_open == false`).
+/// Whether the Shared Canvas right dock is currently visible (honors persisted `!sidebar_collapsed`).
 pub(crate) fn is_right_dock_visible(app: &PhotocraftApp) -> bool {
-    if app.ui.komaphone.studio_mode { !app.ui.world.sidebar_collapsed } else { app.ui.world.simple_dock_open }
+    !app.ui.world.sidebar_collapsed
 }
 
-/// Show or hide the Shared Canvas right dock for the active Simple or Studio mode.
+/// Show or hide the Shared Canvas right dock.
 pub(crate) fn set_right_dock_visible(app: &mut PhotocraftApp, visible: bool) {
-    if app.ui.komaphone.studio_mode {
-        app.ui.world.sidebar_collapsed = !visible;
-    } else {
-        app.ui.world.simple_dock_open = visible;
-    }
+    app.ui.world.sidebar_collapsed = !visible;
 }
 
 pub(super) fn run(app: &mut PhotocraftApp, id: &str, params: Value) -> bool {
@@ -498,6 +519,13 @@ pub fn open(app: &mut PhotocraftApp) {
     app.ui.gallery.open = false;
     app.ui.rooms.open = false;
     app.ui.komaphone.home_open = false;
+    app.ui.komaphone.studio_mode = true;
+    if !app.ui.world.unfinished() {
+        if app.ui.world.tool == WorldTool::Blender {
+            app.ui.world.tool = WorldTool::Brush;
+        }
+        crate::komaphone_workspace::sanitize_komaphone_brush(app);
+    }
     if app.session.worlds.connected() {
         run(app, "komaphone.world.list", json!({}));
         run(app, "komaphone.world.people", json!({}));
@@ -700,6 +728,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if app.ui.world.close_prompt {
         ui.disable();
     }
+    app.ui.komaphone.studio_mode = true;
     sync(app, ui);
     let tokens = Tokens::get(ui.ctx());
     hud::top_bar(app, ui);
@@ -844,6 +873,9 @@ fn sync_review_history_backfill(app: &mut PhotocraftApp, ui: &egui::Ui) {
 
 fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     sync_pending_state(app);
+    if !app.ui.world.unfinished() && app.ui.world.tool == WorldTool::Blender {
+        app.ui.world.tool = WorldTool::Brush;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     input::poll_pending_blender(app, ui.ctx());
     #[cfg(not(target_arch = "wasm32"))]
@@ -1030,10 +1062,9 @@ pub(super) fn active_layer_edit_error(app: &PhotocraftApp) -> Result<u8, &'stati
 
 pub(super) fn active_world_tool(app: &PhotocraftApp) -> crate::Tool {
     match app.ui.world.tool {
-        WorldTool::Brush => crate::Tool::Brush,
+        WorldTool::Brush | WorldTool::Blender => crate::Tool::Brush,
         WorldTool::Pencil => crate::Tool::Pencil,
         WorldTool::Eraser => crate::Tool::Eraser,
-        WorldTool::Blender => crate::Tool::Smudge,
         WorldTool::Fill => crate::Tool::PaintBucket,
         WorldTool::Line => crate::Tool::Line,
         WorldTool::Eyedropper => crate::Tool::Eyedropper,
@@ -1050,6 +1081,9 @@ pub(super) fn active_world_tool(app: &PhotocraftApp) -> crate::Tool {
 }
 
 pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
+    if app.ui.world.tool == WorldTool::Blender {
+        app.ui.world.tool = WorldTool::Brush;
+    }
     // Keep legacy `tools.pan` / `tools.erase` flags synchronized with `WorldTool`.
     if app.ui.world.tools.pan && app.ui.world.tool != WorldTool::Pan {
         app.ui.world.tool = WorldTool::Pan;
@@ -1078,14 +1112,8 @@ pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
                 crate::tool_memory::select(app, wanted);
             }
             crate::paint_mouse::sync_tool_brush(app);
-            if app.ui.world.tool == WorldTool::Blender
-                && app.session.tools.brush.smudge.is_none()
-                && app.run("tools.setBrush", json!({"preset": "Blender Basic"})).is_err()
-            {
-                let before = app.session.tools.brush.clone();
-                let mut after = before.clone();
-                after.smudge = Some(photocraft_paint::SmudgeSettings::default());
-                crate::brush_panel::commit(app, &before, &after);
+            if !app.ui.world.unfinished() {
+                crate::komaphone_workspace::sanitize_komaphone_brush(app);
             }
             app.ui.world.tools.pan = false;
             app.ui.world.tools.erase = app.ui.world.tool == WorldTool::Eraser;
@@ -1125,7 +1153,6 @@ fn select_world_tool(app: &mut PhotocraftApp, tool: crate::Tool) {
     let kind = match tool {
         crate::Tool::Pencil => WorldTool::Pencil,
         crate::Tool::Eraser => WorldTool::Eraser,
-        crate::Tool::Smudge => WorldTool::Blender,
         crate::Tool::PaintBucket => WorldTool::Fill,
         crate::Tool::Line => WorldTool::Line,
         crate::Tool::Eyedropper => WorldTool::Eyedropper,
@@ -1136,6 +1163,7 @@ fn select_world_tool(app: &mut PhotocraftApp, tool: crate::Tool) {
 }
 
 pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
+    let tool = if tool == WorldTool::Blender { WorldTool::Brush } else { tool };
     app.ui.world.brush_resize = None;
     app.ui.world.line_draft = None;
     app.ui.world.tool = tool;
@@ -1143,7 +1171,7 @@ pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
     app.ui.world.tools.erase = tool == WorldTool::Eraser;
     app.ui.world.message = None;
     match tool {
-        WorldTool::Brush => {
+        WorldTool::Brush | WorldTool::Blender => {
             crate::tool_memory::select(app, crate::Tool::Brush);
             crate::paint_mouse::sync_tool_brush(app);
         }
@@ -1154,16 +1182,6 @@ pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
         WorldTool::Eraser => {
             crate::tool_memory::select(app, crate::Tool::Eraser);
             crate::paint_mouse::sync_tool_brush(app);
-        }
-        WorldTool::Blender => {
-            crate::tool_memory::select(app, crate::Tool::Smudge);
-            crate::paint_mouse::sync_tool_brush(app);
-            if app.session.tools.brush.smudge.is_none() && app.run("tools.setBrush", json!({"preset": "Blender Basic"})).is_err() {
-                let before = app.session.tools.brush.clone();
-                let mut after = before.clone();
-                after.smudge = Some(photocraft_paint::SmudgeSettings::default());
-                crate::brush_panel::commit(app, &before, &after);
-            }
         }
         WorldTool::Fill => {
             crate::brush_picker::close(&mut app.ui);
@@ -1182,43 +1200,20 @@ pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
     sync_world_tool(app);
 }
 
-/// Keep Shared Canvas tool selection aligned when a user picks a preset from the Brush Picker popup:
-/// picking a preset with `smudge.is_some()` activates `Blender`; picking a regular brush preset while
-/// on `Blender` switches back to `Brush` without overwriting the outgoing tool's remembered brush.
-pub(crate) fn on_world_preset_picked(app: &mut PhotocraftApp, outgoing_brush: &photocraft_paint::BrushSettings) {
+/// Keep Shared Canvas tool selection aligned when a user picks a preset from the Brush Picker popup,
+/// mapping any legacy smudge/Blender preset cleanly back to a standard brush.
+pub(crate) fn on_world_preset_picked(app: &mut PhotocraftApp) {
     if !app.ui.world.open {
         return;
     }
-    let picked_smudge = app.session.tools.brush.smudge.is_some();
-    if picked_smudge && app.ui.world.tool != WorldTool::Blender {
-        let chosen = app.session.tools.brush.clone();
-        let preset_name = app.session.tools.current_preset.clone();
-        app.session.tools.brush = outgoing_brush.clone();
-        app.session.tools.brush_changed();
-        select_world_tool_kind(app, WorldTool::Blender);
-        app.session.tools.brush = chosen;
-        app.session.tools.current_preset = preset_name;
-        app.session.tools.brush_changed();
-    } else if !picked_smudge && app.ui.world.tool == WorldTool::Blender {
-        let chosen = app.session.tools.brush.clone();
-        let preset_name = app.session.tools.current_preset.clone();
-        app.session.tools.brush = outgoing_brush.clone();
-        app.session.tools.brush_changed();
+    if app.ui.world.tool == WorldTool::Blender {
         select_world_tool_kind(app, WorldTool::Brush);
-        app.session.tools.brush = chosen;
-        app.session.tools.current_preset = preset_name;
-        app.session.tools.brush_changed();
+    }
+    if !app.ui.world.unfinished() {
+        crate::komaphone_workspace::sanitize_komaphone_brush(app);
     }
     refresh_locked_width_from_brush(app);
 }
-
-pub(crate) const BLENDER_PRESET_BUTTONS: [(&str, &str, &str); 5] = [
-    ("Blender Blur", "world.blender.preset.blur", "Blur mode — soft round tip that softens edges without pulling color"),
-    ("Blender Basic", "world.blender.preset.basic", "Dulling mode — medium-soft round tip that mixes and softens neighboring colors"),
-    ("Blender Knife Edge", "world.blender.preset.knifeEdge", "Smearing mode — crisp directional flat blade that pulls sharp paint ridges"),
-    ("Blender Textured Soft", "world.blender.preset.texturedSoft", "Smearing mode — chalky paper-textured tip for soft organic blending"),
-    ("Blender Rake", "world.blender.preset.rake", "Smearing mode — 5-bristle directional rake that streaks paint across strokes"),
-];
 
 #[cfg(test)]
 pub(super) fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -1438,9 +1433,6 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::E)) {
         select_world_tool_kind(app, WorldTool::Eraser);
     }
-    if app.ui.komaphone.studio_mode && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
-        select_world_tool_kind(app, WorldTool::Blender);
-    }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::G)) {
         select_world_tool_kind(app, WorldTool::Fill);
     }
@@ -1614,31 +1606,20 @@ mod tests {
                 .textures_delta
                 .clear();
             }
-            for id in [
-                "world.home",
-                "world.canvasMenu",
-                "world.syncPill",
-                "komaphone.mode.toggle",
-                "world.share",
-                "account.pill",
-                "world.disconnected.signIn",
-                "world.disconnected.localCanvases",
-            ] {
+            for id in ["world.home", "world.canvasMenu", "world.syncPill", "world.share", "account.pill", "world.disconnected.signIn"] {
                 let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing {id} in {kind:?}"));
                 assert!(viewport.contains_rect(rect), "{id} clipped outside 1280x720 in {kind:?}: {rect:?}");
             }
+            for removed in ["komaphone.mode.toggle", "world.disconnected.localCanvases", "world.revision"] {
+                assert!(crate::komaphone_workspace::control_rect(&ctx, removed).is_none(), "{removed} should be absent in {kind:?}");
+            }
             let sign_in = crate::komaphone_workspace::control_rect(&ctx, "world.disconnected.signIn").unwrap();
-            let local_btn = crate::komaphone_workspace::control_rect(&ctx, "world.disconnected.localCanvases").unwrap();
-            assert!(local_btn.top() > sign_in.bottom(), "disconnected card CTAs must stack vertically: {sign_in:?} vs {local_btn:?}");
-            assert!((sign_in.left() - local_btn.left()).abs() < 1.0, "disconnected card CTAs should align cleanly: {sign_in:?} vs {local_btn:?}");
             assert!(sign_in.width() <= 420.0, "disconnected card width must stay within 420px cap: {sign_in:?}");
             let sync_pill = crate::komaphone_workspace::control_rect(&ctx, "world.syncPill").unwrap();
-            let toggle = crate::komaphone_workspace::control_rect(&ctx, "komaphone.mode.toggle").unwrap();
             let share = crate::komaphone_workspace::control_rect(&ctx, "world.share").unwrap();
             let pill = crate::komaphone_workspace::control_rect(&ctx, "account.pill").unwrap();
             let (_, reserved_right) = crate::titlebar::reserved(&app, &ctx);
-            assert!(sync_pill.right() <= toggle.left(), "left header controls must not collide with mode toggle: {sync_pill:?} vs {toggle:?}");
-            assert!(toggle.right() <= share.left(), "mode toggle must sit cleanly left of Share: {toggle:?} vs {share:?}");
+            assert!(sync_pill.right() <= share.left(), "sync pill must sit cleanly left of Share: {sync_pill:?} vs {share:?}");
             assert!(share.right() <= pill.left(), "Share must sit cleanly left of account pill: {share:?} vs {pill:?}");
             assert!(
                 pill.right() <= viewport.right() - reserved_right,
@@ -1676,12 +1657,7 @@ mod tests {
 
         app.ui.account.modal_open = false;
         app.ui.account.post_sign_in = None;
-        let card_local = crate::komaphone_workspace::control_rect(&ctx, "world.disconnected.localCanvases").unwrap().center();
-        click_at(&mut app, &ctx, card_local);
-        assert!(!app.ui.world.open);
-        assert!(app.ui.canvas.open);
-        app.ui.canvas.open = false;
-        app.ui.world.open = true;
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.disconnected.localCanvases").is_none());
 
         // Connected empty state (no active canvas).
         let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
@@ -1691,10 +1667,12 @@ mod tests {
         for _ in 0..2 {
             empty_ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| show(&mut app, ui)).textures_delta.clear();
         }
-        for id in ["world.empty.gallery", "world.name", "komaphone.world.create", "world.local"] {
+        for id in ["world.empty.gallery", "world.name", "komaphone.world.create"] {
             let rect = crate::komaphone_workspace::control_rect(&empty_ctx, id).unwrap_or_else(|| panic!("missing empty-state {id}"));
             assert!(viewport.contains_rect(rect), "{id} clipped outside 1280x720: {rect:?}");
         }
+        assert!(crate::komaphone_workspace::control_rect(&empty_ctx, "world.local").is_none());
+        assert!(crate::komaphone_workspace::control_rect(&empty_ctx, "world.revision").is_none());
 
         // Tightest Option B header state: long name + Sync pill + N new badge + 6 remote peers (+N overflow) + Share + Account + captions.
         let canvas = scene::CanvasId::new(&"2".repeat(32)).unwrap();
@@ -1754,6 +1732,46 @@ mod tests {
         });
         let ctx = egui::Context::default();
         PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                show(&mut app, ui);
+            });
+            last_shapes = out.shapes;
+            out.textures_delta.clear();
+        }
+        for id in [
+            "world.home",
+            "world.canvasMenu",
+            "world.activeName",
+            "world.syncPill",
+            "world.unseenBadge",
+            "world.revision",
+            "world.peers",
+            "world.share",
+            "account.pill",
+        ] {
+            let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing active header {id}"));
+            assert!(viewport.contains_rect(rect), "{id} clipped outside 1280x720: {rect:?}");
+        }
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.mode.toggle").is_none());
+        let unseen = crate::komaphone_workspace::control_rect(&ctx, "world.unseenBadge").unwrap();
+        let rev_rect = crate::komaphone_workspace::control_rect(&ctx, "world.revision").unwrap();
+        let peers = crate::komaphone_workspace::control_rect(&ctx, "world.peers").unwrap();
+        let share = crate::komaphone_workspace::control_rect(&ctx, "world.share").unwrap();
+        let pill = crate::komaphone_workspace::control_rect(&ctx, "account.pill").unwrap();
+        let (_, reserved_right) = crate::titlebar::reserved(&app, &ctx);
+        assert!(unseen.right() <= rev_rect.left(), "Rev N must sit immediately right of unseen badge: {unseen:?} vs {rev_rect:?}");
+        assert!(rev_rect.right() <= peers.left(), "Rev N must not collide with peer avatars: {rev_rect:?} vs {peers:?}");
+        assert!(peers.right() <= share.left(), "peer avatars must not collide with Share: {peers:?} vs {share:?}");
+        assert!(share.right() <= pill.left(), "Share must not collide with account pill: {share:?} vs {pill:?}");
+        assert!(pill.right() <= viewport.right() - reserved_right, "account pill must stay clear of caption buttons: {pill:?}");
+        assert!(
+            last_shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Rev 5")),
+            "expected Rev 5 label in active Shared Canvas header"
+        );
+        // When unseen == 0, Rev N sits immediately right of world.syncPill.
+        app.session.worlds.active.as_mut().unwrap().viewer.review = None;
         for _ in 0..2 {
             ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 show(&mut app, ui);
@@ -1761,21 +1779,13 @@ mod tests {
             .textures_delta
             .clear();
         }
-        for id in ["world.home", "world.canvasMenu", "world.activeName", "world.syncPill", "world.unseenBadge", "world.peers", "world.share", "account.pill"] {
-            let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing active header {id}"));
-            assert!(viewport.contains_rect(rect), "{id} clipped outside 1280x720: {rect:?}");
-        }
-        let unseen = crate::komaphone_workspace::control_rect(&ctx, "world.unseenBadge").unwrap();
-        let toggle = crate::komaphone_workspace::control_rect(&ctx, "komaphone.mode.toggle").unwrap();
-        let peers = crate::komaphone_workspace::control_rect(&ctx, "world.peers").unwrap();
-        let share = crate::komaphone_workspace::control_rect(&ctx, "world.share").unwrap();
-        let pill = crate::komaphone_workspace::control_rect(&ctx, "account.pill").unwrap();
-        let (_, reserved_right) = crate::titlebar::reserved(&app, &ctx);
-        assert!(unseen.right() <= toggle.left(), "tightest 1280px header must not collide with mode toggle: {unseen:?} vs {toggle:?}");
-        assert!(toggle.right() <= peers.left(), "mode toggle must not collide with peer avatars: {toggle:?} vs {peers:?}");
-        assert!(peers.right() <= share.left(), "peer avatars must not collide with Share: {peers:?} vs {share:?}");
-        assert!(share.right() <= pill.left(), "Share must not collide with account pill: {share:?} vs {pill:?}");
-        assert!(pill.right() <= viewport.right() - reserved_right, "account pill must stay clear of caption buttons: {pill:?}");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.unseenBadge").is_none());
+        let sync_pill = crate::komaphone_workspace::control_rect(&ctx, "world.syncPill").unwrap();
+        let rev_no_unseen = crate::komaphone_workspace::control_rect(&ctx, "world.revision").unwrap();
+        assert!(
+            sync_pill.right() <= rev_no_unseen.left() && rev_no_unseen.left() - sync_pill.right() < 24.0,
+            "Rev N must sit right of Synced pill: {sync_pill:?} vs {rev_no_unseen:?}"
+        );
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.invitePreview.join").is_some());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.invitePreview.cancel").is_some());
     }
@@ -1824,87 +1834,65 @@ mod tests {
             .clear();
         };
 
-        // 0. WorldDockTab defaults to Layers and serializes as snake_case.
+        // 0. WorldDockTab defaults to Layers, and deserializing legacy WorldTool::Blender maps to Brush.
         assert_eq!(WorldDockTab::default(), WorldDockTab::Layers);
         assert_eq!(serde_json::to_value(WorldDockTab::Colors).unwrap(), json!("colors"));
         assert_eq!(serde_json::from_value::<WorldDockTab>(json!("world")).unwrap(), WorldDockTab::World);
+        assert_eq!(serde_json::from_value::<WorldTool>(json!("Blender")).unwrap(), WorldTool::Brush);
+        assert_eq!(serde_json::from_value::<WorldTool>(json!("Pencil")).unwrap(), WorldTool::Pencil);
+        assert_eq!(serde_json::from_value::<WorldTool>(json!("Eraser")).unwrap(), WorldTool::Eraser);
 
-        // 1. Simple mode starts with right dock collapsed (~90% open canvas), hides Blender, and maps Blender -> Brush.
+        // 1. Komaphone is Studio-only: legacy studio_mode=false resolves to Studio, Blender maps -> Brush,
+        //    and right dock defaults open while collapsing cleanly reveals the full canvas & HUD layer badge.
         app.ui.komaphone.studio_mode = false;
-        assert!(!is_right_dock_visible(&app));
         select_world_tool_kind(&mut app, WorldTool::Blender);
+        assert_eq!(app.ui.world.tool, WorldTool::Brush);
         run_frame(&mut app, 0.05, vec![]);
         run_frame(&mut app, 0.10, vec![]);
+        assert!(app.ui.komaphone.studio_mode);
         assert_eq!(app.ui.world.tool, WorldTool::Brush);
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.tool.blender").is_none());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.mode.toggle").is_none());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.tune").is_none());
+        assert!(is_right_dock_visible(&app));
         let expected_top = crate::titlebar::bar_height(&app, &ctx, hud::HEADER_HEIGHT);
-        let draw_simple = crate::komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
-        assert!((draw_simple.left() - hud::LEFT_RAIL_WIDTH).abs() <= 0.5, "expected 44px left rail: {draw_simple:?}");
-        assert!((draw_simple.top() - expected_top).abs() <= 0.5, "expected 44px header with zero stacked toolbar: {draw_simple:?}");
-        assert!((draw_simple.width() - (1280.0 - hud::LEFT_RAIL_WIDTH)).abs() <= 0.5, "simple mode dock should stay hidden by default: {draw_simple:?}");
+        let draw_open = crate::komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+        assert!((draw_open.left() - hud::LEFT_RAIL_WIDTH).abs() <= 0.5, "expected 44px left rail: {draw_open:?}");
+        assert!((draw_open.top() - expected_top).abs() <= 0.5, "expected 44px header with zero stacked toolbar: {draw_open:?}");
         for id in [
             "world.color",
             "world.color.bg",
             "world.color.swap",
             "komaphone.world.undo",
             "komaphone.world.redo",
+            "world.brush.preset",
             "world.brush.lockWidth",
             "world.lockWidth",
-            "world.hud.layer",
-            "world.activeLayerBadge",
+            "world.brush.settings",
+            "world.revision",
             "world.hud.bookmarks",
             "komaphone.world.home",
             "world.zoom",
             "world.dimensions",
             "world.sidebar.toggle",
         ] {
-            let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing simple-mode {id}"));
+            let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing studio {id}"));
             assert!(viewport.contains_rect(rect), "{id} clipped outside 1280x720: {rect:?}");
         }
-        let lock_rect = crate::komaphone_workspace::control_rect(&ctx, "world.brush.lockWidth").unwrap();
-        let layer_rect = crate::komaphone_workspace::control_rect(&ctx, "world.hud.layer").unwrap();
-        assert!(lock_rect.right() < layer_rect.left(), "simple pill must not overlap spatial HUD: {lock_rect:?} vs {layer_rect:?}");
 
-        set_right_dock_visible(&mut app, true);
-        assert!(is_right_dock_visible(&app));
+        // Collapsing dock widens canvas and shows `world.hud.layer`; restoring re-opens dock.
         set_right_dock_visible(&mut app, false);
         assert!(!is_right_dock_visible(&app));
-
-        // 2. Studio mode shows right dock, exposes Blender, keeps single floating top-center pill row (zero jump).
-        app.ui.komaphone.studio_mode = true;
+        run_frame(&mut app, 0.14, vec![]);
+        let draw_collapsed = crate::komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+        assert!((draw_collapsed.width() - (1280.0 - hud::LEFT_RAIL_WIDTH)).abs() <= 0.5, "collapsed dock should expose full width: {draw_collapsed:?}");
+        assert!((draw_collapsed.top() - draw_open.top()).abs() < 0.01);
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.hud.layer").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.activeLayerBadge").is_some());
+        set_right_dock_visible(&mut app, true);
         assert!(is_right_dock_visible(&app));
-        select_world_tool_kind(&mut app, WorldTool::Blender);
         run_frame(&mut app, 0.18, vec![]);
-        run_frame(&mut app, 0.20, vec![]);
-        assert_eq!(app.ui.world.tool, WorldTool::Blender);
-        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.tool.blender").is_some());
         let draw_blender = crate::komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
-        assert!((draw_simple.top() - draw_blender.top()).abs() < 0.01, "canvas top jumped: {draw_simple:?} vs {draw_blender:?}");
-        let mut preset_top: Option<f32> = None;
-        for (_, id, _) in BLENDER_PRESET_BUTTONS {
-            let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing inline preset {id}"));
-            assert!(viewport.contains_rect(rect), "preset {id} clipped: {rect:?}");
-            let first = *preset_top.get_or_insert(rect.top());
-            assert!((rect.top() - first).abs() < 0.5, "preset {id} wrapped onto a second row: {rect:?} vs top={first}");
-        }
-        let tune_rect = crate::komaphone_workspace::control_rect(&ctx, "world.blender.tune").expect("missing Tune button");
-        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.strength").is_none(), "tune sliders stay hidden inside popover until opened");
-
-        for (t, pressed) in [(0.25, true), (0.27, false)] {
-            let pos = tune_rect.center();
-            run_frame(
-                &mut app,
-                t,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-                ],
-            );
-        }
-        run_frame(&mut app, 0.29, vec![]);
-        for id in hud::BLENDER_TUNE_CONTROL_IDS {
-            assert!(crate::komaphone_workspace::control_rect(&ctx, id).is_some(), "missing tune control {id}");
-        }
 
         // 3. Alt+Right-drag updates brush size and hardness without opening Quick Wheel and cancels cleanly.
         select_world_tool_kind(&mut app, WorldTool::Brush);
@@ -1942,11 +1930,13 @@ mod tests {
         let inspected_str = inspected.to_string();
         assert!(!inspected_str.contains("SECRET-INVITE-9999"), "inspect leaked accept_code");
         assert_eq!(inspected["world"]["active_drawer"], json!("layers"));
-        assert_eq!(inspected["world"]["simpleDockOpen"], json!(false));
+        assert!(inspected["world"].get("simpleDockOpen").is_none());
         assert_eq!(inspected["world"]["canvasGalleryOpen"], json!(false));
         assert_eq!(inspected["world"]["shareModalOpen"], json!(false));
         assert_eq!(inspected["world"]["rightDockVisible"], json!(true));
-        for id in ["world.canvasMenu", "world.syncPill", "world.share", "world.dock.tab.layers", "world.hud.bookmarks", "world.layer.0.select"] {
+        for id in
+            ["world.canvasMenu", "world.syncPill", "world.revision", "world.share", "world.dock.tab.layers", "world.hud.bookmarks", "world.layer.0.select"]
+        {
             assert!(inspected["roomControls"].get(id).is_some(), "inspect roomControls missing {id}");
         }
 
@@ -1963,6 +1953,7 @@ mod tests {
             "world.home",
             "world.canvasMenu",
             "world.syncPill",
+            "world.revision",
             "world.share",
             "world.tool.brush",
             "world.hud.bookmarks",

@@ -89,7 +89,6 @@ const HOME_SIGNED_IN_IDS: &[&str] = &[
     "home.recent.1",
     "home.recent.2",
     "home.recent.3",
-    "home.canvases",
     "file.placeEmbedded",
     "workspace.advanced",
 ];
@@ -99,7 +98,6 @@ const SOLO_HEADER_IDS: &[&str] = &[
     "workspace.workroom",
     "workspace.room",
     "workspace.gallery",
-    "workspace.canvases",
     "workspace.worlds",
     "komaphone.project.new",
     "workspace.saveToGallery",
@@ -107,7 +105,6 @@ const SOLO_HEADER_IDS: &[&str] = &[
     "edit.undo",
     "edit.redo",
     "workspace.advanced",
-    "komaphone.mode.toggle",
     "account.pill",
 ];
 
@@ -115,29 +112,13 @@ const STUDIO_ACTION_IDS: &[&str] = &["edit.freeTransform", "select.deselect", "v
 const STUDIO_OPTIONS_IDS: &[&str] =
     &["brush.presets", "studio.brush.size", "studio.brush.opacity", "studio.brush.hardness", "studio.brush.smoothing", "brush.settings"];
 
-const PARTY_BANNER_IDS: &[&str] = &[
-    "party.backToRoom",
-    "corpse.preset.256",
-    "corpse.preset.512",
-    "corpse.preset.1024",
-    "party.refDrawer.toggle",
-    "komaphone.mode.toggle",
-    "komaphone.room.submit",
-    "account.pill",
-];
+const PARTY_BANNER_IDS: &[&str] =
+    &["party.backToRoom", "corpse.preset.256", "corpse.preset.512", "corpse.preset.1024", "party.refDrawer.toggle", "komaphone.room.submit", "account.pill"];
 
-const WORLD_HEADER_IDS: &[&str] = &["world.home", "world.canvasMenu", "world.syncPill", "komaphone.mode.toggle", "world.share", "account.pill"];
+const WORLD_HEADER_IDS: &[&str] = &["world.home", "world.canvasMenu", "world.syncPill", "world.revision", "world.share", "account.pill"];
 
-const WORLD_TOOLS_STUDIO: &[&str] = &[
-    "world.tool.brush",
-    "world.tool.pencil",
-    "world.tool.eraser",
-    "world.tool.blender",
-    "world.tool.fill",
-    "world.tool.line",
-    "world.tool.eyedropper",
-    "world.tool.pan",
-];
+const WORLD_TOOLS_STUDIO: &[&str] =
+    &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
 
 const WORLD_RAIL_EXTRAS: &[&str] = &["world.color", "world.color.bg", "world.color.swap", "komaphone.world.undo", "komaphone.world.redo"];
 const WORLD_STUDIO_LINE_IDS: &[&str] = &["world.width", "world.opacity", "world.line.style", "world.line.arrows", "world.brush.lockWidth"];
@@ -1058,7 +1039,8 @@ fn check_home_hub(harness: &Wave5Harness, size: Vec2, label: &str) -> BTreeMap<S
     assert_left_to_right(&harness.ctx, size, &["home.quickJoin.input", "home.quickJoin.submit"], 4.0);
     assert_left_to_right(&harness.ctx, size, &["home.room", "home.party.join"], 4.0);
     assert_left_to_right(&harness.ctx, size, &["home.recent.0", "home.recent.1", "home.recent.2", "home.recent.3"], 8.0);
-    assert_left_to_right(&harness.ctx, size, &["home.canvases", "file.placeEmbedded", "workspace.advanced"], 4.0);
+    assert_left_to_right(&harness.ctx, size, &["file.placeEmbedded", "workspace.advanced"], 4.0);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "home.canvases").is_none(), "{label}: home.canvases must be removed");
     assert_no_pairwise_overlap(&harness.ctx, size, HOME_SIGNED_IN_IDS, &[]);
     assert!(
         harness.query_by_label("New Drawing").is_some() || harness.query_by_label("Solo Drawing").is_some(),
@@ -1205,6 +1187,17 @@ fn check_world_studio_line(
         if cr < 4.5 {
             contrast_issues.push(format!("{label}: unseen badge `{txt}` fg={fg:?} on accent_soft/chrome={bg:?} contrast={cr:.2} < 4.5"));
         }
+        let rev_r = require_rect(&harness.ctx, size, "world.revision");
+        assert!(badge_r.right() <= rev_r.left() + 0.05, "{label}: world.revision must sit right of unseenBadge: {badge_r:?} vs {rev_r:?}");
+    }
+    let rev_r = require_rect(&harness.ctx, size, "world.revision");
+    if let Some((txt, _, fg)) = texts.iter().find(|(_, r, _)| rev_r.expand(2.0).contains(r.center())) {
+        let cr = contrast_ratio(*fg, t.chrome);
+        if cr < 4.5 {
+            contrast_issues.push(format!("{label}: revision label `{txt}` fg={fg:?} on chrome={:?} contrast={cr:.2} < 4.5", t.chrome));
+        }
+    } else {
+        panic!("{label}: missing `Rev N` text sample inside {rev_r:?}");
     }
 
     if with_review {
@@ -1287,14 +1280,14 @@ fn check_world_edit_contrast(theme: ThemeKind, contrast_issues: &mut Vec<String>
     let edit_shapes = world_edit_h.output().shapes.clone();
     let edit_texts = collect_text_samples(&edit_shapes);
     let lock_r = require_rect(&world_edit_h.ctx, LOGICAL_SIZE, "world.brush.lockWidth");
-    if let Some((txt, _, fg)) = edit_texts.iter().find(|(s, r, _)| s == "Canvas" && lock_r.expand(2.0).contains(r.center())) {
+    if let Some((txt, _, fg)) = edit_texts.iter().find(|(s, r, _)| s == "Size: Canvas" && lock_r.expand(2.0).contains(r.center())) {
         let bg = composite_over(t.accent_soft, t.card);
         let cr = contrast_ratio(*fg, bg);
         if cr < 4.5 {
             contrast_issues.push(format!("world/{theme:?}: lockWidth `{txt}` fg={fg:?} on accent_soft/card={bg:?} contrast={cr:.2} < 4.5"));
         }
     } else {
-        panic!("world/{theme:?}: missing enabled locked `Canvas` text in {lock_r:?}");
+        panic!("world/{theme:?}: missing enabled locked `Size: Canvas` text in {lock_r:?}");
     }
     let active_pct_r = require_rect(&world_edit_h.ctx, LOGICAL_SIZE, "world.layer.6.select");
     if let Some((txt, _, fg)) =
@@ -1331,20 +1324,8 @@ fn check_world_edit_contrast(theme: ThemeKind, contrast_issues: &mut Vec<String>
 
 #[inline(never)]
 fn check_solo_and_quickwheel_contrast(theme: ThemeKind, contrast_issues: &mut Vec<String>) {
-    let (mut solo_h, _tmp) = build_harness(HarnessCfg { theme, ..Default::default() }, |app| {
-        setup_solo_studio(app);
-        app.ui.komaphone.studio_mode = false;
-    });
+    let (mut solo_h, _tmp) = build_harness(HarnessCfg { theme, ..Default::default() }, setup_solo_studio);
     let t = Tokens::get(&solo_h.ctx);
-    let solo_shapes = solo_h.output().shapes.clone();
-    let solo_texts = collect_text_samples(&solo_shapes);
-    if let Some((txt, _, fg)) = solo_texts.iter().find(|(s, r, _)| s == "Ink Lines" && r.left() > 950.0) {
-        let bg = composite_over(t.accent_soft, t.card);
-        let cr = contrast_ratio(*fg, bg);
-        if cr < 4.5 {
-            contrast_issues.push(format!("solo-simple/{theme:?}: active layer `{txt}` fg={fg:?} on accent_soft/card={bg:?} contrast={cr:.2} < 4.5"));
-        }
-    }
     let ctx = solo_h.ctx.clone();
     komaphone_quick_wheel::open(solo_h.state_mut(), &ctx, [520.0, 340.0], QuickWheelTarget::Document);
     solo_h.run_steps(24);
@@ -1365,15 +1346,15 @@ fn check_solo_and_quickwheel_contrast(theme: ThemeKind, contrast_issues: &mut Ve
 
 #[inline(never)]
 fn check_world_hud_layer_contrast(theme: ThemeKind, contrast_issues: &mut Vec<String>) {
-    let (mut wh_simple, _tmp) = build_harness(HarnessCfg { theme, ..Default::default() }, |app| {
+    let (mut wh_collapsed, _tmp) = build_harness(HarnessCfg { theme, ..Default::default() }, |app| {
         setup_world_studio(app, WorldTool::Brush, false, false, 5);
-        app.ui.komaphone.studio_mode = false;
+        app.ui.world.sidebar_collapsed = true;
     });
-    let t = Tokens::get(&wh_simple.ctx);
-    click_control(&mut wh_simple, LOGICAL_SIZE, "world.hud.layer");
-    wh_simple.run_steps(20);
-    let hud_sel = require_rect(&wh_simple.ctx, LOGICAL_SIZE, "world.layer.5.select");
-    let hud_shapes = wh_simple.output().shapes.clone();
+    let t = Tokens::get(&wh_collapsed.ctx);
+    click_control(&mut wh_collapsed, LOGICAL_SIZE, "world.hud.layer");
+    wh_collapsed.run_steps(20);
+    let hud_sel = require_rect(&wh_collapsed.ctx, LOGICAL_SIZE, "world.layer.5.select");
+    let hud_shapes = wh_collapsed.output().shapes.clone();
     let hud_texts = collect_text_samples(&hud_shapes);
     if let Some((txt, _, fg)) = hud_texts.iter().find(|(s, r, _)| s == "Ink Lineart" && hud_sel.expand(2.0).contains(r.center())) {
         let bg = composite_over(t.accent_soft, t.card);
@@ -1572,6 +1553,25 @@ fn wave5_visual_screenshots_when_dir_requested() {
 
     // 1. home-pro-dark-1280x720.png
     capture_png(&out_dir, "home-pro-dark-1280x720.png", HarnessCfg { theme: ThemeKind::Pro, ..Default::default() }, setup_signed_in_home, |_| {});
+
+    // 1b. home-signed-out-theme-popover-1280x720.png (Account pill popover w/ 14 themes)
+    capture_png(
+        &out_dir,
+        "home-signed-out-theme-popover-1280x720.png",
+        HarnessCfg { theme: ThemeKind::Pro, ..Default::default() },
+        |app| {
+            app.ui.komaphone.enabled = true;
+            app.ui.komaphone.home_open = true;
+            app.ui.komaphone.home_gallery_requested = true;
+        },
+        |harness| {
+            click_control(harness, LOGICAL_SIZE, "account.pill");
+            harness.run_steps(6);
+        },
+    );
+
+    // 1c. studio-solo-pro-dark-1280x720.png (Studio-only header & options bar with Brush Settings (F5))
+    capture_png(&out_dir, "studio-solo-pro-dark-1280x720.png", HarnessCfg { theme: ThemeKind::Pro, ..Default::default() }, setup_solo_studio, |_| {});
 
     // 2. home-pro-light-1280x720.png
     capture_png(&out_dir, "home-pro-light-1280x720.png", HarnessCfg { theme: ThemeKind::ProLight, ..Default::default() }, setup_signed_in_home, |_| {});

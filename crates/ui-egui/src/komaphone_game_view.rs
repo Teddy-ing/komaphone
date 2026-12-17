@@ -338,13 +338,12 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
                 })
                 .inner;
 
-            // Right zone (placed right-to-left before OS caption buttons): Account Pill + Submit CTA + mode toggle.
+            // Right zone (placed right-to-left before OS caption buttons): Account Pill + Submit CTA.
             let right_rect = Rect::from_min_max(pos2(left_end.min(right_edge), full.top()), pos2(right_edge, full.bottom()));
             let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)));
             right_ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
             crate::komaphone_account::pill(app, &mut right_ui);
             submit_cta(app, &mut right_ui, &tokens, &room, &assignment, actor);
-            crate::komaphone_studio::mode_toggle(app, &mut right_ui);
             let right_start = right_ui.cursor().right();
 
             // Center zone: mode-contextual quick controls + optional countdown/pause pill.
@@ -414,8 +413,8 @@ fn banner_center_controls(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens,
                 app.ui.rooms.animation.onion_skin = !app.ui.rooms.animation.onion_skin;
             }
             ui.add_space(2.0);
-            let drawer = compact_toggle_button(ui, tokens, "Reference", app.ui.rooms.ref_drawer_open, true, false)
-                .on_hover_text("Show or hide the previous-frame reference and handoff note drawer");
+            let drawer = compact_toggle_button(ui, tokens, "Prev Frame", app.ui.rooms.ref_drawer_open, true, false)
+                .on_hover_text("Show or hide the previous submitted frame and handoff note drawer");
             remember(ui, "party.refDrawer.toggle", &drawer);
             if drawer.clicked() {
                 app.ui.rooms.ref_drawer_open = !app.ui.rooms.ref_drawer_open;
@@ -606,7 +605,7 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
 
     let tokens = Tokens::get(ui.ctx());
     let title = match room.mode {
-        Mode::Animation { .. } => "Reference",
+        Mode::Animation { .. } => "Prev Frame",
         Mode::ExquisiteCorpse => "Part & Height",
     };
     let submitted = room.assignment.as_ref().is_some_and(|assignment| assignment.submitted);
@@ -1280,7 +1279,7 @@ fn estimate_center_width(ui: &Ui, room: &RoomView, timer_text: Option<&str>) -> 
     let measure = |label: &str, font: FontId, extra: f32| ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE).size().x + extra;
     let prop = FontId::proportional(11.5);
     let mut width = match room.mode {
-        Mode::Animation { .. } => measure("Onion Skin", prop.clone(), 24.0) + 6.0 + measure("Reference", prop, 14.0),
+        Mode::Animation { .. } => measure("Onion Skin", prop.clone(), 24.0) + 6.0 + measure("Prev Frame", prop, 14.0),
         Mode::ExquisiteCorpse => {
             let presets: f32 = CORPSE_HEIGHT_PRESETS.iter().map(|(_, label, _)| measure(label, prop.clone(), 14.0)).sum();
             presets + 8.0 + 6.0 + measure("Part & Height", prop, 14.0)
@@ -1672,7 +1671,6 @@ mod tests {
                 "corpse.preset.512",
                 "corpse.preset.1024",
                 "party.refDrawer.toggle",
-                "komaphone.mode.toggle",
                 "komaphone.room.submit",
                 "account.pill",
             ];
@@ -1702,12 +1700,19 @@ mod tests {
         app.session.rooms.status.room.as_mut().unwrap().mode = Mode::Animation { rotations: 2 };
         let ctx = egui::Context::default();
         PhotocraftApp::setup_context(&ctx, ThemeKind::ProLight);
+        let mut anim_shapes = Vec::new();
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| party_banner(&mut app, ui)).textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| party_banner(&mut app, ui));
+            anim_shapes = out.shapes;
+            out.textures_delta.clear();
         }
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.mode.toggle").is_none());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "party.banner.onion").is_some());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.animation.onion").is_some());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.preset.256").is_none());
+        let anim_texts = collect_shape_texts(&anim_shapes);
+        assert!(anim_texts.iter().any(|t| t == "Prev Frame"), "Animation banner toggle should read Prev Frame: {anim_texts:?}");
+        assert!(!anim_texts.iter().any(|t| t == "Reference"), "Animation banner toggle should no longer read Reference: {anim_texts:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

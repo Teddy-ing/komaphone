@@ -621,25 +621,23 @@ fn member_locate_excludes_local_device_and_member_names_left_align() {
 }
 
 #[test]
-fn blender_preset_tooltips_are_distinct_and_describe_smudge_modes() {
+fn builtin_blender_presets_remain_in_paint_crate_for_advanced_workspace() {
     use photocraft_paint::{SmudgeMode, presets};
-    use std::collections::BTreeSet;
 
     let builtin = presets::builtin();
-    let mut seen = BTreeSet::new();
-    for (preset_name, _, tooltip) in super::super::BLENDER_PRESET_BUTTONS {
-        assert!(!tooltip.trim().is_empty(), "{preset_name} tooltip must be non-empty");
-        assert!(seen.insert(tooltip), "duplicate blender preset tooltip for {preset_name}: {tooltip}");
-        let preset = presets::find(&builtin, preset_name).expect("built-in blender preset must exist");
-        let mode = preset.brush.smudge.as_ref().expect("blender preset must have smudge settings").mode;
-        let expected_word = match mode {
-            SmudgeMode::Blur => "Blur",
-            SmudgeMode::Dulling => "Dulling",
-            SmudgeMode::Smearing => "Smearing",
-        };
-        assert!(tooltip.contains(expected_word), "{preset_name} tooltip ({tooltip:?}) must accurately name its SmudgeMode ({expected_word})");
+    let expected = [
+        ("Blender Blur", SmudgeMode::Blur),
+        ("Blender Basic", SmudgeMode::Dulling),
+        ("Blender Knife Edge", SmudgeMode::Smearing),
+        ("Blender Textured Soft", SmudgeMode::Smearing),
+        ("Blender Rake", SmudgeMode::Smearing),
+    ];
+    for (preset_name, expected_mode) in expected {
+        let preset = presets::find(&builtin, preset_name).expect("built-in blender preset must remain for Advanced workspace");
+        assert_eq!(preset.group, "Blenders");
+        assert_eq!(preset.brush.smudge.as_ref().expect("smudge settings").mode, expected_mode);
+        assert!(crate::komaphone_workspace::is_blender_preset(preset));
     }
-    assert_eq!(seen.len(), 5);
 }
 
 #[test]
@@ -739,8 +737,7 @@ fn ui09_and_cst06_shared_canvas_toolbar_size_slider_width_and_blur_slider() {
     assert!(brush_size_rect.width() >= 120.0, "Size slider + DragValue must be widened (>= 120 pt), got {}", brush_size_rect.width());
     assert_eq!(app.session.tools.brush.size, 1200.0, "500 px slider cap must not clamp >500 px brush.size values");
 
-    // 2. Blender toolbar (Studio Mode) exposes independent Strength, Blur, Radius, Color controls inside its Tune popover.
-    app.ui.komaphone.studio_mode = true;
+    // 2. Legacy WorldTool::Blender is mapped cleanly back to Brush and never exposes Blender UI controls.
     app.ui.world.tool = super::super::WorldTool::Blender;
     let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 260.0)));
     for t in [0.05, 0.1] {
@@ -750,31 +747,12 @@ fn ui09_and_cst06_shared_canvas_toolbar_size_slider_width_and_blur_slider() {
         .textures_delta
         .clear();
     }
-    let tune_pos = crate::komaphone_workspace::control_rect(&ctx, "world.blender.tune").expect("world.blender.tune rect").center();
-    for (t, pressed) in [(0.13, true), (0.16, false)] {
-        ctx.run_ui(
-            egui::RawInput {
-                screen_rect: screen,
-                time: Some(t),
-                events: vec![egui::Event::PointerMoved(tune_pos), button(tune_pos, pressed)],
-                ..Default::default()
-            },
-            |ui| {
-                super::super::toolbar(&mut app, ui);
-            },
-        )
-        .textures_delta
-        .clear();
+    for removed in
+        ["world.tool.blender", "world.blender.tune", "world.blender.strength", "world.blender.blurStrength", "world.blender.radius", "world.blender.colorRate"]
+    {
+        assert!(crate::komaphone_workspace::control_rect(&ctx, removed).is_none(), "{removed} must remain removed");
     }
-    ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.2), ..Default::default() }, |ui| {
-        super::super::toolbar(&mut app, ui);
-    })
-    .textures_delta
-    .clear();
-    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.strength").is_some());
-    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.blurStrength").is_some());
-    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.radius").is_some());
-    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.blender.colorRate").is_some());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.brush.settings").is_some());
 }
 
 #[test]

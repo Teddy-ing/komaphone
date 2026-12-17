@@ -84,11 +84,6 @@ pub struct Presentation {
 }
 
 impl Presentation {
-    #[cfg(test)]
-    pub(crate) fn has_live_blender(&self) -> bool {
-        self.live_blender.is_some()
-    }
-
     pub(crate) fn clear_live_blender(&mut self) {
         if let Some(blender) = self.live_blender.take() {
             blender.worker.cancel();

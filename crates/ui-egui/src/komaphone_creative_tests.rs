@@ -7,7 +7,7 @@ use std::sync::Arc;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use photocraft_engine::{
     Session,
-    paint::{BrushSettings, SmudgeMode, presets},
+    paint::{BrushSettings, presets},
     scene::{
         CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, coordinates,
         shared::{AcceptedOp, DeviceId, Edit, LAYER_COUNT, OpId, WorldOp, WorldState},
@@ -175,7 +175,7 @@ fn layers_panel_eye_local_only_lock_hidden_refusal_rename_opacity_and_reorder() 
     assert_eq!(app.session.worlds.active.as_ref().unwrap().display.revision, rev_before_eye);
     assert!(komaphone_workspace::control_rect(&ctx, "world.hiddenLayersBadge").is_some(), "header must show hidden-layers badge");
 
-    // 3. Attempting Brush, Blender, and Fill on locally hidden layer 0 refuses cleanly.
+    // 3. Attempting Brush and Fill (and legacy Blender -> Brush) on locally hidden layer 0 refuses cleanly.
     let draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
     let p = draw_rect.center();
     for tool in [WorldTool::Brush, WorldTool::Blender, WorldTool::Fill] {
@@ -266,47 +266,35 @@ fn blender_presets_controls_shortcuts_and_presets_popup_group() {
     let ctx = egui::Context::default();
     let size = Vec2::new(1280.0, 720.0);
 
-    // Ensure "Blenders" group is present in presets (used by Presets popup).
+    // Ensure "Blenders" group remains in `photocraft-paint` presets for the Advanced workspace,
+    // while Shared Canvas removes `M`, the Blender tool button, inline pills, and Tune popover.
     let blender_group: Vec<_> = app.session.tools.presets.iter().filter(|p| p.group == "Blenders").map(|p| p.name.as_str()).collect();
     assert_eq!(blender_group, vec!["Blender Blur", "Blender Basic", "Blender Knife Edge", "Blender Textured Soft", "Blender Rake"]);
 
     run_world_frame(&mut app, &ctx, size, 0.1, vec![]);
 
-    // Keyboard shortcuts: M -> Blender, G -> Fill, I -> Eyedropper, E -> Eraser, B -> Brush, F5 -> Brush Settings.
+    // M is no longer bound to Blender; G -> Fill, I -> Eyedropper, E -> Eraser, B -> Brush, F5 -> Brush Settings.
     let key_press = |k: Key| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
     run_world_frame(&mut app, &ctx, size, 0.2, vec![key_press(Key::M)]);
     run_world_frame(&mut app, &ctx, size, 0.22, vec![]);
-    assert_eq!(app.ui.world.tool, WorldTool::Blender);
-    assert!(app.session.tools.brush.smudge.is_some());
+    assert_eq!(app.ui.world.tool, WorldTool::Brush);
+    assert!(app.session.tools.brush.smudge.is_none());
 
-    // All 5 Krita blender preset pills and Tune button stay inline when Blender is active;
-    // the detailed Strength/Radius/Color/All-layers sliders live inside the Tune popover.
     for id in [
+        "world.tool.blender",
         "world.blender.preset.blur",
         "world.blender.preset.basic",
         "world.blender.preset.knifeEdge",
         "world.blender.preset.texturedSoft",
         "world.blender.preset.rake",
         "world.blender.tune",
+        "world.blender.strength",
+        "world.blender.radius",
+        "world.blender.colorRate",
+        "world.blender.allLayers",
     ] {
-        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing blender control {id}");
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_none(), "removed blender control {id} must not appear");
     }
-    click_control(&mut app, &ctx, size, 0.25, "world.blender.tune");
-    for id in ["world.blender.strength", "world.blender.radius", "world.blender.colorRate", "world.blender.allLayers"] {
-        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing blender tune control {id}");
-    }
-    run_world_frame(&mut app, &ctx, size, 0.27, vec![key_press(Key::Escape)]);
-    run_world_frame(&mut app, &ctx, size, 0.28, vec![]);
-
-    // Clicking each pill applies its expected SmudgeMode.
-    click_control(&mut app, &ctx, size, 0.3, "world.blender.preset.blur");
-    assert_eq!(app.session.tools.brush.smudge.unwrap().mode, SmudgeMode::Blur);
-    click_control(&mut app, &ctx, size, 0.4, "world.blender.preset.basic");
-    assert_eq!(app.session.tools.brush.smudge.unwrap().mode, SmudgeMode::Dulling);
-    click_control(&mut app, &ctx, size, 0.5, "world.blender.preset.knifeEdge");
-    assert_eq!(app.session.tools.brush.smudge.unwrap().mode, SmudgeMode::Smearing);
-    click_control(&mut app, &ctx, size, 0.6, "world.blender.preset.rake");
-    assert_eq!(app.session.tools.current_preset.as_deref(), Some("Blender Rake"));
 
     // G -> Fill (and exposes Tolerance, Expand, Anti-alias, All layers), I -> Pick color, F5 -> Brush Settings, X -> swap colors.
     run_world_frame(&mut app, &ctx, size, 0.7, vec![key_press(Key::G)]);
@@ -519,8 +507,38 @@ fn workroom_and_advanced_color_smudge_preset_wiring_and_f5_panel() {
     .textures_delta
     .clear();
     assert_eq!(app.session.journal.len(), journal_before, "idle F5 Brush Settings render must issue zero commands");
+    assert!(
+        komaphone_workspace::control_rect(&ctx, "brushSettings.colorSmudge.enable").is_none(),
+        "Komaphone must hide Color Smudge section in Brush Settings"
+    );
+    let render_brushes_texts = |app: &mut PhotocraftApp| -> Vec<String> {
+        let bctx = egui::Context::default();
+        PhotocraftApp::setup_context(&bctx, app.ui.theme);
+        let mut out =
+            bctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 2400.0))), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| crate::brushes_tab::show(app, ui));
+            });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        texts
+    };
+    let koma_texts = render_brushes_texts(&mut app);
+    assert!(!koma_texts.iter().any(|t| t == "Blenders"), "Komaphone Brushes tab must hide Blenders group: {koma_texts:?}");
 
-    // 1. Select "Blender Basic" preset, verify smudge is enabled, then disable via commit() (Some -> None null-patch fix).
+    // 1. In Advanced workspace, Blenders group remains visible, selecting "Blender Basic" enables smudge, and Brush Settings disables it cleanly.
+    app.ui.komaphone.enabled = false;
+    let adv_texts = render_brushes_texts(&mut app);
+    assert!(adv_texts.iter().any(|t| t == "Blenders"), "Advanced Brushes tab must retain Blenders group");
     app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
     assert!(app.session.tools.brush.smudge.is_some());
     let before_off = app.session.tools.brush.clone();
@@ -577,52 +595,31 @@ fn line_tool_ui_shortcuts_resize_and_control_cleanup() {
     let viewport = Rect::from_min_size(Pos2::ZERO, size);
     let key_event = |k: Key, modifiers: Modifiers| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers };
 
-    // 1. Simple Mode exposes Line button, selects via `U`, and keeps the bottom-left pill clear of the Spatial HUD.
+    // 1. Komaphone is Studio-only: Line button exposes `U`, Style & Arrows pills inline, and registers all IDs in control::inspect.
     app.ui.komaphone.studio_mode = false;
     run_world_frame(&mut app, &ctx, size, 0.05, vec![]);
-    assert!(komaphone_workspace::control_rect(&ctx, "world.tool.line").is_some(), "Line tool must be visible in Simple Mode");
+    assert!(app.ui.komaphone.studio_mode, "Komaphone resolves to Studio-only");
+    assert!(komaphone_workspace::control_rect(&ctx, "world.tool.line").is_some(), "Line tool must be visible");
     run_world_frame(&mut app, &ctx, size, 0.10, vec![key_event(Key::U, Modifiers::NONE)]);
     run_world_frame(&mut app, &ctx, size, 0.12, vec![]);
     assert_eq!(app.ui.world.tool, WorldTool::Line);
     assert_eq!(app.ui.tool, Tool::Line);
-    for id in ["world.tool.line", "world.width", "world.opacity", "world.line.style", "world.brush.lockWidth"] {
-        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing simple line control `{id}`"));
+    for id in ["world.tool.line", "world.width", "world.opacity", "world.line.style", "world.line.arrows", "world.brush.lockWidth"] {
+        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing line control `{id}`"));
         assert!(viewport.contains_rect(r), "`{id}` clipped at 1280x720: {r:?}");
     }
-    assert!(komaphone_workspace::control_rect(&ctx, "world.line.arrows").is_none(), "Simple Mode folds arrowheads inside options popover");
-    let lock_r = komaphone_workspace::control_rect(&ctx, "world.brush.lockWidth").unwrap();
-    let layer_r = komaphone_workspace::control_rect(&ctx, "world.hud.layer").unwrap();
-    assert!(lock_r.right() < layer_r.left(), "Simple Line pill must not overlap Spatial HUD: {lock_r:?} vs {layer_r:?}");
 
     click_control(&mut app, &ctx, size, 0.18, "world.line.style");
-    for id in [
-        "world.line.style.solid",
-        "world.line.style.dashed",
-        "world.line.style.dotted",
-        "world.line.cap.round",
-        "world.line.cap.flat",
-        "world.line.cap.square",
-        "world.line.arrowStart",
-        "world.line.arrowEnd",
-        "world.line.arrowWidth",
-        "world.line.arrowLength",
-        "world.line.arrowConcavity",
-    ] {
-        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing simple line popover control `{id}`");
+    for id in
+        ["world.line.style.solid", "world.line.style.dashed", "world.line.style.dotted", "world.line.cap.round", "world.line.cap.flat", "world.line.cap.square"]
+    {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing line style popover control `{id}`");
     }
     click_control(&mut app, &ctx, size, 0.24, "world.line.style.dashed");
     assert_eq!(app.ui.world.line.style, WorldLineStyle::Dashed);
     run_world_frame(&mut app, &ctx, size, 0.28, vec![key_event(Key::Escape, Modifiers::NONE)]);
     run_world_frame(&mut app, &ctx, size, 0.30, vec![]);
 
-    // 2. Studio Mode exposes both Style and Arrows pills inline and registers all IDs in control::inspect.
-    app.ui.komaphone.studio_mode = true;
-    run_world_frame(&mut app, &ctx, size, 0.35, vec![]);
-    run_world_frame(&mut app, &ctx, size, 0.37, vec![]);
-    for id in ["world.line.style", "world.line.arrows", "world.width", "world.opacity"] {
-        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing studio line control `{id}`"));
-        assert!(viewport.contains_rect(r), "`{id}` clipped in Studio Mode: {r:?}");
-    }
     click_control(&mut app, &ctx, size, 0.42, "world.line.arrows");
     for id in ["world.line.arrowStart", "world.line.arrowEnd", "world.line.arrowWidth", "world.line.arrowLength", "world.line.arrowConcavity"] {
         assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing studio arrows control `{id}`");
@@ -1146,7 +1143,9 @@ mod visual_captures {
                 settle_world(&mut harness);
                 harness.state_mut().session.worlds.error = None;
                 harness.run_steps(2);
-                // When the right dock is hidden in Simple Mode, the bottom-right HUD shows the active-layer badge (`world.hud.layer`).
+                // When the right dock is collapsed, the bottom-right HUD shows the active-layer badge (`world.hud.layer`).
+                crate::komaphone_world::set_right_dock_visible(harness.state_mut(), false);
+                harness.run_steps(2);
                 assert!(komaphone_workspace::control_rect(&harness.ctx, "world.activeLayerBadge").is_some(), "{tag}: expected active layer badge");
                 // Open the right dock to inspect the 8-layer stack and the "2 hidden" recovery chip beneath it.
                 crate::komaphone_world::set_right_dock_visible(harness.state_mut(), true);
@@ -1162,20 +1161,20 @@ mod visual_captures {
             }
 
             // =========================================================================
-            // Scene 02: All 5 Krita Blender Presets Applied Side-by-Side + Blender Controls + F5
+            // Scene 02: Studio Brush Controls + Brush Settings (F5) with Blender UI removed
             // =========================================================================
             {
                 let cid = canvas_id(102);
-                let mut world = WorldState::new(cid, me, "Five Krita Blenders".into()).unwrap();
+                let mut world = WorldState::new(cid, me, "Studio Brush Capture".into()).unwrap();
                 let bars = [
-                    (-150.0, [0.90, 0.18, 0.20, 1.0], [0.14, 0.42, 0.90, 1.0], "Blender Blur"),
-                    (-75.0, [0.94, 0.62, 0.10, 1.0], [0.10, 0.64, 0.58, 1.0], "Blender Basic"),
-                    (0.0, [0.84, 0.18, 0.64, 1.0], [0.22, 0.78, 0.24, 1.0], "Blender Knife Edge"),
-                    (75.0, [0.56, 0.22, 0.86, 1.0], [0.96, 0.82, 0.16, 1.0], "Blender Textured Soft"),
-                    (150.0, [0.14, 0.34, 0.82, 1.0], [0.94, 0.36, 0.14, 1.0], "Blender Rake"),
+                    (-150.0, [0.90, 0.18, 0.20, 1.0], [0.14, 0.42, 0.90, 1.0]),
+                    (-75.0, [0.94, 0.62, 0.10, 1.0], [0.10, 0.64, 0.58, 1.0]),
+                    (0.0, [0.84, 0.18, 0.64, 1.0], [0.22, 0.78, 0.24, 1.0]),
+                    (75.0, [0.56, 0.22, 0.86, 1.0], [0.96, 0.82, 0.16, 1.0]),
+                    (150.0, [0.14, 0.34, 0.82, 1.0], [0.94, 0.36, 0.14, 1.0]),
                 ];
                 let mut sid = 1u128;
-                for &(y, left_col, right_col, _) in &bars {
+                for &(y, left_col, right_col) in &bars {
                     apply_op(
                         &mut world,
                         sid,
@@ -1194,50 +1193,18 @@ mod visual_captures {
                     sid += 1;
                 }
                 let (mut harness, _tmp) = spawn_world_harness(world, me, dev, density, 0, 0, WorldTool::Blender);
-                harness.state_mut().ui.komaphone.studio_mode = true;
                 harness.state_mut().ui.world.sidebar_collapsed = true;
-                settle_world(&mut harness);
-                let draw_rect = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();
-
-                // Apply each of the 5 Krita blender presets via REAL pointer drag across each two-tone color bar!
-                let center = draw_rect.center();
-                for &(y_off, _, _, preset_name) in &bars {
-                    harness.state_mut().run("tools.setBrush", json!({"preset": preset_name})).unwrap();
-                    harness.run_steps(2);
-                    let start = Pos2::new(center.x - 395.0, center.y + y_off as f32);
-                    let mid1 = Pos2::new(center.x - 325.0, center.y + y_off as f32);
-                    let mid2 = Pos2::new(center.x - 265.0, center.y + y_off as f32);
-                    let end = Pos2::new(center.x - 200.0, center.y + y_off as f32);
-                    harness.hover_at(start);
-                    harness.step();
-                    harness.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-                    harness.step();
-                    harness.event(Event::PointerMoved(mid1));
-                    harness.step();
-                    harness.event(Event::PointerMoved(mid2));
-                    harness.step();
-                    harness.event(Event::PointerMoved(end));
-                    harness.step();
-                    harness.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-                    for _ in 0..50 {
-                        harness.step();
-                        if !harness.state().world_render.has_live_blender() {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    harness.run_steps(2);
-                }
-                assert_eq!(harness.state().session.worlds.active.as_ref().unwrap().display.patches.len(), 5, "{tag}: expected 5 blend patches");
-
-                // Open F5 Brush Settings cleanly on the right side showing "Color Smudge / Blender" section!
                 harness.state_mut().run("tools.setBrush", json!({"preset": "Blender Rake"})).unwrap();
                 harness.state_mut().ui.panels.brush_settings = true;
                 harness.state_mut().ui.world.message = None;
                 harness.state_mut().session.worlds.error = None;
                 settle_world(&mut harness);
+                assert_eq!(harness.state().ui.world.tool, WorldTool::Brush);
+                assert!(harness.state().session.tools.brush.smudge.is_none());
+                assert!(komaphone_workspace::control_rect(&harness.ctx, "world.tool.blender").is_none());
+                assert!(komaphone_workspace::control_rect(&harness.ctx, "brushSettings.colorSmudge.enable").is_none());
                 let shot = harness.render().unwrap();
-                let name = format!("02-five-blenders-{tag}.png");
+                let name = format!("02-studio-brush-settings-{tag}.png");
                 let out = visuals_dir().join(&name);
                 shot.save(&out).unwrap();
                 copy_if_1x(&out, &name, density);

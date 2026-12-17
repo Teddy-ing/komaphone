@@ -942,6 +942,17 @@ impl Tokens {
         }
     }
 
+    /// Readable secondary/metadata text colour over an opaque surface `bg`, walking the theme's
+    /// own token ladder until a candidate reaches WCAG AA (4.5:1) with no hard-coded fallback hexes.
+    pub(crate) fn accessible_meta_on(&self, bg: Color32) -> Color32 {
+        for candidate in [self.text_dim, self.text, self.icon, self.accent_text, self.primary_text] {
+            if contrast_ratio(candidate, bg) >= 4.5 {
+                return candidate;
+            }
+        }
+        self.text
+    }
+
     pub fn dark(&self) -> bool {
         self.kind.is_dark()
     }

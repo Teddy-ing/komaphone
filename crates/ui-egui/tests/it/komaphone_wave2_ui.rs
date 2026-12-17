@@ -876,16 +876,8 @@ fn assert_party_banner_and_drawer_at_size(size: Vec2, seam: Arc<RoomImage>) {
     }
 
     let caption_left = size.x - WINDOWS_CAPTION_WIDTH - 8.0;
-    let banner_ids = [
-        "party.backToRoom",
-        "corpse.preset.256",
-        "corpse.preset.512",
-        "corpse.preset.1024",
-        "party.refDrawer.toggle",
-        "komaphone.mode.toggle",
-        "komaphone.room.submit",
-        "account.pill",
-    ];
+    let banner_ids =
+        ["party.backToRoom", "corpse.preset.256", "corpse.preset.512", "corpse.preset.1024", "party.refDrawer.toggle", "komaphone.room.submit", "account.pill"];
     for id in banner_ids {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.top() >= 0.0 && r.bottom() <= PARTY_BANNER_HEIGHT, "`{id}` outside 44px banner at {size:?}: {r:?}");
@@ -973,7 +965,9 @@ fn party_banner_collapsible_drawer_and_honest_submit() {
     harness.run_steps(3);
     require_rect(&harness.ctx, size, "party.banner.onion");
     require_rect(&harness.ctx, size, "komaphone.animation.onion");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.mode.toggle").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "corpse.preset.256").is_none());
+    assert!(collect_text_rects(&harness.output().shapes).iter().any(|(t, _)| t == "Prev Frame"), "Animation banner toggle must read Prev Frame");
     let before_onion = harness.state().ui.rooms.animation.onion_skin;
     click_control(&mut harness, size, "party.banner.onion");
     assert_eq!(harness.state().ui.rooms.animation.onion_skin, !before_onion);

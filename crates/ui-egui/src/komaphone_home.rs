@@ -24,7 +24,6 @@ const DRAWING_CONTROL_IDS: &[&str] = &[
     "workspace.home",
     "workspace.workroom",
     "workspace.room",
-    "workspace.canvases",
     "workspace.worlds",
     "komaphone.project.new",
     "workspace.saveToGallery",
@@ -36,7 +35,6 @@ const DRAWING_CONTROL_IDS: &[&str] = &[
     "view.actualPixels",
     "brush.presets",
     "brush.settings",
-    "brush.blenders",
     "layers.menu",
     "workspace.zoom",
     "workspace.dimensions",
@@ -58,7 +56,6 @@ const HOME_CONTROL_IDS: &[&str] = &[
     "home.recent.1",
     "home.recent.2",
     "home.recent.3",
-    "home.canvases",
     "home.updates",
 ];
 
@@ -664,14 +661,6 @@ fn quiet_footer(app: &mut PhotocraftApp, ui: &mut Ui, rect: Rect, tokens: &Token
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
 
-        let local_btn =
-            quiet_link_button(ui, "Local Infinite Canvases", tokens).on_hover_text("Open private offline infinite canvases stored on this computer");
-        remember(ui, "home.canvases", &local_btn);
-        if local_btn.clicked() {
-            crate::komaphone_canvas::open(app);
-        }
-        footer_dot(ui, tokens);
-
         let import_cmd = if app.session.documents().is_empty() { "file.open" } else { "file.placeEmbedded" };
         let import_enabled = menus::is_enabled(app, import_cmd);
         let import_btn = ui
@@ -749,7 +738,7 @@ fn offline_ready_chip(ui: &mut Ui, tokens: &Tokens) {
         let text_pos = pos2(rect.left() + pad_x + dot_d + gap, rect.center().y - galley.size().y * 0.5);
         p.galley(text_pos, galley, tokens.text_dim);
     }
-    resp.on_hover_text("Solo Drawing and Local Infinite Canvases work offline anytime");
+    resp.on_hover_text("Solo Drawing works offline anytime");
 }
 
 fn primary_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
@@ -1141,7 +1130,6 @@ mod tests {
                 "home.recent.1",
                 "home.recent.2",
                 "home.recent.3",
-                "home.canvases",
                 "file.placeEmbedded",
                 "workspace.advanced",
             ] {
@@ -1163,6 +1151,7 @@ mod tests {
                 "edit.redo",
                 "workspace.workroom",
                 "workspace.room",
+                "home.canvases",
                 "workspace.canvases",
                 "workspace.worlds",
                 "workspace.saveToGallery",
@@ -1196,7 +1185,6 @@ mod tests {
             "workspace.workroom",
             "workspace.room",
             "workspace.gallery",
-            "workspace.canvases",
             "workspace.worlds",
             "komaphone.project.new",
             "workspace.saveToGallery",

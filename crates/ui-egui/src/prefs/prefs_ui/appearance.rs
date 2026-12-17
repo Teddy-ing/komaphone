@@ -96,7 +96,7 @@ pub(crate) fn step_brightness(app: &mut PhotocraftApp, ctx: &egui::Context, ligh
     Ok(())
 }
 
-pub(super) const LIGHT_THEME_OPTIONS: &[(&str, ThemeKind)] = &[
+pub(crate) const LIGHT_THEME_OPTIONS: &[(&str, ThemeKind)] = &[
     ("proLight", ThemeKind::ProLight),
     ("proLightGray", ThemeKind::ProLightGray),
     ("studioLight", ThemeKind::StudioLight),
@@ -106,7 +106,7 @@ pub(super) const LIGHT_THEME_OPTIONS: &[(&str, ThemeKind)] = &[
     ("softLight", ThemeKind::SoftLight),
 ];
 
-pub(super) const DARK_THEME_OPTIONS: &[(&str, ThemeKind)] = &[
+pub(crate) const DARK_THEME_OPTIONS: &[(&str, ThemeKind)] = &[
     ("proMedium", ThemeKind::ProMedium),
     ("pro", ThemeKind::Pro),
     ("studio", ThemeKind::Studio),
