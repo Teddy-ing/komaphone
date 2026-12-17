@@ -216,7 +216,7 @@ fn slider_rows(ui: &mut egui::Ui, model: Model, v: [f32; 4], background: bool, d
             resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(x), label));
             if model == Model::Web {
                 changed |= hex_pair(ui, ui.scope_id().with(("web-field", i, background)), &mut x);
-            } else if widgets::value_field(ui, &mut x, lo..=hi, "", FIELD_W).changed() {
+            } else if widgets::value_field(ui, &mut x, lo..=hi, "", FIELD_W).accessible_name(format!("{label} value")).changed() {
                 changed = true;
             }
             let (ur, _) = ui.allocate_exact_size(vec2(UNIT_W, ROW_H), Sense::hover());
@@ -535,7 +535,7 @@ fn rgb3(c: [f32; 4]) -> [f32; 3] {
 /// The Color Wheel: HSB sliders over a hue ring (red at the right, running counter-clockwise
 /// through yellow and green) around a triangle whose tip is the hue, with white and black at its
 /// other corners; the add-to-swatches button sits under it.
-fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+pub(crate) fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let top = ui.cursor().top();
     let background = app.ui.color_panel.background;

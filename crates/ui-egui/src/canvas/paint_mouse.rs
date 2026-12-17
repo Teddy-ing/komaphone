@@ -125,12 +125,66 @@ pub fn right_erases(app: &PhotocraftApp, tool: Tool) -> bool {
     matches!(tool, Tool::Brush | Tool::Eraser) && app.session.prefs().tools.right_click_with_painting_tools == RightClickPaint::Erase
 }
 
+fn quick_wheel_blocks(app: &PhotocraftApp) -> bool {
+    app.ui.komaphone.enabled && crate::komaphone_quick_wheel::should_block_canvas_press(app)
+}
+
+fn canvas_blocked(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    crate::brush_mode_menu::blocks_canvas(app, ctx) || quick_wheel_blocks(app)
+}
+
+struct RightClickContext {
+    tool: Tool,
+    erase: bool,
+    layer_menu: bool,
+    hud_gesture: bool,
+    resize_active: bool,
+    right_press: bool,
+    right_click: bool,
+    sticky: egui::Modifiers,
+}
+
+/// Handle the right-click brush popup for `canvas_buttons`. In Komaphone mode, opens the Quick
+/// Wheel on secondary press (not release) so holding and flicking selects a radial slot while a
+/// quick right-click settles into sticky mode on release, returning `true` when opened. In
+/// Advanced mode (`!app.ui.komaphone.enabled`), keeps the existing Brush Preset picker unchanged.
+fn handle_right_click_popup(app: &mut PhotocraftApp, response: &Response, rc: RightClickContext) -> bool {
+    if rc.erase || rc.layer_menu || crate::color_hud::is_open(&app.ui) || !right_click_picker(rc.tool) {
+        return false;
+    }
+    if app.ui.komaphone.enabled {
+        let resize_gesture = crate::brush_resize::applies(rc.tool) && crate::brush_resize::is_right_gesture(rc.sticky);
+        if !rc.right_press || rc.hud_gesture || rc.resize_active || resize_gesture || !response.enabled() {
+            return false;
+        }
+        if app.drag.is_some() || app.ui.transform.is_some() {
+            return false;
+        }
+        let Some(p) = response.ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())) else {
+            return false;
+        };
+        if !response.rect.contains(p) || response.ctx.layer_id_at(p) != Some(response.layer_id) {
+            return false;
+        }
+        crate::brush_picker::close(&mut app.ui);
+        crate::komaphone_quick_wheel::open(app, &response.ctx, [p.x, p.y], crate::komaphone_quick_wheel::QuickWheelTarget::Document);
+        return true;
+    }
+    if rc.right_click
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        crate::brush_picker::open(&mut app.ui, &response.ctx, [p.x, p.y]);
+    }
+    false
+}
+
 /// Route the canvas response's buttons: the left one drives the tool; the right one resizes the
 /// brush with Alt held (#297), erases (Erase preference) or opens the Brush Preset picker. Arms
 /// `secondary_erase` or `brush_resize_armed` for this frame's `Down`.
 pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) -> Buttons {
-    if crate::brush_mode_menu::blocks_canvas(app, &response.ctx) {
+    if canvas_blocked(app, &response.ctx) {
         app.secondary_erase = false;
+        app.brush_resize_armed = false;
         return Buttons::default();
     }
     let physical_right = app.services.right_button_down.as_ref().is_some_and(|f| f());
@@ -187,14 +241,11 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
     let right_stroke = erase && app.drag.is_some();
     let right_start = erase && right_started;
     let right_click = response.secondary_clicked();
-    if right_click
-        && !erase
-        && !layer_menu
-        && !crate::color_hud::is_open(&app.ui)
-        && right_click_picker(tool)
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        crate::brush_picker::open(&mut app.ui, &response.ctx, [p.x, p.y]);
+    let rc = RightClickContext { tool, erase, layer_menu, hud_gesture, resize_active: resize_start || resizing, right_press, right_click, sticky };
+    if handle_right_click_popup(app, response, rc) {
+        app.secondary_erase = false;
+        app.brush_resize_armed = false;
+        return Buttons::default();
     }
     let erase_click = erase && right_click;
     app.secondary_erase = right_start || erase_click;
@@ -212,6 +263,11 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
 /// `secondary_erase` armed for its `Down`). Otherwise a right-click with a painting tool opens
 /// the Brush Preset picker at screen point `at`, and nothing paints.
 pub fn pointer_secondary(app: &mut PhotocraftApp, ctx: &egui::Context, down: bool, mods: egui::Modifiers, at: [f32; 2]) -> bool {
+    if quick_wheel_blocks(app) {
+        app.secondary_erase = false;
+        app.brush_resize_armed = false;
+        return false;
+    }
     let tool = app.ui.tool;
     // Shift+Alt+right is Photoshop's HUD Color Picker (#6098): the down opens it, the up closes
     // it. As on the canvas, the right-erase preference wins over the HUD, and a tool whose
@@ -245,7 +301,12 @@ pub fn pointer_secondary(app: &mut PhotocraftApp, ctx: &egui::Context, down: boo
         return true;
     }
     if down && right_click_picker(tool) {
-        crate::brush_picker::open(&mut app.ui, ctx, at);
+        if app.ui.komaphone.enabled {
+            crate::brush_picker::close(&mut app.ui);
+            crate::komaphone_quick_wheel::open(app, ctx, at, crate::komaphone_quick_wheel::QuickWheelTarget::Document);
+        } else {
+            crate::brush_picker::open(&mut app.ui, ctx, at);
+        }
     }
     false
 }

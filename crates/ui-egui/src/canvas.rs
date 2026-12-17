@@ -1019,6 +1019,7 @@ fn handle_canvas_tool_stroke(
         && response.is_pointer_button_down_on()
         && ui.input(|i| i.pointer.primary_pressed())
         && !crate::brush_mode_menu::blocks_canvas(app, ctx)
+        && !(app.ui.komaphone.enabled && crate::komaphone_quick_wheel::should_block_canvas_press(app))
         && let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p))
     {
         let d = xf.to_doc(p);
@@ -1885,7 +1886,8 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     let xf = ViewXform { zoom: display_view.zoom / ppp, center: display_view.center, ..target_xf }.pixel_aligned_for(app, ppp);
     let pixel_grid = app.ui.view.shows(app.ui.view.show.pixel_grid);
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
-    let stroke_dismissal = primary && crate::shape_stroke_ui::dismiss_from_canvas(app, &response);
+    let quick_wheel_blocked = app.ui.komaphone.enabled && crate::komaphone_quick_wheel::should_block_canvas_press(app);
+    let stroke_dismissal = primary && (crate::shape_stroke_ui::dismiss_from_canvas(app, &response) || quick_wheel_blocked);
     let painter = ui.painter_at(rect);
 
     match crate::prefs_ui::pasteboard_color(app) {

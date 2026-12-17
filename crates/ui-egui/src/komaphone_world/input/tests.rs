@@ -292,8 +292,9 @@ fn world_airbrush_stationary_hold_appends_timed_samples_and_right_click_opens_br
     let rect = frame(&mut app, &ctx, &view, 0.0, vec![]);
     let pos = rect.center();
 
-    // Right-click opens Brush Preset picker at the pointer.
+    // Right-click opens Quick Wheel at the pointer (instead of Brush Preset picker).
     assert!(app.ui.brush_picker.is_none());
+    assert!(!app.ui.komaphone.quick_wheel.open);
     frame(
         &mut app,
         &ctx,
@@ -301,8 +302,10 @@ fn world_airbrush_stationary_hold_appends_timed_samples_and_right_click_opens_br
         0.05,
         vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE }],
     );
-    assert!(app.ui.brush_picker.is_some());
-    app.ui.brush_picker = None;
+    assert!(app.ui.komaphone.quick_wheel.open);
+    assert!(app.ui.brush_picker.is_none());
+    crate::komaphone_quick_wheel::close(&mut app, &ctx);
+    assert!(!app.ui.komaphone.quick_wheel.open);
 
     // Select Airbrush Soft preset and hold stationary across multiple frames.
     app.run("tools.setBrush", json!({"preset": "Airbrush Soft"})).unwrap();
@@ -736,9 +739,30 @@ fn ui09_and_cst06_shared_canvas_toolbar_size_slider_width_and_blur_slider() {
     assert!(brush_size_rect.width() >= 120.0, "Size slider + DragValue must be widened (>= 120 pt), got {}", brush_size_rect.width());
     assert_eq!(app.session.tools.brush.size, 1200.0, "500 px slider cap must not clamp >500 px brush.size values");
 
-    // 2. Blender toolbar exposes independent Strength, Blur, Radius, Color controls.
+    // 2. Blender toolbar (Studio Mode) exposes independent Strength, Blur, Radius, Color controls inside its Tune popover.
+    app.ui.komaphone.studio_mode = true;
     app.ui.world.tool = super::super::WorldTool::Blender;
-    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 200.0))), ..Default::default() }, |ui| {
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 260.0)));
+    ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.1), ..Default::default() }, |ui| {
+        super::super::toolbar(&mut app, ui);
+    })
+    .textures_delta
+    .clear();
+    let tune_pos = crate::komaphone_workspace::control_rect(&ctx, "world.blender.tune").expect("world.blender.tune rect").center();
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: screen,
+            time: Some(0.15),
+            events: vec![egui::Event::PointerMoved(tune_pos), button(tune_pos, true), button(tune_pos, false)],
+            ..Default::default()
+        },
+        |ui| {
+            super::super::toolbar(&mut app, ui);
+        },
+    )
+    .textures_delta
+    .clear();
+    ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.2), ..Default::default() }, |ui| {
         super::super::toolbar(&mut app, ui);
     })
     .textures_delta

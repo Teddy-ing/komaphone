@@ -1,5 +1,11 @@
-use super::{Camera, Draft, Pan, PhotocraftApp, Rect, Viewport, WorldTool, active_layer_edit_error, active_world_tool, json, run, scene, sync_world_tool};
+use super::{
+    Camera, Draft, Pan, PhotocraftApp, Rect, Viewport, WorldBrushResize, WorldTool, active_layer_edit_error, active_world_tool, json,
+    refresh_locked_width_from_brush, run, scene, sync_world_tool,
+};
 use scene::coordinates;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WORLD_BRUSH_RESIZE_KEY: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests;
 
@@ -520,6 +526,77 @@ fn handle_canvas_press(
     moved_draft
 }
 
+fn apply_world_brush_resize(app: &mut PhotocraftApp, resize: WorldBrushResize, pos: egui::Pos2) {
+    let dx = f64::from(pos.x - resize.anchor[0]);
+    let dy = f64::from(pos.y - resize.anchor[1]);
+    let (new_size, new_vert) = crate::brush_resize::resized((resize.start_size, resize.start_hardness), dx, dy, 1.0);
+    let new_size = new_size.clamp(1.0, photocraft_paint::MAX_BRUSH_SIZE);
+    let new_vert = new_vert.clamp(0.0, 1.0);
+    let unchanged = {
+        let brush = &app.session.tools.brush;
+        brush.size == new_size && if resize.vary_hardness { brush.hardness == new_vert } else { brush.opacity == new_vert }
+    };
+    if unchanged {
+        return;
+    }
+    let key = WORLD_BRUSH_RESIZE_KEY.load(Ordering::Relaxed);
+    let brush_patch = if resize.vary_hardness { json!({ "size": new_size, "hardness": new_vert }) } else { json!({ "size": new_size, "opacity": new_vert }) };
+    if app.run("tools.setBrush", json!({ "brush": brush_patch, "coalesce": format!("world-brush-resize:{key}") })).is_err() {
+        let brush = &mut app.session.tools.brush;
+        brush.size = new_size;
+        if resize.vary_hardness {
+            brush.hardness = new_vert;
+        } else {
+            brush.opacity = new_vert;
+        }
+        app.session.tools.brush_changed();
+    }
+    app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE));
+    refresh_locked_width_from_brush(app);
+}
+
+fn can_start_secondary_press(app: &PhotocraftApp, reviewing: bool) -> bool {
+    matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender)
+        && !app.ui.world.tools.pan
+        && !reviewing
+        && !app.ui.world.unfinished()
+        && app.ui.world.pan.is_none()
+        && !crate::komaphone_quick_wheel::should_block_canvas_press(app)
+}
+
+fn can_start_canvas_press(app: &PhotocraftApp, button: egui::PointerButton) -> bool {
+    matches!(button, egui::PointerButton::Primary | egui::PointerButton::Middle)
+        && !(button == egui::PointerButton::Primary && crate::komaphone_quick_wheel::should_block_canvas_press(app))
+        && !app.ui.world.unfinished()
+        && app.ui.world.pan.is_none()
+        && app.ui.world.brush_resize.is_none()
+}
+
+fn can_navigate_wheel(app: &PhotocraftApp, response: &egui::Response) -> bool {
+    response.hovered() && !app.ui.world.unfinished() && app.ui.world.pan.is_none() && app.ui.world.brush_resize.is_none()
+}
+
+fn handle_secondary_press(app: &mut PhotocraftApp, ui: &egui::Ui, pos: egui::Pos2, modifiers: egui::Modifiers) {
+    if crate::brush_resize::is_right_gesture(modifiers) {
+        sync_world_tool(app);
+        let vary_hardness = app.session.prefs().tools.vary_round_brush_hardness_on_hud;
+        let brush = &app.session.tools.brush;
+        WORLD_BRUSH_RESIZE_KEY.fetch_add(1, Ordering::Relaxed);
+        app.ui.world.brush_resize = Some(WorldBrushResize {
+            anchor: [pos.x, pos.y],
+            start_size: brush.size,
+            start_hardness: if vary_hardness { brush.hardness } else { brush.opacity },
+            vary_hardness,
+        });
+        ui.ctx().request_repaint();
+    } else {
+        app.ui.world.brush_resize = None;
+        sync_world_tool(app);
+        crate::brush_picker::close(&mut app.ui);
+        crate::komaphone_quick_wheel::open(app, ui.ctx(), [pos.x, pos.y], crate::komaphone_quick_wheel::QuickWheelTarget::World);
+    }
+}
+
 pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, view: &Viewport) {
     let (events, now) = ui.input(|i| (i.events.clone(), i.time));
     app.stylus.update_for_frame(app.frame, &events);
@@ -550,23 +627,16 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
         }
         match event {
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => space = pressed,
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. }
-                if matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender)
-                    && !app.ui.world.tools.pan
-                    && !reviewing
-                    && !app.ui.world.unfinished()
-                    && app.ui.world.pan.is_none()
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers }
+                if can_start_secondary_press(app, reviewing)
                     && response.enabled()
                     && rect.intersect(ui.clip_rect()).contains(pos)
                     && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
             {
-                sync_world_tool(app);
-                crate::brush_picker::open(&mut app.ui, ui.ctx(), [pos.x, pos.y]);
+                handle_secondary_press(app, ui, pos, modifiers);
             }
             egui::Event::PointerButton { pos, button, pressed: true, modifiers }
-                if matches!(button, egui::PointerButton::Primary | egui::PointerButton::Middle)
-                    && !app.ui.world.unfinished()
-                    && app.ui.world.pan.is_none()
+                if can_start_canvas_press(app, button)
                     && response.enabled()
                     && rect.intersect(ui.clip_rect()).contains(pos)
                     && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
@@ -574,14 +644,25 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                 moved_draft |= handle_canvas_press(app, ui, rect, view, &camera, pos, button, modifiers, space, reviewing, now, pen);
             }
             egui::Event::PointerMoved(pos) => {
-                let s = screen(pos);
-                moved_draft |= move_to(app, s, now, pen, &mut camera);
-                if move_blender(app, s, now, pen) {
+                if let Some(resize) = app.ui.world.brush_resize {
+                    apply_world_brush_resize(app, resize, pos);
                     ui.ctx().request_repaint();
+                } else {
+                    let s = screen(pos);
+                    moved_draft |= move_to(app, s, now, pen, &mut camera);
+                    if move_blender(app, s, now, pen) {
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             egui::Event::PointerButton { pos, button, pressed: false, .. } => {
                 let s = screen(pos);
+                if button == egui::PointerButton::Secondary
+                    && let Some(resize) = app.ui.world.brush_resize.take()
+                {
+                    apply_world_brush_resize(app, resize, pos);
+                    ui.ctx().request_repaint();
+                }
                 if app.ui.world.pan.as_ref().is_some_and(|pan| pan.button == button) {
                     move_to(app, s, now, pen, &mut camera);
                     app.ui.world.pan = None;
@@ -599,10 +680,11 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
             }
             egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                 app.ui.world.pan = None;
+                app.ui.world.brush_resize = None;
                 finish(app);
                 finish_blender(app);
             }
-            egui::Event::MouseWheel { unit, delta, modifiers, .. } if response.hovered() && !app.ui.world.unfinished() && app.ui.world.pan.is_none() => {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if can_navigate_wheel(app, response) => {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     let factor = match unit {
                         egui::MouseWheelUnit::Point => 1.0,
@@ -624,7 +706,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     }
                 }
             }
-            egui::Event::Zoom(factor) if response.hovered() && !app.ui.world.unfinished() && app.ui.world.pan.is_none() => {
+            egui::Event::Zoom(factor) if can_navigate_wheel(app, response) => {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     match coordinates::zoom_at(&Viewport { camera: camera.clone(), ..view.clone() }, screen(pos), f64::from(factor)) {
                         Ok(value) => camera = value,

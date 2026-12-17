@@ -335,6 +335,10 @@ impl PhotocraftApp {
         let tabbed_in = !chrome && self.ui.panels.full_screen_chrome;
         crate::komaphone_account::sync_post_sign_in(self);
         crate::komaphone_game_view::sync_round_lifecycle(self, ctx.input(|i| i.time));
+        let was_live_paint = self.live_stroke.is_some() && matches!(self.ui.tool, crate::Tool::Brush | crate::Tool::Pencil) && !self.secondary_erase;
+        let was_world_paint = self.ui.world.open
+            && self.ui.world.unfinished()
+            && matches!(self.ui.world.tool, crate::komaphone_world::WorldTool::Brush | crate::komaphone_world::WorldTool::Pencil);
         if self.ui.world.open {
             crate::komaphone_world::show(self, ui);
             crate::paint_mouse::show_picker(self, &ctx);
@@ -395,6 +399,12 @@ impl PhotocraftApp {
                 panels::properties_window(self, &ctx);
             }
         }
+        if (self.ui.komaphone.enabled && was_live_paint && self.live_stroke.is_none()) || (self.ui.world.open && was_world_paint && !self.ui.world.unfinished())
+        {
+            let fg = self.session.tools.foreground;
+            crate::komaphone_quick_wheel::record_recent_color(&mut self.ui.komaphone.quick_wheel, [fg[0], fg[1], fg[2]]);
+        }
+        crate::komaphone_quick_wheel::show(self, &ctx);
         brush_panel::window(self, &ctx);
         preset_panels::windows(self, &ctx);
         gradient_ui::editor_window(self, &ctx);

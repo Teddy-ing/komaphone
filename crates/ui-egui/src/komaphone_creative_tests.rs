@@ -151,6 +151,7 @@ fn layers_panel_eye_local_only_lock_hidden_refusal_rename_opacity_and_reorder() 
     let cid = canvas_id(1);
     let world = WorldState::new(cid, me, "Layer Controls Test".into()).unwrap();
     let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    app.ui.komaphone.studio_mode = true;
     let ctx = egui::Context::default();
     let size = Vec2::new(1280.0, 720.0);
 
@@ -261,6 +262,7 @@ fn blender_presets_controls_shortcuts_and_presets_popup_group() {
     let cid = canvas_id(2);
     let world = WorldState::new(cid, me, "Blender Controls Test".into()).unwrap();
     let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    app.ui.komaphone.studio_mode = true;
     let ctx = egui::Context::default();
     let size = Vec2::new(1280.0, 720.0);
 
@@ -277,20 +279,24 @@ fn blender_presets_controls_shortcuts_and_presets_popup_group() {
     assert_eq!(app.ui.world.tool, WorldTool::Blender);
     assert!(app.session.tools.brush.smudge.is_some());
 
-    // All 5 Krita blender preset pills and sliders must be visible when Blender is active.
+    // All 5 Krita blender preset pills and Tune button stay inline when Blender is active;
+    // the detailed Strength/Radius/Color/All-layers sliders live inside the Tune popover.
     for id in [
-        "world.blender.strength",
-        "world.blender.radius",
-        "world.blender.colorRate",
-        "world.blender.allLayers",
         "world.blender.preset.blur",
         "world.blender.preset.basic",
         "world.blender.preset.knifeEdge",
         "world.blender.preset.texturedSoft",
         "world.blender.preset.rake",
+        "world.blender.tune",
     ] {
         assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing blender control {id}");
     }
+    click_control(&mut app, &ctx, size, 0.25, "world.blender.tune");
+    for id in ["world.blender.strength", "world.blender.radius", "world.blender.colorRate", "world.blender.allLayers"] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing blender tune control {id}");
+    }
+    run_world_frame(&mut app, &ctx, size, 0.27, vec![key_press(Key::Escape)]);
+    run_world_frame(&mut app, &ctx, size, 0.28, vec![]);
 
     // Clicking each pill applies its expected SmudgeMode.
     click_control(&mut app, &ctx, size, 0.3, "world.blender.preset.blur");
@@ -651,6 +657,7 @@ mod visual_captures {
                 session.tools.background = [0.96, 0.72, 0.16, 1.0];
                 let mut app = PhotocraftApp::new(session, Services::default());
                 app.ui.komaphone.enabled = true;
+                app.ui.komaphone.studio_mode = tool == WorldTool::Blender;
                 app.ui.world.open = true;
                 select_world_tool_kind(&mut app, tool);
                 if let Some(state) = cc.wgpu_render_state.as_ref() {
@@ -821,6 +828,7 @@ mod visual_captures {
                     sid += 1;
                 }
                 let (mut harness, _tmp) = spawn_world_harness(world, me, dev, density, 0, 0, WorldTool::Blender);
+                harness.state_mut().ui.komaphone.studio_mode = true;
                 harness.state_mut().ui.world.sidebar_collapsed = true;
                 settle_world(&mut harness);
                 let draw_rect = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();

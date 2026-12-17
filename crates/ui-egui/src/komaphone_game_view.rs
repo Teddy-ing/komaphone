@@ -304,18 +304,19 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
 
             let right_edge = if caption_right > 0.0 { full.right() - caption_right - 8.0 } else { full.right() };
             let usable_w = (right_edge - (full.left() + caption_left)).max(320.0);
-            let max_name_w = if usable_w >= 1320.0 {
+            let compact = usable_w < 1240.0;
+            let max_name_w = if usable_w >= 1380.0 {
                 84.0
-            } else if usable_w >= 1080.0 {
+            } else if usable_w >= 1240.0 {
                 62.0
             } else {
-                42.0
+                40.0
             };
 
             // Left zone: Room back button, round badge, honest 2-3 player chips.
             let left_end = ui
                 .horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 5.0 };
                     ui.spacing_mut().button_padding = vec2(6.0, 3.0);
                     if caption_left > 0.0 {
                         ui.add_space(caption_left);
@@ -335,12 +336,13 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
                 })
                 .inner;
 
-            // Right zone (placed right-to-left before OS caption buttons): Account Pill + Submit CTA.
+            // Right zone (placed right-to-left before OS caption buttons): Account Pill + Submit CTA + mode toggle.
             let right_rect = Rect::from_min_max(pos2(left_end.min(right_edge), full.top()), pos2(right_edge, full.bottom()));
             let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)));
-            right_ui.spacing_mut().item_spacing.x = 6.0;
+            right_ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
             crate::komaphone_account::pill(app, &mut right_ui);
             submit_cta(app, &mut right_ui, &tokens, &room, &assignment, actor);
+            crate::komaphone_studio::mode_toggle(app, &mut right_ui);
             let right_start = right_ui.cursor().right();
 
             // Center zone: mode-contextual quick controls + optional countdown/pause pill.
@@ -1685,6 +1687,7 @@ mod tests {
                 "corpse.preset.512",
                 "corpse.preset.1024",
                 "party.refDrawer.toggle",
+                "komaphone.mode.toggle",
                 "komaphone.room.submit",
                 "account.pill",
             ];

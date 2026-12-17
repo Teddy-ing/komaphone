@@ -876,8 +876,16 @@ fn assert_party_banner_and_drawer_at_size(size: Vec2, seam: Arc<RoomImage>) {
     }
 
     let caption_left = size.x - WINDOWS_CAPTION_WIDTH - 8.0;
-    let banner_ids =
-        ["party.backToRoom", "corpse.preset.256", "corpse.preset.512", "corpse.preset.1024", "party.refDrawer.toggle", "komaphone.room.submit", "account.pill"];
+    let banner_ids = [
+        "party.backToRoom",
+        "corpse.preset.256",
+        "corpse.preset.512",
+        "corpse.preset.1024",
+        "party.refDrawer.toggle",
+        "komaphone.mode.toggle",
+        "komaphone.room.submit",
+        "account.pill",
+    ];
     for id in banner_ids {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.top() >= 0.0 && r.bottom() <= PARTY_BANNER_HEIGHT, "`{id}` outside 44px banner at {size:?}: {r:?}");

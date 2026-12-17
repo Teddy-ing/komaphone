@@ -74,6 +74,15 @@ pub struct WorkspaceState {
     /// document while `home_open` is true immediately transitions into Solo Drawing.
     #[serde(skip)]
     pub last_active_doc: Option<photocraft_doc::DocId>,
+    /// Adaptive drawing chrome mode: `false` = Simple Mode (default), `true` = Studio Mode.
+    #[serde(default)]
+    pub studio_mode: bool,
+    /// Active Studio Mode right-sidebar top tab: `false` = Color, `true` = Swatches.
+    #[serde(default)]
+    pub studio_swatches_tab: bool,
+    /// Krita-style right-click Quick Wheel state and persisted recent colors / favorites.
+    #[serde(default)]
+    pub quick_wheel: crate::komaphone_quick_wheel::QuickWheelState,
 }
 
 /// Tools deliberately visible without a flyout or a keyboard shortcut.
@@ -205,7 +214,16 @@ const HEADER_ONLY_CONTROL_IDS: &[&str] = &[
 
 fn forget_all_drawing_controls(ctx: &egui::Context) {
     crate::komaphone_home::forget_drawing_controls(ctx);
+    crate::komaphone_studio::forget_all_studio_controls(ctx);
     forget_rects(ctx, ["workspace.advanced", "workspace.gallery", "file.placeEmbedded"]);
+}
+
+fn close_quick_wheel_if_open(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if app.ui.komaphone.quick_wheel.open {
+        crate::komaphone_quick_wheel::close(app, ctx);
+    } else {
+        crate::komaphone_quick_wheel::forget_controls(ctx);
+    }
 }
 
 fn forget_header_only_controls(ctx: &egui::Context) {
@@ -222,6 +240,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if crate::komaphone_rooms::is_lobby_active(app) {
         crate::komaphone_home::forget_home_controls(ui.ctx());
         forget_all_drawing_controls(ui.ctx());
+        close_quick_wheel_if_open(app, ui.ctx());
         crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_reveal::forget_controls(ui.ctx());
         crate::komaphone_rooms::top_bar(app, ui);
@@ -236,6 +255,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if crate::komaphone_game_view::has_reveal(app) && !app.ui.gallery.open {
         crate::komaphone_home::forget_home_controls(ui.ctx());
         forget_all_drawing_controls(ui.ctx());
+        close_quick_wheel_if_open(app, ui.ctx());
         crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_reveal::top_bar(app, ui);
         drafts_window(app, ui.ctx());
@@ -248,6 +268,8 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::komaphone_reveal::forget_controls(ui.ctx());
     if is_home_active(app) {
         crate::komaphone_home::forget_drawing_controls(ui.ctx());
+        crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+        close_quick_wheel_if_open(app, ui.ctx());
         crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_home::top_bar(app, ui);
         drafts_window(app, ui.ctx());
@@ -263,6 +285,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         crate::komaphone_game_view::party_banner(app, ui);
         if crate::komaphone_rooms::is_lobby_active(app) {
             forget_all_drawing_controls(ui.ctx());
+            close_quick_wheel_if_open(app, ui.ctx());
             crate::komaphone_game_view::forget_party_controls(ui.ctx());
             ui.ctx().request_repaint();
             return;
@@ -272,36 +295,59 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         header(app, ui);
         if is_home_active(app) {
             crate::komaphone_home::forget_drawing_controls(ui.ctx());
+            crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+            close_quick_wheel_if_open(app, ui.ctx());
             crate::komaphone_game_view::forget_party_controls(ui.ctx());
             ui.ctx().request_repaint();
             return;
         }
         if crate::komaphone_rooms::is_lobby_active(app) {
             forget_all_drawing_controls(ui.ctx());
+            close_quick_wheel_if_open(app, ui.ctx());
             crate::komaphone_game_view::forget_party_controls(ui.ctx());
             ui.ctx().request_repaint();
             return;
         }
         if app.ui.gallery.open {
+            crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+            close_quick_wheel_if_open(app, ui.ctx());
             return;
         }
+        if !app.ui.komaphone.enabled {
+            crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+            close_quick_wheel_if_open(app, ui.ctx());
+        }
     }
-    if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && app.ui.transform.is_none() {
-        brush_options(app, ui);
+    crate::komaphone_studio::forget_mode_controls(ui.ctx(), app.ui.komaphone.studio_mode);
+    if !app.ui.komaphone.studio_mode {
+        crate::komaphone_studio::simple_options_bar(app, ui);
+        footer(app, ui);
+        crate::komaphone_studio::simple_tools_rail(app, ui);
+        crate::komaphone_studio::simple_sidebar(app, ui);
     } else {
-        panels::options_bar(app, ui);
+        if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && app.ui.transform.is_none() {
+            crate::komaphone_studio::studio_options_bar(app, ui);
+        } else {
+            panels::options_bar(app, ui);
+        }
+        footer(app, ui);
+        crate::komaphone_studio::studio_tools_rail(app, ui);
+        crate::komaphone_studio::studio_sidebar(app, ui);
     }
-    footer(app, ui);
-    tools(app, ui);
-    sidebar(app, ui);
     drafts_window(app, ui.ctx());
     properties_window(app, ui.ctx());
 }
 
-/// Ensure `app.ui.tool` is represented in the Workroom's curated `TOOLS` rail so returning from
-/// Advanced workspace never leaves an unsupported tool's options bar orphaned with zero rail highlight.
+/// Ensure `app.ui.tool` is represented in the active Workroom rail (`SIMPLE_TOOLS` in Simple Mode,
+/// `TOOLS` in Studio Mode) so returning from Advanced workspace never leaves an unsupported tool's
+/// options bar orphaned with zero rail highlight.
 pub(crate) fn ensure_workroom_tool(app: &mut PhotocraftApp) {
-    if !TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool) {
+    let valid = if app.ui.komaphone.studio_mode {
+        TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool)
+    } else {
+        crate::komaphone_studio::SIMPLE_TOOLS.iter().any(|(tool, _)| *tool == app.ui.tool)
+    };
+    if !valid {
         crate::tool_memory::select(app, Tool::Brush);
     }
 }
@@ -482,15 +528,22 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let (caption_left, caption_right) = crate::titlebar::reserved(app, ui.ctx());
     egui::Panel::top("komaphone-header")
         .exact_size(crate::titlebar::bar_height(app, ui.ctx(), 42.0))
-        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(8, 0)))
+        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(6, 0)))
         .show(ui, |ui| {
             let full = ui.max_rect();
+            let compact = full.width() < 1380.0;
             crate::zoom_field::set_title_bar_rect(ui.ctx(), full);
             ui.painter().hline(full.x_range(), full.bottom() - 0.5, egui::Stroke::new(1.0, tokens.separator));
             let left_end = ui
                 .horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+                    if compact {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().button_padding = egui::vec2(3.5, 2.5);
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(11.5));
+                    } else {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+                    }
                     ui.add_space(caption_left);
                     let home_btn = home_back_button(ui, true).on_hover_text("Return to Komaphone Home without closing open drawings");
                     remember(ui, "workspace.home", &home_btn);
@@ -593,11 +646,14 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     ui.cursor().left()
                 })
                 .inner;
-            let right_edge = if caption_right > 0.0 { full.right() - caption_right - 8.0 } else { full.right() };
+            let right_edge = if caption_right > 0.0 { full.right() - caption_right - 6.0 } else { full.right() };
             let right_rect = egui::Rect::from_min_max(egui::pos2(left_end.min(right_edge), full.top()), egui::pos2(right_edge, full.bottom()));
             let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            right_ui.spacing_mut().item_spacing.x = 6.0;
+            right_ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
             crate::komaphone_account::pill(app, &mut right_ui);
+            if !app.ui.gallery.open {
+                crate::komaphone_studio::mode_toggle(app, &mut right_ui);
+            }
             let right_start = right_ui.cursor().right();
             let drag_l = (left_end + 4.0).min(right_start);
             let drag_r = (right_start - 4.0).max(drag_l);
@@ -619,158 +675,7 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
 }
 
-fn brush_options(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    egui::Panel::top("komaphone-brush-options")
-        .exact_size(40.0)
-        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
-        .show(ui, |ui| {
-            egui::ScrollArea::horizontal().id_salt("komaphone-brush-scroll").auto_shrink([false, false]).show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    crate::paint_mouse::sync_tool_brush(app);
-                    let before = app.session.tools.brush.clone();
-                    let mut brush = before.clone();
-                    ui.strong(TOOLS.iter().find(|(tool, _)| *tool == app.ui.tool).map_or("Brush", |(_, label)| *label));
-                    ui.separator();
-                    ui.label("Size");
-                    ui.add(egui::DragValue::new(&mut brush.size).range(1.0..=photocraft_paint::MAX_BRUSH_SIZE).speed(1.0).suffix(" px"));
-                    ui.label("Opacity");
-                    percent(ui, &mut brush.opacity);
-                    if app.ui.tool != Tool::Pencil && matches!(brush.tip, photocraft_paint::TipShape::Round) {
-                        ui.label("Hardness");
-                        percent(ui, &mut brush.hardness);
-                    }
-                    ui.label("Smoothing");
-                    let mut amount = if brush.smoothing.enabled { brush.smoothing.amount } else { 0.0 };
-                    if percent(ui, &mut amount) {
-                        brush.smoothing.enabled = amount > 0.0;
-                        brush.smoothing.amount = amount;
-                    }
-                    let response = ui.button("Brush presets");
-                    remember(ui, "brush.presets", &response);
-                    if response.clicked() {
-                        crate::brush_picker::open(&mut app.ui, ui.ctx(), [response.rect.left(), response.rect.bottom()]);
-                    }
-                    let settings_btn = ui.add(egui::Button::new("Settings").selected(app.ui.panels.brush_settings)).on_hover_text("Open Brush Settings (F5)");
-                    remember(ui, "brush.settings", &settings_btn);
-                    if settings_btn.clicked() {
-                        app.ui.panels.brush_settings = !app.ui.panels.brush_settings;
-                    }
-                    if app.ui.tool == Tool::Brush {
-                        let blender_active = brush.smudge.is_some();
-                        let blenders_btn =
-                            ui.add(egui::Button::new("Blenders").selected(blender_active)).on_hover_text("Pick a Krita-style Color Smudge / Blender preset");
-                        remember(ui, "brush.blenders", &blenders_btn);
-                        let mut select_blender: Option<&str> = None;
-                        let mut disable_blender = false;
-                        egui::Popup::from_toggle_button_response(&blenders_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                            ui.set_min_width(170.0);
-                            let current = app.session.tools.current_preset.as_deref();
-                            for name in ["Blender Blur", "Blender Basic", "Blender Knife Edge", "Blender Textured Soft", "Blender Rake"] {
-                                let is_cur = current.is_some_and(|c| c.eq_ignore_ascii_case(name));
-                                if ui.add(egui::Button::selectable(is_cur, name)).clicked() {
-                                    select_blender = Some(name);
-                                    ui.close();
-                                }
-                            }
-                            if blender_active {
-                                ui.separator();
-                                if ui.button("Turn off blender").clicked() {
-                                    disable_blender = true;
-                                    ui.close();
-                                }
-                            }
-                        });
-                        if let Some(name) = select_blender {
-                            let _ = app.run("tools.setBrush", json!({ "preset": name }));
-                            return;
-                        }
-                        if disable_blender {
-                            brush.smudge = None;
-                        }
-                        if let Some(mut smudge) = brush.smudge {
-                            let mut smudge_changed = false;
-                            ui.separator();
-                            ui.label("Strength");
-                            smudge_changed |= percent(ui, &mut smudge.smudge_length);
-                            let mut blur_strength = smudge.effective_blur_strength();
-                            ui.label("Blur");
-                            if percent(ui, &mut blur_strength) {
-                                smudge.blur_strength = Some(blur_strength);
-                                smudge_changed = true;
-                            }
-                            ui.label("Radius");
-                            smudge_changed |= percent(ui, &mut smudge.smudge_radius);
-                            ui.label("Color");
-                            smudge_changed |= percent(ui, &mut smudge.color_rate);
-                            smudge_changed |= ui.checkbox(&mut smudge.sample_all_layers, "All layers").changed();
-                            if smudge_changed {
-                                brush.smudge = Some(smudge);
-                            }
-                        }
-                    }
-                    crate::brush_panel::commit_gesture(app, ui.ctx(), &before, &brush);
-                });
-            });
-        });
-}
-
-fn percent(ui: &mut egui::Ui, value: &mut f32) -> bool {
-    let mut percentage = *value * 100.0;
-    let changed = ui.add(egui::DragValue::new(&mut percentage).range(0.0..=100.0).speed(1.0).suffix("%")).changed();
-    if changed {
-        *value = percentage / 100.0;
-    }
-    changed
-}
-
-fn tools(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    egui::Panel::left("komaphone-tools")
-        .exact_size(108.0)
-        .resizable(false)
-        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(egui::Margin::symmetric(6, 8)))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("komaphone-tools-scroll").show(ui, |ui| {
-                // Keep all tools and view actions visible at the 1280×720 acceptance size.
-                // Preserve the 28-point mouse targets while tightening only the gaps.
-                ui.spacing_mut().item_spacing.y = 3.0;
-                for &(tool, label) in TOOLS {
-                    let response = ui.add_sized([94.0, 28.0], egui::Button::selectable(app.ui.tool == tool, label)).on_hover_text(tool.label());
-                    remember(ui, &format!("tool.{label}"), &response);
-                    if response.clicked() {
-                        crate::tool_memory::select(app, tool);
-                    }
-                }
-                ui.separator();
-                command(app, ui, "Transform", "edit.freeTransform", json!({}));
-                command(app, ui, "Deselect", "select.deselect", json!({}));
-                command(app, ui, "Fit view", "view.fitOnScreen", json!({}));
-                command(app, ui, "100%", "view.actualPixels", json!({}));
-            });
-        });
-}
-
-fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    let margin = crate::widgets::body_margin(tokens.pro);
-    egui::Panel::right("komaphone-sidebar")
-        .default_size(300.0)
-        .min_size(260.0)
-        .max_size(360.0)
-        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(margin))
-        .show(ui, |ui| {
-            egui::CollapsingHeader::new("Colors").default_open(true).show(ui, |ui| {
-                ui.data_mut(|data| data.insert_temp(panels::color_field_fill_id(), 160.0));
-                panels::color_field(app, ui);
-                ui.collapsing("Palette", |ui| panels::swatches_ui::panel(app, ui));
-            });
-            ui.separator();
-            layers(app, ui);
-        });
-}
-
-fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let tokens = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.strong(tl!("Layers"));
@@ -985,8 +890,12 @@ fn drafts_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::deep_canvas_scale_label;
+    use super::{HEADER_ONLY_CONTROL_IDS, chrome, control_rect, deep_canvas_scale_label, ensure_workroom_tool};
+    use crate::{PhotocraftApp, Services, Tool};
+    use photocraft_engine::Session;
+    use photocraft_engine::party::{DeviceId, Participant, ParticipantId};
     use photocraft_engine::scene::{Camera, CanvasId, RegionKey, Wide};
+    use serde_json::json;
 
     fn cam(depth: u8, zoom: f64) -> Camera {
         Camera {
@@ -1012,5 +921,65 @@ mod tests {
         assert_eq!(deep_canvas_scale_label(&cam(0, -1.0)), "Scale unavailable");
         assert_eq!(deep_canvas_scale_label(&cam(0, f64::NAN)), "Scale unavailable");
         assert_eq!(deep_canvas_scale_label(&cam(200, 1.0)), "Scale unavailable");
+    }
+
+    #[test]
+    fn solo_header_fits_1280x720_with_mode_toggle_account_pill_and_captions() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let caption_left_edge = 1280.0 - crate::titlebar::BUTTON_WIDTH * 3.0 - 6.0;
+        for signed_in in [false, true] {
+            let mut app = PhotocraftApp::new(Session::new(), Services::default());
+            app.ui.komaphone.enabled = true;
+            app.custom_titlebar = true;
+            app.run("file.new", json!({"width": 512, "height": 512})).unwrap();
+            if signed_in {
+                app.session.rooms.status.paired = true;
+                app.session.rooms.status.profile = Some(Participant {
+                    id: ParticipantId::new("00000000000000000000000000000007").unwrap(),
+                    device: DeviceId::new("00000000000000000000000000000017").unwrap(),
+                    display_name: "BartholomewTheThirdLong".into(),
+                });
+            }
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, app.ui.theme);
+            for _ in 0..2 {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    chrome(&mut app, ui);
+                })
+                .textures_delta
+                .clear();
+            }
+            let mut ids: Vec<&str> = HEADER_ONLY_CONTROL_IDS.to_vec();
+            ids.push("komaphone.mode.toggle");
+            ids.push("account.pill");
+            let rects: Vec<(&str, egui::Rect)> =
+                ids.iter().map(|id| (*id, control_rect(&ctx, id).unwrap_or_else(|| panic!("missing header rect {id} (signed_in={signed_in})")))).collect();
+            for (id, rect) in &rects {
+                assert!(rect.width() > 16.0, "{id} too narrow: {rect:?} (signed_in={signed_in})");
+                assert!(rect.height() >= 18.0, "{id} too short: {rect:?} (signed_in={signed_in})");
+                assert!(rect.left() >= 0.0 && rect.right() <= caption_left_edge + 0.05, "{id} overlaps captions ({caption_left_edge}): {rect:?}");
+            }
+            for pair in rects.windows(2) {
+                let (la, ra) = pair[0];
+                let (lb, rb) = pair[1];
+                assert!(ra.right() <= rb.left() + 0.05, "header overlap between {la} ({ra:?}) and {lb} ({rb:?}) (signed_in={signed_in})");
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_workroom_tool_respects_simple_and_studio_modes() {
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.komaphone.studio_mode = true;
+        app.ui.tool = Tool::Lasso;
+        ensure_workroom_tool(&mut app);
+        assert_eq!(app.ui.tool, Tool::Lasso, "Studio Mode retains Lasso");
+        app.ui.komaphone.studio_mode = false;
+        ensure_workroom_tool(&mut app);
+        assert_eq!(app.ui.tool, Tool::Brush, "Simple Mode maps unsupported Lasso to Brush");
+        app.ui.tool = Tool::MagicWand;
+        ensure_workroom_tool(&mut app);
+        assert_eq!(app.ui.tool, Tool::Brush);
     }
 }

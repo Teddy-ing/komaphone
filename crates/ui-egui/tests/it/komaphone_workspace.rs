@@ -3,7 +3,7 @@
 use egui::{Event, PointerButton, Pos2, Rect, Vec2};
 use photocraft_engine::Session;
 use photocraft_ui_egui::canvas::{self, ViewXform};
-use photocraft_ui_egui::{PhotocraftApp, Tool, komaphone_workspace};
+use photocraft_ui_egui::{PhotocraftApp, Tool, komaphone_studio, komaphone_workspace};
 use serde_json::json;
 
 struct Workspace {
@@ -93,6 +93,15 @@ impl Workspace {
 #[test]
 fn every_essential_tool_is_one_mouse_click_away_at_1280() {
     let mut workspace = Workspace::new();
+    assert!(!workspace.app.ui.komaphone.studio_mode, "Simple Mode is the default");
+    for &(tool, label) in komaphone_studio::SIMPLE_TOOLS {
+        workspace.click(&format!("tool.{label}"));
+        assert_eq!(workspace.app.ui.tool, tool, "simple {label}");
+    }
+    assert!(komaphone_workspace::control_rect(&workspace.ctx, "tool.Lasso").is_none(), "Lasso is hidden in Simple Mode");
+    assert!(komaphone_workspace::control_rect(&workspace.ctx, "tool.Zoom").is_none(), "Zoom is hidden in Simple Mode");
+    workspace.click("komaphone.mode.studio");
+    assert!(workspace.app.ui.komaphone.studio_mode, "Studio Mode toggle activates Studio rail");
     for &(tool, label) in komaphone_workspace::TOOLS {
         workspace.click(&format!("tool.{label}"));
         assert_eq!(workspace.app.ui.tool, tool, "{label}");
@@ -105,6 +114,7 @@ fn layer_buttons_preserve_real_undo_and_visibility() {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     let mut harness = native_harness(Default::default());
+    native_click(&mut harness, "komaphone.mode.studio");
     let original_count = harness.state().session.active().unwrap().doc.layer_count();
     let new_layer = harness.get_by_label("Create a new layer").rect().center();
     native_press(&mut harness, new_layer, true);
@@ -218,6 +228,7 @@ fn mouse_tools_change_real_pixels_selection_and_shapes() {
     workspace.click("tool.Fill");
     workspace.draw([750.0, 500.0], [750.0, 500.0]);
     assert!(workspace.pixel(750, 500)[0] > 0.99 && workspace.pixel(750, 500)[3] > 0.99, "fill paints the empty layer");
+    workspace.click("komaphone.mode.studio");
     workspace.click("tool.Select");
     workspace.draw([650.0, 450.0], [850.0, 550.0]);
     assert!(workspace.app.session.active().unwrap().doc.selection.is_some(), "marquee selection is created");
@@ -242,6 +253,7 @@ fn pencil_pick_move_lasso_ellipse_and_line_produce_real_document_edits() {
     workspace.draw([750.0, 500.0], [750.0, 500.0]);
     let picked = workspace.app.session.tools.foreground;
     assert!(picked[0] > 0.99 && picked[2] < 0.01, "Pick color samples the actual pencil stroke: {picked:?}");
+    workspace.click("komaphone.mode.studio");
     workspace.click("tool.Move");
     workspace.draw([750.0, 500.0], [810.0, 580.0]);
     assert!(workspace.pixel(810, 580)[3] > 0.99 && workspace.pixel(750, 500)[3] < 0.01, "Move relocates the raster stroke");
@@ -359,6 +371,7 @@ fn mouse_text_transform_pan_and_wheel_use_the_full_application() {
     use egui_kittest::kittest::Queryable;
 
     let mut harness = native_harness(Default::default());
+    native_click(&mut harness, "komaphone.mode.studio");
     native_click(&mut harness, "tool.Text");
     let transform = ViewXform::active(harness.state()).unwrap();
     let position = transform.to_screen(650.0, 450.0);
@@ -461,6 +474,7 @@ fn layer_rename_and_reorder_work_with_mouse_controls() {
     use egui_kittest::kittest::Queryable;
 
     let mut harness = native_harness(Default::default());
+    native_click(&mut harness, "komaphone.mode.studio");
     for _ in 0..2 {
         let new_layer = harness.get_by_label("Create a new layer").rect().center();
         native_press(&mut harness, new_layer, true);

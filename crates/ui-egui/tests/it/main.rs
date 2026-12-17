@@ -30,6 +30,7 @@ mod komaphone_latency;
 mod komaphone_rooms;
 mod komaphone_wave1_ui;
 mod komaphone_wave2_ui;
+mod komaphone_wave3_ui;
 mod komaphone_workspace;
 mod layout_perf;
 mod live_stroke_canvas;

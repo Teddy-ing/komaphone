@@ -26,6 +26,7 @@ fn komaphone_harness(session: Session, size: Vec2, ppp: f32) -> Harness<'static,
         PhotocraftApp::setup_context(&cc.egui_ctx, crate::theme::ThemeKind::ProMedium);
         let mut app = PhotocraftApp::new(session, Services::default());
         app.ui.komaphone.enabled = true;
+        app.ui.komaphone.studio_mode = true;
         app.session.prefs.edit(|prefs| prefs.interface.language = "en".into());
         app
     });
@@ -684,6 +685,7 @@ fn wgpu_eframe_harness(session: Session, size: Vec2, ppp: f32) -> Harness<'stati
             PhotocraftApp::setup_context(&cc.egui_ctx, crate::theme::ThemeKind::ProMedium);
             let mut app = PhotocraftApp::new(session, Services::default());
             app.ui.komaphone.enabled = true;
+            app.ui.komaphone.studio_mode = true;
             app.session.prefs.edit(|prefs| prefs.interface.language = "en".into());
             app
         });
