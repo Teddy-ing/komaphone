@@ -231,16 +231,25 @@ fn qol003_sidebar_collapse_expands_canvas_preserves_state_and_avoids_spurious_st
     let mut time = 0.0;
     let size = Vec2::new(1280.0, 720.0);
 
+    // Simple Mode starts with the right dock collapsed (`simple_dock_open == false`).
+    assert!(!app.ui.komaphone.studio_mode);
+    assert!(!app.ui.world.simple_dock_open);
+    assert!(!crate::komaphone_world::is_right_dock_visible(&app));
+
+    // Studio Mode honors `!sidebar_collapsed` (default expanded) with the right dock and Layers/Colors/World tabs.
+    app.ui.komaphone.studio_mode = true;
+    run_world_frame(&mut app, &ctx, size, 1.0, time, vec![]);
+    time += 0.05;
     run_world_frame(&mut app, &ctx, size, 1.0, time, vec![]);
     let expanded_draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
     let initial_camera = app.session.worlds.active.as_ref().unwrap().viewer.camera.clone();
     let initial_hash = app.session.worlds.active.as_ref().unwrap().canonical.canonical_hash().unwrap();
     let initial_bookmarks = app.session.worlds.active.as_ref().unwrap().viewer.bookmarks.clone();
     assert!(!app.ui.world.sidebar_collapsed);
-    assert!(komaphone_workspace::control_rect(&ctx, "world.name").is_some());
-    assert!(komaphone_workspace::control_rect(&ctx, "world.section.restore").is_some());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.layers").is_some());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.section.layers").is_some());
 
-    // Collapse via the top chevron button.
+    // Collapse via the right-dock hide chevron button.
     let collapse_rect = click_world_control(&mut app, &ctx, size, 1.0, &mut time, "world.sidebar.toggle");
     assert!(app.ui.world.sidebar_collapsed);
     assert!(!app.ui.world.unfinished(), "clicking collapse chevron must never start a stroke");
@@ -254,26 +263,40 @@ fn qol003_sidebar_collapse_expands_canvas_preserves_state_and_avoids_spurious_st
         expanded_draw_rect,
         collapsed_draw_rect
     );
-    assert!(collapse_rect.right() <= collapsed_draw_rect.left() + 260.0);
-    assert!(komaphone_workspace::control_rect(&ctx, "world.name").is_none());
-    assert!(komaphone_workspace::control_rect(&ctx, "world.section.restore").is_none());
+    assert!(collapse_rect.left() >= collapsed_draw_rect.right() - 260.0, "right-dock toggle must sit near the right edge: {collapse_rect:?}");
+    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.layers").is_none());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.section.layers").is_none());
 
-    // Navigate (change camera) while collapsed, then reopen and confirm contents + new camera stay intact.
+    // Navigate (change camera) while collapsed, then reopen via the right-edge floating reopen handle and confirm contents + new camera stay intact.
     let navigated = coordinates::target(initial_camera.canvas, coordinates::center(&initial_camera).unwrap(), 1, 3.0).unwrap();
     app.session.worlds.active.as_mut().unwrap().viewer.camera = navigated.clone();
+    time += 0.05;
+    run_world_frame(&mut app, &ctx, size, 1.0, time, vec![]);
     click_world_control(&mut app, &ctx, size, 1.0, &mut time, "world.sidebar.toggle");
     assert!(!app.ui.world.sidebar_collapsed);
     assert!(!app.ui.world.unfinished(), "clicking expand chevron must never start a stroke");
     assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.camera, navigated);
     assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.bookmarks, initial_bookmarks);
-    assert!(komaphone_workspace::control_rect(&ctx, "world.name").is_some());
-    assert!(komaphone_workspace::control_rect(&ctx, "world.section.restore").is_some());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.layers").is_some());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.section.layers").is_some());
 
     // Narrow window (760x480) and High DPI (2.0x): toggle remains unclipped and interactive in both states.
     for (win, ppp) in [(Vec2::new(760.0, 480.0), 1.0), (Vec2::new(1280.0, 720.0), 2.0)] {
         click_world_control(&mut app, &ctx, win, ppp, &mut time, "world.sidebar.toggle");
         assert!(app.ui.world.sidebar_collapsed, "collapsed at {win:?} @{ppp}x");
-        assert!(komaphone_workspace::control_rect(&ctx, "world.peerLabels").is_some(), "peer labels toggle stays discoverable when collapsed");
+        // Peer labels toggle stays discoverable when collapsed via the top-bar peers popover (and Share modal).
+        assert!(komaphone_workspace::control_rect(&ctx, "world.peers").is_some(), "peers cluster stays discoverable when collapsed");
+        click_world_control(&mut app, &ctx, win, ppp, &mut time, "world.peers");
+        assert!(komaphone_workspace::control_rect(&ctx, "world.peerLabels").is_some(), "peer labels toggle inside peers popover when collapsed");
+        time += 0.05;
+        run_world_frame(
+            &mut app,
+            &ctx,
+            win,
+            ppp,
+            time,
+            vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+        );
         click_world_control(&mut app, &ctx, win, ppp, &mut time, "world.sidebar.toggle");
         assert!(!app.ui.world.sidebar_collapsed, "expanded at {win:?} @{ppp}x");
     }
@@ -333,11 +356,11 @@ fn qol012_collaborator_name_labels_toggle_hides_only_labels_and_keeps_cursors_pr
     assert!(cursor_a, "client A draws peer cursor ring");
     assert!(texts_a.iter().any(|t| t == "Alice"), "client A shows peer name label: {texts_a:?}");
 
-    // Client B (hidden + collapsed sidebar): "Alice" name label is NOT drawn, cursor ring IS still drawn, and toggle stays visible.
+    // Client B (hidden + collapsed sidebar): "Alice" name label is NOT drawn, cursor ring IS still drawn, and toggle stays discoverable via peers popover.
     let (texts_b, cursor_b) = run_world_frame_with_shapes(&mut client_b, &ctx_b, size, 1.0, 0.1, vec![]);
     assert!(cursor_b, "client B still draws peer cursor ring when name labels are hidden");
     assert!(!texts_b.iter().any(|t| t == "Alice"), "client B hides peer name label: {texts_b:?}");
-    assert!(komaphone_workspace::control_rect(&ctx_b, "world.peerLabels").is_some(), "toggle discoverable while sidebar collapsed");
+    assert!(komaphone_workspace::control_rect(&ctx_b, "world.peers").is_some(), "peers popover trigger discoverable while sidebar collapsed");
 
     // A newly arriving second peer ("Bob") respects each client's local preference immediately.
     let bob = owner_id(5);
@@ -371,8 +394,10 @@ fn qol012_collaborator_name_labels_toggle_hides_only_labels_and_keeps_cursors_pr
     run_world_frame(&mut client_b, &ctx_b, size, 1.0, 0.3, vec![]);
     assert!(!client_b.ui.world.show_peer_labels, "reconnect does not reset preference");
 
-    // Clicking the toggle on client B re-enables peer labels immediately.
+    // Clicking the toggle on client B re-enables peer labels immediately (via Share modal even when 0 remote peers are active).
     let mut t = 0.4;
+    click_world_control(&mut client_b, &ctx_b, size, 1.0, &mut t, "world.share");
+    assert!(client_b.ui.world.share_modal_open, "Share modal opens to expose collaborator-name toggle");
     click_world_control(&mut client_b, &ctx_b, size, 1.0, &mut t, "world.peerLabels");
     assert!(client_b.ui.world.show_peer_labels);
 }
@@ -422,21 +447,31 @@ fn qol004_bottom_left_dimensions_and_zoom_update_across_finite_party_and_deep_ca
     h.run_steps(4);
     assert!(h.query_by_label("1024 px x 512 px (72 ppi)").is_some(), "resizing updates dimensions");
 
-    // 5. Deep-zoom Shared Canvas shows accurate scale and explicit Unbounded canvas label (never finite px or %).
+    // 5. Deep-zoom Shared Canvas shows accurate scale in the floating spatial HUD (with Unbounded canvas tooltip; never finite px or %).
     let mut world_app = world_fixture();
     let cid = world_app.session.worlds.active.as_ref().unwrap().info.canvas;
     let ctx = egui::Context::default();
     PhotocraftApp::setup_context(&ctx, world_app.ui.theme);
+    run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 0.05, vec![]);
     let texts_d0 = run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 0.1, vec![]);
     assert!(texts_d0.iter().any(|t| t == "Zoom 1.00×"), "{texts_d0:?}");
-    assert!(texts_d0.iter().any(|t| t == "Unbounded canvas"), "{texts_d0:?}");
     assert!(!texts_d0.iter().any(|t| t.contains("ppi")), "deep canvas must not invent finite ppi/dimensions");
+    let zoom_rect = komaphone_workspace::control_rect(&ctx, "world.zoom").expect("world.zoom spatial HUD readout");
+    assert_eq!(komaphone_workspace::control_rect(&ctx, "world.dimensions"), Some(zoom_rect));
+    run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 0.2, vec![Event::PointerMoved(zoom_rect.center())]);
+    let mut texts_hover = Vec::new();
+    for t in [0.7, 0.75, 0.8, 1.2, 1.25] {
+        texts_hover = run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, t, vec![]);
+        if texts_hover.iter().any(|text| text.contains("Unbounded canvas")) {
+            break;
+        }
+    }
+    assert!(texts_hover.iter().any(|t| t.contains("Unbounded canvas")), "hovering zoom readout {zoom_rect:?} shows Unbounded canvas tooltip: {texts_hover:?}");
 
     let deep_cam = coordinates::target(cid, coordinates::center(&coordinates::home(cid)).unwrap(), 6, 1.0).unwrap();
     world_app.session.worlds.active.as_mut().unwrap().viewer.camera = deep_cam;
-    let texts_d6 = run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 0.2, vec![]);
+    let texts_d6 = run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 1.6, vec![]);
     assert!(texts_d6.iter().any(|t| t == "Zoom 1.0e12×"), "deep zoom retains exact scientific scale: {texts_d6:?}");
-    assert!(texts_d6.iter().any(|t| t == "Unbounded canvas"));
 
     // 6. Narrow layout (760x480) and High DPI (2.0x): bottom-left zoom/dimensions never overlap tools or canvas.
     for (win, ppp) in [(Vec2::new(760.0, 480.0), 1.0), (Vec2::new(1000.0, 640.0), 2.0)] {
@@ -522,15 +557,22 @@ fn assert_qol011_shared_canvases_roundtrip(
     run_qol011_frame(ctx, app, next_time(), vec![]);
     assert!(!app.ui.account.modal_open);
     assert!(app.ui.world.open);
+    // In Option B, Solo Drawing (`workspace.workroom` / `world.return`) lives inside the Canvas Gallery modal (`world.canvasMenu`).
+    click(app, "world.canvasMenu");
+    assert!(app.ui.world.canvas_gallery_open);
     click(app, "workspace.workroom");
     assert!(!app.ui.world.open);
+    assert!(!app.ui.world.canvas_gallery_open);
     assert_eq!(app.session.documents().len(), doc_count_before);
     assert_eq!(app.session.active().unwrap().doc.id, active_id);
     // While already connected, Shared Canvases opens directly and returns cleanly to Workroom.
     click(app, "workspace.worlds");
     assert!(app.ui.world.open);
+    click(app, "world.canvasMenu");
+    assert!(app.ui.world.canvas_gallery_open);
     click(app, "workspace.workroom");
     assert!(!app.ui.world.open);
+    assert!(!app.ui.world.canvas_gallery_open);
     assert_eq!(app.session.documents().len(), doc_count_before);
     assert_eq!(app.session.active().unwrap().doc.id, active_id);
 }
@@ -833,6 +875,8 @@ fn qol015_gallery_card_and_drafts_render_viewer_local_timestamps_without_mutatin
     PhotocraftApp::setup_context(&wctx, world_app.ui.theme);
     let mut t = 0.0;
     let trash_texts = komaphone_time::with_viewer_timezone(komaphone_time::fixture_pacific_12h, || {
+        click_world_control(&mut world_app, &wctx, Vec2::new(1280.0, 720.0), 1.0, &mut t, "world.canvasMenu");
+        assert!(world_app.ui.world.canvas_gallery_open);
         click_world_control(&mut world_app, &wctx, Vec2::new(1280.0, 720.0), 1.0, &mut t, "world.section.trash");
         t += 0.1;
         run_world_frame(&mut world_app, &wctx, Vec2::new(1280.0, 720.0), 1.0, t, vec![])

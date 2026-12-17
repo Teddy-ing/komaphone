@@ -32,7 +32,8 @@ pub(super) fn prune(app: &PhotocraftApp, ctx: &egui::Context) {
     });
 }
 
-pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: scene::CanvasId) {
+pub(super) fn show_sized(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: scene::CanvasId, size: egui::Vec2) {
+    let size = egui::vec2(if size.x.is_finite() { size.x.clamp(1.0, 160.0) } else { 64.0 }, if size.y.is_finite() { size.y.clamp(1.0, 100.0) } else { 40.0 });
     let image = app.session.world_thumbnail(canvas).ok().flatten();
     let response = if let Some(image) = image.filter(|image| image.width == 160 && image.height == 100 && image.rgba.len() == 64_000) {
         if app.session.worlds.thumbnails.is_pending(canvas) {
@@ -58,14 +59,15 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: scene::Ca
                 }
             }
         });
-        ui.add(egui::Image::new(&handle).fit_to_exact_size(egui::vec2(64.0, 40.0)))
+        ui.add(egui::Image::new(&handle).fit_to_exact_size(size))
     } else {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(64.0, 40.0), egui::Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
         let tokens = Tokens::get(ui.ctx());
         let text = if app.session.worlds.thumbnails.error(canvas).is_some() { "Unavailable" } else { "Loading…" };
+        let font_size = if size.y >= 70.0 { 11.5 } else { 10.0 };
         ui.painter().rect_filled(rect, tokens.radius_sm, tokens.card);
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(10.0), tokens.text_dim);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(font_size), tokens.text_dim);
         response
     };
     remember(ui, &format!("world.thumbnail.{}", canvas.as_str()), &response);

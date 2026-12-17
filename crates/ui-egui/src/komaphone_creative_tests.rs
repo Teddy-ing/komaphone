@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::{
     PhotocraftApp, Services, Tool, komaphone_workspace,
-    komaphone_world::{WorldTool, select_world_tool_kind},
+    komaphone_world::{WorldLineCap, WorldLineOptions, WorldLineStyle, WorldTool, select_world_tool_kind},
 };
 
 fn hex(n: u128) -> String {
@@ -565,6 +565,368 @@ fn workroom_and_advanced_color_smudge_preset_wiring_and_f5_panel() {
     assert_eq!(app.session.journal.last().map(|e| e.0.as_str()), Some("paint.smudge"));
 }
 
+#[test]
+fn line_tool_ui_shortcuts_resize_and_control_cleanup() {
+    let me = owner_id(41);
+    let dev = device_id(41);
+    let cid = canvas_id(41);
+    let world = WorldState::new(cid, me, "Line Controls Test".into()).unwrap();
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    let viewport = Rect::from_min_size(Pos2::ZERO, size);
+    let key_event = |k: Key, modifiers: Modifiers| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers };
+
+    // 1. Simple Mode exposes Line button, selects via `U`, and keeps the bottom-left pill clear of the Spatial HUD.
+    app.ui.komaphone.studio_mode = false;
+    run_world_frame(&mut app, &ctx, size, 0.05, vec![]);
+    assert!(komaphone_workspace::control_rect(&ctx, "world.tool.line").is_some(), "Line tool must be visible in Simple Mode");
+    run_world_frame(&mut app, &ctx, size, 0.10, vec![key_event(Key::U, Modifiers::NONE)]);
+    run_world_frame(&mut app, &ctx, size, 0.12, vec![]);
+    assert_eq!(app.ui.world.tool, WorldTool::Line);
+    assert_eq!(app.ui.tool, Tool::Line);
+    for id in ["world.tool.line", "world.width", "world.opacity", "world.line.style", "world.brush.lockWidth"] {
+        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing simple line control `{id}`"));
+        assert!(viewport.contains_rect(r), "`{id}` clipped at 1280x720: {r:?}");
+    }
+    assert!(komaphone_workspace::control_rect(&ctx, "world.line.arrows").is_none(), "Simple Mode folds arrowheads inside options popover");
+    let lock_r = komaphone_workspace::control_rect(&ctx, "world.brush.lockWidth").unwrap();
+    let layer_r = komaphone_workspace::control_rect(&ctx, "world.hud.layer").unwrap();
+    assert!(lock_r.right() < layer_r.left(), "Simple Line pill must not overlap Spatial HUD: {lock_r:?} vs {layer_r:?}");
+
+    click_control(&mut app, &ctx, size, 0.18, "world.line.style");
+    for id in [
+        "world.line.style.solid",
+        "world.line.style.dashed",
+        "world.line.style.dotted",
+        "world.line.cap.round",
+        "world.line.cap.flat",
+        "world.line.cap.square",
+        "world.line.arrowStart",
+        "world.line.arrowEnd",
+        "world.line.arrowWidth",
+        "world.line.arrowLength",
+        "world.line.arrowConcavity",
+    ] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing simple line popover control `{id}`");
+    }
+    click_control(&mut app, &ctx, size, 0.24, "world.line.style.dashed");
+    assert_eq!(app.ui.world.line.style, WorldLineStyle::Dashed);
+    run_world_frame(&mut app, &ctx, size, 0.28, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    run_world_frame(&mut app, &ctx, size, 0.30, vec![]);
+
+    // 2. Studio Mode exposes both Style and Arrows pills inline and registers all IDs in control::inspect.
+    app.ui.komaphone.studio_mode = true;
+    run_world_frame(&mut app, &ctx, size, 0.35, vec![]);
+    run_world_frame(&mut app, &ctx, size, 0.37, vec![]);
+    for id in ["world.line.style", "world.line.arrows", "world.width", "world.opacity"] {
+        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing studio line control `{id}`"));
+        assert!(viewport.contains_rect(r), "`{id}` clipped in Studio Mode: {r:?}");
+    }
+    click_control(&mut app, &ctx, size, 0.42, "world.line.arrows");
+    for id in ["world.line.arrowStart", "world.line.arrowEnd", "world.line.arrowWidth", "world.line.arrowLength", "world.line.arrowConcavity"] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing studio arrows control `{id}`");
+    }
+    let inspected = crate::control::inspect(&app, &ctx);
+    for id in ["world.tool.line", "world.line.style", "world.line.arrows", "world.line.arrowEnd"] {
+        assert!(inspected["roomControls"].get(id).is_some(), "control::inspect missing `{id}`");
+    }
+    run_world_frame(&mut app, &ctx, size, 0.48, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    run_world_frame(&mut app, &ctx, size, 0.50, vec![]);
+
+    // 3. Bracket keys and Alt+Right-drag resize Line without mutating Brush size/hardness or opening Quick Wheel.
+    app.session.tools.brush.size = 42.0;
+    app.session.tools.brush.hardness = 0.25;
+    app.ui.world.line.weight = 10.0;
+    app.ui.world.line.opacity = 0.8;
+    run_world_frame(&mut app, &ctx, size, 0.55, vec![key_event(Key::CloseBracket, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.line.weight, 13.0);
+    assert_eq!(app.session.tools.brush.size, 42.0);
+    run_world_frame(&mut app, &ctx, size, 0.58, vec![key_event(Key::OpenBracket, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.line.weight, 10.0);
+    run_world_frame(&mut app, &ctx, size, 0.60, vec![key_event(Key::CloseBracket, Modifiers::SHIFT)]);
+    assert_eq!(app.session.tools.brush.hardness, 0.25);
+
+    let center = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap().center();
+    // Plain right-click does not open Quick Wheel on Line.
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.64,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: center, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    assert!(!app.ui.komaphone.quick_wheel.open);
+
+    // Alt+Right-drag adjusts line.weight and line.opacity.
+    app.ui.world.line.weight = 20.0;
+    app.ui.world.line.opacity = 0.5;
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.68,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::ALT },
+            Event::PointerMoved(center + Vec2::new(15.0, 40.0)),
+            Event::PointerButton { pos: center + Vec2::new(15.0, 40.0), button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::ALT },
+        ],
+    );
+    assert!((app.ui.world.line.weight - 50.0).abs() < 1e-3, "got {}", app.ui.world.line.weight);
+    assert!((app.ui.world.line.opacity - 0.7).abs() < 1e-3, "got {}", app.ui.world.line.opacity);
+    assert_eq!(app.session.tools.brush.size, 42.0);
+    assert!(!app.ui.world.unfinished());
+
+    // 4. Switching back to Brush forgets all `world.line.*` rects.
+    run_world_frame(&mut app, &ctx, size, 0.75, vec![key_event(Key::B, Modifiers::NONE)]);
+    run_world_frame(&mut app, &ctx, size, 0.77, vec![]);
+    assert_eq!(app.ui.world.tool, WorldTool::Brush);
+    for id in ["world.line.style", "world.line.arrows", "world.line.arrowStart", "world.line.style.solid"] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_none(), "stale `{id}` after switching to Brush");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn line_tool_commits_stroke_and_patch_with_modifiers_cancel_locks_and_undo() {
+    use photocraft_engine::scene::shared::PatchKind;
+
+    let me = owner_id(42);
+    let dev = device_id(42);
+    let cid = canvas_id(42);
+    let world = WorldState::new(cid, me, "Line Commit Test".into()).unwrap();
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    let step_until_idle = |app: &mut PhotocraftApp, t: &mut f64| {
+        for _ in 0..4 {
+            run_world_frame(app, &ctx, size, *t, vec![]);
+            *t += 0.02;
+            if !app.ui.world.unfinished() {
+                break;
+            }
+        }
+    };
+    let mut t = 0.05;
+    select_world_tool_kind(&mut app, WorldTool::Line);
+    app.run("tools.setColors", json!({ "foreground": [0.85, 0.2, 0.15, 1.0] })).unwrap();
+    run_world_frame(&mut app, &ctx, size, t, vec![]);
+    t += 0.05;
+    let draw = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+    let c = draw.center();
+
+    // 1. Short click (< 1 px) is ignored cleanly.
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: c + Vec2::new(0.4, 0.2), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    assert!(!app.ui.world.unfinished());
+    assert!(app.session.worlds.active.as_ref().unwrap().display.strokes.is_empty());
+    assert!(app.ui.world.message.is_none());
+
+    // 2. Escape mid-drag cancels without committing.
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(c + Vec2::new(120.0, 30.0)),
+        ],
+    );
+    t += 0.05;
+    assert!(app.ui.world.unfinished());
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: c + Vec2::new(120.0, 30.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    assert!(!app.ui.world.unfinished());
+    assert!(app.session.worlds.active.as_ref().unwrap().display.strokes.is_empty());
+
+    // 3. Solid round line with Shift 45° snap and 60% opacity -> 2-point Stroke (`brush: None`).
+    app.ui.world.line = WorldLineOptions { weight: 8.0, opacity: 0.6, style: WorldLineStyle::Solid, cap: WorldLineCap::Round, ..Default::default() };
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT },
+            Event::PointerMoved(c + Vec2::new(100.0, 8.0)),
+            Event::PointerButton { pos: c + Vec2::new(100.0, 8.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert_eq!(active.display.strokes.len(), 1, "msg={:?} err={:?} unfinished={}", app.ui.world.message, app.session.worlds.error, app.ui.world.unfinished());
+    assert_eq!(active.display.patches.len(), 0);
+    let s1 = active.display.strokes.values().next().unwrap();
+    let s1_id = s1.stroke.id;
+    let s1_brush = s1.stroke.brush.as_deref().expect("semi-transparent line must encode StrokeBrush");
+    assert!((s1_brush.opacity - 0.6).abs() < 1e-4);
+    assert_eq!(s1.stroke.points.len(), 2);
+    assert!((s1.stroke.width - 8.0).abs() < 1e-4);
+    assert!((s1.stroke.color.rgba[3] - 0.6).abs() < 1e-4);
+    assert!((s1.stroke.points[0][1] - s1.stroke.points[1][1]).abs() < 1e-4, "Shift must snap horizontal: {:?}", s1.stroke.points);
+    assert!(!app.ui.komaphone.quick_wheel.recent_colors.is_empty(), "committed line should record recent color");
+
+    // 4. Opaque line with Space held mid-drag repositions both endpoints without panning and uses legacy `brush: None`.
+    app.ui.world.line.opacity = 1.0;
+    let cam_before = app.session.worlds.active.as_ref().unwrap().viewer.camera.clone();
+    let start2 = c + Vec2::new(-80.0, -40.0);
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(start2),
+            Event::PointerButton { pos: start2, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(start2 + Vec2::new(60.0, 0.0)),
+            Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::PointerMoved(start2 + Vec2::new(80.0, 30.0)),
+            Event::Key { key: Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: start2 + Vec2::new(80.0, 30.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert_eq!(active.viewer.camera, cam_before, "Space mid-drag must reposition line, not pan");
+    let s2 = active.display.strokes.values().find(|s| s.stroke.id != s1_id).unwrap();
+    assert!(s2.stroke.brush.is_none(), "opaque solid round line should stay on legacy brush: None capsule");
+    let seg_dx = s2.stroke.points[1][0] - s2.stroke.points[0][0];
+    let seg_dy = s2.stroke.points[1][1] - s2.stroke.points[0][1];
+    assert!((seg_dx - 60.0).abs() < 0.5 && seg_dy.abs() < 0.5, "repositioned line kept span (60,0): ({seg_dx}, {seg_dy})");
+    let expected_start2 = start2 + Vec2::new(20.0, 30.0);
+    let view =
+        photocraft_engine::scene::Viewport { camera: active.viewer.camera.clone(), width: draw.width().floor() as u32, height: draw.height().floor() as u32 };
+    let actual_start2_screen = coordinates::point(&s2.stroke.anchor, s2.stroke.points[0]).and_then(|p| coordinates::point_to_screen(&view, p)).unwrap();
+    let expected_local = [f64::from(expected_start2.x - draw.left()), f64::from(expected_start2.y - draw.top())];
+    assert!(
+        (actual_start2_screen[0] - expected_local[0]).abs() < 1.0 && (actual_start2_screen[1] - expected_local[1]).abs() < 1.0,
+        "start shifted by (+20,+30): actual={actual_start2_screen:?} expected={expected_local:?}"
+    );
+
+    // 5. Dashed line with end arrowhead & flat cap -> atomic PatchKind::Fill with exact opacity, undoable in 1 step.
+    app.ui.world.line = WorldLineOptions {
+        weight: 6.0,
+        opacity: 0.75,
+        style: WorldLineStyle::Dashed,
+        cap: WorldLineCap::Flat,
+        arrow_start: false,
+        arrow_end: true,
+        arrow_width: 24.0,
+        arrow_length: 28.0,
+        arrow_concavity: 25.0,
+    };
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c + Vec2::new(-120.0, 60.0)),
+            Event::PointerButton { pos: c + Vec2::new(-120.0, 60.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(c + Vec2::new(120.0, 60.0)),
+            Event::PointerButton { pos: c + Vec2::new(120.0, 60.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert_eq!(active.display.patches.len(), 1, "dashed arrow line must commit as PatchKind::Fill; msg={:?}", app.ui.world.message);
+    let p = active.display.patches.values().next().unwrap();
+    assert!(p.visible);
+    match &p.patch.kind {
+        PatchKind::Fill { color, mask_byte_len, .. } => {
+            assert!((color.rgba[3] - 0.75).abs() < 1e-4);
+            assert!(*mask_byte_len > 0);
+        }
+        other => panic!("expected PatchKind::Fill, got {other:?}"),
+    }
+
+    // Undo hides the patch in one step, leaving the two strokes intact.
+    assert!(app.run("komaphone.world.undo", json!({})).is_ok());
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert!(!active.display.patches.values().next().unwrap().visible);
+    assert_eq!(active.display.strokes.values().filter(|s| s.visible).count(), 2);
+
+    // 6. Canvas width lock keeps local width fixed across 2x zoom change.
+    app.ui.world.line = WorldLineOptions { weight: 10.0, opacity: 1.0, style: WorldLineStyle::Solid, cap: WorldLineCap::Round, ..Default::default() };
+    app.ui.world.tools.lock_width = true;
+    app.ui.world.line_locked_width = None;
+    run_world_frame(&mut app, &ctx, size, t, vec![]);
+    t += 0.05;
+    app.session.worlds.active.as_mut().unwrap().viewer.camera.zoom = 2.0;
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(c + Vec2::new(80.0, 0.0)),
+            Event::PointerButton { pos: c + Vec2::new(80.0, 0.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let s_locked = app.session.worlds.active.as_ref().unwrap().display.strokes.values().max_by_key(|s| s.created_revision).unwrap();
+    assert!((s_locked.stroke.width - 10.0).abs() < 1e-3, "locked width should stay 10.0 local at 2x zoom, got {}", s_locked.stroke.width);
+
+    // 7. Locked and hidden layers refuse starting a line draft.
+    assert!(app.run("komaphone.world.setLayerHidden", json!({ "layer": 0, "hidden": true })).is_ok());
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![Event::PointerMoved(c), Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+    );
+    t += 0.05;
+    assert!(app.ui.world.line_draft.is_none());
+    assert_eq!(app.ui.world.message.as_deref(), Some("This layer is hidden in your view"));
+
+    assert!(app.run("komaphone.world.setLayerHidden", json!({ "layer": 0, "hidden": false })).is_ok());
+    assert!(app.run("komaphone.world.updateLayer", json!({ "layer": 0, "locked": true })).is_ok());
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![Event::PointerMoved(c), Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+    );
+    assert!(app.ui.world.line_draft.is_none());
+    assert_eq!(app.ui.world.message.as_deref(), Some("Layer is locked"));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod visual_captures {
     use super::*;
@@ -784,8 +1146,12 @@ mod visual_captures {
                 settle_world(&mut harness);
                 harness.state_mut().session.worlds.error = None;
                 harness.run_steps(2);
-                assert!(komaphone_workspace::control_rect(&harness.ctx, "world.hiddenLayersBadge").is_some(), "{tag}: expected 2 hidden badge");
+                // When the right dock is hidden in Simple Mode, the bottom-right HUD shows the active-layer badge (`world.hud.layer`).
                 assert!(komaphone_workspace::control_rect(&harness.ctx, "world.activeLayerBadge").is_some(), "{tag}: expected active layer badge");
+                // Open the right dock to inspect the 8-layer stack and the "2 hidden" recovery chip beneath it.
+                crate::komaphone_world::set_right_dock_visible(harness.state_mut(), true);
+                harness.run_steps(2);
+                assert!(komaphone_workspace::control_rect(&harness.ctx, "world.hiddenLayersBadge").is_some(), "{tag}: expected 2 hidden badge");
                 let shot = harness.render().unwrap();
                 assert_eq!(shot.width(), (1280.0 * density) as u32);
                 assert_eq!(shot.height(), (720.0 * density) as u32);
@@ -975,5 +1341,129 @@ mod visual_captures {
                 copy_if_1x(&out, &name, density);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Opt-in visual verification; set KOMAPHONE_LINE_SCREENSHOT_DIR to capture PNGs"]
+    fn capture_world_line_tool_visuals() {
+        let Some(dir) = std::env::var_os("KOMAPHONE_LINE_SCREENSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let _lock = photocraft_testkit::gpu_lock();
+        let me = owner_id(91);
+        let dev = device_id(91);
+        let cid = canvas_id(109);
+        let world = WorldState::new(cid, me, "Line Tool QA".into()).unwrap();
+        let (mut harness, _tmp) = spawn_world_harness(world, me, dev, 1.0, 0, 0, WorldTool::Line);
+        harness.state_mut().ui.komaphone.studio_mode = true;
+        settle_world(&mut harness);
+        let draw = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();
+        let c = draw.center();
+
+        let drag = |h: &mut egui_kittest::Harness<'_, PhotocraftApp>, a: Pos2, b: Pos2, mods: Modifiers, release: bool| {
+            h.hover_at(a);
+            h.step();
+            h.event(Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: mods });
+            h.step();
+            h.event(Event::ModifiersChanged(mods));
+            h.event(Event::PointerMoved(b));
+            h.step();
+            if release {
+                h.event(Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: mods });
+                h.run_steps(6);
+            }
+        };
+
+        // 1. Solid round semi-transparent line (2-point Stroke).
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.12, 0.45, 0.85, 1.0] })).unwrap();
+        harness.state_mut().ui.world.line =
+            WorldLineOptions { weight: 14.0, opacity: 0.55, style: WorldLineStyle::Solid, cap: WorldLineCap::Round, ..Default::default() };
+        drag(&mut harness, c + Vec2::new(-300.0, -140.0), c + Vec2::new(140.0, -140.0), Modifiers::SHIFT, true);
+
+        // 2. Flat-capped solid line.
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.16, 0.18, 0.22, 1.0] })).unwrap();
+        harness.state_mut().ui.world.line =
+            WorldLineOptions { weight: 10.0, opacity: 1.0, style: WorldLineStyle::Solid, cap: WorldLineCap::Flat, ..Default::default() };
+        drag(&mut harness, c + Vec2::new(-300.0, -70.0), c + Vec2::new(140.0, -70.0), Modifiers::SHIFT, true);
+
+        // 3. Dashed line with end concave arrowhead at 75% opacity.
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.85, 0.26, 0.30, 1.0] })).unwrap();
+        harness.state_mut().ui.world.line = WorldLineOptions {
+            weight: 6.0,
+            opacity: 0.75,
+            style: WorldLineStyle::Dashed,
+            cap: WorldLineCap::Flat,
+            arrow_start: false,
+            arrow_end: true,
+            arrow_width: 26.0,
+            arrow_length: 30.0,
+            arrow_concavity: 30.0,
+        };
+        drag(&mut harness, c + Vec2::new(-300.0, 0.0), c + Vec2::new(140.0, 0.0), Modifiers::SHIFT, true);
+
+        // 4. Dotted double-arrow.
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.18, 0.62, 0.42, 1.0] })).unwrap();
+        harness.state_mut().ui.world.line = WorldLineOptions {
+            weight: 7.0,
+            opacity: 1.0,
+            style: WorldLineStyle::Dotted,
+            cap: WorldLineCap::Round,
+            arrow_start: true,
+            arrow_end: true,
+            arrow_width: 24.0,
+            arrow_length: 26.0,
+            arrow_concavity: 0.0,
+        };
+        drag(&mut harness, c + Vec2::new(-300.0, 70.0), c + Vec2::new(140.0, 70.0), Modifiers::SHIFT, true);
+
+        // Clear any synthetic offline error toast and settle tiles.
+        let disp = &harness.state().session.worlds.active.as_ref().unwrap().display;
+        assert_eq!(disp.strokes.len(), 1, "expected 1 stroke line; msg={:?}", harness.state().ui.world.message);
+        assert_eq!(disp.patches.len(), 3, "expected 3 patch lines; msg={:?}", harness.state().ui.world.message);
+        harness.state_mut().session.worlds.error = None;
+        harness.state_mut().ui.world.message = None;
+        settle_world(&mut harness);
+
+        // Active live rubber-band arrow drag snapped at 45° with readout.
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.56, 0.30, 0.82, 1.0] })).unwrap();
+        harness.state_mut().ui.world.line = WorldLineOptions {
+            weight: 6.0,
+            opacity: 0.8,
+            style: WorldLineStyle::Solid,
+            cap: WorldLineCap::Round,
+            arrow_start: false,
+            arrow_end: true,
+            arrow_width: 26.0,
+            arrow_length: 28.0,
+            arrow_concavity: 20.0,
+        };
+        drag(&mut harness, c + Vec2::new(200.0, 110.0), c + Vec2::new(340.0, -35.0), Modifiers::SHIFT, false);
+        assert!(harness.state().ui.world.line_draft.is_some(), "expected live line_draft during preview screenshot");
+        harness.render().unwrap().save(dir.join("01-line-studio-preview.png")).unwrap();
+
+        // Cancel drag, open Studio Arrows popover.
+        harness.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.run_steps(3);
+        let arrows_r = komaphone_workspace::control_rect(&harness.ctx, "world.line.arrows").unwrap();
+        harness.hover_at(arrows_r.center());
+        harness.step();
+        harness.event(Event::PointerButton { pos: arrows_r.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        harness.event(Event::PointerButton { pos: arrows_r.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        harness.run_steps(3);
+        harness.render().unwrap().save(dir.join("02-line-studio-arrows-popover.png")).unwrap();
+
+        // Switch to Simple Mode, open compact options popover.
+        harness.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.run_steps(2);
+        harness.state_mut().ui.komaphone.studio_mode = false;
+        harness.run_steps(4);
+        let style_r = komaphone_workspace::control_rect(&harness.ctx, "world.line.style").unwrap();
+        harness.hover_at(style_r.center());
+        harness.step();
+        harness.event(Event::PointerButton { pos: style_r.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        harness.event(Event::PointerButton { pos: style_r.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        harness.run_steps(3);
+        harness.render().unwrap().save(dir.join("03-line-simple-options.png")).unwrap();
     }
 }

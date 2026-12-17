@@ -743,25 +743,29 @@ fn ui09_and_cst06_shared_canvas_toolbar_size_slider_width_and_blur_slider() {
     app.ui.komaphone.studio_mode = true;
     app.ui.world.tool = super::super::WorldTool::Blender;
     let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 260.0)));
-    ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.1), ..Default::default() }, |ui| {
-        super::super::toolbar(&mut app, ui);
-    })
-    .textures_delta
-    .clear();
-    let tune_pos = crate::komaphone_workspace::control_rect(&ctx, "world.blender.tune").expect("world.blender.tune rect").center();
-    ctx.run_ui(
-        egui::RawInput {
-            screen_rect: screen,
-            time: Some(0.15),
-            events: vec![egui::Event::PointerMoved(tune_pos), button(tune_pos, true), button(tune_pos, false)],
-            ..Default::default()
-        },
-        |ui| {
+    for t in [0.05, 0.1] {
+        ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(t), ..Default::default() }, |ui| {
             super::super::toolbar(&mut app, ui);
-        },
-    )
-    .textures_delta
-    .clear();
+        })
+        .textures_delta
+        .clear();
+    }
+    let tune_pos = crate::komaphone_workspace::control_rect(&ctx, "world.blender.tune").expect("world.blender.tune rect").center();
+    for (t, pressed) in [(0.13, true), (0.16, false)] {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: screen,
+                time: Some(t),
+                events: vec![egui::Event::PointerMoved(tune_pos), button(tune_pos, pressed)],
+                ..Default::default()
+            },
+            |ui| {
+                super::super::toolbar(&mut app, ui);
+            },
+        )
+        .textures_delta
+        .clear();
+    }
     ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.2), ..Default::default() }, |ui| {
         super::super::toolbar(&mut app, ui);
     })

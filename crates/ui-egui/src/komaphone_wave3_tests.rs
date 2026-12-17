@@ -170,7 +170,9 @@ fn shared_canvas_smoothing_tether_only_draws_in_pulled_string_mode() {
     );
     time += 0.05;
     let exp_out = run_frame(&mut app, &ctx, size, time, vec![Event::PointerMoved(mid)]);
-    let exp_lines = collect_line_segments(&exp_out.shapes).into_iter().filter(|(a, b)| draw_rect.contains(*a) && draw_rect.contains(*b)).count();
+    // Exclude edge-anchored floating HUD pills (`Order::Middle` dividers/chevrons) so we measure only canvas tether lines.
+    let inner_draw_rect = draw_rect.shrink2(Vec2::new(48.0, 72.0));
+    let exp_lines = collect_line_segments(&exp_out.shapes).into_iter().filter(|(a, b)| inner_draw_rect.contains(*a) && inner_draw_rect.contains(*b)).count();
     // Release pointer cleanly
     time += 0.05;
     run_frame(&mut app, &ctx, size, time, vec![Event::PointerButton { pos: mid, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
@@ -199,7 +201,9 @@ fn shared_canvas_smoothing_tether_only_draws_in_pulled_string_mode() {
     );
     time2 += 0.05;
     let pulled_out = run_frame(&mut app2, &ctx2, size, time2, vec![Event::PointerMoved(far2)]);
-    let pulled_lines = collect_line_segments(&pulled_out.shapes).into_iter().filter(|(a, b)| draw_rect2.contains(*a) && draw_rect2.contains(*b)).count();
+    let inner_draw_rect2 = draw_rect2.shrink2(Vec2::new(48.0, 72.0));
+    let pulled_lines =
+        collect_line_segments(&pulled_out.shapes).into_iter().filter(|(a, b)| inner_draw_rect2.contains(*a) && inner_draw_rect2.contains(*b)).count();
     assert!(pulled_lines >= 1, "Pulled-string smoothing mode should draw the tether line");
 }
 
@@ -207,20 +211,40 @@ fn shared_canvas_smoothing_tether_only_draws_in_pulled_string_mode() {
 fn shared_canvas_status_copy_pluralization_and_error_clearing() {
     let mut app = world_app();
     let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
     let size = Vec2::new(1280.0, 800.0);
 
-    // 1 edit vs 2 edits pluralization
+    // 1 edit vs 2 edits pluralization (compact pill in header; full honest status inside Sync & durability popover).
     app.session.worlds.active.as_mut().unwrap().pending = 1;
-    let out1 = run_frame(&mut app, &ctx, size, 0.1, Vec::new());
-    let t1 = collect_texts(&out1.shapes).join("\n");
+    let out1 = run_frame(&mut app, &ctx, size, 0.05, Vec::new());
+    let t1_pill = collect_texts(&out1.shapes).join("\n");
+    assert!(t1_pill.contains("1 waiting"), "compact sync pill for 1 edit: {t1_pill}");
+    let sync_pos = komaphone_workspace::control_rect(&ctx, "world.syncPill").expect("world.syncPill").center();
+    run_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.08,
+        vec![Event::PointerMoved(sync_pos), Event::PointerButton { pos: sync_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+    );
+    run_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.10,
+        vec![Event::PointerButton { pos: sync_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+    );
+    let pop1 = run_frame(&mut app, &ctx, size, 0.12, Vec::new());
+    let t1 = collect_texts(&pop1.shapes).join("\n");
     assert!(t1.contains("1 edit waiting to sync") && !t1.contains("1 edits"), "singular pluralization: {t1}");
 
     app.session.worlds.active.as_mut().unwrap().pending = 2;
     let out2 = run_frame(&mut app, &ctx, size, 0.2, Vec::new());
     let t2 = collect_texts(&out2.shapes).join("\n");
+    assert!(t2.contains("2 waiting"), "compact sync pill for 2 edits: {t2}");
     assert!(t2.contains("2 edits waiting to sync"), "pluralization for 2 edits: {t2}");
 
-    // Active drag shows "Drawing · stroke in progress", NOT stranded draft warning.
+    // Active drag shows compact "Saving..." pill (and never flashes unsaved warning); opening sync popover shows "Drawing · stroke in progress".
     let draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
     let pt = draw_rect.center();
     run_frame(
@@ -232,23 +256,46 @@ fn shared_canvas_status_copy_pluralization_and_error_clearing() {
     );
     let drag_out = run_frame(&mut app, &ctx, size, 0.32, vec![Event::PointerMoved(pt + Vec2::new(12.0, 4.0))]);
     let drag_text = collect_texts(&drag_out.shapes).join("\n");
-    assert!(drag_text.contains("Drawing · stroke in progress"), "active stroke copy: {drag_text}");
+    assert!(drag_text.contains("Saving..."), "active stroke pill copy: {drag_text}");
     assert!(!drag_text.contains("Current stroke has not been saved"), "must not flash unsaved warning during drag");
     run_frame(&mut app, &ctx, size, 0.35, vec![Event::PointerButton { pos: pt, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
 
-    // Deduplicate worlds.error (status already shows worlds.error, banner must not repeat it).
+    // Deduplicate worlds.error (status in Sync popover already shows worlds.error, toast/error row must not repeat it).
     app.session.worlds.error = Some("Sync timed out".into());
     app.ui.world.message = None;
-    let err_out = run_frame(&mut app, &ctx, size, 0.4, Vec::new());
-    let err_occurrences = collect_texts(&err_out.shapes).iter().filter(|s| s.as_str() == "Sync timed out").count();
-    assert_eq!(err_occurrences, 1, "worlds.error should appear once (not duplicated across status and banner)");
+    let sync_pos2 = komaphone_workspace::control_rect(&ctx, "world.syncPill").expect("world.syncPill").center();
+    run_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.37,
+        vec![
+            Event::PointerMoved(sync_pos2),
+            Event::PointerButton { pos: sync_pos2, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ],
+    );
+    run_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.39,
+        vec![Event::PointerButton { pos: sync_pos2, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+    );
+    let err_out = run_frame(&mut app, &ctx, size, 0.42, Vec::new());
+    let err_texts = collect_texts(&err_out.shapes);
+    let err_occurrences = err_texts.iter().filter(|s| s.as_str() == "Sync timed out").count();
+    assert_eq!(err_occurrences, 1, "worlds.error should appear once (not duplicated across popover and toast): {err_texts:?}");
 }
 
 #[test]
 fn shared_canvas_presets_toggle_width_and_alt_tab_close() {
     let mut app = world_app();
+    // In Option B, `world.brush.presets` lives in Studio Mode's floating top-center pill.
+    app.ui.komaphone.studio_mode = true;
     let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
     let size = Vec2::new(1280.0, 800.0);
+    run_frame(&mut app, &ctx, size, 0.05, Vec::new());
     run_frame(&mut app, &ctx, size, 0.1, Vec::new());
 
     // Measure Presets button rect on Brush vs Pencil (reserved Hard width prevents shift).
@@ -265,6 +312,7 @@ fn shared_canvas_presets_toggle_width_and_alt_tab_close() {
             Event::PointerButton { pos: pencil_rect.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
         ],
     );
+    run_frame(&mut app, &ctx, size, 0.25, Vec::new());
     let pencil_presets_rect = komaphone_workspace::control_rect(&ctx, "world.brush.presets").unwrap();
     assert!(
         (brush_presets_rect.min.x - pencil_presets_rect.min.x).abs() < 1.5,
@@ -327,8 +375,10 @@ fn shared_canvas_presets_toggle_width_and_alt_tab_close() {
         .map(|p| p.name.clone())
         .expect("preset with distinct brush size");
     app.run("tools.setBrush", serde_json::json!({"preset": target_preset})).unwrap();
+    // Option B shows the active preset name directly inside the compact dropdown pill (without the old "Preset: " prefix).
     let out_preset = run_frame(&mut app, &ctx, size, 0.8, Vec::new());
-    assert!(collect_texts(&out_preset.shapes).iter().any(|t| t.contains(&format!("Preset: {target_preset}"))), "Presets button shows active preset cue");
+    let texts_preset = collect_texts(&out_preset.shapes);
+    assert!(texts_preset.iter().any(|t| t.contains(&target_preset)), "Presets button shows active preset `{target_preset}`: {texts_preset:?}");
     assert_ne!(app.ui.world.world_locked_width, before_locked, "world_locked_width refreshes when preset changes brush.size");
 }
 
@@ -484,29 +534,49 @@ fn shared_canvas_owner_role_short_code_and_undo_redo_buttons() {
         "short_code": "abcdefgh"
     }));
     let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
     let size = Vec2::new(1280.0, 1200.0);
-    let first = run_frame(&mut app, &ctx, size, 0.1, Vec::new());
-    // Expand "People and invitations" collapsing header by clicking its text rect.
-    let header_pos = first
-        .shapes
-        .iter()
-        .find_map(|c| match &c.shape {
-            egui::Shape::Text(t) if t.galley.text() == "People and invitations" => Some(t.pos + Vec2::new(20.0, 6.0)),
-            _ => None,
-        })
-        .expect("People and invitations header");
+    run_frame(&mut app, &ctx, size, 0.05, Vec::new());
+    // In Option B, invitations and members live inside the Share & Members modal (`world.share`).
+    let share_pos = komaphone_workspace::control_rect(&ctx, "world.share").expect("world.share button").center();
     run_frame(
         &mut app,
         &ctx,
         size,
-        0.2,
+        0.1,
         vec![
-            Event::PointerMoved(header_pos),
-            Event::PointerButton { pos: header_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-            Event::PointerButton { pos: header_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            Event::PointerMoved(share_pos),
+            Event::PointerButton { pos: share_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
         ],
     );
-    let out = run_frame(&mut app, &ctx, size, 0.25, Vec::new());
+    run_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.15,
+        vec![Event::PointerButton { pos: share_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+    );
+    assert!(app.ui.world.share_modal_open, "Share modal should open");
+    let first = run_frame(&mut app, &ctx, size, 0.2, Vec::new());
+    let out = if let Some(header_pos) = first.shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Text(t) if t.galley.text() == "People and invitations" => Some(t.pos + Vec2::new(20.0, 6.0)),
+        _ => None,
+    }) {
+        run_frame(
+            &mut app,
+            &ctx,
+            size,
+            0.22,
+            vec![
+                Event::PointerMoved(header_pos),
+                Event::PointerButton { pos: header_pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                Event::PointerButton { pos: header_pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ],
+        );
+        run_frame(&mut app, &ctx, size, 0.25, Vec::new())
+    } else {
+        first
+    };
     let texts = collect_texts(&out.shapes);
     assert!(texts.iter().any(|t| t == "· owner"), "owner role badge must not be truncated: {texts:?}");
     assert!(texts.iter().any(|t| t == "ABCD-EFGH"), "formatted short invite code should render: {texts:?}");
@@ -724,6 +794,7 @@ mod wgpu_visuals {
 
                     let mut app = PhotocraftApp::new(session, Services::default());
                     app.ui.komaphone.enabled = true;
+                    app.ui.komaphone.studio_mode = true;
                     app.ui.world.open = true;
                     app.ui.tool = Tool::Brush;
                     if let Some(state) = cc.wgpu_render_state.as_ref() {

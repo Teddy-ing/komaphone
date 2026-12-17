@@ -1,315 +1,562 @@
-use super::{PhotocraftApp, Tokens, TourStop, Value, button, json, remember, reviewing, run, scene};
+//! Hideable right dock (`[ Layers | Colors | World ]`) and shared section helpers for Shared Canvases.
+//!
+//! All durable mutations route through the existing `komaphone.world.*` and `tools.*` engine
+//! commands. Zero nested `ScrollArea`s are placed inside the right dock.
+use super::{PhotocraftApp, Tokens, WorldDockTab, button, json, remember, reviewing, run, scene};
+use crate::komaphone_workspace::forget_rects;
+use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use photocraft_engine::scene::shared::TourStop;
+
+const RIGHT_DOCK_WIDTH: f32 = 244.0;
+const DOCK_HEADER_HEIGHT: f32 = 24.0;
+const INLINE_VIRTUALIZE_THRESHOLD: usize = 16;
+
+pub(super) const CONTROL_RADIUS: u8 = 4;
+pub(super) const CHIP_RADIUS: u8 = 3;
+
+const DOCK_TABS: [(WorldDockTab, &str, &str); 3] = [
+    (WorldDockTab::Layers, "Layers", "world.dock.tab.layers"),
+    (WorldDockTab::Colors, "Colors", "world.dock.tab.colors"),
+    (WorldDockTab::World, "World", "world.dock.tab.world"),
+];
+
+const DOCK_TAB_IDS: [&str; 4] = ["world.dock.tab.layers", "world.dock.tab.colors", "world.dock.tab.world", "world.sidebar.toggle"];
+
+const ACTIVE_WORLD_SECTION_IDS: [&str; 25] = [
+    "world.section.bookmarks",
+    "world.section.review",
+    "world.section.tours",
+    "world.section.media",
+    "world.section.export",
+    "world.section.canvas",
+    "world.dock.openShare",
+    "world.source.clear",
+    "world.rename",
+    "world.export.path",
+    "world.export.png",
+    "world.export.gif",
+    "world.export.sequence",
+    "world.export.archive",
+    "world.review.speed",
+    "world.review.scrub",
+    "world.tour.scrub",
+    "komaphone.world.rename",
+    "komaphone.world.delete",
+    "komaphone.world.bookmark",
+    "komaphone.world.tour.put",
+    "komaphone.world.remix.prepare",
+    "komaphone.world.remix.place",
+    "komaphone.world.remix.paste",
+    "komaphone.world.stroke.paste",
+];
+
+const GENERAL_WORLD_SECTION_IDS: [&str; 7] = [
+    "world.dock.openGallery",
+    "world.section.restore",
+    "world.restore.path",
+    "komaphone.world.restore",
+    "world.section.recovery",
+    "komaphone.world.recovery",
+    "komaphone.world.recovery.resume",
+];
 
 /// Only materialize controls for visible rows; collection limits are not paint budgets.
-pub(super) fn list_rows(ui: &mut egui::Ui, id: &'static str, lines: usize, count: usize, mut row: impl FnMut(&mut egui::Ui, usize)) {
+/// Use outside parent `ScrollArea`s (for example inside modals and combo-box popups).
+pub(super) fn list_rows(ui: &mut egui::Ui, id: &'static str, lines: usize, count: usize, row: impl FnMut(&mut egui::Ui, usize)) {
+    list_rows_bounded(ui, id, lines, count, [64.0, 240.0], row);
+}
+
+fn list_rows_bounded(ui: &mut egui::Ui, id: &'static str, lines: usize, count: usize, height_bounds: [f32; 2], mut row: impl FnMut(&mut egui::Ui, usize)) {
     if count == 0 {
         return;
     }
+    let max_h = height_bounds[1].max(18.0);
+    let min_h = height_bounds[0].clamp(0.0, max_h);
     let line = (ui.text_style_height(&egui::TextStyle::Body) + 5.0).max(18.0);
     let height = line * lines as f32 + ui.spacing().item_spacing.y * lines.saturating_sub(1) as f32;
-    egui::ScrollArea::vertical().id_salt(id).max_height(240.0).auto_shrink([false, true]).show_rows(ui, height, count, |ui, range| {
-        let row_width = (ui.available_width() - 8.0).max(1.0);
-        for index in range {
-            ui.push_id(index, |ui| {
-                ui.allocate_ui(egui::vec2(row_width, height), |ui| {
-                    ui.set_min_height(height);
-                    row(ui, index);
+    egui::ScrollArea::vertical().id_salt(id).min_scrolled_height(min_h).max_height(max_h).auto_shrink([false, true]).show_rows(
+        ui,
+        height,
+        count,
+        |ui, range| {
+            let row_width = (ui.available_width() - 8.0).max(1.0);
+            for index in range {
+                ui.push_id(index, |ui| {
+                    ui.allocate_ui(vec2(row_width, height), |ui| {
+                        ui.set_min_height(height);
+                        row(ui, index);
+                    });
                 });
+            }
+        },
+    );
+}
+
+/// Render rows inside an enclosing `ScrollArea` without creating a nested `ScrollArea`.
+/// Virtualizes against `ui.clip_rect()` once `count` exceeds [`INLINE_VIRTUALIZE_THRESHOLD`].
+pub(super) fn inline_rows(ui: &mut egui::Ui, lines: usize, count: usize, mut row: impl FnMut(&mut egui::Ui, usize)) {
+    if count == 0 {
+        return;
+    }
+    if count <= INLINE_VIRTUALIZE_THRESHOLD {
+        for index in 0..count {
+            ui.push_id(index, |ui| {
+                row(ui, index);
             });
         }
+        return;
+    }
+    let line = (ui.text_style_height(&egui::TextStyle::Body) + 5.0).max(18.0);
+    let spacing_y = ui.spacing().item_spacing.y;
+    let height = (line * lines as f32 + spacing_y * lines.saturating_sub(1) as f32).max(18.0);
+    let stride = (height + spacing_y).max(1.0);
+    let top_y = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let (first, last) = if clip.top().is_finite() && clip.bottom().is_finite() && top_y.is_finite() {
+        let start = (((clip.top() - top_y) / stride).floor().max(0.0) as usize).saturating_sub(1).min(count);
+        let end = (((clip.bottom() - top_y) / stride).ceil().max(0.0) as usize).saturating_add(1).min(count);
+        (start, end.clamp(start, start.saturating_add(64).min(count)))
+    } else {
+        (0, count.min(32))
+    };
+    if first > 0 {
+        ui.add_space(first as f32 * stride);
+    }
+    let row_width = ui.available_width().max(1.0);
+    for index in first..last {
+        ui.push_id(index, |ui| {
+            ui.allocate_ui(vec2(row_width, height), |ui| {
+                ui.set_min_height(height);
+                row(ui, index);
+            });
+        });
+    }
+    let trailing = count.saturating_sub(last);
+    if trailing > 0 {
+        ui.add_space(trailing as f32 * stride);
+    }
+}
+
+pub(super) fn matte_primary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
+    let border = if tokens.bevel { tokens.field_border } else { tokens.accent_border };
+    egui::Button::new(RichText::new(label).color(tokens.primary_text))
+        .fill(tokens.primary_bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+}
+
+pub(super) fn matte_secondary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).color(tokens.text))
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.field_border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+}
+
+pub(super) fn paint_segment(ui: &egui::Ui, rect: Rect, resp: &Response, label: &str, selected: bool, enabled: bool, tokens: &Tokens) {
+    let (fill, text_color) = if selected {
+        if enabled { (tokens.primary_bg, tokens.primary_text) } else { (tokens.hover, tokens.text_dim) }
+    } else if enabled && resp.hovered() {
+        (tokens.hover, tokens.text)
+    } else {
+        (Color32::TRANSPARENT, tokens.text_dim)
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(CHIP_RADIUS), fill);
+    }
+    if resp.has_focus() && enabled {
+        ui.painter().rect_stroke(rect, CornerRadius::same(CHIP_RADIUS), Stroke::new(1.0, tokens.accent), StrokeKind::Inside);
+    }
+    let galley = crate::tab_strip::elided(ui, label, FontId::proportional(11.5), text_color, (rect.width() - 8.0).max(8.0));
+    ui.painter().galley(pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5), galley, text_color);
+}
+
+fn forget_world_tab_rects(ctx: &egui::Context) {
+    forget_rects(ctx, ACTIVE_WORLD_SECTION_IDS);
+    forget_rects(ctx, GENERAL_WORLD_SECTION_IDS);
+}
+
+pub(super) fn forget_dock_rects(ctx: &egui::Context, include_tabs: bool) {
+    if include_tabs {
+        forget_rects(ctx, DOCK_TAB_IDS);
+    }
+    super::layers_panel::forget_rects(ctx);
+    forget_world_tab_rects(ctx);
+}
+
+fn paint_left_panel_edge(ui: &egui::Ui, margin: Margin, color: Color32) {
+    let inner = ui.max_rect();
+    let outer = Rect::from_min_max(
+        pos2(inner.left() - f32::from(margin.left), inner.top() - f32::from(margin.top)),
+        pos2(inner.right() + f32::from(margin.right), inner.bottom() + f32::from(margin.bottom)),
+    );
+    ui.painter().with_clip_rect(outer.intersect(ui.ctx().content_rect())).vline(outer.left() + 0.5, outer.y_range(), Stroke::new(1.0, color));
+}
+
+fn paint_double_chevron_right(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    let half_h = 3.5;
+    for dx in [-2.0_f32, 2.0_f32] {
+        painter.line_segment([pos2(c.x + dx - 1.75, c.y - half_h), pos2(c.x + dx + 1.75, c.y)], stroke);
+        painter.line_segment([pos2(c.x + dx + 1.75, c.y), pos2(c.x + dx - 1.75, c.y + half_h)], stroke);
+    }
+}
+
+/// Hideable `244 px` right dock with `[ Layers | Colors | World ]` segmented tabs.
+/// Returns immediately (and forgets dock-only rects) when collapsed or signed out.
+pub(super) fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    if !super::is_right_dock_visible(app) || !app.session.worlds.connected() {
+        forget_dock_rects(ui.ctx(), true);
+        return;
+    }
+    let tokens = Tokens::get(ui.ctx());
+    let margin = Margin::same(8);
+    egui::Panel::right("world-right-dock")
+        .exact_size(RIGHT_DOCK_WIDTH)
+        .resizable(false)
+        .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(margin))
+        .show(ui, |ui| {
+            paint_left_panel_edge(ui, margin, tokens.separator);
+            right_dock_header(app, ui, &tokens);
+            ui.add_space(6.0);
+            crate::widgets::hairline(ui);
+            ui.add_space(6.0);
+            if !super::is_right_dock_visible(app) {
+                forget_dock_rects(ui.ctx(), false);
+                return;
+            }
+            let idle = !app.ui.world.has_stranded_draft();
+            match app.ui.world.active_drawer {
+                WorldDockTab::Layers => {
+                    forget_world_tab_rects(ui.ctx());
+                    egui::ScrollArea::vertical().id_salt(("world-right-dock-scroll", "layers")).auto_shrink([false, false]).show(ui, |ui| {
+                        super::layers_panel::show(app, ui, idle);
+                    });
+                }
+                WorldDockTab::Colors => {
+                    super::layers_panel::forget_rects(ui.ctx());
+                    forget_world_tab_rects(ui.ctx());
+                    colors_tab(app, ui, &tokens);
+                }
+                WorldDockTab::World => {
+                    super::layers_panel::forget_rects(ui.ctx());
+                    egui::ScrollArea::vertical().id_salt(("world-right-dock-scroll", "world")).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        world_tab(app, ui, idle, &tokens);
+                    });
+                }
+            }
+        });
+}
+
+fn right_dock_header(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
+    let active = app.ui.world.active_drawer;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let strip_w = (ui.available_width() - 30.0).max(120.0);
+        let (outer, outer_resp) = ui.allocate_exact_size(vec2(strip_w, DOCK_HEADER_HEIGHT), Sense::hover());
+        if ui.is_rect_visible(outer) {
+            ui.painter().rect(outer, CornerRadius::same(CONTROL_RADIUS), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+        }
+        let inner = outer.shrink(2.0);
+        let gap = 1.0;
+        let seg_w = ((inner.width() - gap * 2.0) / 3.0).max(1.0);
+        for (idx, (tab, label, control_id)) in DOCK_TABS.into_iter().enumerate() {
+            let left = inner.left() + (idx as f32) * (seg_w + gap);
+            let right = if idx == 2 { inner.right() } else { left + seg_w };
+            let seg_rect = Rect::from_min_max(pos2(left, inner.top()), pos2(right, inner.bottom()));
+            let seg_resp = ui.interact(seg_rect, outer_resp.id.with(control_id), Sense::click());
+            let selected = active == tab;
+            if ui.is_rect_visible(seg_rect) {
+                paint_segment(ui, seg_rect, &seg_resp, label, selected, true, tokens);
+            }
+            seg_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+            let seg_resp = seg_resp.on_hover_cursor(CursorIcon::PointingHand);
+            remember(ui, control_id, &seg_resp);
+            if seg_resp.clicked() {
+                app.ui.world.active_drawer = tab;
+            }
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (hide_rect, hide_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+            if ui.is_rect_visible(hide_rect) {
+                let (fill, border, ink) = if hide_resp.is_pointer_button_down_on() {
+                    (tokens.pressed, Stroke::new(1.0, tokens.field_border), tokens.text)
+                } else if hide_resp.hovered() {
+                    (tokens.hover, Stroke::new(1.0, tokens.field_border), tokens.text)
+                } else {
+                    (Color32::TRANSPARENT, Stroke::NONE, tokens.icon)
+                };
+                if fill != Color32::TRANSPARENT || border != Stroke::NONE {
+                    ui.painter().rect(hide_rect, CornerRadius::same(CONTROL_RADIUS), fill, border, StrokeKind::Inside);
+                }
+                paint_double_chevron_right(ui.painter(), hide_rect, ink);
+            }
+            hide_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Hide panel"));
+            let hide_resp = hide_resp.on_hover_text("Hide panel").on_hover_cursor(CursorIcon::PointingHand);
+            remember(ui, "world.sidebar.toggle", &hide_resp);
+            if hide_resp.clicked() {
+                super::set_right_dock_visible(app, false);
+            }
+        });
     });
 }
 
-pub(super) fn sidebar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    if app.ui.world.sidebar_collapsed {
-        egui::Panel::left("world-sidebar-collapsed")
-            .exact_size(32.0)
-            .frame(egui::Frame::NONE.fill(tokens.card).inner_margin(egui::Margin::symmetric(4, 8)))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    let resp = crate::icons::button_with_icon_size(ui, "chevron-right", 24.0, 14.0, false, "Expand sidebar");
-                    remember(ui, "world.sidebar.toggle", &resp);
-                    if resp.clicked() {
-                        app.ui.world.sidebar_collapsed = false;
+fn colors_tab_heights(available: f32) -> (f32, f32) {
+    let reserve: f32 = 36.0;
+    let avail = if available.is_finite() { available } else { 520.0_f32 };
+    let budget = (avail - reserve).max(200.0_f32);
+    let wheel_fill: f32 = (budget * 0.52_f32).clamp(160.0_f32, 268.0_f32);
+    let swatch_h: f32 = (budget - wheel_fill).max(80.0_f32);
+    (wheel_fill, swatch_h)
+}
+
+fn colors_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
+    let before = (app.session.tools.foreground, app.session.tools.background);
+    let (wheel_fill, _) = colors_tab_heights(ui.available_height());
+    ui.add(egui::Label::new(RichText::new("Color").font(crate::theme::semibold(12.0)).color(tokens.text)).selectable(false));
+    ui.add_space(2.0);
+    ui.data_mut(|d| d.insert_temp::<f32>(crate::panels::color_field_fill_id(), wheel_fill));
+    crate::panels::color_panel_ui::wheel(app, ui);
+    crate::apply_color::track_focus(ui.ctx());
+
+    ui.add_space(6.0);
+    crate::widgets::hairline(ui);
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(RichText::new("Swatches").font(crate::theme::semibold(12.0)).color(tokens.text)).selectable(false));
+    ui.add_space(2.0);
+    let swatch_w = ui.available_width().max(40.0);
+    let swatch_h = ui.available_height().max(80.0);
+    let (slot, _) = ui.allocate_exact_size(vec2(swatch_w, swatch_h), Sense::hover());
+    let mut child = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::top_down(Align::Min)));
+    child.set_clip_rect(child.clip_rect().intersect(slot));
+    crate::panels::swatches_ui::panel(app, &mut child);
+
+    if (app.session.tools.foreground, app.session.tools.background) != before {
+        app.ui.world.message = None;
+        app.ui.world.tools.color = app.session.tools.foreground;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CanvasMeta {
+    canvas: scene::CanvasId,
+    owner: bool,
+    epoch: u64,
+    imported: bool,
+    idle: bool,
+}
+
+fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens) {
+    let has_source = app.ui.world.source.is_some();
+    let has_active = app.session.worlds.active.is_some();
+    if has_source {
+        place_gallery_artwork_card(app, ui, idle, has_active, tokens);
+        ui.add_space(4.0);
+    }
+
+    let Some((meta, bookmarks, is_reviewing)) = app.session.worlds.active.as_ref().map(|active| {
+        let owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
+        let is_reviewing = active.viewer.review.as_ref().is_some_and(|r| r.interval.is_some());
+        (
+            CanvasMeta { canvas: active.info.canvas, owner, epoch: active.info.epoch, imported: active.canonical.import_origin.is_some(), idle },
+            active.viewer.bookmarks.clone(),
+            is_reviewing,
+        )
+    }) else {
+        forget_rects(ui.ctx(), ACTIVE_WORLD_SECTION_IDS);
+        ui.add(egui::Label::new(RichText::new("No canvas open yet.").size(11.5).color(tokens.text_dim)).wrap().selectable(false));
+        ui.add_space(4.0);
+        let open_gallery = ui.add(matte_primary_button(tokens, "Canvas Gallery...").min_size(vec2(ui.available_width().max(120.0), 26.0)));
+        remember(ui, "world.dock.openGallery", &open_gallery);
+        if open_gallery.clicked() {
+            app.ui.world.canvas_gallery_open = true;
+        }
+        ui.add_space(4.0);
+        let restore = egui::CollapsingHeader::new("Restore an archive")
+            .id_salt("world-section-restore-empty")
+            .default_open(false)
+            .show(ui, |ui| restore_archive(app, ui, idle));
+        remember(ui, "world.section.restore", &restore.header_response);
+        let recovery = egui::CollapsingHeader::new("Saved edits needing review")
+            .id_salt("world-section-recovery-empty")
+            .default_open(false)
+            .show(ui, |ui| recovery_section(app, ui, idle));
+        remember(ui, "world.section.recovery", &recovery.header_response);
+        return;
+    };
+
+    let bookmarks_sec = egui::CollapsingHeader::new("Bookmarks")
+        .id_salt("world-section-bookmarks")
+        .default_open(true)
+        .show(ui, |ui| bookmarks_section(app, ui, idle, &bookmarks));
+    remember(ui, "world.section.bookmarks", &bookmarks_sec.header_response);
+
+    let review_sec =
+        egui::CollapsingHeader::new("Since you were away").id_salt("world-section-review").default_open(is_reviewing).show(ui, |ui| review(app, ui, idle));
+    remember(ui, "world.section.review", &review_sec.header_response);
+
+    let tours_sec = egui::CollapsingHeader::new("Guided tours").id_salt("world-section-tours").default_open(false).show(ui, |ui| tours(app, ui, idle));
+    remember(ui, "world.section.tours", &tours_sec.header_response);
+
+    let has_source = app.ui.world.source.is_some();
+    let media_sec = egui::CollapsingHeader::new("Placed media")
+        .id_salt("world-section-media")
+        .default_open(false)
+        .show(ui, |ui| placed_media_section(app, ui, idle, has_source));
+    remember(ui, "world.section.media", &media_sec.header_response);
+
+    let export_sec = egui::CollapsingHeader::new("Export").id_salt("world-section-export").default_open(false).show(ui, |ui| export_section(app, ui, idle));
+    remember(ui, "world.section.export", &export_sec.header_response);
+
+    let canvas_sec = egui::CollapsingHeader::new("Canvas options")
+        .id_salt("world-section-canvas")
+        .default_open(false)
+        .show(ui, |ui| canvas_options_section(app, ui, meta, tokens));
+    remember(ui, "world.section.canvas", &canvas_sec.header_response);
+    if canvas_sec.body_returned.is_none() {
+        forget_rects(ui.ctx(), GENERAL_WORLD_SECTION_IDS);
+        forget_rects(ui.ctx(), ["world.dock.openShare", "world.rename", "komaphone.world.rename", "komaphone.world.delete"]);
+    }
+}
+
+fn place_gallery_artwork_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, has_active: bool, tokens: &Tokens) {
+    egui::Frame::NONE
+        .fill(tokens.card)
+        .stroke(Stroke::new(1.0, tokens.accent_border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("Place Gallery Artwork").font(crate::theme::semibold(12.0)).color(tokens.text)).selectable(false));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let dismiss = ui.small_button("Dismiss").on_hover_text("Clear pending Gallery artwork");
+                    remember(ui, "world.source.clear", &dismiss);
+                    if dismiss.clicked() {
+                        app.ui.world.source = None;
                     }
                 });
             });
-        return;
-    }
-    egui::Panel::left("world-sidebar").exact_size(260.0).frame(egui::Frame::NONE.fill(tokens.card).inner_margin(8)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let resp = crate::icons::button_with_icon_size(ui, "chevron-left", 24.0, 14.0, false, "Collapse sidebar");
-                remember(ui, "world.sidebar.toggle", &resp);
-                if resp.clicked() {
-                    app.ui.world.sidebar_collapsed = true;
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new("Your shared canvases").heading()).truncate().selectable(false));
-                });
-            });
-        });
-        ui.add_space(2.0);
-        egui::ScrollArea::vertical().id_salt("world-sidebar-scroll").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            let idle = !app.ui.world.has_stranded_draft();
-            if !app.session.worlds.connected() {
-                let width = ui.available_width().max(120.0);
-                let primary_stroke = if tokens.bevel { tokens.field_border } else { tokens.primary_bg };
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(egui::RichText::new("Sign in to see your shared canvases.").color(tokens.text_dim)).wrap().selectable(false));
-                ui.add_space(6.0);
-                let sign_in_resp = ui.add(
-                    egui::Button::new(egui::RichText::new("Sign in with Google").color(tokens.primary_text).strong())
-                        .fill(tokens.primary_bg)
-                        .stroke(egui::Stroke::new(1.0, primary_stroke))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(egui::vec2(width, 30.0)),
-                );
-                remember(ui, "world.sidebar.signIn", &sign_in_resp);
-                if sign_in_resp.clicked() {
-                    crate::komaphone_account::open_sign_in_gate(app, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases), None);
-                }
-                ui.add_space(4.0);
-                let local_resp = ui.add_enabled(
-                    idle,
-                    egui::Button::new(egui::RichText::new("Local Infinite Canvases").color(tokens.text))
-                        .fill(tokens.field)
-                        .stroke(egui::Stroke::new(1.0, tokens.field_border))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(egui::vec2(width, 28.0)),
-                );
-                remember(ui, "world.sidebar.localCanvases", &local_resp);
-                if local_resp.clicked() && !app.ui.world.unfinished() {
-                    app.ui.world.open = false;
-                    crate::komaphone_canvas::open(app);
-                }
+            if app.ui.world.source.is_none() {
                 return;
             }
-            if app.session.worlds.active.is_some() {
-                super::layers_panel::show(app, ui, idle);
-                ui.separator();
-            }
-            ui.horizontal(|ui| {
-                let label = ui.add(egui::Label::new(egui::RichText::new("New").size(12.0)).selectable(false));
-                let response = ui
-                    .add(egui::TextEdit::singleline(&mut app.ui.world.name).desired_width(ui.available_width().max(120.0)).hint_text("New canvas name"))
-                    .labelled_by(label.id);
-                remember(ui, "world.name", &response);
-            });
-            ui.horizontal(|ui| {
-                let create = ui.add_enabled(idle, egui::Button::new("Create canvas"));
-                remember(ui, "komaphone.world.create", &create);
-                if create.clicked() {
-                    app.ui.world.message = None;
-                    match app.run("komaphone.world.create", json!({"name":app.ui.world.name})) {
-                        Ok(out) => {
-                            app.ui.world.pending_create_canvas = out.get("canvas").and_then(|v| v.as_str()).and_then(|s| scene::CanvasId::new(s).ok());
-                        }
-                        Err(e) => app.ui.world.message = Some(e.to_string()),
-                    }
+            if has_active {
+                source_placement_controls(app, ui, idle);
+                if app.session.worlds.assets.prepared().is_some() {
+                    place_button(app, ui, "Place prepared result", "komaphone.world.remix.place", idle && !reviewing(app));
                 }
-                button(app, ui, "Refresh", "komaphone.world.list", json!({}), idle);
-            });
-            let section = ui.collapsing("Restore an archive", |ui| restore_archive(app, ui, idle));
-            remember(ui, "world.section.restore", &section.header_response);
-            list_rows(ui, "world-canvas-list", 2, app.session.worlds.items.len(), |ui, index| {
-                let Some(item) = app.session.worlds.items.get(index) else { return };
-                let (canvas, name, owner, revision) = (item.canvas, item.name.clone(), item.owner, item.revision);
-                ui.horizontal(|ui| {
-                    super::thumbnails::show(app, ui, canvas);
-                    ui.vertical(|ui| {
-                        let response =
-                            ui.add_enabled(idle, egui::Button::new(&name).selected(app.ui.world.selected == Some(canvas)).truncate()).on_hover_text(&name);
-                        remember(ui, &format!("world.open.{}", canvas.as_str()), &response);
-                        if response.clicked() && !app.ui.world.unfinished() {
-                            run(app, "komaphone.world.open", json!({"canvas":canvas}));
-                        }
-                        let owner =
-                            if app.session.worlds.account.as_ref().is_some_and(|account| account.profile == owner) { "You" } else { display_name(app, owner) };
-                        let active_match = app.session.worlds.active.as_ref().filter(|active| active.info.canvas == canvas);
-                        let pending = active_match.map_or(0, |active| active.pending);
-                        let sub_status = if pending > 0 {
-                            format!("{owner} · {pending} waiting to sync")
-                        } else if let Some(active) = active_match
-                            && revision > active.info.revision
-                        {
-                            format!("{owner} · syncing updates ({} → {revision})…", active.info.revision)
-                        } else {
-                            format!("{owner} · saved revision {revision}")
-                        };
-                        ui.small(sub_status);
-                    });
-                });
-            });
-            let section = ui.collapsing("Trash", |ui| {
-                button(app, ui, "Refresh Trash", "komaphone.world.trash", json!({}), idle);
-                ui.small("Only owners can restore deleted canvases. Restoration brings back their artwork and previous members.");
-                list_rows(ui, "world-trash-list", 3, app.session.worlds.trash.len(), |ui, index| {
-                    let Some(item) = app.session.worlds.trash.get(index) else { return };
-                    let (canvas, epoch, deleted_at_ms) = (item.canvas, item.owner_epoch, item.deleted_at_ms);
-                    ui.label(&item.name);
-                    let deleted = crate::komaphone_time::format_unix_ms(deleted_at_ms);
-                    let time_resp = ui.small(format!("Deleted {}", deleted.display));
-                    if let Some(tooltip) = &deleted.tooltip {
-                        time_resp.on_hover_text(tooltip);
-                    }
-                    let response = ui.add_enabled(idle, egui::Button::new("Restore canvas and members"));
-                    remember(ui, &format!("world.undelete.{}", canvas.as_str()), &response);
-                    if response.clicked() && !app.ui.world.unfinished() {
-                        run(app, "komaphone.world.undelete", json!({"canvas":canvas,"expected_epoch":epoch}));
-                    }
-                });
-            });
-            remember(ui, "world.section.trash", &section.header_response);
-            let section = ui.collapsing("Accept an invitation", |ui| {
-                ui.add(egui::Label::new("Paste an invite code (ABCD-EFGH), komaphone:// link, or full JSON.").selectable(false));
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut app.ui.world.accept_code).desired_rows(2).char_limit(3072).hint_text("ABCD-EFGH or komaphone://join/…"),
+            } else {
+                ui.add(
+                    egui::Label::new(RichText::new("Open a canvas to place the selected Gallery artwork.").size(11.0).color(tokens.text_dim))
+                        .wrap()
+                        .selectable(false),
                 );
-                remember(ui, "world.invitation", &response);
-                ui.horizontal(|ui| {
-                    let preview_btn = ui.add_enabled(idle, egui::Button::new("Preview"));
-                    remember(ui, "world.invitation.preview", &preview_btn);
-                    if preview_btn.clicked() && !app.ui.world.unfinished() {
-                        app.ui.world.message = None;
-                        let trimmed = app.ui.world.accept_code.trim();
-                        if trimmed.is_empty() {
-                            app.ui.world.message = Some("Enter an invite code or komaphone:// link.".into());
-                        } else if crate::file_open::is_komaphone_uri(trimmed) {
-                            match crate::file_open::parse_komaphone_join_uri(trimmed) {
-                                Ok(join) => {
-                                    app.ui.world.pending_invite_endpoint = join.endpoint;
-                                    run(app, "komaphone.world.previewInvite", json!({"code_or_token": join.code_or_token}));
-                                }
-                                Err(err) => app.ui.world.message = Some(err),
-                            }
-                        } else if trimmed.len() <= 3072 {
-                            run(app, "komaphone.world.previewInvite", json!({"code_or_token": trimmed}));
-                        } else {
-                            app.ui.world.message = Some("Invitation is too long".into());
-                        }
-                    }
-                    let response = ui.add_enabled(idle, egui::Button::new("Accept"));
-                    remember(ui, "world.invitation.accept", &response);
-                    if response.clicked() && !app.ui.world.unfinished() {
-                        app.ui.world.message = None;
-                        let trimmed = app.ui.world.accept_code.trim();
-                        if trimmed.len() > 3072 {
-                            app.ui.world.message = Some("Invitation is too long".into());
-                        } else if trimmed.starts_with('{') {
-                            match serde_json::from_str::<Value>(trimmed) {
-                                Ok(value) => {
-                                    run(app, "komaphone.world.accept", value);
-                                }
-                                Err(_) => app.ui.world.message = Some("Paste the complete invitation code.".into()),
-                            }
-                        } else if crate::file_open::is_komaphone_uri(trimmed) {
-                            match crate::file_open::parse_komaphone_join_uri(trimmed) {
-                                Ok(join) => {
-                                    app.ui.world.pending_invite_endpoint = join.endpoint;
-                                    run(app, "komaphone.world.previewInvite", json!({"code_or_token": join.code_or_token}));
-                                }
-                                Err(err) => app.ui.world.message = Some(err),
-                            }
-                        } else if !trimmed.is_empty() {
-                            run(app, "komaphone.world.previewInvite", json!({"code_or_token": trimmed}));
-                        } else {
-                            app.ui.world.message = Some("Paste the complete invitation code.".into());
-                        }
-                    }
-                });
-            });
-            remember(ui, "world.section.accept", &section.header_response);
-            let section = ui.collapsing("Saved edits needing review", |ui| {
-                button(app, ui, "Load saved edits", "komaphone.world.recovery", json!({}), idle);
-                ui.small("Conflicting or revoked edits remain saved on this account. Continuing new edits keeps these originals unchanged.");
-                for item in &app.session.worlds.recovery {
-                    ui.label(format!("{} · canvas {}", item.reason, item.operation.canvas.as_str().get(..8).unwrap_or_default()));
-                    if ui.button("Copy this retained edit").clicked()
-                        && let Ok(value) = serde_json::to_string(item)
-                    {
-                        ui.ctx().copy_text(value);
-                    }
-                }
-                if let Some(after) = app.session.worlds.recovery_next {
-                    button(app, ui, "Next saved edits", "komaphone.world.recovery", json!({"after":after}), idle);
-                }
-                if let Some(canvas) = app.session.worlds.active.as_ref().map(|a| a.info.canvas)
-                    && app.session.worlds.recovery.iter().any(|r| r.operation.canvas == canvas && r.reason == "Conflict")
-                {
-                    button(app, ui, "Keep originals and continue new edits", "komaphone.world.recovery.resume", json!({"canvas":canvas}), idle);
-                }
-            });
-            remember(ui, "world.section.recovery", &section.header_response);
-            let Some(active) = app.session.worlds.active.as_ref() else { return };
-            let canvas = active.info.canvas;
-            let owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
-            let epoch = active.info.epoch;
-            let bookmarks = active.viewer.bookmarks.clone();
-            ui.separator();
-            ui.heading("Canvas");
-            if app.session.worlds.active.as_ref().is_some_and(|active| active.canonical.import_origin.is_some()) {
-                ui.small("Restored from an archive. Historical credits are recorded from that file.");
             }
-            let label = ui.label("Canvas name");
-            ui.text_edit_singleline(&mut app.ui.world.rename).labelled_by(label.id);
-            button(app, ui, "Rename", "komaphone.world.rename", json!({"canvas":canvas,"name":app.ui.world.rename}), idle && owner);
-            if owner {
-                // `komaphone.world.delete` refuses while requests/edits are pending;
-                // keeping the button visually enabled avoids blinking on every stroke ACK.
-                button(app, ui, "Move canvas to Trash", "komaphone.world.delete", json!({"canvas":canvas,"expected_epoch":epoch}), idle);
-            }
-            let section = ui.collapsing("People and invitations", |ui| members(app, ui, idle, owner));
-            remember(ui, "world.section.people", &section.header_response);
-            let section = ui.collapsing("Bookmarks", |ui| {
-                let label = ui.add(egui::Label::new("Bookmark name").selectable(false));
-                ui.text_edit_singleline(&mut app.ui.world.bookmark).labelled_by(label.id);
-                button(app, ui, "Save this view", "komaphone.world.bookmark", json!({"name":app.ui.world.bookmark}), idle);
-                list_rows(ui, "world-bookmarks-list", 2, bookmarks.len(), |ui, index| {
-                    let Some(bookmark) = bookmarks.get(index) else { return };
-                    ui.horizontal(|ui| {
-                        button(app, ui, &bookmark.name, "komaphone.world.go", json!({"name":bookmark.name}), idle);
-                    });
-                    ui.horizontal(|ui| {
-                        button(app, ui, "Auto zoom", "komaphone.world.go", json!({"name":bookmark.name,"animate":true}), idle);
-                        button(app, ui, "Remove", "komaphone.world.bookmark.remove", json!({"name":bookmark.name}), idle);
-                    });
-                });
-                if let Some(flight) = app.session.worlds.flight.clone() {
-                    ui.horizontal(|ui| {
-                        button(
-                            app,
-                            ui,
-                            if flight.paused { "Resume" } else { "Pause" },
-                            "komaphone.world.flight",
-                            json!({"state":if flight.paused{"resume"}else{"pause"}}),
-                            idle,
-                        );
-                        button(app, ui, "Cancel", "komaphone.world.flight", json!({"state":"cancel"}), idle);
-                    });
-                }
-            });
-            remember(ui, "world.section.bookmarks", &section.header_response);
-            let section = ui.collapsing("Since your last review", |ui| review(app, ui, idle));
-            remember(ui, "world.section.review", &section.header_response);
-            let section = ui.collapsing("Tours", |ui| tours(app, ui, idle));
-            remember(ui, "world.section.tours", &section.header_response);
-            let section = ui.collapsing("Export and remix", |ui| media(app, ui, idle));
-            remember(ui, "world.section.media", &section.header_response);
         });
-    });
 }
+
+fn source_placement_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
+    let Some(source) = app.ui.world.source.clone() else { return };
+    let kind = if source.frame.is_some() { "Selected still" } else { "Complete game result" };
+    ui.label(kind);
+    button(
+        app,
+        ui,
+        "Prepare this source",
+        "komaphone.world.remix.prepare",
+        json!({"room":source.room,"game":source.game,"chain":source.chain,"frame":source.frame,"fps":source.fps,"looping":source.looping}),
+        idle,
+    );
+}
+
+fn bookmarks_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, bookmarks: &[scene::Bookmark]) {
+    let label = ui.add(egui::Label::new("Bookmark name").selectable(false));
+    ui.add(egui::TextEdit::singleline(&mut app.ui.world.bookmark).desired_width(ui.available_width().max(120.0))).labelled_by(label.id);
+    button(app, ui, "Save this view", "komaphone.world.bookmark", json!({"name":app.ui.world.bookmark}), idle);
+    if bookmarks.is_empty() {
+        ui.small("No bookmarks saved yet.");
+    } else {
+        inline_rows(ui, 2, bookmarks.len(), |ui, index| {
+            let Some(bookmark) = bookmarks.get(index) else { return };
+            ui.horizontal(|ui| {
+                button(app, ui, &bookmark.name, "komaphone.world.go", json!({"name":bookmark.name}), idle);
+            });
+            ui.horizontal(|ui| {
+                button(app, ui, "Auto zoom", "komaphone.world.go", json!({"name":bookmark.name,"animate":true}), idle);
+                button(app, ui, "Remove", "komaphone.world.bookmark.remove", json!({"name":bookmark.name}), idle);
+            });
+        });
+    }
+    if let Some(flight) = app.session.worlds.flight.clone() {
+        ui.horizontal(|ui| {
+            button(
+                app,
+                ui,
+                if flight.paused { "Resume" } else { "Pause" },
+                "komaphone.world.flight",
+                json!({"state":if flight.paused{"resume"}else{"pause"}}),
+                idle,
+            );
+            button(app, ui, "Cancel", "komaphone.world.flight", json!({"state":"cancel"}), idle);
+        });
+    }
+}
+
+fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: CanvasMeta, tokens: &Tokens) {
+    if meta.imported {
+        ui.small("Restored from an archive. Historical credits are recorded from that file.");
+    }
+    let label = ui.add(egui::Label::new("Canvas name").selectable(false));
+    let rename_input = ui.add(egui::TextEdit::singleline(&mut app.ui.world.rename).desired_width(ui.available_width().max(120.0))).labelled_by(label.id);
+    remember(ui, "world.rename", &rename_input);
+    button(app, ui, "Rename", "komaphone.world.rename", json!({"canvas":meta.canvas,"name":app.ui.world.rename}), meta.idle && meta.owner);
+
+    ui.add_space(4.0);
+    let btn_w = ui.available_width().max(120.0);
+    let gallery_btn = ui.add(matte_secondary_button(tokens, "Canvas Gallery...").min_size(vec2(btn_w, 24.0)));
+    remember(ui, "world.dock.openGallery", &gallery_btn);
+    if gallery_btn.clicked() {
+        app.ui.world.canvas_gallery_open = true;
+    }
+    let share_btn = ui.add(matte_secondary_button(tokens, "Share & Members...").min_size(vec2(btn_w, 24.0)));
+    remember(ui, "world.dock.openShare", &share_btn);
+    if share_btn.clicked() {
+        app.ui.world.share_modal_open = true;
+    }
+    if meta.owner {
+        // `komaphone.world.delete` refuses while requests/edits are pending;
+        // keeping the button visually enabled avoids blinking on every stroke ACK.
+        button(app, ui, "Move canvas to Trash", "komaphone.world.delete", json!({"canvas":meta.canvas,"expected_epoch":meta.epoch}), meta.idle);
+    }
+
+    ui.add_space(4.0);
+    let restore = egui::CollapsingHeader::new("Restore an archive")
+        .id_salt("world-section-restore")
+        .default_open(false)
+        .show(ui, |ui| restore_archive(app, ui, meta.idle));
+    remember(ui, "world.section.restore", &restore.header_response);
+
+    let recovery = egui::CollapsingHeader::new("Saved edits needing review")
+        .id_salt("world-section-recovery")
+        .default_open(false)
+        .show(ui, |ui| recovery_section(app, ui, meta.idle));
+    remember(ui, "world.section.recovery", &recovery.header_response);
+}
+
 fn person_index(people: &[scene::world_protocol::Person], profile: scene::OwnerId) -> Option<usize> {
     // The engine validates strictly ordered profile pages before adding them.
     people.binary_search_by_key(&profile, |person| person.profile).ok()
 }
+
 pub(super) fn display_name(app: &PhotocraftApp, profile: scene::OwnerId) -> &str {
     person_index(&app.session.worlds.people, profile)
         .and_then(|index| app.session.worlds.people.get(index))
         .map_or("Member", |person| person.display_name.as_str())
 }
+
 pub(super) fn credit_name(app: &PhotocraftApp, profile: scene::OwnerId) -> String {
     if let Some(origin) = app.session.worlds.active.as_ref().and_then(|active| active.canonical.import_origin.as_ref())
         && let Some(original) = origin.original_author(profile)
@@ -321,9 +568,11 @@ pub(super) fn credit_name(app: &PhotocraftApp, profile: scene::OwnerId) -> Strin
     }
     display_name(app, profile).to_owned()
 }
+
 fn directory_index(row: usize, excluded: Option<usize>) -> usize {
     row.saturating_add(usize::from(excluded.is_some_and(|index| row >= index)))
 }
+
 pub(crate) fn member_locate_camera(app: &PhotocraftApp, profile: scene::OwnerId) -> Option<scene::Camera> {
     let local_device = app.session.worlds.account.as_ref().map(|account| account.device);
     app.session.worlds.peers.iter().find(|p| p.profile == profile && local_device != Some(p.device)).map(|p| p.camera.clone())
@@ -331,46 +580,76 @@ pub(crate) fn member_locate_camera(app: &PhotocraftApp, profile: scene::OwnerId)
 
 #[cfg(test)]
 pub(super) fn members_for_test(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) {
-    members(app, ui, idle, owner);
+    members_section(app, ui, idle, owner);
+    invitations_section(app, ui, idle, owner);
 }
 
-fn members(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) {
-    let refresh = ui.button("Refresh people and members");
-    remember(ui, "world.people.refresh", &refresh);
-    if refresh.clicked() {
-        run(app, "komaphone.world.people", json!({}));
-        run(app, "komaphone.world.members", json!({}));
-    }
-    list_rows(ui, "world-member-list", 1, app.session.worlds.members.len(), |ui, index| {
-        let Some(member) = app.session.worlds.members.get(index) else { return };
-        let (profile, is_owner) = (member.profile, member.owner);
-        let peer_cam = member_locate_camera(app, profile);
-        let name = display_name(app, profile).to_owned();
-        let full_label = if is_owner { format!("{name} · owner") } else { name.clone() };
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if owner && !is_owner {
-                button(app, ui, "Remove", "komaphone.world.remove", json!({"member":profile}), idle);
+pub(super) fn members_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) {
+    let tokens = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        let hdr = ui.add(egui::Label::new(RichText::new("Members").font(crate::theme::semibold(12.5)).color(tokens.text)).selectable(false));
+        remember(ui, "world.section.people", &hdr);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let refresh = ui.add(matte_secondary_button(&tokens, "Refresh people and members"));
+            remember(ui, "world.people.refresh", &refresh);
+            if refresh.clicked() {
+                run(app, "komaphone.world.people", json!({}));
+                run(app, "komaphone.world.members", json!({}));
             }
-            if let Some(camera) = peer_cam {
-                let loc = ui.small_button("Locate").on_hover_text("Fly to collaborator view");
-                let id_str = json!(profile);
-                remember(ui, &format!("world.member.locate.{}", id_str.as_str().unwrap_or("member")), &loc);
-                if loc.clicked() {
-                    super::fly_to_peer_camera(app, &camera);
-                }
-            }
-            if is_owner {
-                ui.add(egui::Label::new("· owner").selectable(false));
-            }
-            let remaining = ui.available_width().max(1.0);
-            let row_h = ui.spacing().interact_size.y;
-            ui.allocate_ui_with_layout(egui::vec2(remaining, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let label_resp = ui.add(egui::Label::new(name).truncate().selectable(false)).on_hover_text(&full_label);
-                remember(ui, &format!("world.member.name.{}", profile.as_str()), &label_resp);
-            });
         });
     });
-    if owner {
+    if app.session.worlds.members.is_empty() {
+        ui.add(egui::Label::new(RichText::new("No members loaded yet.").size(11.5).color(tokens.text_dim)).selectable(false));
+    } else {
+        // `egui::Modal` centers its area, so `available_rect_before_wrap().height()` starts at half the viewport;
+        // lift `min_scrolled_height` up to the bounded budget while `auto_shrink([false, true])` still collapses for 1-2 rows.
+        let list_h = (ui.ctx().content_rect().height() - 400.0).clamp(96.0, 240.0);
+        list_rows_bounded(ui, "world-member-list", 1, app.session.worlds.members.len(), [list_h, list_h], |ui, index| {
+            let Some(member) = app.session.worlds.members.get(index) else { return };
+            let (profile, is_owner) = (member.profile, member.owner);
+            let peer_cam = member_locate_camera(app, profile);
+            let name = display_name(app, profile).to_owned();
+            let full_label = if is_owner { format!("{name} · owner") } else { name.clone() };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if owner && !is_owner {
+                    button(app, ui, "Remove", "komaphone.world.remove", json!({"member":profile}), idle);
+                }
+                if let Some(camera) = peer_cam {
+                    let loc = ui.small_button("Locate").on_hover_text("Fly to collaborator view");
+                    let id_str = json!(profile);
+                    remember(ui, &format!("world.member.locate.{}", id_str.as_str().unwrap_or("member")), &loc);
+                    if loc.clicked() {
+                        super::fly_to_peer_camera(app, &camera);
+                    }
+                }
+                if is_owner {
+                    ui.add(egui::Label::new("· owner").selectable(false));
+                }
+                let remaining = ui.available_width().max(1.0);
+                let row_h = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(vec2(remaining, row_h), Layout::left_to_right(Align::Center), |ui| {
+                    let label_resp = ui.add(egui::Label::new(name).truncate().selectable(false)).on_hover_text(&full_label);
+                    remember(ui, &format!("world.member.name.{}", profile.as_str()), &label_resp);
+                });
+            });
+        });
+    }
+    if !owner {
+        ui.add_space(4.0);
+        button(app, ui, "Leave canvas", "komaphone.world.leave", json!({}), idle);
+    }
+}
+
+pub(super) fn invitations_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) {
+    let tokens = Tokens::get(ui.ctx());
+    if !owner {
+        ui.add(
+            egui::Label::new(RichText::new("Only the canvas owner can invite new collaborators.").size(11.5).color(tokens.text_dim)).wrap().selectable(false),
+        );
+        return;
+    }
+    ui.add(egui::Label::new(RichText::new("Invite a collaborator").font(crate::theme::semibold(12.5)).color(tokens.text)).selectable(false));
+    ui.horizontal_wrapped(|ui| {
         let selected = app.ui.world.invite_to.map_or("Choose a person", |id| display_name(app, id)).to_owned();
         craft_ui::ComboBox::from_id_salt("world-invite-person").selected_text(selected).show_ui(ui, |ui| {
             let excluded = app.session.worlds.account.as_ref().and_then(|account| person_index(&app.session.worlds.people, account.profile));
@@ -384,38 +663,78 @@ fn members(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, owner: bool) 
         if let Some(recipient) = app.ui.world.invite_to {
             button(app, ui, "Create invitation", "komaphone.world.invite", json!({"recipient":recipient}), idle);
         }
-        if let Some(invitation) = &app.session.worlds.invitation {
-            ui.add(egui::Label::new("This invitation is for the selected person. Share the code or link with them.").selectable(false));
-            let short_code = invitation.get("short_code").and_then(|v| v.as_str()).map(format_short_invite_code);
-            if let Some(code) = &short_code {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(code).monospace().strong()).selectable(true));
-                    let copy_code = ui.button("Copy code");
-                    remember(ui, "world.invitation.copyCode", &copy_code);
-                    if copy_code.clicked() {
-                        ui.ctx().copy_text(code.clone());
+    });
+    if let Some(invitation) = &app.session.worlds.invitation {
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(tokens.field)
+            .stroke(Stroke::new(1.0, tokens.card_border))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0));
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("This invitation is for the selected person. Share the code or link with them.").size(11.5).color(tokens.text_dim),
+                    )
+                    .wrap()
+                    .selectable(false),
+                );
+                let short_code = invitation.get("short_code").and_then(|v| v.as_str()).map(format_short_invite_code);
+                let endpoint = app.session.worlds.account.as_ref().map(|a| a.endpoint.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(code) = &short_code {
+                        ui.add(egui::Label::new(RichText::new(code).font(crate::theme::mono(12.5)).strong().color(tokens.text)).selectable(true));
+                        let copy_code = ui.add(matte_secondary_button(&tokens, "Copy code"));
+                        remember(ui, "world.invitation.copyCode", &copy_code);
+                        if copy_code.clicked() {
+                            ui.ctx().copy_text(code.clone());
+                        }
+                        let join_link = build_komaphone_join_link(code, endpoint);
+                        let copy_link = ui.add(matte_secondary_button(&tokens, "Copy link"));
+                        remember(ui, "world.invitation.copyLink", &copy_link);
+                        if copy_link.clicked() {
+                            ui.ctx().copy_text(join_link);
+                        }
                     }
-                    let join_link = build_komaphone_join_link(code, app.session.worlds.account.as_ref().map(|a| a.endpoint.as_str()));
-                    let copy_link = ui.button("Copy link");
-                    remember(ui, "world.invitation.copyLink", &copy_link);
-                    if copy_link.clicked() {
-                        ui.ctx().copy_text(join_link);
+                    let copy_json = ui.add(matte_secondary_button(&tokens, "Copy invitation"));
+                    remember(ui, "world.invitation.copy", &copy_json);
+                    if copy_json.clicked() {
+                        ui.ctx().copy_text(invitation.to_string());
                     }
                 });
-            }
-            let response = ui.button("Copy invitation");
-            remember(ui, "world.invitation.copy", &response);
-            if response.clicked() {
-                ui.ctx().copy_text(invitation.to_string());
-            }
-        }
-    } else {
-        button(app, ui, "Leave canvas", "komaphone.world.leave", json!({}), idle);
+            });
     }
 }
+
+pub(super) fn recovery_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
+    button(app, ui, "Load saved edits", "komaphone.world.recovery", json!({}), idle);
+    ui.small("Conflicting or revoked edits remain saved on this account. Continuing new edits keeps these originals unchanged.");
+    for item in &app.session.worlds.recovery {
+        ui.label(format!("{} · canvas {}", item.reason, item.operation.canvas.as_str().get(..8).unwrap_or_default()));
+        if ui.button("Copy this retained edit").clicked()
+            && let Ok(value) = serde_json::to_string(item)
+        {
+            ui.ctx().copy_text(value);
+        }
+    }
+    if let Some(after) = app.session.worlds.recovery_next {
+        button(app, ui, "Next saved edits", "komaphone.world.recovery", json!({"after":after}), idle);
+    }
+    if let Some(canvas) = app.session.worlds.active.as_ref().map(|a| a.info.canvas)
+        && app.session.worlds.recovery.iter().any(|r| r.operation.canvas == canvas && r.reason == "Conflict")
+    {
+        button(app, ui, "Keep originals and continue new edits", "komaphone.world.recovery.resume", json!({"canvas":canvas}), idle);
+    }
+}
+
 fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let Some(active) = app.session.worlds.active.as_ref() else { return };
-    let Some(review) = active.viewer.review.clone() else { return };
+    let Some(review) = active.viewer.review.clone() else {
+        ui.small("No review history for this canvas yet.");
+        return;
+    };
     let available = active.canonical.revision;
     ui.label(format!("First-visit baseline: revision {}", review.baseline_revision));
     ui.label(format!("{} changes since your last review", available.saturating_sub(review.reviewed_revision)));
@@ -450,52 +769,20 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         button(app, ui, "Review changes", "komaphone.world.review.begin", json!({}), idle);
     }
 }
+
 fn tours(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let Some(active) = app.session.worlds.active.as_ref() else { return };
     let camera = active.viewer.camera.clone();
     let world = active.display.clone();
     let tours = world.tours.values().collect::<Vec<_>>();
-    let label = ui.label("Tour name");
-    ui.text_edit_singleline(&mut app.ui.world.tour_name).labelled_by(label.id);
+    let label = ui.add(egui::Label::new("Tour name").selectable(false));
+    ui.add(egui::TextEdit::singleline(&mut app.ui.world.tour_name).desired_width(ui.available_width().max(120.0))).labelled_by(label.id);
     if ui.add_enabled(idle && app.ui.world.tour_stops.len() < 128, egui::Button::new("Add this view as a stop")).clicked() && !app.ui.world.unfinished() {
         let travel_ms = if app.ui.world.tour_stops.is_empty() { 0 } else { 1500 };
         app.ui.world.tour_stops.push(TourStop { camera, travel_ms, pause_ms: 1000, target: None });
     }
     ui.label(format!("{} draft stops", app.ui.world.tour_stops.len()));
-    let mut remove = None;
-    let mut reorder = None;
-    for (index, stop) in app.ui.world.tour_stops.iter_mut().enumerate() {
-        ui.push_id(index, |ui| {
-            ui.label(format!("Stop {}", index + 1));
-            ui.horizontal(|ui| {
-                ui.label("Travel ms");
-                ui.add_enabled(index > 0, egui::DragValue::new(&mut stop.travel_ms).range(0..=120_000));
-                ui.label("Pause ms");
-                ui.add(egui::DragValue::new(&mut stop.pause_ms).range(0..=120_000));
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(index);
-                }
-                if index > 0 && ui.small_button("Move up").clicked() {
-                    reorder = Some((index, index - 1));
-                }
-            });
-        });
-    }
-    if let Some((from, to)) = reorder
-        && from < app.ui.world.tour_stops.len()
-        && to < app.ui.world.tour_stops.len()
-    {
-        app.ui.world.tour_stops.swap(from, to);
-        if let Some(first) = app.ui.world.tour_stops.first_mut() {
-            first.travel_ms = 0;
-        }
-    }
-    if let Some(index) = remove {
-        app.ui.world.tour_stops.remove(index);
-        if let Some(first) = app.ui.world.tour_stops.first_mut() {
-            first.travel_ms = 0;
-        }
-    }
+    edit_tour_draft_stops(app, ui);
     let response =
         ui.add_enabled(idle && !app.ui.world.tour_stops.is_empty() && app.session.is_enabled("komaphone.world.tour.put"), egui::Button::new("Save tour"));
     remember(ui, "komaphone.world.tour.put", &response);
@@ -511,11 +798,11 @@ fn tours(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         app.ui.world.tour_edit = None;
         app.ui.world.tour_stops.clear();
     }
-    list_rows(ui, "world-tour-list", 3, tours.len(), |ui, index| {
+    inline_rows(ui, 3, tours.len(), |ui, index| {
         let Some(tour) = tours.get(index) else { return };
         ui.push_id(tour.id.as_str(), |ui| {
             ui.add(egui::Label::new(&tour.name).truncate()).on_hover_text(&tour.name);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 button(app, ui, "Play", "komaphone.world.tour.play", json!({"id":tour.id}), idle);
                 if ui.button("Edit stops").clicked() {
                     app.ui.world.tour_name = tour.name.clone();
@@ -525,7 +812,7 @@ fn tours(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                 button(app, ui, "Remove", "komaphone.world.tour.remove", json!({"id":tour.id}), idle);
             });
             if tour.missing_stops(&world).is_ok_and(|missing| !missing.is_empty()) {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.small("Missing stop").on_hover_text("A tour destination is missing. Keep the route, or explicitly remove missing stops.");
                     button(app, ui, "Skip missing stops", "komaphone.world.tour.skipMissing", json!({"id":tour.id,"expected_revision":tour.revision}), idle);
                 });
@@ -554,32 +841,60 @@ fn tours(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         });
     }
 }
-fn restore_archive(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
+
+fn edit_tour_draft_stops(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let mut remove = None;
+    let mut reorder = None;
+    for (index, stop) in app.ui.world.tour_stops.iter_mut().enumerate() {
+        ui.push_id(index, |ui| {
+            ui.label(format!("Stop {}", index + 1));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Travel ms");
+                ui.add_enabled(index > 0, egui::DragValue::new(&mut stop.travel_ms).range(0..=120_000));
+                ui.label("Pause ms");
+                ui.add(egui::DragValue::new(&mut stop.pause_ms).range(0..=120_000));
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(index);
+                }
+                if index > 0 && ui.small_button("Move up").clicked() {
+                    reorder = Some((index, index - 1));
+                }
+            });
+        });
+    }
+    if let Some((from, to)) = reorder
+        && from < app.ui.world.tour_stops.len()
+        && to < app.ui.world.tour_stops.len()
+    {
+        app.ui.world.tour_stops.swap(from, to);
+        if let Some(first) = app.ui.world.tour_stops.first_mut() {
+            first.travel_ms = 0;
+        }
+    }
+    if let Some(index) = remove {
+        app.ui.world.tour_stops.remove(index);
+        if let Some(first) = app.ui.world.tour_stops.first_mut() {
+            first.travel_ms = 0;
+        }
+    }
+}
+
+pub(super) fn restore_archive(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     ui.label("Create a private canvas from a saved archive folder.");
-    let label = ui.label("Archive folder");
-    let response = ui.text_edit_singleline(&mut app.ui.world.export_path).labelled_by(label.id);
+    let label = ui.add(egui::Label::new("Archive folder").selectable(false));
+    let response = ui.add(egui::TextEdit::singleline(&mut app.ui.world.export_path).desired_width(ui.available_width().max(120.0))).labelled_by(label.id);
     remember(ui, "world.restore.path", &response);
     let busy = app.session.worlds.assets.export.as_ref().is_some_and(|status| status.busy);
     let ready = idle && !busy && !app.ui.world.export_path.trim().is_empty();
     button(app, ui, "Restore as a new private canvas", "komaphone.world.restore", json!({"path":app.ui.world.export_path}), ready);
     ui.small("The original stays unchanged. Historical credits come from the archive; invitations and account access are not transferred.");
-    if let Some(status) = &app.session.worlds.assets.export {
-        ui.label(&status.message);
-        if status.total > 0 {
-            ui.add(egui::ProgressBar::new(status.completed as f32 / status.total as f32));
-        }
-    }
-    if busy {
-        button(app, ui, "Cancel", "komaphone.world.export.cancel", json!({}), true);
-    }
-    if let Some(error) = &app.session.worlds.assets.error {
-        ui.colored_label(Tokens::get(ui.ctx()).danger, error);
-    }
+    export_progress_and_error(app, ui, "Cancel", busy);
 }
-fn media(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
+
+fn export_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     ui.label("PNG captures this view. Tours and archives use the latest synced revision.");
-    let label = ui.label("Output path");
-    let response = ui.text_edit_singleline(&mut app.ui.world.export_path).labelled_by(label.id);
+    let label = ui.add(egui::Label::new("Output path").selectable(false));
+    let response = ui.add(egui::TextEdit::singleline(&mut app.ui.world.export_path).desired_width(ui.available_width().max(120.0))).labelled_by(label.id);
     remember(ui, "world.export.path", &response);
     ui.horizontal(|ui| {
         ui.label("Size");
@@ -623,6 +938,10 @@ fn media(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
             }
         }
     });
+    export_progress_and_error(app, ui, "Cancel export", busy);
+}
+
+fn export_progress_and_error(app: &mut PhotocraftApp, ui: &mut egui::Ui, cancel_label: &str, busy: bool) {
     if let Some(status) = &app.session.worlds.assets.export {
         ui.label(&status.message);
         if status.total > 0 {
@@ -630,36 +949,31 @@ fn media(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         }
     }
     if busy {
-        button(app, ui, "Cancel export", "komaphone.world.export.cancel", json!({}), true);
+        button(app, ui, cancel_label, "komaphone.world.export.cancel", json!({}), true);
     }
     if let Some(error) = &app.session.worlds.assets.error {
         ui.colored_label(Tokens::get(ui.ctx()).danger, error);
     }
-    ui.separator();
+}
+
+fn placed_media_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, has_source_card: bool) {
+    let world = app.session.worlds.active.as_ref().map(|active| active.canonical.clone());
     ui.label("Place game artwork without changing its original or credits.");
-    if let Some(source) = app.ui.world.source.clone() {
-        let kind = if source.frame.is_some() { "Selected still" } else { "Complete game result" };
-        ui.label(kind);
-        button(
-            app,
-            ui,
-            "Prepare this source",
-            "komaphone.world.remix.prepare",
-            json!({"room":source.room,"game":source.game,"chain":source.chain,"frame":source.frame,"fps":source.fps,"looping":source.looping}),
-            idle,
-        );
+    if has_source_card {
+        ui.small("Pending Gallery artwork is ready at the top of this panel.");
+    } else if app.ui.world.source.is_some() {
+        source_placement_controls(app, ui, idle);
     } else {
         ui.small("Open a result in Gallery and choose Place in a canvas.");
     }
-    let prepared = app.session.worlds.assets.prepared().is_some();
-    if prepared {
+    if !has_source_card && app.session.worlds.assets.prepared().is_some() {
         place_button(app, ui, "Place prepared result", "komaphone.world.remix.place", idle && !reviewing(app));
     }
     if app.session.worlds.copy_source.is_some() {
         place_button(app, ui, "Paste copied media here", "komaphone.world.remix.paste", idle && !reviewing(app));
     }
     let media = world.as_ref().map(|world| world.media.values().filter(|media| media.visible).collect::<Vec<_>>()).unwrap_or_default();
-    list_rows(ui, "world-media-list", 2, media.len(), |ui, index| {
+    inline_rows(ui, 2, media.len(), |ui, index| {
         let Some(item) = media.get(index) else { return };
         ui.push_id(item.media.id.as_str(), |ui| {
             let label = format!(
@@ -673,7 +987,7 @@ fn media(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     });
     let strokes = world.as_ref().map(|world| world.strokes.values().filter(|stroke| stroke.visible).collect::<Vec<_>>()).unwrap_or_default();
     ui.label("Copy a stroke into your own editable layer");
-    list_rows(ui, "world-stroke-copy-list", 2, strokes.len(), |ui, index| {
+    inline_rows(ui, 2, strokes.len(), |ui, index| {
         let Some(source) = strokes.get(index) else { return };
         let id = source.stroke.id;
         ui.label(format!("{} · stroke {}", credit_name(app, source.stroke.owner), id.as_str().get(..8).unwrap_or_default()));
@@ -687,6 +1001,7 @@ fn media(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         paste_stroke(app, ui, idle && !reviewing(app));
     }
 }
+
 fn paste_stroke(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let Some((source_world, source_id, credit)) = app.session.worlds.stroke_copy_source.as_ref() else { return };
     let Some(source) = source_world.strokes.get(source_id) else { return };
@@ -707,6 +1022,7 @@ fn paste_stroke(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let offset = [center[0] - (low[0] + high[0]) * 0.5 * scale, center[1] - (low[1] + high[1]) * 0.5 * scale];
     button(app, ui, "Paste copied stroke here", "komaphone.world.stroke.paste", json!({"anchor":camera.region,"offset":offset,"scale":scale}), idle);
 }
+
 fn place_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, command: &str, idle: bool) {
     let Some(active) = app.session.worlds.active.as_ref() else { return };
     let camera = &active.viewer.camera;
@@ -726,12 +1042,18 @@ fn place_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, command
     button(app, ui, label, command, params, idle);
 }
 
-fn format_short_invite_code(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
-    if cleaned.len() == 8 { format!("{}-{}", &cleaned[..4], &cleaned[4..]) } else { raw.trim().to_owned() }
+pub(super) fn format_short_invite_code(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
+    if cleaned.len() == 8
+        && let (Some(left), Some(right)) = (cleaned.get(..4), cleaned.get(4..))
+    {
+        format!("{left}-{right}")
+    } else {
+        raw.trim().to_owned()
+    }
 }
 
-fn build_komaphone_join_link(code: &str, endpoint: Option<&str>) -> String {
+pub(super) fn build_komaphone_join_link(code: &str, endpoint: Option<&str>) -> String {
     let base = format!("komaphone://join/{code}");
     match endpoint.map(str::trim).filter(|e| !e.is_empty()) {
         Some(ep) => format!("{base}?endpoint={}", crate::file_open::encode_uri_component_simple(ep)),
@@ -741,27 +1063,78 @@ fn build_komaphone_join_link(code: &str, endpoint: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use egui::Rect;
+    use super::{
+        WorldDockTab, build_komaphone_join_link, colors_tab_heights, credit_name, directory_index, format_short_invite_code, list_rows, person_index,
+        right_dock,
+    };
+    use crate::PhotocraftApp;
+    use egui::{Pos2, Rect, vec2};
+    use photocraft_engine::scene;
+
+    fn test_account() -> photocraft_engine::worlds::Account {
+        photocraft_engine::worlds::Account {
+            endpoint: "http://127.0.0.1:41234".into(),
+            profile: scene::OwnerId::new(&"1".repeat(32)).unwrap(),
+            device: scene::shared::DeviceId::new(&"2".repeat(32)).unwrap(),
+        }
+    }
 
     #[test]
     fn archive_restore_is_visible_without_an_existing_canvas() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
-        app.session.worlds.account = Some(photocraft_engine::worlds::Account {
-            endpoint: "http://127.0.0.1:41234".into(),
-            profile: scene::OwnerId::new(&"1".repeat(32)).unwrap(),
-            device: scene::shared::DeviceId::new(&"2".repeat(32)).unwrap(),
-        });
+        app.ui.komaphone.studio_mode = true;
+        app.session.worlds.account = Some(test_account());
+        app.ui.world.active_drawer = WorldDockTab::World;
+        super::super::set_right_dock_visible(&mut app, true);
         let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
         for _ in 0..2 {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))), ..Default::default() }, |ui| {
-                sidebar(&mut app, ui);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))), ..Default::default() }, |ui| {
+                right_dock(&mut app, ui);
             })
             .textures_delta
             .clear();
         }
         assert!(app.session.worlds.active.is_none());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.section.restore").is_some());
+    }
+
+    #[test]
+    fn right_dock_colors_tab_writes_f32_color_field_fill_id_and_hides_cleanly() {
+        let (wheel_h, swatch_h) = colors_tab_heights(624.0);
+        assert_eq!(wheel_h, 268.0_f32);
+        assert!(swatch_h >= 80.0_f32);
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.studio_mode = true;
+        app.session.worlds.account = Some(test_account());
+        app.ui.world.active_drawer = WorldDockTab::Colors;
+        super::super::set_right_dock_visible(&mut app, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            right_dock(&mut app, ui);
+        })
+        .textures_delta
+        .clear();
+
+        let id = crate::panels::color_field_fill_id();
+        assert!(ctx.data(|d| d.get_temp::<f32>(id)).is_some(), "expected f32 color_field_fill_id");
+        assert!(ctx.data(|d| d.get_temp::<f64>(id)).is_none(), "unexpected f64 color_field_fill_id");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.dock.tab.colors").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.sidebar.toggle").is_some());
+
+        super::super::set_right_dock_visible(&mut app, false);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            right_dock(&mut app, ui);
+        })
+        .textures_delta
+        .clear();
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.dock.tab.colors").is_none());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.sidebar.toggle").is_none());
+        assert_eq!(format_short_invite_code("abcd1234"), "ABCD-1234");
+        assert_eq!(build_komaphone_join_link("ABCD-1234", None), "komaphone://join/ABCD-1234");
     }
 
     #[test]
@@ -804,7 +1177,7 @@ mod tests {
     fn large_world_directory_only_builds_visible_controls() {
         let ctx = egui::Context::default();
         let mut visited = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 600.0))), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 600.0))), ..Default::default() }, |ui| {
             visited.clear();
             list_rows(ui, "world-large-directory-test", 1, 65_536, |ui, index| {
                 visited.push(index);

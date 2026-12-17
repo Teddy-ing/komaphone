@@ -122,19 +122,48 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "home.updates",
         "workspace.worlds",
         "world.home",
+        "world.canvasMenu",
         "world.activeName",
+        "world.syncPill",
+        "world.sync.retry",
+        "world.sync.copyRetained",
+        "world.unseenBadge",
+        "world.peers",
+        "world.share",
         "world.local",
         "world.return",
+        "world.gallery.shared",
+        "world.canvasGallery.close",
+        "world.shareModal.close",
+        "world.empty.gallery",
         "world.disconnected.signIn",
         "world.disconnected.localCanvases",
         "world.sidebar.toggle",
+        "world.dock.tab.layers",
+        "world.dock.tab.colors",
+        "world.dock.tab.world",
+        "world.dock.openGallery",
+        "world.dock.openShare",
         "world.sidebar.signIn",
         "world.sidebar.localCanvases",
         "world.peerLabels",
+        "world.hud.layer",
+        "world.hud.bookmarks",
+        "world.transport.pill",
+        "world.transport.playPause",
+        "world.transport.scrub",
+        "world.transport.speed",
+        "world.transport.markSeen",
+        "world.transport.exit",
+        "world.toast",
+        "world.toast.dismiss",
         "world.zoom",
         "world.dimensions",
         "world.name",
+        "world.rename",
+        "world.source.clear",
         "world.invitation",
+        "world.invitation.reveal",
         "world.invitation.preview",
         "world.invitation.copy",
         "world.invitation.copyCode",
@@ -148,6 +177,8 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.section.review",
         "world.section.tours",
         "world.section.media",
+        "world.section.export",
+        "world.section.canvas",
         "world.section.restore",
         "world.restore.path",
         "komaphone.world.restore",
@@ -164,11 +195,15 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.export.archive",
         "gallery.world",
         "gallery.worldStill",
+        "gallery.world.signIn",
+        "gallery.world.openEmpty",
+        "gallery.worldStill.openEmpty",
         "world.tool.brush",
         "world.tool.pencil",
         "world.tool.eraser",
         "world.tool.blender",
         "world.tool.fill",
+        "world.tool.line",
         "world.tool.eyedropper",
         "world.tool.pan",
         "world.activeLayerBadge",
@@ -176,6 +211,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.section.layers",
         "world.layer.opacity",
         "world.layer.rename",
+        "world.layer.rename.input",
         "world.blender.strength",
         "world.blender.blurStrength",
         "world.blender.radius",
@@ -191,13 +227,28 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.fill.expand",
         "world.fill.antiAlias",
         "world.fill.allLayers",
+        "world.line.style",
+        "world.line.style.solid",
+        "world.line.style.dashed",
+        "world.line.style.dotted",
+        "world.line.cap.round",
+        "world.line.cap.flat",
+        "world.line.cap.square",
+        "world.line.arrows",
+        "world.line.arrowStart",
+        "world.line.arrowEnd",
+        "world.line.arrowWidth",
+        "world.line.arrowLength",
+        "world.line.arrowConcavity",
         "world.width",
         "world.opacity",
         "world.flow",
         "world.hardness",
         "world.smoothing",
+        "world.brush.preset",
         "world.brush.presets",
         "world.brush.settings",
+        "world.brush.lockWidth",
         "world.color",
         "world.color.bg",
         "world.color.swap",
@@ -206,6 +257,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.drawing",
         "world.review.scrub",
         "world.review.speed",
+        "world.tour.scrub",
         "komaphone.world.create",
         "komaphone.world.list",
         "komaphone.world.rename",
@@ -231,6 +283,8 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.world.remix.place",
         "komaphone.world.remix.copy",
         "komaphone.world.remix.paste",
+        "komaphone.world.recovery",
+        "komaphone.world.recovery.resume",
         "canvas.home",
         "canvas.return",
         "canvas.shared",
@@ -263,6 +317,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.canvas.retry",
         "gallery.finishedMode",
         "gallery.storage",
+        "gallery.storage.close",
         "gallery.storagePath",
         "gallery.restoreDestination",
         "gallery.section.saved",
@@ -433,7 +488,20 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         }
     }
     for item in &app.session.worlds.items {
-        for id in [format!("world.open.{}", item.canvas.as_str()), format!("world.thumbnail.{}", item.canvas.as_str())] {
+        for id in [
+            format!("world.open.{}", item.canvas.as_str()),
+            format!("world.thumbnail.{}", item.canvas.as_str()),
+            format!("gallery.world.pick.{}", item.canvas.as_str()),
+            format!("gallery.worldStill.pick.{}", item.canvas.as_str()),
+        ] {
+            if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+                room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+            }
+        }
+    }
+    for layer_id in 0..photocraft_engine::scene::shared::LAYER_COUNT {
+        for suffix in ["eye", "lock", "up", "down", "select"] {
+            let id = format!("world.layer.{layer_id}.{suffix}");
             if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
                 room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
             }
@@ -469,6 +537,10 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     });
     let mut world_ui = json!(app.ui.world);
     world_ui["frameSamples"] = json!(app.ui.world.tools.frame_samples);
+    world_ui["simpleDockOpen"] = json!(app.ui.world.simple_dock_open);
+    world_ui["canvasGalleryOpen"] = json!(app.ui.world.canvas_gallery_open);
+    world_ui["shareModalOpen"] = json!(app.ui.world.share_modal_open);
+    world_ui["rightDockVisible"] = json!(crate::komaphone_world::is_right_dock_visible(app));
     #[cfg(not(target_arch = "wasm32"))]
     let world_render = json!({"render_ms":app.world_render.render_ms,"preparing":app.world_render.preparing,"rendered_revision":app.world_render.rendered_revision,"stats":app.world_render.stats});
     #[cfg(target_arch = "wasm32")]

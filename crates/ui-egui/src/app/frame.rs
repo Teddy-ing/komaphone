@@ -339,9 +339,14 @@ impl PhotocraftApp {
         let was_world_paint = self.ui.world.open
             && self.ui.world.unfinished()
             && matches!(self.ui.world.tool, crate::komaphone_world::WorldTool::Brush | crate::komaphone_world::WorldTool::Pencil);
+        if !self.ui.world.open {
+            crate::komaphone_world::clear_closed_state(self, &ctx);
+        }
         if self.ui.world.open {
             crate::komaphone_world::show(self, ui);
-            crate::paint_mouse::show_picker(self, &ctx);
+            if self.ui.world.open {
+                crate::paint_mouse::show_picker(self, &ctx);
+            }
         } else if self.ui.canvas.open {
             crate::komaphone_canvas::show(self, ui);
         } else if self.ui.komaphone.enabled && (chrome || tabbed_in) {

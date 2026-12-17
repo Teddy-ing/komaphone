@@ -658,6 +658,8 @@ fn wave1_zoom_out_multilod_fallback_and_offhome_sidebar_thumbnail() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(thumb_ready, "off-home active-canvas thumbnail and main view must finish rendering");
+    // In Option B, canvas preview cards (`world.thumbnail.<id>`) live inside the Canvas Gallery modal.
+    harness.state_mut().ui.world.canvas_gallery_open = true;
     harness.run_steps(4);
 
     let thumb_id = format!("world.thumbnail.{}", thumb_canvas.as_str());

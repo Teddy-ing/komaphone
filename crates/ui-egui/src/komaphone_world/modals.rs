@@ -1,0 +1,705 @@
+//! Dedicated Canvas Gallery and Share & Members modals for Shared Canvases.
+//!
+//! All durable mutations route through the existing `komaphone.world.*` engine command seam.
+//! Invite codes and tokens are masked on entry and never logged (`HIC-09`).
+use super::{PhotocraftApp, Tokens, Value, button, json, panels, remember, run, scene};
+use crate::komaphone_workspace::forget_rects;
+use egui::{Align, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_primary_button, matte_secondary_button, paint_segment};
+
+const MIN_CARD_WIDTH: f32 = 164.0;
+const GRID_GAP: f32 = 10.0;
+const CARD_HEIGHT: f32 = 150.0;
+const GRID_VIRTUALIZE_ROW_THRESHOLD: usize = 6;
+const MAX_INVITE_INPUT_CHARS: usize = 3072;
+
+const GALLERY_UNIQUE_IDS: [&str; 8] = [
+    "world.canvasGallery.close",
+    "world.gallery.shared",
+    "world.section.trash",
+    "world.section.accept",
+    "world.invitation",
+    "world.invitation.reveal",
+    "world.invitation.preview",
+    "world.invitation.accept",
+];
+
+const SHARE_UNIQUE_IDS: [&str; 6] = [
+    "world.shareModal.close",
+    "world.section.people",
+    "world.people.refresh",
+    "world.invitation.copy",
+    "world.invitation.copyCode",
+    "world.invitation.copyLink",
+];
+
+fn accept_reveal_id() -> egui::Id {
+    egui::Id::unique("world-accept-code-reveal")
+}
+
+fn modal_frame(tokens: &Tokens) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(tokens.card)
+        .stroke(Stroke::new(1.0, tokens.card_border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::same(16))
+        .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: tokens.shadow })
+}
+
+fn grid_columns(width: f32) -> usize {
+    if !width.is_finite() || width <= MIN_CARD_WIDTH {
+        return 1;
+    }
+    (((width + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP)).floor() as usize).clamp(1, 4)
+}
+
+/// Clears tracked hit-rects for Canvas Gallery and Share & Members modals when leaving Shared Canvases.
+pub(super) fn forget_modal_rects(ctx: &egui::Context) {
+    forget_rects(ctx, GALLERY_UNIQUE_IDS);
+    forget_rects(ctx, SHARE_UNIQUE_IDS);
+    forget_rects(
+        ctx,
+        [
+            "world.return",
+            "world.local",
+            "world.name",
+            "world.section.restore",
+            "world.disconnected.signIn",
+            "world.peerLabels",
+            "komaphone.world.create",
+            "komaphone.world.list",
+        ],
+    );
+    ctx.data_mut(|d| d.remove::<bool>(accept_reveal_id()));
+}
+
+/// Renders the Canvas Gallery modal or Share & Members modal when toggled open.
+pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !app.ui.world.canvas_gallery_open {
+        forget_rects(ctx, GALLERY_UNIQUE_IDS);
+        ctx.data_mut(|d| d.remove::<bool>(accept_reveal_id()));
+    }
+    if !app.ui.world.share_modal_open {
+        forget_rects(ctx, SHARE_UNIQUE_IDS);
+    }
+    if app.ui.world.canvas_gallery_open {
+        canvas_gallery_modal(app, ctx);
+        return;
+    }
+    if app.ui.world.share_modal_open {
+        share_modal(app, ctx);
+    }
+}
+
+#[derive(Default)]
+struct GalleryHeaderActions {
+    close: bool,
+    open_local: bool,
+    open_solo: bool,
+}
+
+fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let tokens = Tokens::get(ctx);
+    let content = ctx.content_rect();
+    let modal_w = (content.width() - 48.0).clamp(280.0, 760.0);
+    let max_body_h = (content.height() - 190.0).clamp(160.0, 540.0);
+    let idle = !app.ui.world.has_stranded_draft();
+    let mut actions = GalleryHeaderActions::default();
+
+    let modal_resp = egui::Modal::new(egui::Id::unique("world-canvas-gallery")).frame(modal_frame(&tokens)).backdrop_color(tokens.scrim).show(ctx, |ui| {
+        ui.set_width((modal_w - 32.0).max(240.0));
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        gallery_header(ui, modal_w, idle, &tokens, &mut actions);
+        crate::widgets::hairline(ui);
+
+        if !app.session.worlds.connected() {
+            disconnected_gallery_body(app, ui, &tokens, &mut actions.close);
+            return;
+        }
+
+        create_canvas_row(app, ui, idle, &tokens);
+
+        // `egui::Modal` centers its area, so `available_rect_before_wrap().height()` starts at half the viewport;
+        // set `min_scrolled_height = max_body_h` while `auto_shrink([false, true])` still shrinks for short lists.
+        egui::ScrollArea::vertical()
+            .id_salt("world-canvas-gallery-scroll")
+            .min_scrolled_height(max_body_h)
+            .max_height(max_body_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                canvas_card_grid(app, ui, idle, &tokens, &mut actions.close);
+                ui.add_space(4.0);
+                crate::widgets::hairline(ui);
+                trash_section(app, ui, idle);
+                let restore = egui::CollapsingHeader::new("Restore an archive")
+                    .id_salt("world-gallery-restore")
+                    .default_open(false)
+                    .show(ui, |ui| panels::restore_archive(app, ui, idle));
+                remember(ui, "world.section.restore", &restore.header_response);
+                accept_invitation_section(app, ui, idle, &tokens);
+            });
+    });
+
+    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some();
+    if !blocked && (modal_resp.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
+        actions.close = true;
+    }
+
+    if actions.open_local && idle && !app.ui.world.unfinished() {
+        app.ui.world.canvas_gallery_open = false;
+        app.ui.world.open = false;
+        crate::komaphone_canvas::open(app);
+    } else if actions.open_solo && idle && !app.ui.world.unfinished() {
+        app.ui.world.canvas_gallery_open = false;
+        crate::komaphone_workspace::open_workroom(app);
+    } else if actions.close {
+        app.ui.world.canvas_gallery_open = false;
+    }
+}
+
+fn gallery_header(ui: &mut egui::Ui, modal_w: f32, idle: bool, tokens: &Tokens, actions: &mut GalleryHeaderActions) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add(egui::Label::new(RichText::new("Canvases").font(crate::theme::semibold(15.5)).color(tokens.text)).selectable(false));
+
+        let local_label = if modal_w < 540.0 { "Local" } else { "Local Infinite Canvases" };
+        let font = FontId::proportional(11.5);
+        let shared_w = ui.painter().layout_no_wrap("Shared".to_owned(), font.clone(), tokens.text).size().x + 18.0;
+        let local_w = ui.painter().layout_no_wrap(local_label.to_owned(), font, tokens.text).size().x + 18.0;
+        let pill_w = shared_w + local_w + 5.0;
+        let (outer, outer_resp) = ui.allocate_exact_size(vec2(pill_w, 24.0), Sense::hover());
+        let inner = outer.shrink(2.0);
+        let shared_rect = Rect::from_min_size(inner.min, vec2(shared_w, inner.height()));
+        let local_rect = Rect::from_min_max(pos2(shared_rect.right() + 1.0, inner.top()), inner.max);
+        let shared_resp = ui.interact(shared_rect, outer_resp.id.with("shared"), Sense::click());
+        let local_resp = ui.interact(local_rect, outer_resp.id.with("local"), if idle { Sense::click() } else { Sense::hover() });
+        if ui.is_rect_visible(outer) {
+            ui.painter().rect(outer, CornerRadius::same(CONTROL_RADIUS), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+            paint_segment(ui, shared_rect, &shared_resp, "Shared", true, true, tokens);
+            paint_segment(ui, local_rect, &local_resp, local_label, false, idle, tokens);
+        }
+        shared_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, true, "Shared Canvases"));
+        local_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, idle, false, "Local Infinite Canvases"));
+        let local_resp = local_resp.on_hover_text("Open Local Infinite Canvases (offline)");
+        let local_resp = if idle { local_resp.on_hover_cursor(CursorIcon::PointingHand) } else { local_resp };
+        remember(ui, "world.gallery.shared", &shared_resp);
+        remember(ui, "world.local", &local_resp);
+        if idle && local_resp.clicked() {
+            actions.open_local = true;
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let close_resp = ui.add(matte_secondary_button(tokens, "Close").min_size(vec2(0.0, 24.0)));
+            remember(ui, "world.canvasGallery.close", &close_resp);
+            if close_resp.clicked() {
+                actions.close = true;
+            }
+            let solo_resp = ui
+                .add_enabled(idle, matte_secondary_button(tokens, "Solo Drawing").min_size(vec2(0.0, 24.0)))
+                .on_hover_text("Return to Solo Drawing with open drawings");
+            remember(ui, "world.return", &solo_resp);
+            remember(ui, "workspace.workroom", &solo_resp);
+            if solo_resp.clicked() {
+                actions.open_solo = true;
+            }
+        });
+    });
+}
+
+fn disconnected_gallery_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, close_modal: &mut bool) {
+    ui.add_space(6.0);
+    ui.add(egui::Label::new(RichText::new("Sign in to browse or create shared canvases.").color(tokens.text_dim)).wrap().selectable(false));
+    ui.add_space(6.0);
+    let sign_in = ui.add(matte_primary_button(tokens, "Sign in with Google").min_size(vec2(0.0, 28.0)));
+    remember(ui, "world.disconnected.signIn", &sign_in);
+    if sign_in.clicked() {
+        *close_modal = true;
+        crate::komaphone_account::open_sign_in_gate(app, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases), None);
+    }
+}
+
+fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let refresh =
+                ui.add_enabled(idle && app.session.is_enabled("komaphone.world.list"), matte_secondary_button(tokens, "Refresh").min_size(vec2(0.0, 24.0)));
+            remember(ui, "komaphone.world.list", &refresh);
+            if refresh.clicked() && !app.ui.world.unfinished() {
+                run(app, "komaphone.world.list", json!({}));
+            }
+
+            let create = ui.add_enabled(idle, matte_primary_button(tokens, "Create canvas").min_size(vec2(0.0, 24.0)));
+            remember(ui, "komaphone.world.create", &create);
+            if create.clicked() {
+                app.ui.world.message = None;
+                match app.run("komaphone.world.create", json!({ "name": app.ui.world.name })) {
+                    Ok(out) => {
+                        app.ui.world.pending_create_canvas = out.get("canvas").and_then(Value::as_str).and_then(|s| scene::CanvasId::new(s).ok());
+                    }
+                    Err(err) => app.ui.world.message = Some(err),
+                }
+            }
+
+            let field_w = ui.available_width().max(120.0);
+            let input = ui.add(egui::TextEdit::singleline(&mut app.ui.world.name).desired_width(field_w).hint_text("New canvas name"));
+            remember(ui, "world.name", &input);
+        });
+    });
+}
+
+struct CardSnapshot {
+    canvas: scene::CanvasId,
+    name: String,
+    sub_status: String,
+    is_active: bool,
+    currently_open: bool,
+}
+
+fn canvas_card_grid(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens, close_modal: &mut bool) {
+    let total = app.session.worlds.items.len();
+    if total == 0 {
+        egui::Frame::NONE
+            .fill(tokens.field)
+            .stroke(Stroke::new(1.0, tokens.card_border))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0));
+                ui.add(
+                    egui::Label::new(RichText::new("No shared canvases yet. Create one above or join by invite code below.").color(tokens.text_dim))
+                        .wrap()
+                        .selectable(false),
+                );
+            });
+        return;
+    }
+
+    let grid_w = (ui.available_width() - 4.0).max(MIN_CARD_WIDTH);
+    let cols = grid_columns(grid_w);
+    let card_w = ((grid_w - GRID_GAP * (cols.saturating_sub(1) as f32)) / cols as f32).max(1.0);
+    let row_count = total.div_ceil(cols);
+    let stride = CARD_HEIGHT + GRID_GAP;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = GRID_GAP;
+        let (first_row, last_row) = if row_count <= GRID_VIRTUALIZE_ROW_THRESHOLD {
+            (0, row_count)
+        } else {
+            let top_y = ui.cursor().top();
+            let clip = ui.clip_rect();
+            if clip.top().is_finite() && clip.bottom().is_finite() && top_y.is_finite() {
+                let start = (((clip.top() - top_y) / stride).floor().max(0.0) as usize).saturating_sub(1).min(row_count);
+                let end = (((clip.bottom() - top_y) / stride).ceil().max(0.0) as usize).saturating_add(1).min(row_count);
+                (start, end.clamp(start, start.saturating_add(24).min(row_count)))
+            } else {
+                (0, row_count.min(12))
+            }
+        };
+
+        if first_row > 0 {
+            ui.add_space(first_row as f32 * stride);
+        }
+
+        let start_idx = first_row.saturating_mul(cols);
+        let end_idx = last_row.saturating_mul(cols).min(total);
+        let snapshots = snapshot_cards(app, start_idx, end_idx);
+
+        for row in first_row..last_row {
+            let (row_rect, _) = ui.allocate_exact_size(vec2(grid_w, CARD_HEIGHT), Sense::hover());
+            let row_offset = row.saturating_sub(first_row).saturating_mul(cols);
+            for col in 0..cols {
+                let Some(snap) = snapshots.get(row_offset.saturating_add(col)) else {
+                    break;
+                };
+                let x = row_rect.left() + (col as f32) * (card_w + GRID_GAP);
+                let card_rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(card_w, CARD_HEIGHT));
+                draw_canvas_card(app, ui, card_rect, snap, idle, tokens, close_modal);
+            }
+        }
+
+        let trailing_rows = row_count.saturating_sub(last_row);
+        if trailing_rows > 0 {
+            ui.add_space(trailing_rows as f32 * stride);
+        }
+    });
+}
+
+fn snapshot_cards(app: &PhotocraftApp, start: usize, end: usize) -> Vec<CardSnapshot> {
+    let mut out = Vec::with_capacity(end.saturating_sub(start));
+    let Some(slice) = app.session.worlds.items.get(start..end) else {
+        return out;
+    };
+    let my_profile = app.session.worlds.account.as_ref().map(|a| a.profile);
+    let active_info = app.session.worlds.active.as_ref().map(|a| (a.info.canvas, a.info.revision, a.pending));
+    for item in slice {
+        let owner_label = if my_profile == Some(item.owner) { "You" } else { panels::display_name(app, item.owner) };
+        let active_match = active_info.filter(|(c, _, _)| *c == item.canvas);
+        let sub_status = match active_match {
+            Some((_, _, pending)) if pending > 0 => format!("{owner_label} · {pending} waiting to sync"),
+            Some((_, active_rev, _)) if item.revision > active_rev => format!("{owner_label} · syncing ({active_rev} -> {})...", item.revision),
+            _ => format!("{owner_label} · rev {}", item.revision),
+        };
+        let currently_open = active_match.is_some();
+        let is_active = currently_open || app.ui.world.selected == Some(item.canvas);
+        out.push(CardSnapshot { canvas: item.canvas, name: item.name.clone(), sub_status, is_active, currently_open });
+    }
+    out
+}
+
+fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, card_rect: Rect, snap: &CardSnapshot, idle: bool, tokens: &Tokens, close_modal: &mut bool) {
+    let sense = if idle { Sense::click() } else { Sense::hover() };
+    let card_resp = ui.interact(card_rect, ui.scope_id().with(("world-gallery-card", snap.canvas.as_str())), sense);
+
+    let fill = if snap.is_active {
+        tokens.accent_soft
+    } else if idle && card_resp.is_pointer_button_down_on() {
+        tokens.pressed
+    } else if idle && card_resp.hovered() {
+        tokens.hover
+    } else {
+        tokens.field
+    };
+    let border = if snap.is_active {
+        Stroke::new(1.5, tokens.accent)
+    } else if idle && (card_resp.hovered() || card_resp.has_focus()) {
+        Stroke::new(1.0, tokens.accent_border)
+    } else {
+        Stroke::new(1.0, tokens.card_border)
+    };
+    ui.painter().rect(card_rect, CornerRadius::same(CONTROL_RADIUS), fill, border, StrokeKind::Inside);
+
+    let thumb_band = Rect::from_min_max(pos2(card_rect.left() + 6.0, card_rect.top() + 6.0), pos2(card_rect.right() - 6.0, card_rect.top() + 104.0));
+    ui.painter().rect_filled(thumb_band, CornerRadius::same(CHIP_RADIUS), tokens.canvas);
+    ui.painter().rect_stroke(thumb_band, CornerRadius::same(CHIP_RADIUS), Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+    let inner_w = (thumb_band.width() - 4.0).max(16.0);
+    let inner_h = (thumb_band.height() - 4.0).max(10.0);
+    let scale = (inner_w / 160.0).min(inner_h / 100.0).min(1.0);
+    let thumb_size = vec2((160.0 * scale).round(), (100.0 * scale).round());
+    let thumb_rect = Rect::from_center_size(thumb_band.center(), thumb_size);
+    let mut thumb_ui = ui.new_child(UiBuilder::new().max_rect(thumb_rect).layout(Layout::top_down(Align::Center)));
+    thumb_ui.set_clip_rect(thumb_ui.clip_rect().intersect(thumb_band));
+    super::thumbnails::show_sized(app, &mut thumb_ui, snap.canvas, thumb_size);
+    ui.painter().rect_stroke(thumb_rect, CornerRadius::same(2), Stroke::new(1.0, tokens.card_border), StrokeKind::Outside);
+
+    let footer_rect = Rect::from_min_max(pos2(card_rect.left() + 8.0, thumb_band.bottom() + 6.0), pos2(card_rect.right() - 8.0, card_rect.bottom() - 6.0));
+    let mut footer_ui = ui.new_child(UiBuilder::new().max_rect(footer_rect).layout(Layout::top_down(Align::Min)));
+    footer_ui.set_clip_rect(footer_ui.clip_rect().intersect(footer_rect));
+    footer_ui.spacing_mut().item_spacing.y = 2.0;
+    footer_ui.add(egui::Label::new(RichText::new(&snap.name).font(crate::theme::semibold(12.0)).color(tokens.text)).truncate().selectable(false));
+    footer_ui.add(egui::Label::new(RichText::new(&snap.sub_status).size(10.5).color(tokens.text_dim)).truncate().selectable(false));
+
+    card_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, idle, snap.is_active, &snap.name));
+    let card_resp = card_resp.on_hover_text(format!("{}\n{}", snap.name, snap.sub_status));
+    let card_resp = if idle { card_resp.on_hover_cursor(CursorIcon::PointingHand) } else { card_resp };
+    remember(ui, &format!("world.open.{}", snap.canvas.as_str()), &card_resp);
+    if idle && card_resp.clicked() && !app.ui.world.unfinished() {
+        if !snap.currently_open {
+            run(app, "komaphone.world.open", json!({ "canvas": snap.canvas }));
+        }
+        *close_modal = true;
+    }
+}
+
+fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
+    let trash_count = app.session.worlds.trash.len();
+    let heading = if trash_count > 0 { format!("Trash ({trash_count})") } else { "Trash".to_owned() };
+    let active_owned = app.session.worlds.active.as_ref().and_then(|active| {
+        let is_owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
+        is_owner.then_some((active.info.canvas, active.info.epoch))
+    });
+    let section = egui::CollapsingHeader::new(heading).id_salt("world-gallery-trash").default_open(false).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            button(app, ui, "Refresh Trash", "komaphone.world.trash", json!({}), idle);
+            if let Some((canvas, epoch)) = active_owned {
+                button(app, ui, "Move active canvas to Trash", "komaphone.world.delete", json!({ "canvas": canvas, "expected_epoch": epoch }), idle);
+            }
+        });
+        ui.small("Only owners can restore deleted canvases. Restoration brings back their artwork and previous members.");
+        if app.session.worlds.trash.is_empty() {
+            ui.small("Trash is empty.");
+            return;
+        }
+        panels::inline_rows(ui, 3, app.session.worlds.trash.len(), |ui, index| {
+            let Some((canvas, name, epoch, deleted_at_ms)) =
+                app.session.worlds.trash.get(index).map(|item| (item.canvas, item.name.clone(), item.owner_epoch, item.deleted_at_ms))
+            else {
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Label::new(RichText::new(&name).strong()).selectable(false));
+                let deleted = crate::komaphone_time::format_unix_ms(deleted_at_ms);
+                let time_resp = ui.small(format!("Deleted {}", deleted.display));
+                if let Some(tooltip) = &deleted.tooltip {
+                    time_resp.on_hover_text(tooltip);
+                }
+                let response = ui.add_enabled(idle, egui::Button::new("Restore canvas and members"));
+                remember(ui, &format!("world.undelete.{}", canvas.as_str()), &response);
+                if response.clicked() && !app.ui.world.unfinished() {
+                    run(app, "komaphone.world.undelete", json!({ "canvas": canvas, "expected_epoch": epoch }));
+                }
+            });
+        });
+    });
+    remember(ui, "world.section.trash", &section.header_response);
+}
+
+fn accept_invitation_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens) {
+    let section = egui::CollapsingHeader::new("Join by invite code").id_salt("world-gallery-accept").default_open(false).show(ui, |ui| {
+        ui.add(egui::Label::new("Paste an invite code (ABCD-EFGH), komaphone:// link, or full JSON.").selectable(false));
+        let reveal_key = accept_reveal_id();
+        let mut revealed = ui.ctx().data(|d| d.get_temp::<bool>(reveal_key).unwrap_or(false));
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let toggle_label = if revealed { "Hide" } else { "Show" };
+                let toggle = ui.add(matte_secondary_button(tokens, toggle_label).min_size(vec2(0.0, 22.0)));
+                remember(ui, "world.invitation.reveal", &toggle);
+                if toggle.clicked() {
+                    revealed = !revealed;
+                    ui.ctx().data_mut(|d| d.insert_temp(reveal_key, revealed));
+                }
+                let field_w = ui.available_width().max(120.0);
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut app.ui.world.accept_code)
+                        .password(!revealed)
+                        .char_limit(MAX_INVITE_INPUT_CHARS)
+                        .desired_width(field_w)
+                        .hint_text("ABCD-EFGH or komaphone://join/..."),
+                );
+                remember(ui, "world.invitation", &input);
+            });
+        });
+        ui.horizontal(|ui| {
+            let preview_btn = ui.add_enabled(idle, matte_secondary_button(tokens, "Preview"));
+            remember(ui, "world.invitation.preview", &preview_btn);
+            if preview_btn.clicked() && !app.ui.world.unfinished() {
+                dispatch_preview_invite(app);
+            }
+            let accept_btn = ui.add_enabled(idle, matte_primary_button(tokens, "Accept"));
+            remember(ui, "world.invitation.accept", &accept_btn);
+            if accept_btn.clicked() && !app.ui.world.unfinished() {
+                dispatch_accept_invite(app);
+            }
+        });
+    });
+    remember(ui, "world.section.accept", &section.header_response);
+}
+
+fn dispatch_preview_invite(app: &mut PhotocraftApp) {
+    app.ui.world.message = None;
+    let trimmed = app.ui.world.accept_code.trim().to_owned();
+    if trimmed.is_empty() {
+        app.ui.world.message = Some("Enter an invite code or komaphone:// link.".into());
+    } else if trimmed.len() > MAX_INVITE_INPUT_CHARS {
+        app.ui.world.message = Some("Invitation is too long".into());
+    } else if crate::file_open::is_komaphone_uri(&trimmed) {
+        match crate::file_open::parse_komaphone_join_uri(&trimmed) {
+            Ok(join) => {
+                app.ui.world.pending_invite_endpoint = join.endpoint;
+                run(app, "komaphone.world.previewInvite", json!({ "code_or_token": join.code_or_token }));
+            }
+            Err(err) => app.ui.world.message = Some(err),
+        }
+    } else {
+        run(app, "komaphone.world.previewInvite", json!({ "code_or_token": trimmed }));
+    }
+}
+
+fn dispatch_accept_invite(app: &mut PhotocraftApp) {
+    app.ui.world.message = None;
+    let trimmed = app.ui.world.accept_code.trim().to_owned();
+    if trimmed.is_empty() {
+        app.ui.world.message = Some("Paste the complete invitation code.".into());
+    } else if trimmed.len() > MAX_INVITE_INPUT_CHARS {
+        app.ui.world.message = Some("Invitation is too long".into());
+    } else if trimmed.starts_with('{') {
+        match serde_json::from_str::<Value>(&trimmed) {
+            Ok(value) => {
+                run(app, "komaphone.world.accept", value);
+            }
+            Err(_) => app.ui.world.message = Some("Paste the complete invitation code.".into()),
+        }
+    } else if crate::file_open::is_komaphone_uri(&trimmed) {
+        match crate::file_open::parse_komaphone_join_uri(&trimmed) {
+            Ok(join) => {
+                app.ui.world.pending_invite_endpoint = join.endpoint;
+                run(app, "komaphone.world.previewInvite", json!({ "code_or_token": join.code_or_token }));
+            }
+            Err(err) => app.ui.world.message = Some(err),
+        }
+    } else {
+        run(app, "komaphone.world.previewInvite", json!({ "code_or_token": trimmed }));
+    }
+}
+
+fn share_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some((canvas_name, owner)) = app.session.worlds.active.as_ref().filter(|_| app.session.worlds.connected()).map(|active| {
+        let is_owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
+        (active.info.name.clone(), is_owner)
+    }) else {
+        app.ui.world.share_modal_open = false;
+        forget_rects(ctx, SHARE_UNIQUE_IDS);
+        return;
+    };
+
+    let tokens = Tokens::get(ctx);
+    let content = ctx.content_rect();
+    let modal_w = (content.width() - 48.0).clamp(280.0, 520.0);
+    let idle = !app.ui.world.has_stranded_draft();
+    let mut close_modal = false;
+
+    let modal_resp = egui::Modal::new(egui::Id::unique("world-share-modal")).frame(modal_frame(&tokens)).backdrop_color(tokens.scrim).show(ctx, |ui| {
+        ui.set_width((modal_w - 32.0).max(240.0));
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close_resp = ui.add(matte_secondary_button(&tokens, "Close").min_size(vec2(0.0, 24.0)));
+                remember(ui, "world.shareModal.close", &close_resp);
+                if close_resp.clicked() {
+                    close_modal = true;
+                }
+                let remaining = ui.available_width().max(40.0);
+                ui.allocate_ui_with_layout(vec2(remaining, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(egui::Label::new(RichText::new("Share & Members").font(crate::theme::semibold(15.5)).color(tokens.text)).selectable(false));
+                    ui.add(egui::Label::new(RichText::new(&canvas_name).size(12.5).color(tokens.text_dim)).truncate().selectable(false))
+                        .on_hover_text(&canvas_name);
+                });
+            });
+        });
+
+        crate::widgets::hairline(ui);
+
+        let labels_resp = ui
+            .checkbox(&mut app.ui.world.show_peer_labels, "Collaborator names")
+            .on_hover_text("Show or hide name labels above collaborator cursors and live previews (local view only)");
+        remember(ui, "world.peerLabels", &labels_resp);
+
+        crate::widgets::hairline(ui);
+        panels::invitations_section(app, ui, idle, owner);
+        crate::widgets::hairline(ui);
+        panels::members_section(app, ui, idle, owner);
+    });
+
+    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some();
+    if !blocked && (modal_resp.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
+        close_modal = true;
+    }
+    if close_modal {
+        app.ui.world.share_modal_open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{grid_columns, show};
+    use crate::PhotocraftApp;
+    use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+    use photocraft_engine::{
+        scene,
+        worlds::{Account, Canvas, Viewer},
+    };
+    use std::sync::Arc;
+
+    fn test_account() -> (scene::OwnerId, Account) {
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let account = Account { endpoint: "http://127.0.0.1:41234".into(), profile: owner, device: scene::shared::DeviceId::new(&"2".repeat(32)).unwrap() };
+        (owner, account)
+    }
+
+    fn summary(tag: &str, owner: scene::OwnerId, name: &str) -> scene::world_protocol::CanvasSummary {
+        scene::world_protocol::CanvasSummary {
+            canvas: scene::CanvasId::new(&tag.repeat(32)).unwrap(),
+            owner,
+            name: name.into(),
+            initial_name: name.into(),
+            revision: 3,
+            epoch: 1,
+            updated_ms: 0,
+            import_origin: None,
+        }
+    }
+
+    #[test]
+    fn gallery_grid_columns_and_modals_dismiss_on_escape() {
+        assert_eq!(grid_columns(724.0), 4);
+        assert_eq!(grid_columns(560.0), 3);
+        assert_eq!(grid_columns(360.0), 2);
+        assert_eq!(grid_columns(200.0), 1);
+        assert_eq!(grid_columns(0.0), 1);
+        assert_eq!(grid_columns(f32::NAN), 1);
+
+        let (owner, account) = test_account();
+        let first = summary("a", owner, "Studio Mural");
+        let second = summary("b", owner, "Weekend Sketchbook");
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.account = Some(account);
+        app.session.worlds.items = vec![first.clone(), second.clone()];
+        app.ui.world.open = true;
+        app.ui.world.canvas_gallery_open = true;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        for _ in 0..2 {
+            ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| show(&mut app, ui.ctx())).textures_delta.clear();
+        }
+        let r1 = crate::komaphone_workspace::control_rect(&ctx, &format!("world.open.{}", first.canvas.as_str())).unwrap();
+        let r2 = crate::komaphone_workspace::control_rect(&ctx, &format!("world.open.{}", second.canvas.as_str())).unwrap();
+        assert!(!r1.intersects(r2), "gallery cards must not overlap: {r1:?} vs {r2:?}");
+        let t1 = crate::komaphone_workspace::control_rect(&ctx, &format!("world.thumbnail.{}", first.canvas.as_str())).unwrap();
+        assert!((144.0..=160.0).contains(&t1.width()) && (90.0..=100.0).contains(&t1.height()), "expected 16:10 modal thumbnail without upscaling: {t1:?}");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.canvasGallery.close").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.section.restore").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.section.trash").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.section.accept").is_some());
+
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui.ctx()),
+        )
+        .textures_delta
+        .clear();
+        assert!(!app.ui.world.canvas_gallery_open);
+
+        let world = Arc::new(scene::shared::WorldState::new(first.canvas, owner, first.name.clone()).unwrap());
+        let first_canvas = first.canvas;
+        app.session.worlds.active = Some(Canvas {
+            info: first,
+            canonical: Arc::clone(&world),
+            display: world,
+            pending: 0,
+            viewer: Viewer { camera: scene::coordinates::home(first_canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
+            notice: None,
+        });
+        app.ui.world.share_modal_open = true;
+        for _ in 0..2 {
+            ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| show(&mut app, ui.ctx())).textures_delta.clear();
+        }
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.shareModal.close").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.peerLabels").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.people.refresh").is_some());
+
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui.ctx()),
+        )
+        .textures_delta
+        .clear();
+        assert!(!app.ui.world.share_modal_open);
+    }
+}

@@ -53,8 +53,8 @@ const SIMPLE_SIDEBAR_WIDTH: f32 = 268.0;
 const STUDIO_RAIL_WIDTH: f32 = 50.0;
 const STUDIO_OPTIONS_HEIGHT: f32 = 38.0;
 const STUDIO_SIDEBAR_WIDTH: f32 = 284.0;
-const WORLD_HEADER_HEIGHT: f32 = 42.0;
-const WORLD_TOOLBAR_HEIGHT: f32 = 62.0;
+const WORLD_HEADER_HEIGHT: f32 = 44.0;
+const WORLD_LEFT_RAIL_WIDTH: f32 = 44.0;
 
 const SOLO_HEADER_IDS: &[&str] = &[
     "workspace.home",
@@ -599,8 +599,8 @@ fn assert_mode_toggle_headers_at_size(size: Vec2) {
     assert_left_to_right(&harness.ctx, size, &party_ids, -0.05);
     assert_left_to_right(&harness.ctx, size, &["komaphone.mode.simple", "komaphone.mode.studio"], 0.0);
 
-    // 1c. Shared Canvas `world-heading` (collapsed + locked + hidden layers + long display name).
-    let (harness, _tmp) = build_harness(size, false, false, false, |app| {
+    // 1c. Shared Canvas `world-heading` (Option B 44 px header; collapsed dock + locked + hidden layers + long display name).
+    let (mut harness, _tmp) = build_harness(size, false, false, false, |app| {
         setup_world_canvas(
             app,
             WorldFixture {
@@ -614,24 +614,23 @@ fn assert_mode_toggle_headers_at_size(size: Vec2) {
             },
         );
     });
-    let world_ids = [
-        "world.home",
-        "world.activeName",
-        "world.return",
-        "world.local",
-        "world.peerLabels",
-        "world.activeLayerBadge",
-        "world.hiddenLayersBadge",
-        "komaphone.mode.toggle",
-        "account.pill",
-    ];
+    let world_ids = ["world.home", "world.canvasMenu", "world.syncPill", "komaphone.mode.toggle", "world.share", "account.pill"];
     for id in world_ids {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.top() >= 0.0 && r.bottom() <= WORLD_HEADER_HEIGHT + 0.5, "world `{id}` outside header at {size:?}: {r:?}");
         assert!(r.right() <= caption_left + 0.05, "world `{id}` hits captions at {size:?}: {r:?}");
     }
+    assert_eq!(require_rect(&harness.ctx, size, "world.activeName"), require_rect(&harness.ctx, size, "world.canvasMenu"));
     assert_left_to_right(&harness.ctx, size, &world_ids, -0.05);
     assert_left_to_right(&harness.ctx, size, &["komaphone.mode.simple", "komaphone.mode.studio"], 0.0);
+    // Active-layer quick popover lives in the bottom-right spatial HUD while the right dock is hidden.
+    let hud_layer = require_rect(&harness.ctx, size, "world.hud.layer");
+    assert_eq!(require_rect(&harness.ctx, size, "world.activeLayerBadge"), hud_layer);
+    assert!(hud_layer.top() > size.y * 0.5 && hud_layer.right() <= size.x, "world.hud.layer must sit in bottom-right HUD: {hud_layer:?}");
+    // Solo Drawing (`world.return`) and Local Canvases (`world.local`) live inside the Canvas Gallery modal (`world.canvasMenu`).
+    click_control(&mut harness, size, "world.canvasMenu");
+    require_rect(&harness.ctx, size, "world.return");
+    require_rect(&harness.ctx, size, "world.local");
 }
 
 #[test]
@@ -1178,9 +1177,10 @@ fn shared_canvas_wave3_parity_and_alt_right_drag_resize() {
         require_rect(&harness.ctx, size, id);
     }
     let draw_brush = require_rect(&harness.ctx, size, "world.drawing");
-    assert!((draw_brush.top() - (WORLD_HEADER_HEIGHT + WORLD_TOOLBAR_HEIGHT)).abs() < 0.5, "expected 62pt toolbar height, draw.top={}", draw_brush.top());
+    assert!((draw_brush.top() - WORLD_HEADER_HEIGHT).abs() <= 0.5, "expected 44pt header with zero stacked toolbar, draw.top={}", draw_brush.top());
+    assert!((draw_brush.left() - WORLD_LEFT_RAIL_WIDTH).abs() <= 0.5, "expected 44pt left tool rail, draw.left={}", draw_brush.left());
 
-    // 5b. Studio Mode exposes all 7 tools; Brush -> Blender keeps toolbar height constant at 62.0 pt (zero Row 3 jump).
+    // 5b. Studio Mode exposes all 7 tools; Brush -> Blender keeps canvas top constant at 44.0 pt and Blender presets on one floating pill row.
     click_control(&mut harness, size, "komaphone.mode.studio");
     assert!(harness.state().ui.komaphone.studio_mode);
     for id in WORLD_TOOL_IDS_SIMPLE.iter().copied().chain(["world.tool.blender"]) {
@@ -1189,11 +1189,14 @@ fn shared_canvas_wave3_parity_and_alt_right_drag_resize() {
     click_control(&mut harness, size, "world.tool.blender");
     assert_eq!(harness.state().ui.world.tool, WorldTool::Blender);
     let draw_blender = require_rect(&harness.ctx, size, "world.drawing");
-    assert!((draw_blender.top() - draw_brush.top()).abs() < 0.01, "World toolbar jumped on Blender: {draw_brush:?} vs {draw_blender:?}");
+    assert!((draw_blender.top() - draw_brush.top()).abs() < 0.01, "World canvas top jumped on Blender: {draw_brush:?} vs {draw_blender:?}");
 
+    let mut preset_top: Option<f32> = None;
     for id in WORLD_BLENDER_PRESET_IDS {
         let r = require_rect(&harness.ctx, size, id);
-        assert!(r.bottom() <= draw_blender.top() + 0.5, "inline preset `{id}` overflowed below toolbar: {r:?}");
+        assert!(r.top() >= draw_blender.top() && r.bottom() <= draw_blender.bottom(), "inline preset `{id}` outside floating canvas pill: {r:?}");
+        let row_y = *preset_top.get_or_insert(r.top());
+        assert!((r.top() - row_y).abs() < 0.5, "inline preset `{id}` wrapped onto a second row: {r:?} vs {row_y}");
     }
     require_rect(&harness.ctx, size, "world.blender.tune");
     for id in WORLD_BLENDER_TUNE_IDS {

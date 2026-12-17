@@ -873,6 +873,7 @@ fn qol009_ui_screenshots_and_controls() {
             session.tools.brush.smoothing.amount = 0.20;
             let mut app = PhotocraftApp::new(session, crate::Services::default());
             app.ui.komaphone.enabled = true;
+            app.ui.komaphone.studio_mode = true;
             app.ui.world.open = true;
             app.ui.tool = Tool::Brush;
             if let Some(state) = cc.wgpu_render_state.as_ref() {
@@ -892,8 +893,11 @@ fn qol009_ui_screenshots_and_controls() {
     harness.run_steps(4);
     assert!(harness.state().world_render.rendered_revision.is_some(), "shared canvas must finish GPU render");
 
-    // Verify all QOL-009 toolbar controls are exposed and visible in 1280×720.
+    // Verify all Option B Studio brush controls are exposed and visible in 1280×720
+    // (`world.smoothing` lives in F5 Brush Settings; `Colors` is now a right-dock tab).
     for control in [
+        "world.canvasMenu",
+        "world.syncPill",
         "world.tool.brush",
         "world.tool.pencil",
         "world.tool.eraser",
@@ -902,13 +906,14 @@ fn qol009_ui_screenshots_and_controls() {
         "world.opacity",
         "world.flow",
         "world.hardness",
-        "world.smoothing",
         "world.brush.presets",
         "world.brush.settings",
         "world.color",
         "world.color.swap",
         "world.color.bg",
-        "world.colors.panel",
+        "world.dock.tab.layers",
+        "world.dock.tab.colors",
+        "world.dock.tab.world",
         "world.lockWidth",
         "komaphone.world.undo",
         "komaphone.world.redo",
@@ -933,15 +938,23 @@ fn qol009_ui_screenshots_and_controls() {
     harness.state_mut().ui.brush_picker = None;
     harness.run_steps(2);
 
-    // 3. Open Colors popover by clicking the Colors toggle button.
-    egui_kittest::kittest::Queryable::get_by_label(&harness, "Colors").click();
-    harness.run_steps(4);
+    // 3. Switch the right dock to the Colors tab, capture, then return to Layers.
+    let click_control = |harness: &mut egui_kittest::Harness<'_, PhotocraftApp>, id: &str| {
+        let pos = crate::komaphone_workspace::control_rect(&harness.ctx, id).unwrap_or_else(|| panic!("missing {id}")).center();
+        harness.hover_at(pos);
+        harness.step();
+        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        harness.step();
+        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        harness.run_steps(4);
+    };
+    click_control(&mut harness, "world.dock.tab.colors");
+    assert_eq!(harness.state().ui.world.active_drawer, crate::komaphone_world::WorldDockTab::Colors);
     if let Some(dir) = &out_dir {
         harness.render().unwrap().save(dir.join("renders/06-ui-world-colors-popover.png")).unwrap();
     }
-    // Close Colors popover by clicking toggle button again.
-    egui_kittest::kittest::Queryable::get_by_label(&harness, "Colors").click();
-    harness.run_steps(2);
+    click_control(&mut harness, "world.dock.tab.layers");
+    assert_eq!(harness.state().ui.world.active_drawer, crate::komaphone_world::WorldDockTab::Layers);
 
     // 4. Open Brush Settings (F5) window alongside Shared Canvas.
     harness.state_mut().ui.panels.brush_settings = true;
