@@ -1252,19 +1252,29 @@ fn replay_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &Galler
                 app.ui.gallery.accumulator = 0.0;
             }
         }
-        let can_play = !selected_missing(manifest, app.ui.gallery.chain, app.ui.gallery.frame)
-            && app.session.gallery.replay.as_ref().is_some_and(|replay| replay.moments.len() > 1);
+        let missing = selected_missing(manifest, app.ui.gallery.chain, app.ui.gallery.frame);
+        let moment_count = app.session.gallery.replay.as_ref().map_or(0, |replay| replay.moments.len());
+        let can_play = !missing && moment_count > 1;
         let play_label = if app.ui.gallery.playing_replay { "Pause drawing" } else { "Play drawing" };
-        let response = ui.add_enabled(can_play, matte_secondary_button(tokens, play_label));
+        let disabled_tip = if missing {
+            "Missing submission — no drawing history"
+        } else if app.session.gallery.replay.is_none() {
+            "Loading drawing history…"
+        } else {
+            "Only one captured step — nothing to play back"
+        };
+        let response = ui.add_enabled(can_play, matte_secondary_button(tokens, play_label)).on_disabled_hover_text(disabled_tip);
         remember(ui, "gallery.replayPlay", &response);
         if response.clicked() {
-            if !app.ui.gallery.playing_replay
-                && app.session.gallery.replay.as_ref().is_some_and(|replay| app.ui.gallery.replay_step.saturating_add(1) >= replay.moments.len())
-            {
+            if !app.ui.gallery.playing_replay && app.ui.gallery.replay_step.saturating_add(1) >= moment_count {
                 app.ui.gallery.replay_step = 0;
             }
             app.ui.gallery.playing_replay = !app.ui.gallery.playing_replay;
             app.ui.gallery.accumulator = 0.0;
+            app.ui.gallery.last_time = ui.input(|input| input.time);
+            if app.ui.gallery.playing_replay {
+                ui.ctx().request_repaint();
+            }
         }
         let speed_label = ui.label(RichText::new("Speed").size(11.0).color(tokens.text_dim));
         let response = ui.add(egui::DragValue::new(&mut app.ui.gallery.replay_speed).range(0.25..=8.0).speed(0.25).suffix("×")).labelled_by(speed_label.id);
@@ -1307,6 +1317,10 @@ fn animation_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, frames: u8, to
             }
             app.ui.gallery.playing_animation = !app.ui.gallery.playing_animation;
             app.ui.gallery.accumulator = 0.0;
+            app.ui.gallery.last_time = ui.input(|input| input.time);
+            if app.ui.gallery.playing_animation {
+                ui.ctx().request_repaint();
+            }
         }
         let response =
             ui.add(egui::DragValue::new(&mut app.ui.gallery.frame).range(0..=frames.saturating_sub(1)).prefix("Frame ")).accessible_name("Animation frame");
@@ -1840,7 +1854,7 @@ fn storage(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
 fn tick(app: &mut PhotocraftApp, ui: &egui::Ui) {
     let now = ui.input(|input| input.time);
     let elapsed = now - app.ui.gallery.last_time;
-    let delta = if elapsed.is_finite() { elapsed.clamp(0.0, 604_800.0) } else { 0.0 };
+    let delta = if elapsed.is_finite() { elapsed.clamp(0.0, 1.0) } else { 0.0 };
     app.ui.gallery.last_time = now;
     let Some(manifest) = &app.session.gallery.active else {
         return;

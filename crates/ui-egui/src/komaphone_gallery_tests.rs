@@ -516,3 +516,27 @@ fn switching_gallery_creature_or_game_during_playback_resets_part_step_and_timer
     tick_at(&mut app, &ctx, 5.0);
     assert_eq!((app.ui.gallery.chain, app.ui.gallery.frame, app.ui.gallery.replay_step), (0, 0, 0));
 }
+
+#[test]
+fn play_after_long_idle_pause_does_not_skip_to_end() {
+    let mut app = app(true);
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
+    paint(&mut app, &ctx, 0.0, Vec::new());
+    click(&mut app, &ctx, "gallery.replayMode", 0.1);
+    paint(&mut app, &ctx, 0.2, Vec::new());
+
+    // Simulate sitting idle for 30 seconds before pressing Play drawing: must stay on step 0 and keep playing.
+    click(&mut app, &ctx, "gallery.replayPlay", 30.2);
+    assert!(app.ui.gallery.playing_replay, "Play drawing must not jump straight to the end on the click frame");
+    assert_eq!(app.ui.gallery.replay_step, 0);
+
+    // Same for non-looping finished animation playback after a long idle pause.
+    click(&mut app, &ctx, "gallery.finishedMode", 30.3);
+    app.ui.gallery.looping = false;
+    app.ui.gallery.frame = 0;
+    paint(&mut app, &ctx, 30.4, Vec::new());
+    click(&mut app, &ctx, "gallery.animationPlay", 60.4);
+    assert!(app.ui.gallery.playing_animation, "Play animation must not skip to the end on the click frame");
+    assert_eq!(app.ui.gallery.frame, 0);
+}

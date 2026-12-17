@@ -252,9 +252,13 @@ fn hero_quick_join(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: b
             if input_resp.changed() {
                 app.ui.komaphone.quick_join_error = None;
             }
-            if input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let focus_key = egui::Id::unique("home-quick-join-focused-prev");
+            let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+            if was_focused && input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submitted = true;
             }
+            let has_focus = input_resp.has_focus();
+            ui.ctx().data_mut(|d| d.insert_temp(focus_key, has_focus));
             let join_resp = primary_button_sized(ui, "Join", vec2(join_w, 28.0), tokens);
             remember(ui, "home.quickJoin.submit", &join_resp);
             if join_resp.clicked() {
@@ -1426,5 +1430,16 @@ mod tests {
             assert!(app.ui.world.pending_deep_link.is_none(), "Shared Canvases consumed pending_deep_link to preview invite");
             assert_eq!(app.ui.world.accept_code, "ABCD-EFGH");
         }
+    }
+
+    #[test]
+    fn open_home_clears_stale_quick_join_error() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.komaphone.home_open = false;
+        app.ui.komaphone.quick_join_error = Some("Paste an invite code or komaphone:// link to join.".into());
+        assert!(open_home(&mut app));
+        assert!(app.ui.komaphone.home_open);
+        assert!(app.ui.komaphone.quick_join_error.is_none());
     }
 }

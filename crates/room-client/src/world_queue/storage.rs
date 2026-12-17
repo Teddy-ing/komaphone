@@ -648,6 +648,16 @@ pub(super) fn migrate_from_legacy_snapshots(tx: &Transaction<'_>) -> Result<()> 
 
 /// Reconstruct `WorldState` from `canvas_heads` + latest `canvas_checkpoints` (when applicable) + tail `accepted_events`.
 pub(super) fn read_world(db: &Connection, scope: &str, canvas: CanvasId) -> Result<Option<WorldState>> {
+    read_world_with_options(db, scope, canvas, true)
+}
+
+/// Reconstruct `WorldState` from revision `0` when full `accepted_events` history is locally cached
+/// (`head.base_revision == 0`), skipping checkpoint fast-load so historical replay works offline.
+pub(super) fn read_world_full(db: &Connection, scope: &str, canvas: CanvasId) -> Result<Option<WorldState>> {
+    read_world_with_options(db, scope, canvas, false)
+}
+
+fn read_world_with_options(db: &Connection, scope: &str, canvas: CanvasId, prefer_checkpoint: bool) -> Result<Option<WorldState>> {
     let Some(head) = read_head(db, scope, canvas)? else {
         return Ok(None);
     };
@@ -657,8 +667,8 @@ pub(super) fn read_world(db: &Connection, scope: &str, canvas: CanvasId) -> Resu
             return Err(invalid("Cached canvas checkpoint disagrees with head; preserve recovery data"));
         }
         // Only start from checkpoint if either we don't have full history before it (`base_revision > 0`)
-        // OR the canvas is large enough (`revision >= LOCAL_CHECKPOINT_STRIDE`) that checkpoint fast-load is intended.
-        if head.base_revision > 0 || head.revision >= LOCAL_CHECKPOINT_STRIDE {
+        // OR fast-load is requested for a large canvas (`revision >= LOCAL_CHECKPOINT_STRIDE`).
+        if head.base_revision > 0 || (prefer_checkpoint && head.revision >= LOCAL_CHECKPOINT_STRIDE) {
             let rev = ckpt.revision;
             (WorldState::from_checkpoint(ckpt).map_err(|e| invalid(&e.to_string()))?, ckpt_chain, rev)
         } else {
@@ -1293,6 +1303,91 @@ pub(super) fn publish_checkpoint(tx: &Transaction<'_>, lease: &Activation, info:
     let (ckpt, world) = verify_and_decode_checkpoint(info, ckpt_ref, &compressed)?;
     commit_verified_checkpoint(tx, lease, info, ckpt_ref, &compressed, &ckpt)?;
     Ok(world)
+}
+
+/// Verify and persist fetched pre-checkpoint events (`1..=head.base_revision`) for a
+/// checkpoint-backed canvas so historical review replay can run locally without re-downloading.
+/// Retains the cached checkpoint for subsequent fast opens.
+pub(super) fn backfill_prefix_events(tx: &Transaction<'_>, lease: &Activation, canvas: CanvasId, events: &[AcceptedOp]) -> Result<()> {
+    let Some(mut head) = read_head(tx, &lease.key, canvas)? else {
+        return Err(invalid("Canvas head missing for history backfill"));
+    };
+    let base = head.base_revision;
+    if base == 0 {
+        return Ok(());
+    }
+    if events.len() as u64 != base {
+        return Err(invalid("Fetched canvas history is incomplete"));
+    }
+    let Some((ckpt, ckpt_chain)) = load_latest_local_checkpoint(tx, &lease.key, canvas, base)? else {
+        return Err(invalid("Missing cached canvas checkpoint for history backfill"));
+    };
+    if ckpt.revision != base {
+        return Err(invalid("Cached canvas checkpoint does not match base revision"));
+    }
+    let mut prefix_world = WorldState::with_limits(canvas, head.owner, head.initial_name.clone(), head.limits).map_err(|e| invalid(&e.to_string()))?;
+    prefix_world.import_origin = head.import_origin.clone();
+    let mut prefix_chain = chain_hash_init(canvas, head.owner, &head.initial_name);
+    for (idx, event) in events.iter().enumerate() {
+        let expected = (idx as u64).checked_add(1).ok_or_else(|| invalid("Canvas revision overflow"))?;
+        if event.revision != expected || event.op.canvas != canvas {
+            return Err(invalid("Fetched canvas history is out of order or mismatched"));
+        }
+        let json = serde_json::to_vec(event).map_err(|_| invalid("Canvas event encoding"))?;
+        if json.len() > MAX_EVENT_BYTES {
+            return Err(invalid("Canvas event exceeds limit"));
+        }
+        prefix_chain = chain_hash_step(&prefix_chain, expected, &hash(&json));
+        prefix_world.apply(event).map_err(|e| invalid(&e.to_string()))?;
+    }
+    let prefix_state_hash = prefix_world.to_checkpoint().state_hash().map_err(|e| invalid(&e.to_string()))?;
+    let ckpt_state_hash = ckpt.state_hash().map_err(|e| invalid(&e.to_string()))?;
+    if prefix_state_hash != ckpt_state_hash || prefix_world.name != ckpt.name || prefix_world.schema != ckpt.schema {
+        return Err(invalid("Fetched canvas history disagrees with cached checkpoint state"));
+    }
+    if prefix_chain != ckpt_chain {
+        if ckpt_chain != ckpt_state_hash {
+            return Err(invalid("Fetched canvas history disagrees with cached checkpoint chain hash"));
+        }
+        tx.execute(
+            "UPDATE canvas_checkpoints SET chain_hash=?3 WHERE scope=?1 AND canvas=?2 AND revision=?4",
+            params![lease.key, canvas.as_str(), &prefix_chain, integer(base)?],
+        )
+        .map_err(sql)?;
+        let mut full_chain = prefix_chain;
+        let mut expected = base;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT revision,CAST(substr(CAST(event_hash AS BLOB),1,65) AS TEXT) \
+                     FROM accepted_events WHERE scope=?1 AND canvas=?2 AND revision>?3 ORDER BY revision",
+                )
+                .map_err(sql)?;
+            let mut rows = stmt.query(params![lease.key, canvas.as_str(), integer(base)?]).map_err(sql)?;
+            while let Some(row) = rows.next().map_err(sql)? {
+                let rev = read_u64(row, 0).map_err(sql)?;
+                let next_rev = expected.checked_add(1).ok_or_else(|| invalid("Canvas revision overflow"))?;
+                let ev_hash: String = row.get(1).map_err(sql)?;
+                if rev != next_rev || !is_hex64(&ev_hash) {
+                    return Err(invalid("Cached tail canvas events have a gap or invalid hash"));
+                }
+                full_chain = chain_hash_step(&full_chain, rev, &ev_hash);
+                expected = rev;
+            }
+        }
+        if expected != head.revision {
+            return Err(invalid("Cached tail canvas events do not reach head revision"));
+        }
+        head.chain_hash = full_chain;
+    }
+    tx.execute("DELETE FROM accepted_events WHERE scope=?1 AND canvas=?2 AND revision<=?3", params![lease.key, canvas.as_str(), integer(base)?])
+        .map_err(sql)?;
+    for event in events {
+        insert_accepted_event(tx, &lease.key, canvas, event)?;
+    }
+    head.base_revision = 0;
+    write_head(tx, &lease.key, &head)?;
+    Ok(())
 }
 
 /// Used by `relocation.rs` to verify destination scope has no v4 rows.

@@ -8,7 +8,7 @@ use scene::shared::{
 pub(crate) struct Highlights {
     pub(crate) author: Option<scene::OwnerId>,
     pub(crate) include_own: bool,
-    key: Option<(CanvasId, u64, u64, Option<scene::OwnerId>, bool)>,
+    key: Option<(CanvasId, u64, u64, Option<scene::OwnerId>, bool, bool)>,
     page: Vec<Change>,
     scanned: u64,
     pub stroke: Option<StrokeId>,
@@ -35,12 +35,20 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, interval: &Interv
         }
     });
     ui.checkbox(&mut app.ui.world.highlights.include_own, "Include my changes");
-    let key = (canvas, interval.start_exclusive, interval.end_inclusive, app.ui.world.highlights.author, app.ui.world.highlights.include_own);
+    let has_full_history = app.session.worlds.active.as_ref().is_some_and(|a| a.canonical.has_full_history());
+    let key = (canvas, interval.start_exclusive, interval.end_inclusive, app.ui.world.highlights.author, app.ui.world.highlights.include_own, has_full_history);
     if app.ui.world.highlights.key != Some(key) {
         app.ui.world.highlights.key = Some(key);
         app.ui.world.highlights.stroke = None;
         app.ui.world.highlights.media = None;
-        load(app, interval.start_exclusive);
+        app.ui.world.highlights.page.clear();
+        app.ui.world.highlights.scanned = interval.start_exclusive;
+        if has_full_history {
+            load(app, interval.start_exclusive);
+        }
+    }
+    if !has_full_history {
+        return;
     }
     for change in app.ui.world.highlights.page.clone() {
         let author = super::panels::credit_name(app, change.author);

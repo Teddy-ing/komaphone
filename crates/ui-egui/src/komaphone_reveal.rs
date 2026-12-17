@@ -843,7 +843,14 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let can_play = !is_missing && moment_count > 1;
-                let play_resp = play_pause_button(ui, local.replay_playing, can_play, tokens);
+                let disabled_tip = if is_missing {
+                    "Missing submission — no drawing history"
+                } else if replay_snapshot.is_none() {
+                    "Loading drawing history…"
+                } else {
+                    "Only one captured step — nothing to play back"
+                };
+                let play_resp = play_pause_button(ui, local.replay_playing, can_play, tokens).on_disabled_hover_text(disabled_tip);
                 remember(ui, "reveal.replay.play", &play_resp);
                 if play_resp.clicked() {
                     if !local.replay_playing && local.replay_step.saturating_add(1) >= moment_count {
@@ -851,6 +858,10 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
                     }
                     local.replay_playing = !local.replay_playing;
                     local.replay_accum_ms = 0.0;
+                    local.replay_last_time = Some(ui.input(|input| input.time));
+                    if local.replay_playing {
+                        ui.ctx().request_repaint();
+                    }
                 }
 
                 let slider = ui.add_enabled(
@@ -1429,5 +1440,63 @@ mod tests {
         crate::komaphone_gallery::prune_textures(&app, &ctx);
         let handle_reloaded = preview_texture(&app, &ctx).expect("preview texture recreated after prune");
         assert_ne!(handle_before.id(), handle_reloaded.id(), "prune_textures must release gallery-preview once timelapse closes");
+    }
+
+    #[test]
+    fn reveal_timelapse_play_click_requests_immediate_repaint_without_jumping() {
+        use photocraft_engine::gallery_media::{ReplayInfo, ReplayMoment};
+        use photocraft_engine::party::gallery::GalleryManifest;
+        use std::sync::Arc;
+
+        let mut app = fixture_app(Mode::Animation { rotations: 1 });
+        let room = app.session.rooms.status.room.clone().unwrap();
+        let game = first_reveal_game(&room).unwrap();
+        let entry_id = ProjectId::new(game.as_str()).unwrap();
+        let actor = room.members[0].participant.id;
+        let mut manifest = GalleryManifest::from_reveal(entry_id, &room, actor, "2026-12-16T00:00:00Z".into()).unwrap();
+        if let GalleryContent::Game { room: ref mut r } = manifest.content {
+            r.reveal.clear();
+        }
+        app.session.gallery.active = Some(Arc::new(manifest));
+        app.session.gallery.replay = Some(ReplayInfo {
+            duration_ms: 300,
+            moments: (0..4).map(|i| ReplayMoment { revision: i + 1, elapsed_ms: i * 100, kind: "resolved".into(), command: "paint.stroke".into() }).collect(),
+            baseline_only: false,
+            missing: false,
+        });
+        let mut local = RevealLocalState::default();
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let size = vec2(1280.0, 720.0);
+        let tokens = Tokens::for_kind(ThemeKind::Pro);
+        let mut step = |time: f64, events: Vec<Event>| {
+            let mut out =
+                ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(time), events, ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tokens.canvas)).show(ui, |ui| {
+                        show_inline_replay(&mut app, ui, &room, entry_id, &mut local, &tokens);
+                    });
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let _ = step(0.0, vec![]);
+        let _ = step(0.05, vec![]);
+        let play_pos = control_rect(&ctx, "reveal.replay.play").expect("reveal.replay.play").center();
+
+        // Simulate sitting idle until t = 12.0s before clicking Play: must start playing at step 0 and request an immediate repaint.
+        let _ = step(
+            12.0,
+            vec![
+                Event::PointerMoved(play_pos),
+                Event::PointerButton { pos: play_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+        );
+        let release = step(12.05, vec![Event::PointerButton { pos: play_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(local.replay_playing, "clicking Play must enable replay_playing (missing={})", selected_entry_missing(&app, 0, 0));
+        assert_eq!(local.replay_step, 0, "clicking Play after idle pause must not skip past step 0");
+        assert_eq!(local.replay_last_time, Some(12.05), "clicking Play must anchor replay_last_time to the click frame");
+        let repaint_delay = release.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+        assert_eq!(repaint_delay, Some(std::time::Duration::ZERO), "clicking Play must schedule an immediate repaint");
     }
 }

@@ -1,7 +1,7 @@
 //! Full-window private Party Game lobby and presentation. All room mutations use the engine
 //! command seam. Styled in Krita 5's matte neutral grammar via [`theme::Tokens`].
 use crate::komaphone_account::{DEFAULT_ENDPOINT, sanitize_endpoint_display, semantic_emerald};
-use crate::komaphone_workspace::{forget_rects, remember};
+use crate::komaphone_workspace::{forget_rect, forget_rects, remember};
 use crate::{PhotocraftApp, theme::Tokens};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use photocraft_engine::party::Mode;
@@ -17,6 +17,7 @@ const MAX_CONTENT_WIDTH: f32 = 1040.0;
 const LOBBY_CONTROL_IDS: &[&str] = &[
     "rooms.home",
     "rooms.workroom",
+    "rooms.returnToGame",
     "workspace.return",
     "rooms.join.link",
     "rooms.join.linkSubmit",
@@ -342,7 +343,13 @@ pub fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                     }
                     ui.label(RichText::new("Party Game").strong().size(15.0).color(tokens.text));
                     ui.add_space(4.0);
-                    let solo_btn = secondary_button(ui, "Solo Drawing", &tokens).on_hover_text("Return to Solo Drawing with your open drawings");
+                    let in_active_round = app.session.rooms.status.room.as_ref().is_some_and(|room| matches!(room.phase, Phase::Drawing | Phase::Transfer));
+                    let (back_label, back_tip) = if in_active_round {
+                        ("Return to game", "Return to your active party game round")
+                    } else {
+                        ("Solo Drawing", "Return to Solo Drawing with your open drawings")
+                    };
+                    let solo_btn = secondary_button(ui, back_label, &tokens).on_hover_text(back_tip);
                     remember(ui, "workspace.return", &solo_btn);
                     remember(ui, "rooms.workroom", &solo_btn);
                     if solo_btn.clicked() {
@@ -1088,6 +1095,7 @@ fn game_phase_card(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, modera
 
 fn phase_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, inner_w: f32, tokens: &Tokens) {
     if room.phase == Phase::Lobby {
+        forget_rect(ui.ctx(), "rooms.returnToGame");
         lobby_controls(app, ui, room, moderator, inner_w, tokens);
         return;
     }
@@ -1095,6 +1103,7 @@ fn phase_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderat
     if matches!(room.phase, Phase::Drawing | Phase::Transfer) {
         drawing_controls(app, ui, room, moderator, tokens);
     } else {
+        forget_rect(ui.ctx(), "rooms.returnToGame");
         ui.label(
             RichText::new(if room.phase == Phase::Reveal { "Everyone's drawings are ready to view." } else { "This game has been archived." })
                 .size(12.5)
@@ -1181,6 +1190,7 @@ fn drawing_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moder
             }
         });
         if !assignment.submitted {
+            forget_rect(ui.ctx(), "rooms.returnToGame");
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -1188,7 +1198,16 @@ fn drawing_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moder
                 let note = crate::komaphone_game_view::submission_note(app, room);
                 cmd_button(app, ui, "Submit Drawing", "komaphone.room.submit", json!({"note": note}), ButtonTone::Emerald, tokens);
             });
+        } else {
+            ui.add_space(10.0);
+            let back = primary_button(ui, "Return to waiting screen", tokens).on_hover_text("Return to the live round waiting screen");
+            remember(ui, "rooms.returnToGame", &back);
+            if back.clicked() {
+                crate::komaphone_workspace::open_workroom(app);
+            }
         }
+    } else {
+        forget_rect(ui.ctx(), "rooms.returnToGame");
     }
     ui.add_space(8.0);
     ui.scope(|ui| {
@@ -1863,5 +1882,47 @@ mod account_tests {
         assert!(h.query_by_label("Open assigned drawing").is_some());
         assert!(h.query_by_label("Submit Drawing").is_some());
         assert!(h.query_by_label("Submitted").is_none(), "must never fabricate per-peer submitted badges from MemberView");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn submitted_drawing_phase_offers_return_to_waiting_screen_and_closes_room() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.komaphone.home_open = true;
+        app.ui.rooms.open = true;
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": true, "pending": 0,
+            "endpoint": DEFAULT_ENDPOINT,
+            "profile": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"},
+            "room": {
+                "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "revision": 5, "epoch": 1, "phase": "drawing", "round": 1,
+                "mode": {"kind": "animation", "rotations": 2},
+                "timer_ms": null,
+                "moderator": "33333333333333333333333333333333",
+                "members": [
+                    {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": true},
+                    {"participant": {"id": "33333333333333333333333333333333", "device": "44444444444444444444444444444444", "display_name": "Alex"}, "connected": false, "ready": true}
+                ],
+                "waiting": [], "paused": null, "deadline_ms": null,
+                "assignment": {
+                    "assignment": {"id": {"game": "55555555555555555555555555555555", "chain": 0, "round": 1}, "player": "11111111111111111111111111111111", "project": "66666666666666666666666666666666"},
+                    "submitted": true,
+                    "reference": null
+                },
+                "reveal": []
+            }
+        }))
+        .unwrap();
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut PhotocraftApp| window(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Return to game").is_some(), "top bar should say Return to game during an active round");
+        assert!(h.query_by_label("Return to waiting screen").is_some());
+        h.get_by_label("Return to waiting screen").click();
+        h.run_steps(2);
+        assert!(!h.state().ui.rooms.open, "Return to waiting screen must close the room view");
+        assert!(!h.state().ui.komaphone.home_open, "Return to waiting screen must exit Home to the active round");
     }
 }

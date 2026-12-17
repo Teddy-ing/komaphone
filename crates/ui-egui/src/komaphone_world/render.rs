@@ -573,6 +573,15 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     if p.worker.is_none() {
         p.worker = Some(Worker::start()?);
     }
+    if cursor.is_some() && !active.canonical.has_full_history() {
+        // Wait for `world_ensure_full_history` to load/backfill events `1..=base_revision` instead
+        // of queuing a `replay_to` job that would fail with a checkpoint error.
+        p.prepare_error = None;
+        if app.session.worlds.world_history_loading(active_canvas_id) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        return Ok(None);
+    }
     // Always drain completed worker results BEFORE computing/issuing the next request so
     // unconsumed dirty rects are merged and absorbed in order.
     p.poll_worker(&key);

@@ -957,9 +957,9 @@ pub fn note_editor(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView) {
         app.ui.rooms.note_ack = saved.note.clone();
     }
     ui.separator();
-    ui.label("Note for the next artist (optional)");
+    let note_label = ui.label("Note for the next artist (optional)");
     let enabled = room.phase == Phase::Drawing && !assignment.submitted;
-    let response = ui.add_enabled(enabled, egui::TextEdit::multiline(&mut app.ui.rooms.note).desired_rows(2).char_limit(256));
+    let response = ui.add_enabled(enabled, egui::TextEdit::multiline(&mut app.ui.rooms.note).desired_rows(2).char_limit(256)).labelled_by(note_label.id);
     remember(ui, "komaphone.room.note", &response);
     let saved =
         app.session.rooms.status.note_draft.as_ref().is_some_and(|draft| draft.assignment == assignment.assignment.id && draft.note == app.ui.rooms.note);

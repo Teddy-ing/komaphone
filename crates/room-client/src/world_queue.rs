@@ -796,6 +796,19 @@ impl WorldOutbox {
         read_snapshot(&self.db, lease, canvas)
     }
 
+    pub fn load_full_snapshot(&self, lease: &Activation, canvas: CanvasId) -> Result<Option<WorldState>> {
+        active(&self.db, lease)?;
+        storage::read_world_full(&self.db, &lease.key, canvas)
+    }
+
+    pub fn backfill_prefix_events(&mut self, lease: &Activation, canvas: CanvasId, events: &[photocraft_scene::shared::AcceptedOp]) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+        active(&tx, lease)?;
+        storage::backfill_prefix_events(&tx, lease, canvas, events)?;
+        tx.commit().map_err(sql)?;
+        Ok(())
+    }
+
     /// Previously downloaded art stays discoverable offline for this exact
     /// account/writer. This directory is never a new service membership grant.
     pub fn cached_summaries(&self, lease: &Activation, after: Option<CanvasId>, limit: usize) -> Result<CachedCanvasPage> {

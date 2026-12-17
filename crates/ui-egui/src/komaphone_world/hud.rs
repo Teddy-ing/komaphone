@@ -763,8 +763,8 @@ fn simple_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
     forget_rect(ctx, "world.fill.antiAlias");
 
     let wtool = app.ui.world.tool;
-    let idle = !app.ui.world.unfinished();
     let visual_editing = !app.ui.world.has_stranded_draft() && !reviewing(app);
+    let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
     match wtool {
         WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender => {
             forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
@@ -789,8 +789,8 @@ fn simple_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
                     widgets::vline(ui, 18.0);
                     let locked = app.ui.world.tools.lock_width;
                     let toggled = paint_lock_width_toggle(ui, locked, visual_editing, tokens);
-                    commit_world_brush(app, ui.ctx(), &before, &brush, idle);
-                    sync_lock_width(app, idle, if toggled { !locked } else { locked }, toggled, size_changed);
+                    commit_world_brush(app, ui.ctx(), &before, &brush, brush_idle);
+                    sync_lock_width(app, brush_idle, if toggled { !locked } else { locked }, toggled, size_changed);
                 });
             });
             Some(rect)
@@ -827,7 +827,7 @@ fn simple_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
                 ui.horizontal(|ui| {
                     ui.set_height(CONTROL_HEIGHT);
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    line_options_row(app, ui, 88.0, ButtonState { selected: idle, enabled: visual_editing }, false, tokens);
+                    line_options_row(app, ui, 88.0, ButtonState { selected: brush_idle, enabled: visual_editing }, false, tokens);
                 });
             });
             Some(rect)
@@ -849,8 +849,8 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
         forget_line_controls(ctx);
         return;
     }
-    let idle = !app.ui.world.unfinished();
     let visual_editing = !app.ui.world.has_stranded_draft() && !reviewing(app);
+    let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
     let tight = canvas_rect.width() < 860.0;
     let preset_w = if tight { 86.0 } else { 124.0 };
     let slider_w = if tight { 72.0 } else { 84.0 };
@@ -870,13 +870,13 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
                     forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
                     forget_blender_controls(ctx);
                     forget_line_controls(ctx);
-                    studio_standard_brush_row(app, ui, preset_w, slider_w, ButtonState { selected: idle, enabled: visual_editing }, tokens);
+                    studio_standard_brush_row(app, ui, preset_w, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
                 }
                 WorldTool::Blender => {
                     forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
                     forget_rects(ctx, ["world.flow", "world.hardness"]);
                     forget_line_controls(ctx);
-                    studio_blender_row(app, ui, preset_w, slider_w, ButtonState { selected: idle, enabled: visual_editing }, tokens);
+                    studio_blender_row(app, ui, preset_w, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
                 }
                 WorldTool::Fill => {
                     forget_rects(ctx, BRUSH_VALUE_IDS.iter().chain(STUDIO_BRUSH_ONLY_IDS.iter()).copied());
@@ -887,7 +887,7 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
                 WorldTool::Line => {
                     forget_rects(ctx, STUDIO_BRUSH_ONLY_IDS.iter().chain(FILL_OPTION_IDS.iter()).copied());
                     forget_blender_controls(ctx);
-                    line_options_row(app, ui, slider_w, ButtonState { selected: idle, enabled: visual_editing }, true, tokens);
+                    line_options_row(app, ui, slider_w, ButtonState { selected: brush_idle, enabled: visual_editing }, true, tokens);
                 }
                 WorldTool::Eyedropper | WorldTool::Pan => {}
             }
@@ -1371,7 +1371,9 @@ fn size_control_with(
 }
 
 fn percent_field(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, visual_editing: bool) {
-    let mut pct = (value.clamp(0.0, 1.0) * 100.0).round();
+    // Keep fractional percent intact while scrubbing (`compact_value_field` uses `speed = 0.5`),
+    // otherwise 1 px/frame drags round right back to the previous integer every frame.
+    let mut pct = value.clamp(0.0, 1.0) * 100.0;
     let resp = ui.add_enabled_ui(visual_editing, |ui| widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", 44.0, 22.0).accessible_name(name)).inner;
     if resp.changed() {
         *value = (pct / 100.0).clamp(0.0, 1.0);
@@ -1771,22 +1773,31 @@ fn transport_pill(
 
 fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interval, state: ButtonState, dock_visible: bool, tokens: &Tokens) {
     let (idle, visual_idle) = (state.selected, state.enabled);
+    let has_full_history = app.session.worlds.active.as_ref().is_some_and(|a| a.canonical.has_full_history());
+    let loading_history = !has_full_history && app.session.worlds.active.as_ref().is_some_and(|a| app.session.worlds.world_history_loading(a.info.canvas));
     let review_color = if theme::contrast_ratio(tokens.text, tokens.card) >= 4.5 { tokens.text } else { tokens.accent_text };
     let review_label = ui.add(egui::Label::new(RichText::new("Review").strong().size(11.5).color(review_color)).selectable(false));
     let can_ctl = visual_idle && app.session.is_enabled("komaphone.world.review.control");
+    let can_step = can_ctl && has_full_history;
     let play_resp = paint_icon_button(
         ui,
         vec2(24.0, 24.0),
         if interval.playing { "pause" } else { "play" },
         12.0,
-        ButtonState { selected: false, enabled: can_ctl },
+        ButtonState { selected: false, enabled: can_step },
         tokens,
     );
-    let play_tip = if interval.playing { "Pause review playback" } else { "Play review playback" };
-    play_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_ctl, play_tip));
-    let play_resp = attach_tooltip(play_resp, play_tip, can_ctl);
+    let play_tip = if !has_full_history {
+        if loading_history { "Loading earlier history for review…" } else { "Load earlier history in the World panel to play back" }
+    } else if interval.playing {
+        "Pause review playback"
+    } else {
+        "Play review playback"
+    };
+    play_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_step, play_tip));
+    let play_resp = attach_tooltip(play_resp, play_tip, can_step);
     remember(ui, "world.transport.playPause", &play_resp);
-    if can_ctl && play_resp.clicked() && idle {
+    if can_step && play_resp.clicked() && idle {
         run(app, "komaphone.world.review.control", json!({"state": if interval.playing { "pause" } else { "play" }}));
     }
 
@@ -1794,16 +1805,16 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
     let scrub_resp = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = 96.0;
-            ui.add_enabled(visual_idle, egui::Slider::new(&mut pos, interval.start_exclusive..=interval.end_inclusive).show_value(false))
+            ui.add_enabled(visual_idle && has_full_history, egui::Slider::new(&mut pos, interval.start_exclusive..=interval.end_inclusive).show_value(false))
                 .labelled_by(review_label.id)
-                .on_hover_text("Scrub review playback")
+                .on_hover_text(if has_full_history { "Scrub review playback" } else { play_tip })
         })
         .inner;
     remember(ui, "world.transport.scrub", &scrub_resp);
     if !dock_visible {
         remember(ui, "world.review.scrub", &scrub_resp);
     }
-    if scrub_resp.changed() && idle {
+    if scrub_resp.changed() && idle && has_full_history {
         run(app, "komaphone.world.review.scrub", json!({"revision": pos}));
     }
 
@@ -1812,13 +1823,13 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
     ui.add(egui::Label::new(RichText::new(format!("{done}/{total}")).font(theme::mono(10.5)).color(tokens.text_dim)).selectable(false));
 
     let speed_label = format_speed(interval.speed);
-    let speed_resp = paint_pill_button(ui, &speed_label, false, can_ctl, tokens);
-    let speed_resp = attach_tooltip(speed_resp, "Cycle playback speed", can_ctl);
+    let speed_resp = paint_pill_button(ui, &speed_label, false, can_step, tokens);
+    let speed_resp = attach_tooltip(speed_resp, "Cycle playback speed", can_step);
     remember(ui, "world.transport.speed", &speed_resp);
     if !dock_visible {
         remember(ui, "world.review.speed", &speed_resp);
     }
-    if can_ctl && speed_resp.clicked() && idle {
+    if can_step && speed_resp.clicked() && idle {
         let next = next_review_speed(interval.speed);
         run(app, "komaphone.world.review.control", json!({"state": if interval.playing { "play" } else { "pause" }, "speed": next}));
     }
@@ -1996,8 +2007,8 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
     let tokens = Tokens::get(ctx);
     let accent = if is_local_notice { tokens.warning } else { tokens.danger };
     let icon_name = if is_local_notice { "info" } else { "triangle-alert" };
-    let max_w = (bounds.width() - 48.0).clamp(160.0, 520.0);
-    let text_max_w = (max_w - 56.0).max(80.0);
+    let max_w = (bounds.width() - 48.0).clamp(180.0, 560.0);
+    let text_max_w = (max_w - 60.0).max(80.0);
     let frame =
         Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, accent)).corner_radius(CornerRadius::same(CONTROL_RADIUS)).inner_margin(Margin::symmetric(8, 5));
     let mut dismiss = false;
@@ -2015,9 +2026,11 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (ir, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
                     icons::paint(ui, ir, icon_name, 13.0, accent);
-                    let galley = crate::tab_strip::elided(ui, &text, FontId::proportional(11.5), tokens.text, text_max_w);
-                    let (tr, label_resp) = ui.allocate_exact_size(vec2(galley.size().x, 18.0), Sense::hover());
-                    ui.painter().galley(pos2(tr.left(), tr.center().y - galley.size().y * 0.5), galley, tokens.text);
+                    let galley = ui.painter().layout(text.clone(), FontId::proportional(11.5), tokens.text, text_max_w);
+                    let text_size = vec2(galley.size().x.min(text_max_w), galley.size().y.max(18.0));
+                    let (tr, label_resp) = ui.allocate_exact_size(text_size, Sense::hover());
+                    let text_y = tr.center().y - galley.size().y * 0.5;
+                    ui.painter().galley(pos2(tr.left(), text_y), galley, tokens.text);
                     label_resp.on_hover_text(&text);
                     let x_resp = paint_icon_button(ui, vec2(18.0, 18.0), "x", 11.0, ButtonState { selected: false, enabled: true }, &tokens);
                     let x_resp = attach_tooltip(x_resp, "Dismiss", true);

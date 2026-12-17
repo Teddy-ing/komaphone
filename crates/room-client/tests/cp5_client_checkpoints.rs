@@ -1183,3 +1183,51 @@ fn worker_keeps_durable_local_ack_responsive_during_periodic_local_checkpoint_co
         let _ = std::fs::write(out_dir.join("client-periodic-local-checkpoint-bench.json"), serde_json::to_string_pretty(&rep).unwrap());
     }
 }
+
+#[test]
+fn backfill_prefix_events_and_load_full_snapshot_enable_historical_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let canvas = CanvasId::new(&hex(0xB101)).unwrap();
+    let owner = OwnerId::new(&hex(0xB102)).unwrap();
+    let dev = DeviceId::new(&hex(0xB103)).unwrap();
+    let (full_world, ckpt_ref, compressed) = build_world_with_checkpoint(canvas, owner, dev, 10, 14);
+    let prefix_events: Vec<AcceptedOp> = full_world.events_after(0, 10).unwrap().to_vec();
+    let tail_events: Vec<AcceptedOp> = full_world.events_after(10, 4).unwrap().to_vec();
+    let info = CanvasSummary {
+        canvas,
+        owner,
+        name: full_world.name.clone(),
+        initial_name: full_world.initial_name().to_owned(),
+        revision: 14,
+        epoch: 1,
+        updated_ms: 0,
+        import_origin: None,
+    };
+
+    let mut outbox = WorldOutbox::open(root.path().join("queue.db")).unwrap();
+    let scope = WorldScope::new("https://example.invalid", owner, dev).unwrap();
+    let lease = outbox.activate(scope).unwrap();
+    outbox.begin_checkpoint_stage(&lease, &ckpt_ref).unwrap();
+    outbox.stage_checkpoint_chunk(&lease, canvas, ckpt_ref.revision, ckpt_ref.compressed_sha256, 0, &compressed, ckpt_ref.compressed_bytes).unwrap();
+    outbox.publish_checkpoint(&lease, &info, &ckpt_ref).unwrap();
+    outbox.append_accepted_events(&lease, &info, &tail_events, None).unwrap();
+
+    let before = outbox.load_full_snapshot(&lease, canvas).unwrap().unwrap();
+    assert_eq!(before.base_revision(), 10);
+    assert!(before.replay_to(1).is_err(), "checkpoint-backed snapshot without prefix cannot replay_to(1)");
+
+    // Tampered prefix must be rejected without modifying base_revision.
+    let mut tampered = prefix_events.clone();
+    tampered[0].op.sequence = 9999;
+    assert!(outbox.backfill_prefix_events(&lease, canvas, &tampered).is_err());
+    assert_eq!(outbox.load_full_snapshot(&lease, canvas).unwrap().unwrap().base_revision(), 10);
+
+    // Valid prefix restores base_revision = 0 and enables replay_to(1..=14).
+    outbox.backfill_prefix_events(&lease, canvas, &prefix_events).unwrap();
+    let after = outbox.load_full_snapshot(&lease, canvas).unwrap().unwrap();
+    assert!(after.has_full_history());
+    assert_eq!(after.revision, 14);
+    assert_eq!(after.replay_to(1).unwrap().revision, 1);
+    assert_eq!(after.replay_to(10).unwrap().revision, 10);
+    assert_eq!(after.replay_to(14).unwrap().revision, 14);
+}

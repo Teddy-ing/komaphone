@@ -22,7 +22,7 @@ const DOCK_TABS: [(WorldDockTab, &str, &str); 3] = [
 
 const DOCK_TAB_IDS: [&str; 4] = ["world.dock.tab.layers", "world.dock.tab.colors", "world.dock.tab.world", "world.sidebar.toggle"];
 
-const ACTIVE_WORLD_SECTION_IDS: [&str; 25] = [
+const ACTIVE_WORLD_SECTION_IDS: [&str; 26] = [
     "world.section.bookmarks",
     "world.section.review",
     "world.section.tours",
@@ -39,6 +39,7 @@ const ACTIVE_WORLD_SECTION_IDS: [&str; 25] = [
     "world.export.archive",
     "world.review.speed",
     "world.review.scrub",
+    "world.review.loadHistory",
     "world.tour.scrub",
     "komaphone.world.rename",
     "komaphone.world.delete",
@@ -746,29 +747,62 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         return;
     };
     let available = active.canonical.revision;
-    ui.label(format!("First-visit baseline: revision {}", review.baseline_revision));
-    ui.label(format!("{} changes since your last review", available.saturating_sub(review.reviewed_revision)));
+    let canvas_id = active.info.canvas;
+    let has_full_history = active.canonical.has_full_history();
+    let base_revision = active.canonical.base_revision();
+    let loading_history = !has_full_history && app.session.worlds.world_history_loading(canvas_id);
+    ui.add(egui::Label::new(format!("First-visit baseline: revision {}", review.baseline_revision)).wrap());
+    ui.add(egui::Label::new(format!("{} changes since your last review", available.saturating_sub(review.reviewed_revision))).wrap());
     if let Some(interval) = review.interval {
-        let mut speed = interval.speed;
-        let response = ui.add(egui::Slider::new(&mut speed, 0.25..=8.0).logarithmic(true).text("Playback speed"));
-        remember(ui, "world.review.speed", &response);
-        if response.changed() {
-            run(app, "komaphone.world.review.control", json!({"state":if interval.playing{"play"}else{"pause"},"speed":speed}));
+        if !has_full_history {
+            if loading_history {
+                forget_rects(ui.ctx(), ["world.review.loadHistory"]);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add(egui::Label::new("Loading earlier history for review…").wrap());
+                });
+            } else {
+                ui.add(egui::Label::new(format!("Earlier history before revision {base_revision} is not loaded yet.")).wrap());
+                let retry = ui.add_enabled(idle, egui::Button::new("Load earlier history"));
+                remember(ui, "world.review.loadHistory", &retry);
+                if retry.clicked() && idle {
+                    app.ui.world.history_backfill_key = None;
+                    if let Err(error) = app.session.world_ensure_full_history(canvas_id) {
+                        app.ui.world.message = Some(error.to_string());
+                    }
+                }
+            }
+        } else {
+            forget_rects(ui.ctx(), ["world.review.loadHistory"]);
         }
-        let mut position = interval.position;
-        let response = ui.add(egui::Slider::new(&mut position, interval.start_exclusive..=interval.end_inclusive).text("Revision"));
-        remember(ui, "world.review.scrub", &response);
-        if response.changed() {
-            run(app, "komaphone.world.review.scrub", json!({"revision":position}));
-        }
-        ui.horizontal(|ui| {
+        // Keep slider + numeric value box inside the narrow right dock without clipping on the right.
+        let slider_w = (ui.available_width() - 62.0).clamp(56.0, 148.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_w;
+            let speed_label = ui.label("Playback speed");
+            let mut speed = interval.speed;
+            let response = ui.add_enabled(has_full_history, egui::Slider::new(&mut speed, 0.25..=8.0).logarithmic(true)).labelled_by(speed_label.id);
+            remember(ui, "world.review.speed", &response);
+            if response.changed() {
+                run(app, "komaphone.world.review.control", json!({"state":if interval.playing{"play"}else{"pause"},"speed":speed}));
+            }
+            let rev_label = ui.label("Revision");
+            let mut position = interval.position;
+            let response =
+                ui.add_enabled(has_full_history, egui::Slider::new(&mut position, interval.start_exclusive..=interval.end_inclusive)).labelled_by(rev_label.id);
+            remember(ui, "world.review.scrub", &response);
+            if response.changed() {
+                run(app, "komaphone.world.review.scrub", json!({"revision":position}));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             button(
                 app,
                 ui,
                 if interval.playing { "Pause" } else { "Play" },
                 "komaphone.world.review.control",
                 json!({"state":if interval.playing{"pause"}else{"play"}}),
-                idle,
+                idle && has_full_history,
             );
             button(app, ui, "Exit review", "komaphone.world.review.control", json!({"state":"cancel"}), idle);
         });
@@ -776,6 +810,7 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         ui.small("New changes arriving during playback stay unseen. Drawing resumes after you exit review.");
         super::review::show(app, ui, &interval);
     } else {
+        forget_rects(ui.ctx(), ["world.review.loadHistory"]);
         button(app, ui, "Review changes", "komaphone.world.review.begin", json!({}), idle);
     }
 }

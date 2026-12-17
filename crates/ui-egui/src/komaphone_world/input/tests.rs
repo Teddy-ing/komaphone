@@ -790,3 +790,165 @@ fn cst16_sample_visible_pixel_reuses_prepared_index() {
     let after = app.session.worlds.prepared_index_for(&display).expect("prepared index must remain cached");
     assert!(Arc::ptr_eq(&after, &expected_idx), "sample_visible_pixel must reuse prepared WorldSceneIndex instead of rebuilding WorldRenderer::new");
 }
+
+#[test]
+fn submitted_draft_without_pending_edits_becomes_stranded_after_error_clear() {
+    let (mut app, ctx, view) = fixture();
+    let rect = frame(&mut app, &ctx, &view, 0.0, vec![]);
+    let pos = rect.center();
+    frame(&mut app, &ctx, &view, 0.1, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+    if let Some(draft) = app.ui.world.draft.as_mut() {
+        draft.drawing = false;
+        draft.submitted = true;
+    }
+    app.session.worlds.error = None;
+    assert!(!app.session.worlds.has_pending_edits());
+
+    ctx.run_ui(egui::RawInput { time: Some(0.2), ..Default::default() }, |ui| super::super::sync(&mut app, ui)).textures_delta.clear();
+    assert!(!app.ui.world.draft.as_ref().unwrap().submitted, "orphaned submitted draft must drop submitted flag");
+    assert!(app.ui.world.has_stranded_draft(), "orphaned submitted draft must surface as stranded instead of wedging silently");
+}
+
+#[test]
+fn studio_brush_controls_commit_during_submitted_draft_and_slow_opacity_scrub() {
+    let (mut app, ctx, view) = fixture();
+    app.ui.komaphone.studio_mode = true;
+    app.ui.world.tool = super::super::WorldTool::Brush;
+    app.run("tools.setBrush", json!({"brush": {"size": 30.0, "opacity": 1.0}})).unwrap();
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 260.0)));
+
+    // Put a draft in the brief in-flight `submitted` state (not drawing, not stranded).
+    let rect = frame(&mut app, &ctx, &view, 0.0, vec![]);
+    let c = rect.center();
+    frame(&mut app, &ctx, &view, 0.05, vec![egui::Event::PointerMoved(c), button(c, true)]);
+    frame(&mut app, &ctx, &view, 0.07, vec![button(c, false)]);
+    if let Some(draft) = app.ui.world.draft.as_mut() {
+        draft.drawing = false;
+        draft.submitted = true;
+    }
+
+    for t in [0.1, 0.15] {
+        ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(t), ..Default::default() }, |ui| super::super::toolbar(&mut app, ui))
+            .textures_delta
+            .clear();
+    }
+    let width_rect = crate::komaphone_workspace::control_rect(&ctx, "world.width").expect("world.width rect");
+    let slider_mid = egui::pos2(width_rect.left() + 42.0, width_rect.center().y);
+    let slider_left = egui::pos2(width_rect.left() + 2.0, width_rect.center().y);
+    for (t, events) in [
+        (0.2, vec![egui::Event::PointerMoved(slider_mid), button(slider_mid, true)]),
+        (0.25, vec![egui::Event::PointerMoved(slider_left)]),
+        (0.3, vec![button(slider_left, false)]),
+        (0.35, vec![]),
+    ] {
+        ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(t), events, ..Default::default() }, |ui| super::super::toolbar(&mut app, ui))
+            .textures_delta
+            .clear();
+    }
+    assert!(app.session.tools.brush.size < 5.0, "size drag must commit instead of snapping back to 30, got {}", app.session.tools.brush.size);
+
+    // Preset dropdown must also open instead of silently ignoring clicks during submitted draft.
+    let preset_pos = crate::komaphone_workspace::control_rect(&ctx, "world.brush.preset").expect("world.brush.preset").center();
+    for (t, pressed) in [(0.4, true), (0.45, false)] {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: screen,
+                time: Some(t),
+                events: vec![egui::Event::PointerMoved(preset_pos), button(preset_pos, pressed)],
+                ..Default::default()
+            },
+            |ui| super::super::toolbar(&mut app, ui),
+        )
+        .textures_delta
+        .clear();
+    }
+    assert!(app.ui.brush_picker.is_some(), "preset dropdown must open during submitted draft");
+    app.ui.brush_picker = None;
+
+    // Slow 1 px/frame opacity drag (speed = 0.5) must decrease opacity instead of rounding 99.5% back to 100%.
+    app.ui.world.draft = None;
+    let opac_pos = crate::komaphone_workspace::control_rect(&ctx, "world.opacity").expect("world.opacity").center();
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: screen,
+            time: Some(0.5),
+            events: vec![egui::Event::PointerMoved(opac_pos), button(opac_pos, true)],
+            ..Default::default()
+        },
+        |ui| super::super::toolbar(&mut app, ui),
+    )
+    .textures_delta
+    .clear();
+    for step in 1..=12 {
+        let p = egui::pos2(opac_pos.x - step as f32, opac_pos.y);
+        ctx.run_ui(
+            egui::RawInput { screen_rect: screen, time: Some(0.5 + step as f64 * 0.02), events: vec![egui::Event::PointerMoved(p)], ..Default::default() },
+            |ui| super::super::toolbar(&mut app, ui),
+        )
+        .textures_delta
+        .clear();
+    }
+    ctx.run_ui(
+        egui::RawInput { screen_rect: screen, time: Some(0.8), events: vec![button(egui::pos2(opac_pos.x - 12.0, opac_pos.y), false)], ..Default::default() },
+        |ui| super::super::toolbar(&mut app, ui),
+    )
+    .textures_delta
+    .clear();
+    assert!(app.session.tools.brush.opacity < 0.99, "1 px/frame opacity scrub must move below 1.0, got {}", app.session.tools.brush.opacity);
+}
+
+#[test]
+fn right_dock_review_sliders_fit_without_clipping_and_checkpoint_review_has_no_raw_error() {
+    use photocraft_engine::scene::shared::review::{Interval, ReviewState};
+    let (mut app, ctx, _view) = fixture();
+    let (cid, owner) = {
+        let active = app.session.worlds.active.as_ref().unwrap();
+        (active.info.canvas, active.info.owner)
+    };
+    app.ui.komaphone.studio_mode = true;
+    app.ui.world.open = true;
+    app.ui.world.sidebar_collapsed = false;
+    app.ui.world.active_drawer = super::super::WorldDockTab::World;
+    {
+        let active = app.session.worlds.active.as_mut().unwrap();
+        let mut world = (*active.canonical).clone();
+        let op = photocraft_engine::scene::shared::WorldOp {
+            id: photocraft_engine::scene::shared::OpId::new(&"aa".repeat(16)).unwrap(),
+            canvas: cid,
+            author: owner,
+            device: app.session.worlds.account.as_ref().unwrap().device,
+            sequence: 1,
+            authority_epoch: 1,
+            action: photocraft_engine::scene::shared::Edit::Rename { name: "Renamed".into(), expected_revision: 0 },
+        };
+        world.apply(&photocraft_engine::scene::shared::AcceptedOp { revision: 1, op }).unwrap();
+        let ckpt_world = photocraft_engine::scene::shared::WorldState::from_checkpoint(world.to_checkpoint()).unwrap();
+        active.info.name = "Renamed".into();
+        active.info.revision = 1;
+        active.canonical = Arc::new(ckpt_world.clone());
+        active.display = Arc::new(ckpt_world);
+        active.viewer.review = Some(ReviewState {
+            canvas: cid,
+            viewer: owner,
+            baseline_revision: 0,
+            reviewed_revision: 0,
+            interval: Some(Interval { start_exclusive: 0, end_inclusive: 1, position: 1, playing: false, speed: 1.0, fractional_ms: 0.0 }),
+        });
+    }
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.1), ..Default::default() }, |ui| {
+        super::super::panels::right_dock(&mut app, ui);
+    })
+    .textures_delta
+    .clear();
+    let speed_r = crate::komaphone_workspace::control_rect(&ctx, "world.review.speed").expect("world.review.speed");
+    let scrub_r = crate::komaphone_workspace::control_rect(&ctx, "world.review.scrub").expect("world.review.scrub");
+    assert!(speed_r.right() <= 1280.0 - 4.0, "Playback speed slider clipped right edge: {speed_r:?}");
+    assert!(scrub_r.right() <= 1280.0 - 4.0, "Revision slider clipped right edge: {scrub_r:?}");
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.loadHistory").is_some(), "Load earlier history button must appear");
+    assert!(
+        !app.ui.world.message.as_deref().unwrap_or_default().contains("Invalid shared canvas value"),
+        "must not surface raw checkpoint replay error: {:?}",
+        app.ui.world.message
+    );
+}

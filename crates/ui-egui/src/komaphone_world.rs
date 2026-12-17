@@ -234,6 +234,8 @@ pub struct WorldUi {
     retained_visual_drafts: Vec<RetainedVisualDraft>,
     #[serde(skip)]
     pub(crate) cursor_toast: Option<(String, egui::Pos2, web_time::Instant)>,
+    #[serde(skip)]
+    pub(crate) history_backfill_key: Option<(u64, CanvasId, u64)>,
 }
 
 impl std::fmt::Debug for WorldUi {
@@ -312,6 +314,7 @@ impl Default for WorldUi {
             layer_opacity_drag: None,
             retained_visual_drafts: Vec::new(),
             cursor_toast: None,
+            history_backfill_key: None,
         }
     }
 }
@@ -356,6 +359,10 @@ pub(crate) struct DrawingSnapshot {
 impl WorldUi {
     pub(crate) fn unfinished(&self) -> bool {
         self.draft.is_some() || self.blender_active || self.line_draft.is_some()
+    }
+    /// True only while the pointer is actively extending an unsubmitted stroke, blender pass, or line.
+    pub(crate) fn is_actively_drawing(&self) -> bool {
+        self.is_drawing_draft() || self.blender_active || self.line_draft.is_some()
     }
     /// True only when an unfinished stroke is stranded (interrupted or failed
     /// to save) rather than actively being drawn or briefly awaiting its local
@@ -814,6 +821,27 @@ fn sync_pending_state(app: &mut PhotocraftApp) {
     }
 }
 
+fn sync_review_history_backfill(app: &mut PhotocraftApp, ui: &egui::Ui) {
+    let review_history_needed = app.session.worlds.active.as_ref().and_then(|active| {
+        let interval = active.viewer.review.as_ref()?.interval.as_ref()?;
+        (!active.canonical.has_full_history()).then_some((app.session.worlds.activation, active.info.canvas, interval.end_inclusive))
+    });
+    if let Some(key @ (_, canvas, _)) = review_history_needed {
+        if app.ui.world.history_backfill_key != Some(key) && !app.session.worlds.worker_stopped() {
+            app.ui.world.history_backfill_key = Some(key);
+            if let Err(error) = app.session.world_ensure_full_history(canvas) {
+                app.ui.world.message = Some(error.to_string());
+            }
+        }
+        if app.session.worlds.world_history_loading(canvas) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    } else if app.session.worlds.active.as_ref().is_none_or(|a| a.canonical.has_full_history() || a.viewer.review.as_ref().is_none_or(|r| r.interval.is_none()))
+    {
+        app.ui.world.history_backfill_key = None;
+    }
+}
+
 fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     sync_pending_state(app);
     #[cfg(not(target_arch = "wasm32"))]
@@ -844,6 +872,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.ui.world.tour_edit = None;
         app.ui.world.export_tour = None;
         app.ui.world.highlights = Default::default();
+        app.ui.world.history_backfill_key = None;
         if selected.is_some() {
             run(app, "komaphone.world.members", json!({}));
             run(app, "komaphone.world.people", json!({}));
@@ -872,10 +901,14 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
                     app.ui.world.retained_visual_drafts.push(RetainedVisualDraft { scope_gen: cur_scope_gen, draft: taken });
                 }
             }
-        } else if !app.session.worlds.busy()
-            && (app.session.worlds.error.is_some() || app.session.worlds.worker_stopped())
-            && let Some(draft) = app.ui.world.draft.as_mut()
+        } else if let Some(draft) = app.ui.world.draft.as_mut()
+            && draft.submitted
+            && !draft.drawing
+            && (!app.session.worlds.has_pending_edits() || app.session.worlds.worker_stopped())
         {
+            // No local edit remains in flight (and the stroke wasn't recorded in `durable_strokes`
+            // or `display`), so even if a subsequent `Event::State` cleared `worlds.error`, drop
+            // `submitted` so the draft surfaces honestly as stranded instead of wedging silently.
             draft.submitted = false;
         }
     }
@@ -922,6 +955,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
             app.ui.world.message = Some(error.to_string());
         }
     }
+    sync_review_history_backfill(app, ui);
     let review_interval = app.session.worlds.active.as_ref().and_then(|active| active.viewer.review.as_ref()).and_then(|review| review.interval.as_ref());
     #[cfg(not(target_arch = "wasm32"))]
     let review_ready = review_interval.is_some_and(|interval| app.world_render.review_settled_for(interval.end_inclusive, interval.position));

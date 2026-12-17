@@ -8,7 +8,7 @@ use crate::{
 };
 use photocraft_scene::{
     CanvasId, LAYER_COUNT, OwnerId,
-    shared::{DeviceId, Edit, MAX_PATCH_RGBA_BYTES, OpId, PatchId, RasterPatch, WorldOp, WorldState, media::AssetHash},
+    shared::{AcceptedOp, DeviceId, Edit, MAX_PATCH_RGBA_BYTES, OpId, PatchId, RasterPatch, WorldOp, WorldState, media::AssetHash},
     world_protocol::{self as wire, Action, Response},
 };
 use std::{
@@ -117,6 +117,7 @@ pub enum Command {
     Access(Option<WorldAccess>),
     Request(Action),
     Open(CanvasId),
+    LoadFullHistory(CanvasId),
     Edit { canvas: CanvasId, action: Edit },
     EditWithId { canvas: CanvasId, id: OpId, action: Edit },
     AddPatch { canvas: CanvasId, patch: Box<RasterPatch>, blobs: Vec<(AssetHash, Vec<u8>)> },
@@ -312,6 +313,9 @@ impl WorldWorker {
             })
             .map_err(|e| Error::Storage(e.to_string()))?;
         Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, presence_slot, wakeup, alive, patch_cache })
+    }
+    pub fn load_full_history(&self, canvas: CanvasId) -> Result<u64> {
+        self.send(Command::LoadFullHistory(canvas))
     }
     pub fn add_patch(&self, canvas: CanvasId, patch: RasterPatch, blobs: Vec<(AssetHash, Vec<u8>)>) -> Result<u64> {
         self.send(Command::AddPatch { canvas, patch: Box::new(patch), blobs })
@@ -560,6 +564,7 @@ struct Coordinator {
     pending_cache: HashMap<CanvasId, Vec<WorldOp>>,
     checkpoint_transfers: BTreeMap<CanvasId, CheckpointTransfer>,
     verifying_checkpoints: BTreeMap<CanvasId, wire::CheckpointRef>,
+    history_backfills: BTreeMap<CanvasId, HistoryBackfill>,
     ckpt_jobs_out: VecDeque<CkptJob>,
     selected: Option<CanvasId>,
     requests: VecDeque<(u64, Action)>,
@@ -585,6 +590,12 @@ mod presence;
 struct RecoveryResume {
     sequence: u64,
     refreshed: bool,
+}
+struct HistoryBackfill {
+    sequence: u64,
+    target_revision: u64,
+    next_after: u64,
+    events: Vec<AcceptedOp>,
 }
 struct PendingUploadPlan {
     ready: Option<(u64, Action)>,
@@ -614,6 +625,7 @@ impl Coordinator {
         self.pending_cache.clear();
         self.checkpoint_transfers.clear();
         self.verifying_checkpoints.clear();
+        self.history_backfills.clear();
         self.ckpt_jobs_out.clear();
         self.selected = None;
         self.requests.clear();
@@ -804,6 +816,7 @@ impl Coordinator {
                 self.requests.push_front((sequence, Action::Info { canvas }));
                 Ok(())
             }
+            Command::LoadFullHistory(canvas) => self.handle_load_full_history(canvas, sequence),
             Command::Edit { canvas, action } => self.handle_edit_command(canvas, None, action, sequence, events),
             Command::EditWithId { canvas, id, action } => self.handle_edit_command(canvas, Some(id), action, sequence, events),
             Command::AddPatch { canvas, patch, blobs } => self.handle_add_patch_command(canvas, None, patch, blobs, sequence, events),
@@ -934,6 +947,109 @@ impl Coordinator {
         }
         Ok(())
     }
+    fn handle_load_full_history(&mut self, canvas: CanvasId, sequence: u64) -> Result<()> {
+        let lease = self.lease()?.clone();
+        if self.replicas.get(&canvas).is_some_and(|replica| replica.accepted().has_full_history()) {
+            return self.publish(canvas);
+        }
+        if let Some(full) = self.queue.load_full_snapshot(&lease, canvas)?
+            && full.has_full_history()
+        {
+            if let Some(existing) = self.replicas.get(&canvas) {
+                if full.revision >= existing.accepted().revision {
+                    let info = existing.info().clone();
+                    self.replicas.insert(canvas, WorldReplica::open(info, Some(full))?);
+                    return self.publish(canvas);
+                }
+            } else if let Some((epoch, _)) = self.queue.cached_grant(&lease, canvas)? {
+                let info = wire::CanvasSummary {
+                    import_origin: full.import_origin.clone(),
+                    canvas,
+                    owner: full.owner,
+                    name: full.name.clone(),
+                    initial_name: full.initial_name().to_owned(),
+                    revision: full.revision,
+                    epoch,
+                    updated_ms: 0,
+                };
+                self.replicas.insert(canvas, WorldReplica::open(info, Some(full))?);
+                return self.publish(canvas);
+            }
+        }
+        let Some(replica) = self.replicas.get(&canvas) else {
+            return Err(other("Open this canvas before loading earlier history"));
+        };
+        let target_revision = replica.accepted().base_revision();
+        if target_revision == 0 {
+            return self.publish(canvas);
+        }
+        if self.history_backfills.contains_key(&canvas) {
+            return Ok(());
+        }
+        self.history_backfills.insert(canvas, HistoryBackfill { sequence, target_revision, next_after: 0, events: Vec::new() });
+        self.requests.push_front((0, Action::Events { canvas, after: 0, through: Some(target_revision), limit: wire::MAX_PAGE }));
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn handle_history_backfill_page(
+        &mut self,
+        lease: &Activation,
+        canvas: CanvasId,
+        after: u64,
+        through: Option<u64>,
+        events: &[AcceptedOp],
+        resp_through: u64,
+        next: Option<u64>,
+    ) -> Result<bool> {
+        let matches_active = self
+            .history_backfills
+            .get(&canvas)
+            .is_some_and(|bf| through == Some(bf.target_revision) && resp_through == bf.target_revision && after == bf.next_after);
+        if !matches_active {
+            return Ok(false);
+        }
+        let Some(mut bf) = self.history_backfills.remove(&canvas) else {
+            return Ok(false);
+        };
+        if events.len() > wire::MAX_PAGE as usize {
+            self.outbound.push_back(Event::Error { sequence: bf.sequence, message: "Service returned an oversized history page for review.".into() });
+            return Ok(true);
+        }
+        for event in events {
+            let expected = bf.next_after.saturating_add(1);
+            if event.revision != expected || event.op.canvas != canvas || expected > bf.target_revision || event.op.validate().is_err() {
+                self.outbound.push_back(Event::Error { sequence: bf.sequence, message: "Service returned an invalid history page for review.".into() });
+                return Ok(true);
+            }
+            bf.next_after = expected;
+            bf.events.push(event.clone());
+        }
+        if bf.next_after < bf.target_revision {
+            if events.is_empty() || next != Some(bf.next_after) {
+                self.outbound.push_back(Event::Error { sequence: bf.sequence, message: "Service returned an incomplete history page for review.".into() });
+                return Ok(true);
+            }
+            let next_after = bf.next_after;
+            let target = bf.target_revision;
+            self.history_backfills.insert(canvas, bf);
+            self.requests.push_front((0, Action::Events { canvas, after: next_after, through: Some(target), limit: wire::MAX_PAGE }));
+            return Ok(true);
+        }
+        if let Err(error) = self.queue.backfill_prefix_events(lease, canvas, &bf.events) {
+            self.outbound.push_back(Event::Error { sequence: bf.sequence, message: error.to_string() });
+            return Ok(true);
+        }
+        if let Some(full) = self.queue.load_full_snapshot(lease, canvas)?
+            && full.has_full_history()
+            && let Some(existing) = self.replicas.get(&canvas)
+            && full.revision >= existing.accepted().revision
+        {
+            let info = existing.info().clone();
+            self.replicas.insert(canvas, WorldReplica::open(info, Some(full))?);
+            self.publish(canvas)?;
+        }
+        Ok(true)
+    }
     fn ready(&mut self, canvas: CanvasId) -> Result<()> {
         let lease = self.lease()?.clone();
         let Some(replica) = self.replicas.get(&canvas) else { return Ok(()) };
@@ -1011,6 +1127,7 @@ impl Coordinator {
                     self.replicas.remove(&canvas);
                     self.pending_cache.remove(&canvas);
                     self.checkpoint_transfers.remove(&canvas);
+                    self.history_backfills.remove(&canvas);
                     self.patch_lane.remove_canvas(canvas);
                     self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_canvas(canvas);
                     if self.selected == Some(canvas) {
@@ -1078,6 +1195,7 @@ impl Coordinator {
         if let Action::CheckpointMeta { canvas } | Action::CheckpointChunk { canvas, .. } = action {
             self.checkpoint_transfers.remove(canvas);
         }
+        self.fail_history_backfill_for_action(action, sequence, &error);
         self.fail_resume_for_action(action, sequence, &error.to_string());
         if !Self::is_terminal_error(&error) {
             let delay = self.next_transient_backoff(sequence);
@@ -1253,7 +1371,11 @@ impl Coordinator {
                     self.ckpt_jobs_out.push_back(CkptJob::VerifyStaged { generation: self.generation, meta: Box::new((info, transfer.ckpt)), compressed });
                 }
             }
-            (Action::Events { canvas, .. }, Response::Events { events, through, next }) => {
+            (Action::Events { canvas, after, through, .. }, Response::Events { events, through: resp_through, next }) => {
+                if self.handle_history_backfill_page(&lease, *canvas, *after, *through, events, *resp_through, *next)? {
+                    self.retry_failures = 0;
+                    return Ok(());
+                }
                 let replica = self.replicas.get_mut(canvas).ok_or_else(|| other("Canvas changed before event page arrived"))?;
                 replica.apply_page(&response)?;
                 if let Some((ckpt_rev, chain_hash)) = self.queue.append_accepted_events(&lease, replica.info(), events, None)?
@@ -1263,7 +1385,7 @@ impl Coordinator {
                     self.ckpt_jobs_out.push_back(CkptJob::CompressLocal { generation: self.generation, canvas: *canvas, world, chain_hash });
                 }
                 if let Some(after) = next {
-                    self.requests.push_front((0, Action::Events { canvas: *canvas, after: *after, through: Some(*through), limit: wire::MAX_PAGE }));
+                    self.requests.push_front((0, Action::Events { canvas: *canvas, after: *after, through: Some(*resp_through), limit: wire::MAX_PAGE }));
                 } else {
                     self.ready(*canvas)?;
                 }
@@ -1409,6 +1531,7 @@ impl Coordinator {
                 self.pending_cache.remove(canvas);
                 self.checkpoint_transfers.remove(canvas);
                 self.verifying_checkpoints.remove(canvas);
+                self.history_backfills.remove(canvas);
                 self.patch_lane.remove_canvas(*canvas);
                 self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_canvas(*canvas);
                 if self.selected == Some(*canvas) {
@@ -1437,6 +1560,20 @@ impl Coordinator {
         }
         self.retry_failures = 0;
         Ok(())
+    }
+    fn fail_history_backfill_for_action(&mut self, action: &Action, sequence: u64, error: &Error) {
+        if let Action::Events { canvas, through: Some(through), .. } = action
+            && self.history_backfills.get(canvas).is_some_and(|bf| bf.target_revision == *through)
+            && let Some(bf) = self.history_backfills.remove(canvas)
+            && bf.sequence != sequence
+        {
+            let message = if matches!(error, Error::Unavailable) {
+                "Connect to the service to load earlier history before reviewing.".to_owned()
+            } else {
+                error.to_string()
+            };
+            self.outbound.push_back(Event::Error { sequence: bf.sequence, message });
+        }
     }
     fn fail_resume_for_action(&mut self, action: &Action, sequence: u64, message: &str) {
         let canvas = match action {
@@ -1482,6 +1619,12 @@ impl Coordinator {
                         };
                         self.queue.commit_verified_checkpoint(&lease, &info, &ckpt_ref, &compressed, &ckpt)?;
                         replica.install_prevalidated_checkpoint(state)?;
+                        if let Some(bf) = self.history_backfills.remove(&info.canvas) {
+                            self.outbound.push_back(Event::Error {
+                                sequence: bf.sequence,
+                                message: "Canvas checkpoint updated while loading history; retry review to finish loading.".into(),
+                            });
+                        }
                         if !replica.complete() {
                             self.requests.push_front((
                                 0,
@@ -1849,6 +1992,7 @@ fn run(
         pending_cache: HashMap::new(),
         checkpoint_transfers: BTreeMap::new(),
         verifying_checkpoints: BTreeMap::new(),
+        history_backfills: BTreeMap::new(),
         ckpt_jobs_out: VecDeque::new(),
         selected: None,
         requests: VecDeque::new(),

@@ -132,6 +132,7 @@ pub struct Worlds {
     access_request: Option<activation::Request>,
     #[cfg(not(target_arch = "wasm32"))]
     relocation_pending: Option<(u64, photocraft_party::RequestId)>,
+    history_backfill: Option<(CanvasId, u64)>,
 }
 impl Worlds {
     pub fn available(&self) -> bool {
@@ -142,6 +143,9 @@ impl Worlds {
     }
     pub fn worker_stopped(&self) -> bool {
         self.worker_stopped
+    }
+    pub fn world_history_loading(&self, canvas: CanvasId) -> bool {
+        self.history_backfill.is_some_and(|(c, _)| c == canvas)
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
@@ -270,6 +274,7 @@ impl Worlds {
         self.evicted_presence_seq = 0;
         self.selected = None;
         self.auto_open.clear();
+        self.history_backfill = None;
         self.activation = self.activation.saturating_add(1);
     }
 }
@@ -484,6 +489,32 @@ impl Session {
             Err(error("Shared canvases require the native app"))
         }
     }
+    /// Ensure full pre-checkpoint history (`base_revision == 0`) is loaded for `canvas` so
+    /// historical catch-up review replay can step back before the latest checkpoint.
+    /// Returns `Ok(true)` when a new load/backfill request was dispatched.
+    pub fn world_ensure_full_history(&mut self, canvas: CanvasId) -> Result<bool> {
+        if self.worlds.active.as_ref().is_some_and(|active| active.info.canvas == canvas && active.canonical.has_full_history()) {
+            if self.worlds.history_backfill.is_some_and(|(c, _)| c == canvas) {
+                self.worlds.history_backfill = None;
+            }
+            return Ok(false);
+        }
+        if self.worlds.history_backfill.is_some_and(|(c, _)| c == canvas) {
+            return Ok(false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
+            let sequence = worker.load_full_history(canvas).map_err(error)?;
+            self.worlds.history_backfill = Some((canvas, sequence));
+            Ok(true)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = canvas;
+            Err(error("Shared canvases require the native app"))
+        }
+    }
     pub fn world_edit(&mut self, canvas: CanvasId, action: photocraft_scene::shared::Edit) -> Result<()> {
         if self.worlds.selected != Some(canvas) || self.worlds.active.as_ref().is_none_or(|active| active.info.canvas != canvas) {
             return Err(error("Open the matching shared canvas before drawing"));
@@ -663,6 +694,7 @@ impl Session {
                 self.worlds.auto_open.clear();
                 self.worlds.recovery_sequence = None;
                 self.worlds.relocation_pending = None;
+                self.worlds.history_backfill = None;
                 for (evicted_seq, _) in self.worlds.presence_requests.drain(..) {
                     self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
                 }
@@ -721,6 +753,9 @@ impl Session {
                 self.worlds.patch_blobs_bytes = self.worlds.patch_blobs.values().map(|b| b.len()).sum();
                 self.worlds.pending_patch_blobs.retain(|(c, _)| *c != canvas);
                 self.worlds.patch_blob_requests.retain(|_, (c, _)| *c != canvas);
+                if self.worlds.history_backfill.is_some_and(|(c, _)| c == canvas) {
+                    self.worlds.history_backfill = None;
+                }
                 self.thumbnail_remove(canvas);
                 if self.worlds.selected == Some(canvas) {
                     self.worlds.active = None;
@@ -792,6 +827,9 @@ impl Session {
             self.worlds.presence_requests.remove(pos);
         }
         self.worlds.auto_open.remove(&sequence);
+        if self.worlds.history_backfill.is_some_and(|(_, seq)| seq == sequence) {
+            self.worlds.history_backfill = None;
+        }
         self.worlds.error =
             Some(if message.eq_ignore_ascii_case("layer is locked") || message.contains("LayerLocked") { "Layer is locked".to_owned() } else { message });
     }
@@ -819,6 +857,9 @@ impl Session {
             self.worlds.error = None;
         }
         let canvas_id = info.canvas;
+        if canonical.has_full_history() && self.worlds.history_backfill.is_some_and(|(c, _)| c == canvas_id) {
+            self.worlds.history_backfill = None;
+        }
         let existing = self.worlds.active.take();
         let save_baseline = existing.is_none() && view.is_none();
         let loaded_view = existing.is_none() && view.is_some();

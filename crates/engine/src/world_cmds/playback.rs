@@ -145,7 +145,14 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         }),
         spec("komaphone.world.review.begin", "Review unseen canvas changes", "{}", opened, |s, p| {
             empty(p)?;
-            review(s, |state, revision| state.begin(revision).map_err(error))
+            let value = review(s, |state, revision| state.begin(revision).map_err(error))?;
+            if let Some(active) = s.worlds.active.as_ref()
+                && !active.canonical.has_full_history()
+            {
+                let canvas = active.info.canvas;
+                let _ = s.world_ensure_full_history(canvas);
+            }
+            Ok(value)
         }),
         spec("komaphone.world.review.control", "Control change playback", r#"{"state":"play|pause|cancel","speed":number=1(0.25..8)}"#, opened, |s, p| {
             let p: ReviewControl = parse(p)?;

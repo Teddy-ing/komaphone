@@ -425,6 +425,7 @@ pub fn open_home(app: &mut PhotocraftApp) -> bool {
     app.ui.rooms.view_reveal = false;
     app.ui.komaphone.enabled = true;
     app.ui.komaphone.home_open = true;
+    app.ui.komaphone.quick_join_error = None;
     app.ui.komaphone.last_active_doc = app.session.active().map(|doc| doc.doc.id);
     true
 }
