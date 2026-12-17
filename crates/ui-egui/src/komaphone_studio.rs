@@ -716,16 +716,23 @@ fn simple_layer_row(ui: &mut Ui, depth: usize, layer: &Layer, state: ButtonState
         if selected {
             ui.painter().rect_stroke(row_rect, CornerRadius::same(CHIP_RADIUS), Stroke::new(1.0, tokens.accent_border), StrokeKind::Inside);
         }
+        let active_colors = selected.then(|| tokens.accent_soft_text_pair(tokens.card));
         let eye_icon = if layer.visible { "eye" } else { "eye-off" };
-        let eye_tint = if editable && layer.visible { if selected { tokens.accent_text } else { tokens.icon } } else { tokens.text_faint };
+        let eye_tint = if let Some((fg, meta)) = active_colors {
+            if editable && layer.visible { fg } else { meta }
+        } else if editable && layer.visible {
+            tokens.icon
+        } else {
+            tokens.text_faint
+        };
         icons::paint(ui, eye_rect, eye_icon, 12.0, eye_tint);
 
         let fx_reserve = if has_fx { 24.0 } else { 0.0 };
         let indent = (depth.min(6) as f32) * 10.0;
         let text_left = body_rect.left() + 2.0 + indent;
         let text_w = (body_rect.right() - 4.0 - fx_reserve - text_left).max(12.0);
-        let text_color = if selected {
-            tokens.accent_text
+        let text_color = if let Some((fg, meta)) = active_colors {
+            if layer.visible { fg } else { meta }
         } else if layer.visible {
             tokens.text
         } else {

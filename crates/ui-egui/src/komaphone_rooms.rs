@@ -222,7 +222,7 @@ fn run(app: &mut PhotocraftApp, id: &str, params: Value) {
 
 fn cmd_button(app: &mut PhotocraftApp, ui: &mut Ui, label: &str, id: &str, params: Value, tone: ButtonTone, tokens: &Tokens) {
     let enabled = app.session.is_enabled(id);
-    let response = ui.add_enabled(enabled, styled_button_widget(label, tone, tokens));
+    let response = ui.add_enabled(enabled, styled_button_widget_enabled(label, tone, enabled, tokens));
     remember(ui, id, &response);
     if response.clicked() {
         run(app, id, params);
@@ -233,20 +233,32 @@ fn cmd_button(app: &mut PhotocraftApp, ui: &mut Ui, label: &str, id: &str, param
 }
 
 fn emerald_button_fill(tokens: &Tokens) -> Color32 {
-    if tokens.kind.is_dark() { Color32::from_rgb(0x1D, 0x7A, 0x4A) } else { semantic_emerald(tokens) }
+    tokens.success_bg
 }
 
-fn emerald_button_text() -> Color32 {
-    Color32::WHITE
+fn emerald_button_text(tokens: &Tokens) -> Color32 {
+    tokens.success_text
+}
+
+fn disabled_button_widget<'a>(label: &'a str, tokens: &Tokens) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).size(12.5).color(tokens.text_dim))
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.field_border))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .min_size(vec2(0.0, 28.0))
 }
 
 fn styled_button_widget<'a>(label: &'a str, tone: ButtonTone, tokens: &Tokens) -> egui::Button<'a> {
     let (text, fill, border) = match tone {
         ButtonTone::Primary => (RichText::new(label).strong().size(12.5).color(tokens.primary_text), tokens.primary_bg, tokens.primary_bg),
         ButtonTone::Secondary => (RichText::new(label).size(12.5).color(tokens.text), tokens.field, tokens.field_border),
-        ButtonTone::Emerald => (RichText::new(label).strong().size(12.5).color(emerald_button_text()), emerald_button_fill(tokens), semantic_emerald(tokens)),
+        ButtonTone::Emerald => (RichText::new(label).strong().size(12.5).color(emerald_button_text(tokens)), emerald_button_fill(tokens), tokens.success),
     };
     egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(CARD_RADIUS)).min_size(vec2(0.0, 28.0))
+}
+
+fn styled_button_widget_enabled<'a>(label: &'a str, tone: ButtonTone, enabled: bool, tokens: &Tokens) -> egui::Button<'a> {
+    if !enabled && tone != ButtonTone::Secondary { disabled_button_widget(label, tokens) } else { styled_button_widget(label, tone, tokens) }
 }
 
 fn primary_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
@@ -913,7 +925,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
                 submit_link = true;
             }
             let link_tone = if app.ui.rooms.pending_room_invite.is_none() { ButtonTone::Primary } else { ButtonTone::Secondary };
-            let btn = ui.add_enabled(join_enabled, styled_button_widget("Join by link", link_tone, tokens).min_size(vec2(btn_w, 28.0)));
+            let btn = ui.add_enabled(join_enabled, styled_button_widget_enabled("Join by link", link_tone, join_enabled, tokens).min_size(vec2(btn_w, 28.0)));
             remember(ui, "rooms.join.linkSubmit", &btn);
             if btn.clicked() {
                 submit_link = true;
@@ -977,7 +989,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
 
         ui.add_space(14.0);
         let manual_tone = if app.ui.rooms.pending_room_invite.is_some() { ButtonTone::Primary } else { ButtonTone::Secondary };
-        let response = ui.add_enabled(join_enabled, styled_button_widget("Join room", manual_tone, tokens));
+        let response = ui.add_enabled(join_enabled, styled_button_widget_enabled("Join room", manual_tone, join_enabled, tokens));
         remember(ui, "komaphone.room.join", &response);
         if response.clicked() {
             let invitation = std::mem::take(&mut app.ui.rooms.invitation);
@@ -1128,10 +1140,12 @@ fn lobby_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderat
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         let ready_label = if ready { "Not ready" } else { "Ready" };
         let ready_enabled = app.session.is_enabled("komaphone.room.ready");
-        let ready_widget = if ready {
+        let ready_widget = if !ready_enabled {
+            disabled_button_widget(ready_label, tokens)
+        } else if ready {
             egui::Button::new(RichText::new(ready_label).size(12.5).color(tokens.text))
                 .fill(tokens.field)
-                .stroke(Stroke::new(1.0, semantic_emerald(tokens)))
+                .stroke(Stroke::new(1.0, tokens.success))
                 .corner_radius(CornerRadius::same(CARD_RADIUS))
                 .min_size(vec2(0.0, 28.0))
         } else {
@@ -1745,7 +1759,7 @@ mod account_tests {
         }
         for kind in crate::theme::ThemeKind::ALL {
             let tokens = Tokens::for_kind(kind);
-            let ratio = contrast(emerald_button_text(), emerald_button_fill(&tokens));
+            let ratio = contrast(emerald_button_text(&tokens), emerald_button_fill(&tokens));
             assert!(ratio >= 4.5, "emerald button contrast too low for {kind:?}: {ratio:.2}");
             let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
             app.ui.komaphone.enabled = true;

@@ -211,13 +211,7 @@ fn studio_text_contrast_is_high() {
 
 /// WCAG 2 contrast ratio, the measure libadwaita's own palette is held to.
 fn contrast(a: Color32, b: Color32) -> f32 {
-    let lin = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    let lum = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
-    let (hi, lo) = if lum(a) > lum(b) { (lum(a), lum(b)) } else { (lum(b), lum(a)) };
-    (hi + 0.05) / (lo + 0.05)
+    super::contrast_ratio(a, b)
 }
 
 /// The light themes outline their white slider knob so its edge holds WCAG's 3:1 non-text
@@ -360,5 +354,36 @@ fn breeze_themes_parse_and_meet_text_contrast() {
             assert!(contrast(t.primary_text, t.primary_bg.gamma_multiply(k)) >= 4.5, "{kind:?}: primary button label at {k}");
         }
         assert!(contrast(t.caption_close_text, t.caption_close) >= 4.5, "{kind:?}: close button glyph");
+    }
+}
+
+#[test]
+fn success_tokens_meet_wcag_contrast_across_all_themes() {
+    for kind in ThemeKind::ALL {
+        let t = Tokens::for_kind(kind);
+        for (hovered, pressed) in [(false, false), (true, false), (false, true)] {
+            let fill = t.success_cta_fill(hovered, pressed);
+            let ratio = contrast(t.success_text, fill);
+            assert!(ratio >= 4.5, "{kind:?}: success CTA (hovered={hovered}, pressed={pressed}) contrast {ratio:.2} < 4.5");
+        }
+        let soft_ratio = contrast(t.success_soft_text, t.success_soft);
+        assert!(soft_ratio >= 4.5, "{kind:?}: success_soft contrast {soft_ratio:.2} < 4.5");
+        for (name, bg) in [("card", t.card), ("chrome", t.chrome), ("dock", t.dock), ("field", t.field)] {
+            let ratio = contrast(t.success, bg);
+            assert!(ratio >= 3.0, "{kind:?}: success on {name} {bg:?} contrast {ratio:.2} < 3.0");
+        }
+    }
+}
+
+#[test]
+fn accent_soft_text_pair_meets_wcag_aa_across_all_themes() {
+    for kind in ThemeKind::ALL {
+        let t = Tokens::for_kind(kind);
+        for (name, under) in [("card", t.card), ("dock", t.dock), ("chrome", t.chrome)] {
+            let bg = composite_over(t.accent_soft, under);
+            let (title, meta) = t.accent_soft_text_pair(under);
+            assert!(contrast(title, bg) >= 4.5, "{kind:?}: title on accent_soft/{name} contrast {:.2} < 4.5", contrast(title, bg));
+            assert!(contrast(meta, bg) >= 4.5, "{kind:?}: meta on accent_soft/{name} contrast {:.2} < 4.5", contrast(meta, bg));
+        }
     }
 }

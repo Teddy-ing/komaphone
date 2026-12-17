@@ -189,6 +189,16 @@ pub struct Tokens {
     pub primary_text: Color32,
     pub danger: Color32,
     pub warning: Color32,
+    /// Semantic success indicator dot, checkmark, or outline (>= 3:1 on card/chrome/dock/field).
+    pub success: Color32,
+    /// Filled semantic success CTA button background (>= 4.5:1 with `success_text`).
+    pub success_bg: Color32,
+    /// Foreground text/glyph colour on `success_bg`.
+    pub success_text: Color32,
+    /// Subtle filled semantic success pill/badge background (e.g. Submitted badge).
+    pub success_soft: Color32,
+    /// Foreground text colour on `success_soft` (>= 4.5:1).
+    pub success_soft_text: Color32,
     pub radius_sm: f32,
     pub radius: f32,
     pub radius_lg: f32,
@@ -238,6 +248,8 @@ impl Tokens {
                 icon: Color32::from_rgb(226, 226, 226),
                 accent_soft: Color32::from_rgb(110, 110, 110),
                 separator: Color32::from_rgb(62, 62, 62),
+                success: Color32::from_rgb(0x42, 0xBD, 0x7F),
+                success_soft: Color32::from_rgb(48, 65, 57),
                 tab_strip: Color32::from_rgb(74, 74, 74),
                 row_selected: Color32::from_rgb(107, 107, 107),
                 ..Tokens::for_kind(ThemeKind::Pro)
@@ -263,6 +275,11 @@ impl Tokens {
                 accent_text: Color32::from_rgb(0, 66, 150),
                 separator: Color32::from_rgb(158, 158, 158),
                 shadow: Color32::from_black_alpha(70),
+                success: Color32::from_rgb(0x0E, 0x60, 0x2D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(222, 233, 226),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 tab_strip: Color32::from_rgb(170, 170, 170),
                 row_selected: Color32::from_rgb(212, 212, 212),
                 ..Tokens::for_kind(ThemeKind::Pro)
@@ -288,6 +305,11 @@ impl Tokens {
                 accent_text: Color32::from_rgb(16, 98, 196),
                 separator: Color32::from_rgb(214, 214, 214),
                 shadow: Color32::from_black_alpha(50),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(236, 247, 240),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 tab_strip: Color32::from_rgb(226, 226, 226),
                 row_selected: Color32::from_rgb(204, 204, 204),
                 ..Tokens::for_kind(ThemeKind::Pro)
@@ -318,6 +340,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(236, 91, 98),
                 warning: Color32::from_rgb(232, 176, 70),
+                success: Color32::from_rgb(0x2E, 0xA0, 0x67),
+                success_bg: Color32::from_rgb(0x1D, 0x7A, 0x4A),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(30, 47, 39),
+                success_soft_text: Color32::from_rgb(0xE6, 0xF4, 0xEC),
                 radius_sm: 3.0,
                 radius: 4.0,
                 radius_lg: 6.0,
@@ -358,6 +385,11 @@ impl Tokens {
                 primary_text: Color32::from_rgb(12, 12, 14),
                 danger: Color32::from_rgb(240, 96, 96),
                 warning: Color32::from_rgb(240, 190, 90),
+                success: Color32::from_rgb(0x2E, 0xA0, 0x67),
+                success_bg: Color32::from_rgb(0x1D, 0x7A, 0x4A),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(29, 47, 40),
+                success_soft_text: Color32::from_rgb(0xE6, 0xF4, 0xEC),
                 radius_sm: 6.0,
                 radius: 8.0,
                 radius_lg: 12.0,
@@ -400,6 +432,11 @@ impl Tokens {
                 primary_text: Color32::from_rgb(250, 250, 252),
                 danger: Color32::from_rgb(210, 60, 60),
                 warning: Color32::from_rgb(190, 130, 20),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(232, 243, 237),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 radius_sm: 6.0,
                 radius: 8.0,
                 radius_lg: 12.0,
@@ -440,6 +477,11 @@ impl Tokens {
                 primary_text: Color32::BLACK,
                 danger: Color32::from_rgb(160, 0, 0),
                 warning: Color32::from_rgb(128, 96, 0),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(236, 247, 240),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 radius_sm: 0.0,
                 radius: 0.0,
                 radius_lg: 0.0,
@@ -483,6 +525,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(192, 28, 40),
                 warning: Color32::from_rgb(156, 110, 3),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(229, 240, 234),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 radius_sm: 6.0,
                 radius: 9.0,
                 radius_lg: 12.0,
@@ -523,6 +570,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(255, 123, 99),
                 warning: Color32::from_rgb(248, 228, 92),
+                success: Color32::from_rgb(0x2E, 0xA0, 0x67),
+                success_bg: Color32::from_rgb(0x1D, 0x7A, 0x4A),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(45, 63, 56),
+                success_soft_text: Color32::from_rgb(0xE6, 0xF4, 0xEC),
                 radius_sm: 6.0,
                 radius: 9.0,
                 radius_lg: 12.0,
@@ -569,6 +621,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(170, 50, 64),
                 warning: Color32::from_rgb(153, 72, 0),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(234, 245, 239),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 radius_sm: 5.0,
                 radius: 5.0,
                 radius_lg: 6.0,
@@ -619,6 +676,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(227, 111, 123),
                 warning: Color32::from_rgb(244, 120, 6),
+                success: Color32::from_rgb(0x2E, 0xA0, 0x67),
+                success_bg: Color32::from_rgb(0x1D, 0x7A, 0x4A),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(31, 51, 45),
+                success_soft_text: Color32::from_rgb(0xE6, 0xF4, 0xEC),
                 radius_sm: 5.0,
                 radius: 5.0,
                 radius_lg: 6.0,
@@ -662,6 +724,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(250, 160, 172),
                 warning: Color32::from_rgb(240, 200, 130),
+                success: Color32::from_rgb(0x2E, 0xA0, 0x67),
+                success_bg: Color32::from_rgb(0x1D, 0x7A, 0x4A),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(45, 63, 60),
+                success_soft_text: Color32::from_rgb(0xE6, 0xF4, 0xEC),
                 radius_sm: 7.0,
                 radius: 10.0,
                 radius_lg: 14.0,
@@ -704,6 +771,11 @@ impl Tokens {
                 primary_text: Color32::WHITE,
                 danger: Color32::from_rgb(166, 44, 62),
                 warning: Color32::from_rgb(140, 72, 0),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_bg: Color32::from_rgb(0x15, 0x80, 0x3D),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(234, 245, 239),
+                success_soft_text: Color32::from_rgb(0x0F, 0x29, 0x1A),
                 radius_sm: 7.0,
                 radius: 10.0,
                 radius_lg: 14.0,
@@ -747,6 +819,11 @@ impl Tokens {
                 primary_text: Color32::from_rgb(253, 246, 227),
                 danger: Color32::from_rgb(220, 50, 47),
                 warning: Color32::from_rgb(181, 137, 0),
+                success: Color32::from_rgb(0x2E, 0xA0, 0x67),
+                success_bg: Color32::from_rgb(0x1D, 0x7A, 0x4A),
+                success_text: Color32::WHITE,
+                success_soft: Color32::from_rgb(10, 48, 45),
+                success_soft_text: Color32::from_rgb(0xE6, 0xF4, 0xEC),
                 radius_sm: 6.0,
                 radius: 8.0,
                 radius_lg: 12.0,
@@ -840,9 +917,58 @@ impl Tokens {
         }
     }
 
+    /// Filled semantic success CTA background for resting, hovered, and pressed states.
+    /// Darkens toward black on hover/press so `success_text` retains or gains WCAG AA contrast.
+    pub fn success_cta_fill(&self, hovered: bool, pressed: bool) -> Color32 {
+        if pressed {
+            mix_color(self.success_bg, Color32::BLACK, 0.22)
+        } else if hovered {
+            mix_color(self.success_bg, Color32::BLACK, 0.10)
+        } else {
+            self.success_bg
+        }
+    }
+
+    /// Readable `(title, meta)` text colours on top of `self.accent_soft` composited over `under`.
+    /// Prefers `self.accent_text` when it holds WCAG AA (4.5:1), falling back to `self.text` /
+    /// `self.text_dim` when a theme's `accent_text` sits just below 4.5:1 against `accent_soft`.
+    pub(crate) fn accent_soft_text_pair(&self, under: Color32) -> (Color32, Color32) {
+        let bg = composite_over(self.accent_soft, under);
+        if contrast_ratio(self.accent_text, bg) >= 4.5 {
+            (self.accent_text, self.accent_text)
+        } else {
+            let meta = if contrast_ratio(self.text_dim, bg) >= 4.5 { self.text_dim } else { self.text };
+            (self.text, meta)
+        }
+    }
+
     pub fn dark(&self) -> bool {
         self.kind.is_dark()
     }
+}
+
+/// Linearly blend two opaque colours in sRGB space (`t` clamped to `0.0..=1.0`).
+pub(crate) fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let blend = |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgb(blend(a.r(), b.r()), blend(a.g(), b.g()), blend(a.b(), b.b()))
+}
+
+/// Composite a (possibly premultiplied-alpha) `Color32` over an opaque background in sRGB space.
+pub(crate) fn composite_over(fg: Color32, bg: Color32) -> Color32 {
+    let [r, g, b, a] = fg.to_srgba_unmultiplied();
+    if a == 255 { Color32::from_rgb(r, g, b) } else { mix_color(bg, Color32::from_rgb(r, g, b), f32::from(a) / 255.0) }
+}
+
+/// WCAG 2 relative-luminance contrast ratio between two opaque sRGB colours.
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let lin = |v: u8| {
+        let c = f32::from(v) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let lum = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+    let (hi, lo) = if lum(a) > lum(b) { (lum(a), lum(b)) } else { (lum(b), lum(a)) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// Register Inter (UI) and JetBrains Mono (numbers) plus named weights.
@@ -1360,6 +1486,31 @@ pub mod live {
                     t.warning = c;
                 }
             }
+            "success" => {
+                if let Some(c) = color(value) {
+                    t.success = c;
+                }
+            }
+            "success_bg" => {
+                if let Some(c) = color(value) {
+                    t.success_bg = c;
+                }
+            }
+            "success_text" => {
+                if let Some(c) = color(value) {
+                    t.success_text = c;
+                }
+            }
+            "success_soft" => {
+                if let Some(c) = color(value) {
+                    t.success_soft = c;
+                }
+            }
+            "success_soft_text" => {
+                if let Some(c) = color(value) {
+                    t.success_soft_text = c;
+                }
+            }
             "tab_strip" => {
                 if let Some(c) = color(value) {
                     t.tab_strip = c;
@@ -1387,8 +1538,25 @@ pub mod live {
         #[test]
         fn overrides_apply_and_report_unknown() {
             let mut t = Tokens::for_kind(super::super::ThemeKind::Pro);
-            let unknown = apply_overrides(&mut t, &serde_json::json!({"card": "#102030", "radius": 9, "nope": 1}));
+            let unknown = apply_overrides(
+                &mut t,
+                &serde_json::json!({
+                    "card": "#102030",
+                    "success": "#112233",
+                    "success_bg": "#223344",
+                    "success_text": "#334455",
+                    "success_soft": "#445566",
+                    "success_soft_text": "#556677",
+                    "radius": 9,
+                    "nope": 1
+                }),
+            );
             assert_eq!(t.card, Color32::from_rgb(16, 32, 48));
+            assert_eq!(t.success, Color32::from_rgb(0x11, 0x22, 0x33));
+            assert_eq!(t.success_bg, Color32::from_rgb(0x22, 0x33, 0x44));
+            assert_eq!(t.success_text, Color32::from_rgb(0x33, 0x44, 0x55));
+            assert_eq!(t.success_soft, Color32::from_rgb(0x44, 0x55, 0x66));
+            assert_eq!(t.success_soft_text, Color32::from_rgb(0x55, 0x66, 0x77));
             assert_eq!(t.radius, 9.0);
             assert_eq!(unknown, vec!["nope".to_string()]);
         }

@@ -138,6 +138,16 @@ pub(super) fn inline_rows(ui: &mut egui::Ui, lines: usize, count: usize, mut row
 }
 
 pub(super) fn matte_primary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
+    matte_primary_button_enabled(tokens, label, true)
+}
+
+pub(super) fn matte_primary_button_enabled<'a>(tokens: &Tokens, label: &'a str, enabled: bool) -> egui::Button<'a> {
+    if !enabled {
+        return egui::Button::new(RichText::new(label).color(tokens.text_dim))
+            .fill(tokens.field)
+            .stroke(Stroke::new(1.0, tokens.field_border))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS));
+    }
     let border = if tokens.bevel { tokens.field_border } else { tokens.accent_border };
     egui::Button::new(RichText::new(label).color(tokens.primary_text))
         .fill(tokens.primary_bg)

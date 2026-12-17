@@ -1388,7 +1388,7 @@ fn paint_lock_width_toggle(ui: &mut Ui, locked: bool, enabled: bool, tokens: &To
         let (fill, border, ink) = if !enabled {
             (tokens.field, tokens.card_border, tokens.text_faint)
         } else if locked {
-            (tokens.accent_soft, tokens.accent_border, tokens.accent_text)
+            (tokens.accent_soft, tokens.accent_border, tokens.accent_soft_text_pair(tokens.card).0)
         } else if resp.is_pointer_button_down_on() {
             (tokens.pressed, tokens.field_border, tokens.text)
         } else if resp.hovered() {
@@ -1605,15 +1605,27 @@ fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, to
         } else if body_resp.hovered() {
             ui.painter().rect_filled(row_rect, CornerRadius::same(CHIP_RADIUS), tokens.hover);
         }
-        let eye_tint = if flags.hidden { tokens.text_faint } else { tokens.text };
+        let active_colors = flags.active.then(|| {
+            let (fg, meta) = tokens.accent_soft_text_pair(tokens.card);
+            let bg = theme::composite_over(tokens.accent_soft, tokens.card);
+            let lock_active = if theme::contrast_ratio(tokens.warning, bg) >= 3.0 { tokens.warning } else { fg };
+            (fg, meta, lock_active)
+        });
+        let eye_tint = if let Some((fg, meta, _)) = active_colors {
+            if flags.hidden { meta } else { fg }
+        } else if flags.hidden {
+            tokens.text_faint
+        } else {
+            tokens.text
+        };
         icons::paint(ui, eye_rect, if flags.hidden { "eye-off" } else { "eye" }, 12.5, eye_tint);
 
         let lock_w = if entry.locked { 16.0 } else { 0.0 };
         let text_w = (body_rect.width() - lock_w - 4.0).max(16.0);
-        let text_color = if flags.hidden {
+        let text_color = if let Some((fg, meta, _)) = active_colors {
+            if flags.hidden { meta } else { fg }
+        } else if flags.hidden {
             tokens.text_faint
-        } else if flags.active {
-            tokens.text
         } else {
             tokens.text_dim
         };
@@ -1621,8 +1633,9 @@ fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, to
         let galley = crate::tab_strip::elided(ui, &entry.name, font, text_color, text_w);
         ui.painter().galley(pos2(body_rect.left(), row_rect.center().y - galley.size().y * 0.5), galley, text_color);
         if entry.locked {
+            let lock_tint = active_colors.map_or(tokens.warning, |(_, _, lock_active)| lock_active);
             let lock_rect = Rect::from_min_size(pos2(body_rect.right() - 16.0, row_rect.center().y - 6.0), vec2(12.0, 12.0));
-            icons::paint(ui, lock_rect, "lock", 11.0, tokens.warning);
+            icons::paint(ui, lock_rect, "lock", 11.0, lock_tint);
         }
     }
     remember(ui, &format!("world.layer.{}.eye", flags.layer_id), &eye_resp);
@@ -1758,7 +1771,8 @@ fn transport_pill(
 
 fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interval, state: ButtonState, dock_visible: bool, tokens: &Tokens) {
     let (idle, visual_idle) = (state.selected, state.enabled);
-    let review_label = ui.add(egui::Label::new(RichText::new("Review").strong().size(11.5).color(tokens.accent_text)).selectable(false));
+    let review_color = if theme::contrast_ratio(tokens.text, tokens.card) >= 4.5 { tokens.text } else { tokens.accent_text };
+    let review_label = ui.add(egui::Label::new(RichText::new("Review").strong().size(11.5).color(review_color)).selectable(false));
     let can_ctl = visual_idle && app.session.is_enabled("komaphone.world.review.control");
     let play_resp = paint_icon_button(
         ui,
@@ -2096,11 +2110,16 @@ fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
                 .selectable(false),
         );
         ui.add_space(4.0);
+        let (gallery_text, gallery_fill, gallery_border) = if visual_enabled {
+            (RichText::new("Open Canvas Gallery").color(tokens.primary_text).strong(), tokens.primary_bg, primary_stroke)
+        } else {
+            (RichText::new("Open Canvas Gallery").color(tokens.text_dim), tokens.field, tokens.field_border)
+        };
         let gallery_resp = ui.add_enabled(
             visual_enabled,
-            egui::Button::new(RichText::new("Open Canvas Gallery").color(tokens.primary_text).strong())
-                .fill(tokens.primary_bg)
-                .stroke(Stroke::new(1.0, primary_stroke))
+            egui::Button::new(gallery_text)
+                .fill(gallery_fill)
+                .stroke(Stroke::new(1.0, gallery_border))
                 .corner_radius(CornerRadius::same(CONTROL_RADIUS))
                 .min_size(vec2(inner_w, 32.0)),
         );
@@ -2513,16 +2532,16 @@ fn paint_status_chip(ui: &mut Ui, label: &str, dot_color: Color32, open: bool, t
 
 fn paint_accent_badge(ui: &mut Ui, label: &str, enabled: bool, tokens: &Tokens) -> Response {
     let font = theme::semibold(11.0);
-    let ink = if enabled { tokens.accent_text } else { tokens.text_faint };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.text);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 22.0), if enabled { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
-        let fill = if !enabled {
-            tokens.field
+        let (fill, ink) = if !enabled {
+            (tokens.field, tokens.text_faint)
         } else if resp.hovered() {
-            tokens.hover
+            let hover_ink = if theme::contrast_ratio(tokens.text, tokens.hover) >= 4.5 { tokens.text } else { tokens.accent_text };
+            (tokens.hover, hover_ink)
         } else {
-            tokens.accent_soft
+            (tokens.accent_soft, tokens.accent_soft_text_pair(tokens.chrome).0)
         };
         let border = if enabled { tokens.accent_border } else { tokens.card_border };
         ui.painter().rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -2534,16 +2553,16 @@ fn paint_accent_badge(ui: &mut Ui, label: &str, enabled: bool, tokens: &Tokens) 
 fn paint_primary_pill(ui: &mut Ui, label: &str, enabled: bool, tokens: &Tokens) -> Response {
     let enabled = enabled && ui.is_enabled();
     let font = theme::semibold(11.5);
-    let ink = if enabled { tokens.primary_text } else { tokens.text_faint };
+    let ink = if enabled { tokens.primary_text } else { tokens.text_dim };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 18.0, CONTROL_HEIGHT), if enabled { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
         let (fill, border) = if !enabled {
-            (tokens.field, tokens.card_border)
+            (tokens.field, tokens.field_border)
         } else if resp.is_pointer_button_down_on() {
             (tokens.primary_bg.gamma_multiply(0.85), tokens.accent_border)
         } else if resp.hovered() {
-            (tokens.accent, tokens.accent_border)
+            (tokens.primary_bg.gamma_multiply(0.93), tokens.accent_border)
         } else {
             (tokens.primary_bg, if tokens.bevel { tokens.field_border } else { tokens.accent_border })
         };
@@ -2756,4 +2775,19 @@ fn paint_bottom_panel_edge(ui: &Ui, margin: Margin, color: Color32) {
 fn rgba_to_color32(c: [f32; 4]) -> Color32 {
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
     Color32::from_rgb(byte(c[0]), byte(c[1]), byte(c[2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PEER_AVATAR_PALETTE;
+    use egui::Color32;
+
+    #[test]
+    fn peer_avatar_palette_meets_wcag_aa_against_white() {
+        assert_eq!(PEER_AVATAR_PALETTE.len(), 6);
+        for (idx, color) in PEER_AVATAR_PALETTE.into_iter().enumerate() {
+            let ratio = crate::theme::contrast_ratio(color, Color32::WHITE);
+            assert!(ratio >= 4.5, "PEER_AVATAR_PALETTE[{idx}] {color:?} contrast {ratio:.2} < 4.5 against white");
+        }
+    }
 }

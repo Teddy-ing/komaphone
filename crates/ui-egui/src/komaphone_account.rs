@@ -48,7 +48,7 @@ impl std::fmt::Debug for AccountUi {
 
 /// Calm semantic emerald reserved for Synced/Ready status indicators.
 pub fn semantic_emerald(tokens: &Tokens) -> Color32 {
-    if tokens.kind.is_dark() { Color32::from_rgb(0x2E, 0xA0, 0x67) } else { Color32::from_rgb(0x15, 0x80, 0x3D) }
+    tokens.success
 }
 
 /// True when the user has a usable paired/signed-in account or an active shared-canvas account.
@@ -135,9 +135,21 @@ fn matte_secondary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'
         .corner_radius(CornerRadius::same(4))
 }
 
+fn matte_disabled_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).color(tokens.text_dim))
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.field_border))
+        .corner_radius(CornerRadius::same(4))
+}
+
 fn cmd_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, label: &str, id: &str, params: Value, primary: bool) -> bool {
-    let widget = if primary { matte_primary_button(tokens, label) } else { matte_secondary_button(tokens, label) };
-    let response = ui.add_enabled(app.session.is_enabled(id), widget);
+    let enabled = app.session.is_enabled(id);
+    let widget = if primary {
+        if enabled { matte_primary_button(tokens, label) } else { matte_disabled_button(tokens, label) }
+    } else {
+        matte_secondary_button(tokens, label)
+    };
+    let response = ui.add_enabled(enabled, widget);
     remember(ui, id, &response);
     if response.clicked() {
         run(app, id, params);
@@ -692,7 +704,10 @@ pub fn connection_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.admission).password(true).char_limit(64)).labelled_by(label.id);
         });
         ui.add_space(6.0);
-        let response = ui.add_enabled(app.session.is_enabled("komaphone.account.signIn"), matte_primary_button(&tokens, "Sign in with Google"));
+        let sign_in_enabled = app.session.is_enabled("komaphone.account.signIn");
+        let sign_in_widget =
+            if sign_in_enabled { matte_primary_button(&tokens, "Sign in with Google") } else { matte_disabled_button(&tokens, "Sign in with Google") };
+        let response = ui.add_enabled(sign_in_enabled, sign_in_widget);
         remember(ui, "komaphone.account.signIn", &response);
         if response.clicked() {
             let admission = std::mem::take(&mut app.ui.rooms.admission);
@@ -829,9 +844,15 @@ mod tests {
     fn semantic_emerald_matches_dark_and_light_themes() {
         for kind in ThemeKind::ALL {
             let tokens = Tokens::for_kind(kind);
-            let expected = if kind.is_dark() { Color32::from_rgb(0x2E, 0xA0, 0x67) } else { Color32::from_rgb(0x15, 0x80, 0x3D) };
-            assert_eq!(semantic_emerald(&tokens), expected, "{kind:?}");
+            let emerald = semantic_emerald(&tokens);
+            assert_eq!(emerald, tokens.success, "{kind:?}");
+            for bg in [tokens.card, tokens.chrome, tokens.dock, tokens.field] {
+                let ratio = crate::theme::contrast_ratio(emerald, bg);
+                assert!(ratio >= 3.0, "{kind:?}: emerald contrast {ratio:.2} on {bg:?} < 3.0");
+            }
         }
+        assert_eq!(semantic_emerald(&Tokens::for_kind(ThemeKind::Pro)), Color32::from_rgb(0x2E, 0xA0, 0x67));
+        assert_eq!(semantic_emerald(&Tokens::for_kind(ThemeKind::ProLight)), Color32::from_rgb(0x15, 0x80, 0x3D));
     }
 
     #[test]

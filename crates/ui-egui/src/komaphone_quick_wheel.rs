@@ -1029,7 +1029,8 @@ fn paint_slots(ui: &Ui, screen: Rect, center: Pos2, slots: &[ResolvedSlot; FAVOR
 
         let hovered = hovered_slot == Some(i);
         let (fill, stroke, icon_tint, text_color) = if slot.active {
-            (tokens.accent_soft, Stroke::new(1.5, tokens.accent), tokens.accent_text, tokens.accent_text)
+            let active_fg = tokens.accent_soft_text_pair(tokens.card).0;
+            (tokens.accent_soft, Stroke::new(1.5, tokens.accent), active_fg, active_fg)
         } else if hovered {
             (tokens.hover, Stroke::new(1.5, tokens.primary_bg), tokens.text, tokens.text)
         } else {

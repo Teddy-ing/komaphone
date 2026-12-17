@@ -5,6 +5,7 @@
 use super::{PhotocraftApp, Tokens, json, remember, reviewing, run};
 use crate::icons;
 use crate::komaphone_workspace::{forget_rect, forget_rects as forget_control_rects};
+use crate::theme::{composite_over, contrast_ratio, mix_color};
 use egui::{Align, CornerRadius, CursorIcon, FontId, Layout, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
 use photocraft_engine::scene::shared::{LAYER_COUNT, WorldLayer};
 
@@ -193,9 +194,29 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
         child.spacing_mut().item_spacing.x = 2.0;
 
+        let active_colors = state.is_active.then(|| {
+            let (fg, meta) = tokens.accent_soft_text_pair(tokens.dock);
+            let bg = composite_over(tokens.accent_soft, tokens.dock);
+            let dimmed = mix_color(meta, bg, 0.35);
+            let lock_active = if contrast_ratio(tokens.warning, bg) >= 3.0 { tokens.warning } else { fg };
+            (fg, meta, dimmed, lock_active)
+        });
+
         // 1. Personal Eye toggle (local view only).
         let eye_icon = if state.is_hidden { "eye-off" } else { "eye" };
-        let eye_tint = if state.is_hidden { tokens.text_faint } else { tokens.text };
+        let eye_tint = if let Some((fg, meta, dimmed, _)) = active_colors {
+            if !state.idle {
+                dimmed
+            } else if state.is_hidden {
+                meta
+            } else {
+                fg
+            }
+        } else if !state.idle || state.is_hidden {
+            tokens.text_faint
+        } else {
+            tokens.text
+        };
         let eye_resp = icon_action_button(&mut child, eye_icon, ICON_BUTTON_SIDE, 14.0, eye_tint, state.idle, "Hide/show on your screen only");
         remember(&child, &format!("world.layer.{layer_id}.eye"), &eye_resp);
         if eye_resp.clicked() && !app.ui.world.unfinished() {
@@ -207,7 +228,13 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
             ui.spacing_mut().item_spacing.x = 1.0;
 
             let can_down = state.can_edit && state.stack_idx > 0;
-            let down_tint = if can_down { tokens.text_dim } else { tokens.text_faint };
+            let down_tint = if let Some((_, meta, dimmed, _)) = active_colors {
+                if can_down { meta } else { dimmed }
+            } else if can_down {
+                tokens.text_dim
+            } else {
+                tokens.text_faint
+            };
             let down_resp = icon_action_button(ui, "chevron-down", ICON_BUTTON_SIDE, 13.0, down_tint, can_down, "Move layer down (shared)");
             remember(ui, &format!("world.layer.{layer_id}.down"), &down_resp);
             if down_resp.clicked() && state.can_dispatch {
@@ -215,7 +242,13 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
             }
 
             let can_up = state.can_edit && state.stack_idx + 1 < LAYER_COUNT;
-            let up_tint = if can_up { tokens.text_dim } else { tokens.text_faint };
+            let up_tint = if let Some((_, meta, dimmed, _)) = active_colors {
+                if can_up { meta } else { dimmed }
+            } else if can_up {
+                tokens.text_dim
+            } else {
+                tokens.text_faint
+            };
             let up_resp = icon_action_button(ui, "chevron-up", ICON_BUTTON_SIDE, 13.0, up_tint, can_up, "Move layer up (shared)");
             remember(ui, &format!("world.layer.{layer_id}.up"), &up_resp);
             if up_resp.clicked() && state.can_dispatch {
@@ -223,7 +256,19 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
             }
 
             let lock_icon = if layer.locked { "lock" } else { "lock-open" };
-            let lock_tint = if layer.locked { tokens.warning } else { tokens.text_faint };
+            let lock_tint = if let Some((_, meta, dimmed, lock_active)) = active_colors {
+                if !state.can_edit {
+                    dimmed
+                } else if layer.locked {
+                    lock_active
+                } else {
+                    meta
+                }
+            } else if state.can_edit && layer.locked {
+                tokens.warning
+            } else {
+                tokens.text_faint
+            };
             let lock_resp = icon_action_button(ui, lock_icon, ICON_BUTTON_SIDE, 13.0, lock_tint, state.can_edit, "Lock layer for everyone");
             remember(ui, &format!("world.layer.{layer_id}.lock"), &lock_resp);
             if lock_resp.clicked() && state.can_dispatch {
@@ -232,7 +277,8 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
 
             let pct_shown = (layer.opacity.clamp(0.0, 1.0) * 100.0).round() as u32;
             if pct_shown < 100 {
-                ui.add(egui::Label::new(RichText::new(format!("{pct_shown}%")).size(10.0).color(tokens.text_faint)).selectable(false));
+                let pct_color = active_colors.map_or(tokens.text_faint, |(_, meta, _, _)| meta);
+                ui.add(egui::Label::new(RichText::new(format!("{pct_shown}%")).size(10.0).color(pct_color)).selectable(false));
             }
 
             layer_row_name(app, ui, layer, state, pct_shown, tokens, action);
@@ -275,10 +321,11 @@ fn layer_row_name(
     if select_resp.hovered() && !state.is_active {
         ui.painter().rect_filled(label_rect, CornerRadius::same(CHIP_RADIUS), tokens.hover);
     }
-    let text_color = if state.is_hidden {
+    let text_color = if state.is_active {
+        let (active_fg, active_meta) = tokens.accent_soft_text_pair(tokens.dock);
+        if state.is_hidden { active_meta } else { active_fg }
+    } else if state.is_hidden {
         tokens.text_faint
-    } else if state.is_active {
-        tokens.text
     } else {
         tokens.text_dim
     };
@@ -395,12 +442,16 @@ fn icon_action_button(ui: &mut egui::Ui, icon_name: &str, box_side: f32, icon_si
     let tokens = Tokens::get(ui.ctx());
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(box_side, box_side), sense);
-    if enabled && resp.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, CornerRadius::same(CHIP_RADIUS), tokens.pressed);
+    let (hover_bg, final_tint) = if enabled && resp.is_pointer_button_down_on() {
+        (Some(tokens.pressed), if contrast_ratio(tint, tokens.pressed) >= 3.0 { tint } else { tokens.text })
     } else if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(CHIP_RADIUS), tokens.hover);
+        (Some(tokens.hover), if contrast_ratio(tint, tokens.hover) >= 3.0 { tint } else { tokens.text })
+    } else {
+        (None, tint)
+    };
+    if let Some(bg) = hover_bg {
+        ui.painter().rect_filled(rect, CornerRadius::same(CHIP_RADIUS), bg);
     }
-    let final_tint = if enabled { tint } else { tokens.text_faint };
     icons::paint(ui, rect, icon_name, icon_size, final_tint);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };

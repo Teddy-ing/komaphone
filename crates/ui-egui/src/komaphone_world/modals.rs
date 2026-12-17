@@ -5,7 +5,7 @@
 use super::{PhotocraftApp, Tokens, Value, button, json, panels, remember, run, scene};
 use crate::komaphone_workspace::forget_rects;
 use egui::{Align, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_primary_button, matte_secondary_button, paint_segment};
+use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_primary_button, matte_primary_button_enabled, matte_secondary_button, paint_segment};
 
 const MIN_CARD_WIDTH: f32 = 164.0;
 const GRID_GAP: f32 = 10.0;
@@ -232,7 +232,7 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tok
                 run(app, "komaphone.world.list", json!({}));
             }
 
-            let create = ui.add_enabled(idle, matte_primary_button(tokens, "Create canvas").min_size(vec2(0.0, 24.0)));
+            let create = ui.add_enabled(idle, matte_primary_button_enabled(tokens, "Create canvas", idle).min_size(vec2(0.0, 24.0)));
             remember(ui, "komaphone.world.create", &create);
             if create.clicked() {
                 app.ui.world.message = None;
@@ -389,8 +389,9 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, card_rect: Rect,
     let mut footer_ui = ui.new_child(UiBuilder::new().max_rect(footer_rect).layout(Layout::top_down(Align::Min)));
     footer_ui.set_clip_rect(footer_ui.clip_rect().intersect(footer_rect));
     footer_ui.spacing_mut().item_spacing.y = 2.0;
-    footer_ui.add(egui::Label::new(RichText::new(&snap.name).font(crate::theme::semibold(12.0)).color(tokens.text)).truncate().selectable(false));
-    footer_ui.add(egui::Label::new(RichText::new(&snap.sub_status).size(10.5).color(tokens.text_dim)).truncate().selectable(false));
+    let (title_color, meta_color) = if snap.is_active { tokens.accent_soft_text_pair(tokens.card) } else { (tokens.text, tokens.text_dim) };
+    footer_ui.add(egui::Label::new(RichText::new(&snap.name).font(crate::theme::semibold(12.0)).color(title_color)).truncate().selectable(false));
+    footer_ui.add(egui::Label::new(RichText::new(&snap.sub_status).size(10.5).color(meta_color)).truncate().selectable(false));
 
     card_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, idle, snap.is_active, &snap.name));
     let card_resp = card_resp.on_hover_text(format!("{}\n{}", snap.name, snap.sub_status));
@@ -479,7 +480,7 @@ fn accept_invitation_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: b
             if preview_btn.clicked() && !app.ui.world.unfinished() {
                 dispatch_preview_invite(app);
             }
-            let accept_btn = ui.add_enabled(idle, matte_primary_button(tokens, "Accept"));
+            let accept_btn = ui.add_enabled(idle, matte_primary_button_enabled(tokens, "Accept", idle));
             remember(ui, "world.invitation.accept", &accept_btn);
             if accept_btn.clicked() && !app.ui.world.unfinished() {
                 dispatch_accept_invite(app);

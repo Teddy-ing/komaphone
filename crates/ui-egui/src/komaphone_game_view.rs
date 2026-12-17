@@ -1,9 +1,11 @@
 //! Thin party view integration: in-round lifecycle sync, 44 px Party Banner,
 //! collapsible 210 pt reference/note drawer, live Waiting Overlay, and round cue.
 //! Textures are disposable and follow current grants; all mutations use the engine command seam.
-use crate::komaphone_account::semantic_emerald;
 use crate::komaphone_workspace::{editing_in_progress, forget_rect, forget_rects, local_save_label, open_workroom, remember};
-use crate::{PhotocraftApp, theme::Tokens};
+use crate::{
+    PhotocraftApp,
+    theme::{Tokens, mix_color},
+};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextFormat, TextureHandle,
     TextureId, Ui, Vec2, pos2, vec2,
@@ -565,7 +567,7 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
                     ui.label(RichText::new(format!("Round {round_num} is ready")).strong().color(tokens.text));
                     ui.label(RichText::new("Your open work stays safe.").color(tokens.text_dim));
                     let enabled = app.session.is_enabled("komaphone.room.openDraft");
-                    let open_btn = ui.add_enabled(enabled, matte_primary_button(&tokens, &format!("Open Round {round_num}")));
+                    let open_btn = ui.add_enabled(enabled, matte_primary_button(&tokens, &format!("Open Round {round_num}"), enabled));
                     remember(ui, "komaphone.room.openDraft", &open_btn);
                     if open_btn.clicked() {
                         match app.run("komaphone.room.openDraft", json!({})) {
@@ -681,7 +683,7 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
 }
 
 fn corpse_part_tracker(ui: &mut Ui, tokens: &Tokens, round: u8, submitted: bool) {
-    let emerald = semantic_emerald(tokens);
+    let emerald = tokens.success;
     egui::Frame::NONE
         .fill(tokens.card)
         .stroke(Stroke::new(1.0, tokens.card_border))
@@ -769,7 +771,7 @@ pub fn waiting_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
     };
 
     let tokens = Tokens::get(ctx);
-    let emerald = semantic_emerald(&tokens);
+    let emerald = tokens.success;
     let actor = app.session.rooms.status.profile.as_ref().map(|profile| profile.id);
     let moderator = actor == Some(room.moderator);
     let banner_h = crate::titlebar::bar_height(app, ctx, BANNER_HEIGHT);
@@ -794,8 +796,8 @@ pub fn waiting_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 ui.set_max_width(420.0);
                 ui.horizontal(|ui| {
                     let (badge_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                    ui.painter().circle_filled(badge_rect.center(), 9.0, emerald_cta_fill(&tokens, false, false));
-                    paint_checkmark(ui.painter(), badge_rect.center(), 4.2, Color32::WHITE);
+                    ui.painter().circle_filled(badge_rect.center(), 9.0, tokens.success_bg);
+                    paint_checkmark(ui.painter(), badge_rect.center(), 4.2, tokens.success_text);
                     ui.label(RichText::new("Submitted! Waiting for friends...").size(16.0).strong().color(tokens.text));
                 });
                 ui.add_space(4.0);
@@ -1087,30 +1089,13 @@ fn deadline_or_pause_pill(room: &RoomView) -> Option<StatusPill> {
     }
 }
 
-fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let blend = |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8 };
-    Color32::from_rgb(blend(a.r(), b.r()), blend(a.g(), b.g()), blend(a.b(), b.b()))
-}
-
-/// Calm matte emerald CTA fill preserving >= 4.5:1 WCAG contrast with white text on all themes.
-fn emerald_cta_fill(tokens: &Tokens, hovered: bool, pressed: bool) -> Color32 {
-    let base = if tokens.kind.is_dark() { Color32::from_rgb(0x1D, 0x7A, 0x4A) } else { semantic_emerald(tokens) };
-    if pressed {
-        mix_color(base, Color32::BLACK, 0.22)
-    } else if hovered {
-        mix_color(base, Color32::BLACK, 0.10)
+fn matte_primary_button<'a>(tokens: &Tokens, label: &'a str, enabled: bool) -> egui::Button<'a> {
+    let (text, fill, border) = if enabled {
+        (RichText::new(label).strong().size(12.0).color(tokens.primary_text), tokens.primary_bg, tokens.accent_border)
     } else {
-        base
-    }
-}
-
-fn matte_primary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).strong().size(12.0).color(tokens.primary_text))
-        .fill(tokens.primary_bg)
-        .stroke(Stroke::new(1.0, tokens.accent_border))
-        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .min_size(vec2(0.0, CONTROL_HEIGHT))
+        (RichText::new(label).size(12.0).color(tokens.text_dim), tokens.field, tokens.field_border)
+    };
+    egui::Button::new(text).fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(CONTROL_RADIUS)).min_size(vec2(0.0, CONTROL_HEIGHT))
 }
 
 fn matte_secondary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
@@ -1193,7 +1178,7 @@ fn round_badge(ui: &mut Ui, tokens: &Tokens, room: &RoomView) {
 }
 
 fn player_chip(ui: &mut Ui, tokens: &Tokens, display_name: &str, is_you: bool, connected: bool, local_submitted: bool, max_name_w: f32) {
-    let emerald = semantic_emerald(tokens);
+    let emerald = tokens.success;
     let label = if is_you { "You" } else { display_name };
     let mut job = egui::text::LayoutJob::single_section(label.to_owned(), TextFormat::simple(FontId::proportional(11.5), tokens.text));
     job.wrap = egui::text::TextWrapping::truncate_at_width(if is_you { 48.0 } else { max_name_w });
@@ -1230,7 +1215,13 @@ fn player_chip(ui: &mut Ui, tokens: &Tokens, display_name: &str, is_you: bool, c
 fn compact_toggle_button(ui: &mut Ui, tokens: &Tokens, label: &str, active: bool, enabled: bool, show_dot: bool) -> Response {
     let pad_x = 7.0;
     let dot_extra = if show_dot { 10.0 } else { 0.0 };
-    let text_color = if !enabled { tokens.text_dim } else { tokens.text };
+    let text_color = if !enabled {
+        tokens.text_dim
+    } else if active {
+        tokens.accent_soft_text_pair(tokens.chrome).0
+    } else {
+        tokens.text
+    };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.5), text_color);
     let size = vec2(pad_x * 2.0 + dot_extra + galley.size().x, CONTROL_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
@@ -1305,7 +1296,7 @@ fn emerald_submit_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: boo
     let pad_x = 10.0;
     let check_w = 10.0;
     let gap = 5.0;
-    let ink = if enabled { Color32::WHITE } else { tokens.text_dim };
+    let ink = if enabled { tokens.success_text } else { tokens.text_dim };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.0), ink);
     let size = vec2(pad_x * 2.0 + check_w + gap + galley.size().x, CONTROL_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
@@ -1313,8 +1304,8 @@ fn emerald_submit_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: boo
         let (fill, border) = if enabled {
             let hovered = resp.hovered();
             let pressed = resp.is_pointer_button_down_on();
-            let border = if tokens.kind.is_dark() { semantic_emerald(tokens) } else { mix_color(semantic_emerald(tokens), Color32::BLACK, 0.18) };
-            (emerald_cta_fill(tokens, hovered, pressed), border)
+            let border = if tokens.kind.is_dark() { tokens.success } else { mix_color(tokens.success, Color32::BLACK, 0.18) };
+            (tokens.success_cta_fill(hovered, pressed), border)
         } else {
             (tokens.field, tokens.field_border)
         };
@@ -1332,17 +1323,11 @@ fn emerald_submit_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: boo
 }
 
 fn submitted_badge_colors(tokens: &Tokens) -> (Color32, Color32) {
-    if tokens.kind.is_dark() {
-        let fill = mix_color(tokens.field, Color32::from_rgb(0x16, 0x3D, 0x2A), 0.45);
-        (fill, Color32::from_rgb(0xE6, 0xF4, 0xEC))
-    } else {
-        let fill = mix_color(tokens.field, Color32::from_rgb(0xE2, 0xF3, 0xE8), 0.65);
-        (fill, Color32::from_rgb(0x0F, 0x29, 0x1A))
-    }
+    (tokens.success_soft, tokens.success_soft_text)
 }
 
 fn submitted_badge(ui: &mut Ui, tokens: &Tokens) {
-    let emerald = semantic_emerald(tokens);
+    let emerald = tokens.success;
     let (fill, ink) = submitted_badge_colors(tokens);
     let pad_x = 9.0;
     let check_w = 10.0;
@@ -1929,8 +1914,8 @@ mod tests {
         for kind in ThemeKind::ALL {
             let tokens = Tokens::for_kind(kind);
             for (hovered, pressed) in [(false, false), (true, false), (false, true)] {
-                let fill = emerald_cta_fill(&tokens, hovered, pressed);
-                let ratio = contrast(Color32::WHITE, fill);
+                let fill = tokens.success_cta_fill(hovered, pressed);
+                let ratio = contrast(tokens.success_text, fill);
                 assert!(ratio >= 4.5, "{kind:?} hovered={hovered} pressed={pressed} CTA contrast {ratio:.2} < 4.5");
             }
             let (badge_fill, badge_ink) = submitted_badge_colors(&tokens);

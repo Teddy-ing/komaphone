@@ -543,8 +543,20 @@ fn tracked_choice(ui: &mut egui::Ui, value: &mut u8, next: u8, label: &str, cont
 }
 
 fn reveal_zoom_button(ui: &mut egui::Ui, label: &str, control: &str, enabled: bool, active: bool, tokens: &Tokens) -> egui::Response {
-    let fill = if active { tokens.primary_bg } else { tokens.field };
-    let border = if active { tokens.accent_border } else { tokens.field_border };
+    let fill = if !enabled {
+        tokens.field
+    } else if active {
+        tokens.primary_bg
+    } else {
+        tokens.field
+    };
+    let border = if !enabled {
+        tokens.field_border
+    } else if active {
+        tokens.accent_border
+    } else {
+        tokens.field_border
+    };
     let color = if !enabled {
         tokens.text_dim
     } else if active {

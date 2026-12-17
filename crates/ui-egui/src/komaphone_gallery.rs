@@ -276,28 +276,43 @@ fn close_world_pickers(ctx: &egui::Context) {
     forget_rects(ctx, ["gallery.world.signIn", "gallery.world.openEmpty", "gallery.worldStill.openEmpty"]);
 }
 
-fn matte_primary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).size(11.5).color(tokens.primary_text))
-        .fill(tokens.primary_bg)
-        .stroke(Stroke::new(1.0, tokens.accent_border))
+#[derive(Clone, Copy)]
+enum MatteButtonTone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+fn matte_button_colors(tokens: &Tokens, tone: MatteButtonTone, enabled: bool) -> (Color32, Color32, Color32) {
+    if !enabled {
+        return (tokens.field, tokens.field_border, tokens.text_dim);
+    }
+    match tone {
+        MatteButtonTone::Primary => (tokens.primary_bg, tokens.accent_border, tokens.primary_text),
+        MatteButtonTone::Secondary => (tokens.field, tokens.field_border, tokens.text),
+        MatteButtonTone::Danger => (tokens.field, tokens.danger, tokens.danger),
+    }
+}
+
+fn matte_button<'a>(tokens: &Tokens, label: &'a str, tone: MatteButtonTone, enabled: bool) -> egui::Button<'a> {
+    let (fill, border, text_color) = matte_button_colors(tokens, tone, enabled);
+    egui::Button::new(RichText::new(label).size(11.5).color(text_color))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .min_size(vec2(0.0, 22.0))
+}
+
+fn matte_primary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
+    matte_button(tokens, label, MatteButtonTone::Primary, true)
 }
 
 fn matte_secondary_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).size(11.5).color(tokens.text))
-        .fill(tokens.field)
-        .stroke(Stroke::new(1.0, tokens.field_border))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .min_size(vec2(0.0, 22.0))
+    matte_button(tokens, label, MatteButtonTone::Secondary, true)
 }
 
-fn matte_danger_button<'a>(tokens: &Tokens, label: &'a str) -> egui::Button<'a> {
-    egui::Button::new(RichText::new(label).size(11.5).color(tokens.danger))
-        .fill(tokens.field)
-        .stroke(Stroke::new(1.0, tokens.danger))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .min_size(vec2(0.0, 22.0))
+fn matte_danger_button<'a>(tokens: &Tokens, label: &'a str, enabled: bool) -> egui::Button<'a> {
+    matte_button(tokens, label, MatteButtonTone::Danger, enabled)
 }
 
 fn matte_toggle_button<'a>(tokens: &Tokens, label: &'a str, selected: bool) -> egui::Button<'a> {
@@ -704,7 +719,7 @@ fn section_sub_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, counts: SectionCo
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if app.ui.gallery.confirm_empty_trash && counts.trash > 0 {
                     let enabled = app.session.is_enabled("komaphone.gallery.emptyTrash");
-                    let confirm = ui.add_enabled(enabled, matte_danger_button(tokens, "Confirm empty"));
+                    let confirm = ui.add_enabled(enabled, matte_danger_button(tokens, "Confirm empty", enabled));
                     remember(ui, "komaphone.gallery.emptyTrash", &confirm);
                     if confirm.clicked() {
                         app.ui.gallery.confirm_empty_trash = false;
@@ -877,8 +892,7 @@ fn thumbnail_card(app: &PhotocraftApp, ui: &mut egui::Ui, item: &GalleryItem, se
 
     let updated = crate::komaphone_time::format_compact(&item.updated_at);
     let title = display_title(&item.title);
-    let title_color = if selected { tokens.accent_text } else { tokens.text };
-    let meta_color = if selected { tokens.accent_text } else { tokens.text_dim };
+    let (title_color, meta_color) = if selected { tokens.accent_soft_text_pair(tokens.card) } else { (tokens.text, tokens.text_dim) };
     let footer_rect = Rect::from_min_size(pos2(rect.left() + CARD_PAD, thumb_rect.bottom() + CARD_THUMB_FOOTER_GAP), vec2(CARD_THUMB, CARD_FOOTER_H));
     let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect).layout(Layout::top_down(Align::Min)));
     footer_ui.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
@@ -1339,7 +1353,7 @@ fn primary_actions_group(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &
             } else if !is_game {
                 let edit_enabled = app.session.is_enabled("komaphone.gallery.openEditable");
                 let response = ui
-                    .add_enabled(edit_enabled, matte_primary_button(tokens, "Edit in Solo Drawing"))
+                    .add_enabled(edit_enabled, matte_button(tokens, "Edit in Solo Drawing", MatteButtonTone::Primary, edit_enabled))
                     .on_hover_text("Open this saved drawing in Solo Drawing to continue editing");
                 remember(ui, "gallery.editInWorkroom", &response);
                 if response.clicked() {
@@ -1355,7 +1369,8 @@ fn primary_actions_group(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &
 
 fn trash_action_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui, item: &GalleryItem, tokens: &Tokens) {
     if item.trashed {
-        let response = ui.add_enabled(!app.session.gallery.busy(), matte_primary_button(tokens, "Restore"));
+        let restore_enabled = !app.session.gallery.busy();
+        let response = ui.add_enabled(restore_enabled, matte_button(tokens, "Restore", MatteButtonTone::Primary, restore_enabled));
         remember(ui, "gallery.trash", &response);
         if response.clicked() {
             app.ui.gallery.confirm_delete = None;
@@ -1363,7 +1378,8 @@ fn trash_action_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui, item: &Galle
         }
         let blocked_open = item.draft && app.session.active_protected_projects().contains(&item.id);
         if app.ui.gallery.confirm_delete == Some((item.id, item.draft)) && !blocked_open {
-            let confirm = ui.add_enabled(app.session.is_enabled("komaphone.gallery.delete"), matte_danger_button(tokens, "Confirm delete"));
+            let delete_enabled = app.session.is_enabled("komaphone.gallery.delete");
+            let confirm = ui.add_enabled(delete_enabled, matte_danger_button(tokens, "Confirm delete", delete_enabled));
             remember(ui, "komaphone.gallery.delete", &confirm);
             if confirm.clicked() {
                 app.ui.gallery.confirm_delete = None;
@@ -2025,5 +2041,53 @@ mod grid_tests {
             vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
         );
         assert!(!app.ui.gallery.storage_open);
+    }
+
+    #[test]
+    fn disabled_primary_and_danger_buttons_use_recessed_tokens() {
+        use super::{MatteButtonTone, matte_button, matte_button_colors};
+        use crate::theme::{ThemeKind, Tokens};
+
+        fn has_rect_fill(shape: &egui::Shape, target: egui::Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => rect.fill == target,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|child| has_rect_fill(child, target)),
+                _ => false,
+            }
+        }
+
+        for kind in ThemeKind::ALL {
+            let tokens = Tokens::for_kind(kind);
+            assert_eq!(
+                matte_button_colors(&tokens, MatteButtonTone::Primary, false),
+                (tokens.field, tokens.field_border, tokens.text_dim),
+                "{kind:?}: disabled primary button should use recessed field tokens"
+            );
+            assert_eq!(
+                matte_button_colors(&tokens, MatteButtonTone::Danger, false),
+                (tokens.field, tokens.field_border, tokens.text_dim),
+                "{kind:?}: disabled danger button should use recessed field tokens"
+            );
+            assert_ne!(tokens.field, tokens.primary_bg, "{kind:?}: recessed fill must differ from primary_bg");
+            assert_eq!(
+                matte_button_colors(&tokens, MatteButtonTone::Primary, true),
+                (tokens.primary_bg, tokens.accent_border, tokens.primary_text),
+                "{kind:?}: enabled primary button should keep primary tokens"
+            );
+
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, kind);
+            let mut resp_enabled = true;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))), ..Default::default() }, |ui| {
+                let resp = ui.add_enabled(false, matte_button(&tokens, "Edit in Solo Drawing", MatteButtonTone::Primary, false));
+                resp_enabled = resp.enabled();
+            });
+            out.textures_delta.clear();
+            assert!(!resp_enabled, "{kind:?}: disabled button must remain non-interactive");
+            assert!(
+                !out.shapes.iter().any(|clipped| has_rect_fill(&clipped.shape, tokens.primary_bg)),
+                "{kind:?}: disabled primary button must not paint tokens.primary_bg"
+            );
+        }
     }
 }
