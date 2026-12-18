@@ -493,6 +493,7 @@ pub fn open_home(app: &mut PhotocraftApp) -> bool {
     app.ui.world.open = false;
     app.ui.canvas.open = false;
     app.ui.gallery.open = false;
+    app.ui.gallery.reset_viewer();
     app.ui.rooms.open = false;
     app.ui.rooms.view_reveal = false;
     app.ui.komaphone.enabled = true;
@@ -521,6 +522,7 @@ pub fn open_workroom(app: &mut PhotocraftApp) -> bool {
     app.ui.world.open = false;
     app.ui.canvas.open = false;
     app.ui.gallery.open = false;
+    app.ui.gallery.reset_viewer();
     app.ui.rooms.open = false;
     app.ui.rooms.view_reveal = false;
     app.ui.komaphone.enabled = true;
@@ -635,6 +637,7 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     if response.clicked() {
                         if crate::komaphone_account::is_signed_in_or_paired(app) || app.session.rooms.status.room.is_some() {
                             app.ui.gallery.open = false;
+                            app.ui.gallery.reset_viewer();
                             app.ui.komaphone.home_open = false;
                             app.ui.rooms.open = true;
                         } else {

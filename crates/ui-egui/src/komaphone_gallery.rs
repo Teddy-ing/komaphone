@@ -1,11 +1,24 @@
 //! Gallery view over the engine command seam. Drawing replay and animation are separate clocks.
+//!
+//! Enlarged viewer & Exquisite Corpse inspection interaction:
+//! - Gallery grid: single-click selects; double-click enlarges into the full-window viewer.
+//! - Non-enlarged inspector preview: double-click (or `Enlarge`) opens the full-window viewer.
+//! - Enlarged viewer: click `Back to Gallery` or press `Esc` (guarded against open modals,
+//!   delete/empty-trash confirmations, popups, and focused text edits) to return to the grid.
+//! - Exquisite Corpse `Full | Head | Torso | Legs` buttons work in both normal and enlarged views.
+//!   Inside the enlarged viewer, double-clicking a segment band isolates that segment using its
+//!   actual variable height (`128–2048 px`); double-clicking the isolated segment returns to `Full`.
 use crate::komaphone_account::PostSignInTarget;
+use crate::komaphone_corpse::{band_rects, band_uv_rect, hit_test_band, part_short_name};
 use crate::komaphone_workspace::{forget_rect, forget_rects};
 use crate::{PhotocraftApp, theme::Tokens};
-use egui::{Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, pos2, vec2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, pos2, vec2,
+};
 use photocraft_engine::gallery::GalleryItem;
 use photocraft_engine::party::ProjectId;
 use photocraft_engine::party::gallery::{GalleryContent, GalleryManifest};
+use photocraft_engine::rooms::corpse::{self, CorpseChain};
 use photocraft_engine::rooms::media::RoomImage;
 use photocraft_engine::scene::CanvasId;
 use serde::{Deserialize, Serialize};
@@ -23,10 +36,16 @@ const CHIP_RADIUS: u8 = 3;
 const INSPECTOR_MIN_W: f32 = 340.0;
 const INSPECTOR_MAX_W: f32 = 410.0;
 const INSPECTOR_RATIO: f32 = 0.34;
+const ENLARGED_INSPECTOR_MIN_W: f32 = 310.0;
+const ENLARGED_INSPECTOR_MAX_W: f32 = 360.0;
+const ENLARGED_INSPECTOR_RATIO: f32 = 0.27;
+const ENLARGED_MAX_SCALE: f32 = 4.0;
 const PANE_GAP: f32 = 12.0;
 const STORAGE_MODAL_ID: &str = "gallery-storage-modal";
 const WORLD_PICKER_POPUP_ID: &str = "gallery-world-picker";
 const WORLD_STILL_PICKER_POPUP_ID: &str = "gallery-world-still-picker";
+const TEXT_FOCUS_PREV_KEY: &str = "gallery-text-focus-prev";
+const POPUP_OPEN_PREV_KEY: &str = "gallery-popup-open-prev";
 
 const STORAGE_CONTROL_IDS: [&str; 6] = [
     "gallery.storage.close",
@@ -35,6 +54,69 @@ const STORAGE_CONTROL_IDS: [&str; 6] = [
     "komaphone.gallery.import",
     "komaphone.gallery.backup",
     "komaphone.gallery.restore",
+];
+
+const GRID_CONTROL_IDS: [&str; 16] = [
+    "gallery.section.saved",
+    "gallery.section.completed",
+    "gallery.section.temp",
+    "gallery.section.trash",
+    "gallery.completed.all",
+    "gallery.completed.animation",
+    "gallery.completed.creature",
+    "gallery.filter",
+    "komaphone.gallery.list",
+    "gallery.storage",
+    "komaphone.gallery.clearTemp",
+    "gallery.emptyTrash",
+    "komaphone.gallery.emptyTrash",
+    "gallery.emptyTrash.cancel",
+    "komaphone.gallery.history",
+    "gallery.enlarge",
+];
+
+const VIEWER_CONTROL_IDS: [&str; 2] = ["gallery.viewer.back", "gallery.viewer.preview"];
+
+const CORPSE_PART_CONTROL_IDS: [&str; 4] = ["gallery.corpse.part.full", "gallery.corpse.part.0", "gallery.corpse.part.1", "gallery.corpse.part.2"];
+
+const DETAIL_CONTROL_IDS: [&str; 37] = [
+    "gallery.preview",
+    "gallery.enlarge",
+    "gallery.source",
+    "gallery.name",
+    "gallery.rename",
+    "gallery.chain.0",
+    "gallery.chain.1",
+    "gallery.chain.2",
+    "gallery.finishedMode",
+    "gallery.replayMode",
+    "gallery.animationPlay",
+    "gallery.frame",
+    "gallery.fps",
+    "gallery.loop",
+    "gallery.gifPreview",
+    "gallery.replayPlay",
+    "gallery.replaySpeed",
+    "gallery.replayStep",
+    "gallery.continue",
+    "gallery.saveToGallery",
+    "gallery.editInWorkroom",
+    "gallery.trash",
+    "komaphone.gallery.delete",
+    "gallery.delete.cancel",
+    "gallery.delete",
+    "komaphone.gallery.remix",
+    "gallery.remixStill",
+    "gallery.world",
+    "gallery.worldStill",
+    "gallery.exportName",
+    "gallery.export.gif",
+    "gallery.export.png",
+    "gallery.export.sequence",
+    "gallery.export.archive",
+    "gallery.export.cancel",
+    "gallery.export.reveal",
+    "gallery.notes",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +179,21 @@ pub struct GalleryUi {
     requested: Option<(u8, u8, Option<usize>, bool, bool)>,
     #[serde(skip)]
     pending_playback: bool,
+    /// Full-window enlarged Gallery viewer active for the currently selected item.
+    #[serde(skip)]
+    pub enlarged: bool,
+    /// Item `(id, draft)` waiting to enter enlarged view once its async `open` completes.
+    #[serde(skip)]
+    pending_enlarge: Option<(ProjectId, bool)>,
+    /// Whether the active item was trashed when enlarged mode started (detects trash/restore).
+    #[serde(skip)]
+    enlarged_was_trashed: Option<bool>,
+    /// Whether the active item existed in `session.gallery.items` when enlarged mode started.
+    #[serde(skip)]
+    enlarged_had_item: bool,
+    /// Isolated Exquisite Corpse segment (`0 = Head`, `1 = Torso`, `2 = Legs`, `None = Full`).
+    #[serde(skip)]
+    pub corpse_part: Option<u8>,
 }
 impl Default for GalleryUi {
     fn default() -> Self {
@@ -129,7 +226,23 @@ impl Default for GalleryUi {
             selected: None,
             requested: None,
             pending_playback: false,
+            enlarged: false,
+            pending_enlarge: None,
+            enlarged_was_trashed: None,
+            enlarged_had_item: false,
+            corpse_part: None,
         }
+    }
+}
+
+impl GalleryUi {
+    /// Reset transient enlarged-viewer and Exquisite Corpse segment-isolation state.
+    pub fn reset_viewer(&mut self) {
+        self.enlarged = false;
+        self.pending_enlarge = None;
+        self.enlarged_was_trashed = None;
+        self.enlarged_had_item = false;
+        self.corpse_part = None;
     }
 }
 
@@ -164,6 +277,13 @@ fn inspector_width(available_width: f32) -> f32 {
         return INSPECTOR_MIN_W;
     }
     (available_width * INSPECTOR_RATIO).clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
+}
+
+fn enlarged_inspector_width(available_width: f32) -> f32 {
+    if !available_width.is_finite() || available_width <= 0.0 {
+        return ENLARGED_INSPECTOR_MIN_W;
+    }
+    (available_width * ENLARGED_INSPECTOR_RATIO).clamp(ENLARGED_INSPECTOR_MIN_W, ENLARGED_INSPECTOR_MAX_W)
 }
 
 fn grid_columns(available_width: f32) -> usize {
@@ -268,6 +388,48 @@ fn remember(ui: &egui::Ui, id: &str, response: &egui::Response) {
 
 fn forget_storage_controls(ctx: &egui::Context) {
     forget_rects(ctx, STORAGE_CONTROL_IDS);
+}
+
+fn forget_grid_controls(app: &PhotocraftApp, ctx: &egui::Context) {
+    forget_rects(ctx, GRID_CONTROL_IDS);
+    for item in &app.session.gallery.items {
+        forget_rect(ctx, &format!("gallery.item.{}.{}", item.id.as_str(), if item.draft { "draft" } else { "original" }));
+        if !item.draft {
+            forget_rect(ctx, &format!("gallery.item.{}", item.id.as_str()));
+        }
+    }
+    for game in &app.session.gallery.remote {
+        forget_rect(ctx, &format!("gallery.remote.{}", game.game.as_str()));
+    }
+}
+
+fn forget_viewer_controls(ctx: &egui::Context) {
+    forget_rects(ctx, VIEWER_CONTROL_IDS);
+}
+
+fn forget_corpse_part_controls(ctx: &egui::Context) {
+    forget_rects(ctx, CORPSE_PART_CONTROL_IDS);
+}
+
+/// Reset transient Gallery viewer state and forget stale control hit-rects whenever Gallery is
+/// not actively visible (e.g. switching to Home, Solo Drawing, Party Game, or Shared Canvases).
+pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if app.ui.gallery.enlarged || app.ui.gallery.pending_enlarge.is_some() || app.ui.gallery.corpse_part.is_some() {
+        app.ui.gallery.reset_viewer();
+    }
+    app.ui.gallery.storage_open = false;
+    app.ui.gallery.confirm_empty_trash = false;
+    app.ui.gallery.confirm_delete = None;
+    forget_grid_controls(app, ctx);
+    forget_viewer_controls(ctx);
+    forget_corpse_part_controls(ctx);
+    forget_rects(ctx, DETAIL_CONTROL_IDS);
+    forget_storage_controls(ctx);
+    close_world_pickers(ctx);
+    ctx.data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::unique(TEXT_FOCUS_PREV_KEY));
+        data.remove_temp::<bool>(egui::Id::unique(POPUP_OPEN_PREV_KEY));
+    });
 }
 
 fn close_world_pickers(ctx: &egui::Context) {
@@ -377,6 +539,118 @@ fn inspector_group(ui: &mut egui::Ui, tokens: &Tokens, title: &str, add_contents
         });
 }
 
+/// Font-safe `Back to Gallery` button with a painted vector left-arrow (no `U+2190` glyph).
+fn back_to_gallery_button(ui: &mut egui::Ui, tokens: &Tokens) -> egui::Response {
+    let label = "Back to Gallery";
+    let font = FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.primary_text);
+    let pad_x = 10.0;
+    let arrow_w = 10.0;
+    let gap = 5.0;
+    let width = pad_x * 2.0 + arrow_w + gap + galley.size().x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() { tokens.pressed } else { tokens.primary_bg };
+        let border = if resp.hovered() || resp.has_focus() { tokens.accent } else { tokens.accent_border };
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(CARD_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let cy = rect.center().y;
+        let x0 = rect.left() + pad_x + 1.0;
+        let x1 = x0 + arrow_w - 2.0;
+        let stroke = Stroke::new(1.4, tokens.primary_text);
+        painter.line_segment([pos2(x1, cy), pos2(x0, cy)], stroke);
+        painter.line(vec![pos2(x0 + 3.2, cy - 3.2), pos2(x0, cy), pos2(x0 + 3.2, cy + 3.2)], stroke);
+        painter.galley(pos2(rect.left() + pad_x + arrow_w + gap, cy - galley.size().y * 0.5), galley, tokens.primary_text);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text("Return to Gallery grid (Esc)")
+}
+
+/// Font-safe `Enlarge` button with a painted 4-corner expand icon.
+fn enlarge_button(ui: &mut egui::Ui, tokens: &Tokens) -> egui::Response {
+    let label = "Enlarge";
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.text);
+    let pad_x = 7.0;
+    let icon_w = 10.0;
+    let gap = 4.0;
+    let width = pad_x * 2.0 + icon_w + gap + galley.size().x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            tokens.pressed
+        } else if resp.hovered() {
+            tokens.hover
+        } else {
+            tokens.field
+        };
+        let border = if resp.hovered() || resp.has_focus() { tokens.accent_border } else { tokens.field_border };
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let ix0 = rect.left() + pad_x + 1.0;
+        let iy0 = rect.center().y - 4.0;
+        let ix1 = ix0 + 8.0;
+        let iy1 = iy0 + 8.0;
+        let c = 3.0;
+        let stroke = Stroke::new(1.2, tokens.text);
+        painter.line(vec![pos2(ix0, iy0 + c), pos2(ix0, iy0), pos2(ix0 + c, iy0)], stroke);
+        painter.line(vec![pos2(ix1 - c, iy0), pos2(ix1, iy0), pos2(ix1, iy0 + c)], stroke);
+        painter.line(vec![pos2(ix0, iy1 - c), pos2(ix0, iy1), pos2(ix0 + c, iy1)], stroke);
+        painter.line(vec![pos2(ix1 - c, iy1), pos2(ix1, iy1), pos2(ix1, iy1 - c)], stroke);
+        painter.galley(pos2(rect.left() + pad_x + icon_w + gap, rect.center().y - galley.size().y * 0.5), galley, tokens.text);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text("Open in full-window viewer")
+}
+
+/// Configuration for [`labeled_scrub_slider`].
+pub(crate) struct ScrubSliderSpec<'a> {
+    pub label: &'a str,
+    pub counter: &'a str,
+    pub max_value: usize,
+    pub enabled: bool,
+    pub disabled_tip: Option<&'a str>,
+    pub width: f32,
+}
+
+/// Compact two-line scrub slider (`label` left, `counter` right, clamped slider track below) with
+/// explicit AccessKit labeling and no inline numeric box. Shared with `komaphone_reveal`.
+pub(crate) fn labeled_scrub_slider(ui: &mut egui::Ui, tokens: &Tokens, spec: ScrubSliderSpec<'_>, value: &mut usize) -> egui::Response {
+    let col_w = if spec.width.is_finite() { spec.width.max(72.0) } else { 140.0 };
+    *value = (*value).min(spec.max_value);
+    ui.allocate_ui_with_layout(vec2(col_w, 34.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_width(col_w);
+        ui.set_max_width(col_w);
+        ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
+        let (hdr_rect, _) = ui.allocate_exact_size(vec2(col_w, 14.0), Sense::hover());
+        let mut hdr_left = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect).layout(Layout::left_to_right(Align::Center)));
+        let label_resp = hdr_left.add(egui::Label::new(RichText::new(spec.label).size(10.5).color(tokens.text_dim)).selectable(false).truncate());
+        let mut hdr_right = ui.new_child(egui::UiBuilder::new().max_rect(hdr_rect).layout(Layout::right_to_left(Align::Center)));
+        hdr_right
+            .add(egui::Label::new(RichText::new(spec.counter).size(10.5).color(if spec.enabled { tokens.text } else { tokens.text_dim })).selectable(false));
+
+        ui.spacing_mut().slider_width = (col_w - 2.0).max(48.0);
+        let mut slider = ui
+            .add_enabled(
+                spec.enabled,
+                egui::Slider::new(value, 0..=spec.max_value).show_value(false).step_by(1.0).custom_formatter(|v, _| {
+                    let idx = if v.is_finite() { v.round().max(0.0) as usize } else { 0 };
+                    format!("{}", idx.saturating_add(1))
+                }),
+            )
+            .labelled_by(label_resp.id);
+        if !spec.enabled
+            && let Some(tip) = spec.disabled_tip
+        {
+            slider = slider.on_disabled_hover_text(tip);
+        }
+        slider
+    })
+    .inner
+}
+
 pub fn open(app: &mut PhotocraftApp) {
     app.ui.gallery.open = true;
     app.ui.komaphone.home_open = false;
@@ -385,6 +659,7 @@ pub fn open(app: &mut PhotocraftApp) {
     app.ui.gallery.storage_open = false;
     app.ui.gallery.confirm_empty_trash = false;
     app.ui.gallery.confirm_delete = None;
+    app.ui.gallery.reset_viewer();
     if !app.session.gallery.busy() {
         run(app, "komaphone.gallery.list", json!({}));
     }
@@ -486,55 +761,195 @@ pub(crate) fn find_saved_game(app: &PhotocraftApp, game: photocraft_engine::part
         .map(|active| active.id)
 }
 
+fn enter_enlarged(app: &mut PhotocraftApp, ctx: &egui::Context, trashed: Option<bool>, had_item: bool) {
+    app.ui.gallery.enlarged = true;
+    app.ui.gallery.pending_enlarge = None;
+    app.ui.gallery.enlarged_was_trashed = trashed;
+    app.ui.gallery.enlarged_had_item = had_item;
+    app.ui.gallery.storage_open = false;
+    app.ui.gallery.confirm_empty_trash = false;
+    close_world_pickers(ctx);
+    ctx.request_repaint();
+}
+
+fn exit_enlarged(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    app.ui.gallery.enlarged = false;
+    app.ui.gallery.pending_enlarge = None;
+    app.ui.gallery.enlarged_was_trashed = None;
+    app.ui.gallery.enlarged_had_item = false;
+    close_world_pickers(ctx);
+    forget_viewer_controls(ctx);
+    ctx.request_repaint();
+}
+
+fn active_corpse_chain(manifest: &GalleryManifest, chain: u8) -> Option<CorpseChain> {
+    match &manifest.content {
+        GalleryContent::Game { room } if room.mode == photocraft_engine::party::Mode::ExquisiteCorpse => corpse::reveal_chain(room, chain).ok(),
+        _ => None,
+    }
+}
+
+fn sync_viewer_state(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<(std::sync::Arc<GalleryManifest>, Option<GalleryItem>)> {
+    if (app.session.gallery.error.is_some() || (!app.session.gallery.busy() && !app.session.gallery.available()))
+        && let Some(pending) = app.ui.gallery.pending_enlarge
+    {
+        let matches_active = app.session.gallery.active.as_ref().is_some_and(|m| (m.id, app.session.gallery.active_draft) == pending);
+        if !matches_active {
+            app.ui.gallery.pending_enlarge = None;
+        }
+    }
+    let Some(manifest) = app.session.gallery.active.clone() else {
+        app.ui.gallery.selected = None;
+        if app.ui.gallery.enlarged || app.ui.gallery.corpse_part.is_some() {
+            app.ui.gallery.enlarged = false;
+            app.ui.gallery.enlarged_was_trashed = None;
+            app.ui.gallery.enlarged_had_item = false;
+            app.ui.gallery.corpse_part = None;
+        }
+        return None;
+    };
+    let active_key = (manifest.id, app.session.gallery.active_draft);
+    let item = app.session.gallery.items.iter().find(|entry| (entry.id, entry.draft) == active_key).cloned();
+    let pending_match = app.ui.gallery.pending_enlarge == Some(active_key);
+    sync_selected_manifest(app, &manifest, pending_match);
+    if pending_match {
+        let allowed = item.as_ref().is_none_or(|entry| app.session.gallery_item_allowed(entry));
+        if allowed {
+            enter_enlarged(app, ctx, item.as_ref().map(|e| e.trashed), item.is_some());
+        } else {
+            app.ui.gallery.pending_enlarge = None;
+        }
+    }
+    if app.ui.gallery.enlarged {
+        let disallowed = item.as_ref().is_some_and(|entry| !app.session.gallery_item_allowed(entry));
+        let vanished = app.ui.gallery.enlarged_had_item && item.is_none();
+        let trash_changed = match (app.ui.gallery.enlarged_was_trashed, item.as_ref()) {
+            (Some(was), Some(entry)) => was != entry.trashed,
+            _ => false,
+        };
+        if disallowed || vanished || trash_changed {
+            exit_enlarged(app, ctx);
+        } else if app.ui.gallery.enlarged_was_trashed.is_none()
+            && !app.ui.gallery.enlarged_had_item
+            && let Some(entry) = &item
+        {
+            app.ui.gallery.enlarged_was_trashed = Some(entry.trashed);
+            app.ui.gallery.enlarged_had_item = true;
+        }
+    }
+    Some((manifest, item))
+}
+
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let tokens = Tokens::get(ui.ctx());
     if app.session.gallery.opened_document {
         app.session.gallery.opened_document = false;
         app.ui.gallery.open = false;
         app.ui.komaphone.home_open = false;
-        app.ui.gallery.storage_open = false;
-        app.ui.gallery.confirm_empty_trash = false;
-        app.ui.gallery.confirm_delete = None;
         app.ui.rooms.view_reveal = false;
-        forget_storage_controls(ui.ctx());
-        close_world_pickers(ui.ctx());
+        clear_closed_state(app, ui.ctx());
         return;
     }
 
-    let counts = section_counts(app);
+    // Snapshot modal/popup/focus state from BOTH the prior frame and the start of this frame:
+    // egui's `begin_pass` clears focus/popups on Escape before widget code runs, so checking only
+    // the current frame would let a single Escape both blur a TextEdit (or dismiss a Popup) and
+    // exit the enlarged viewer.
     let was_storage_open = app.ui.gallery.storage_open;
+    let was_enlarged = app.ui.gallery.enlarged;
+    let prev_text_focus = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(TEXT_FOCUS_PREV_KEY))).unwrap_or(false);
+    let prev_popup_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(POPUP_OPEN_PREV_KEY))).unwrap_or(false);
+    let had_text_focus = prev_text_focus || ui.ctx().text_edit_focused();
+    let had_popup_open = prev_popup_open || egui::Popup::is_any_open(ui.ctx()) || ui.ctx().any_popup_open();
+    let had_confirm = app.ui.gallery.confirm_empty_trash || app.ui.gallery.confirm_delete.is_some();
+    let had_other_modal = app.ui.account.modal_open || app.ui.updates_open || !app.ui.dialogs.is_empty() || app.discard.is_some();
+
+    let counts = section_counts(app);
+    let active_pair = sync_viewer_state(app, ui.ctx());
     let mut thumbnail = None;
 
     egui::Frame::NONE.inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        top_bar(app, ui, counts, &tokens);
-        status_banners(app, ui, &tokens);
+        if app.ui.gallery.enlarged
+            && let Some((manifest, _item)) = active_pair
+        {
+            forget_grid_controls(app, ui.ctx());
+            forget_rect(ui.ctx(), "gallery.preview");
+            let kind = detail_kind(app, &manifest);
+            clamp_chain_and_corpse_part(app, &manifest, kind);
+            let corpse_chain = if kind.creature && !app.ui.gallery.replay_mode { active_corpse_chain(&manifest, app.ui.gallery.chain) } else { None };
+            let want_exit = viewer_top_bar(app, ui, &manifest, kind, corpse_chain.as_ref(), &tokens);
+            status_banners(app, ui, &tokens);
 
-        let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 1.0), Sense::hover());
-        ui.painter()
-            .line_segment([pos2(line_rect.left(), line_rect.center().y), pos2(line_rect.right(), line_rect.center().y)], Stroke::new(1.0, tokens.separator));
-        ui.add_space(2.0);
+            let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 1.0), Sense::hover());
+            ui.painter().line_segment(
+                [pos2(line_rect.left(), line_rect.center().y), pos2(line_rect.right(), line_rect.center().y)],
+                Stroke::new(1.0, tokens.separator),
+            );
+            ui.add_space(2.0);
 
-        let height = ui.available_height().max(120.0);
-        let total_w = ui.available_width();
-        let inspector_w = inspector_width(total_w).min((total_w - 180.0).max(180.0));
-        let left_w = (total_w - inspector_w - PANE_GAP).max(180.0);
+            let height = ui.available_height().max(120.0);
+            let total_w = ui.available_width();
+            let inspector_w = enlarged_inspector_width(total_w).min((total_w - 220.0).max(200.0));
+            let stage_w = (total_w - inspector_w - PANE_GAP).max(200.0);
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(vec2(left_w, height), Layout::top_down(Align::Min), |ui| {
-                ui.set_min_width(left_w);
-                thumbnail = grid_pane(app, ui, counts, &tokens);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(vec2(stage_w, height), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_width(stage_w);
+                    ui.set_min_height(height);
+                    enlarged_preview_stage(app, ui, &manifest, kind, corpse_chain.as_ref(), height, &tokens);
+                });
+                let (sep_rect, _) = ui.allocate_exact_size(vec2(PANE_GAP, height), Sense::hover());
+                ui.painter().line_segment(
+                    [pos2(sep_rect.center().x, sep_rect.top()), pos2(sep_rect.center().x, sep_rect.bottom())],
+                    Stroke::new(1.0, tokens.separator),
+                );
+                ui.allocate_ui_with_layout(vec2(inspector_w, height), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_width(inspector_w);
+                    ui.set_min_height(height);
+                    detail_pane(app, ui, height, &tokens, false);
+                });
             });
-            let (sep_rect, _) = ui.allocate_exact_size(vec2(PANE_GAP, height), Sense::hover());
-            ui.painter()
-                .line_segment([pos2(sep_rect.center().x, sep_rect.top()), pos2(sep_rect.center().x, sep_rect.bottom())], Stroke::new(1.0, tokens.separator));
-            ui.allocate_ui_with_layout(vec2(inspector_w, height), Layout::top_down(Align::Min), |ui| {
-                ui.set_min_width(inspector_w);
-                ui.set_min_height(height);
-                detail_pane(app, ui, height, &tokens);
+
+            if want_exit {
+                exit_enlarged(app, ui.ctx());
+            }
+        } else {
+            forget_viewer_controls(ui.ctx());
+            top_bar(app, ui, counts, &tokens);
+            status_banners(app, ui, &tokens);
+
+            let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 1.0), Sense::hover());
+            ui.painter().line_segment(
+                [pos2(line_rect.left(), line_rect.center().y), pos2(line_rect.right(), line_rect.center().y)],
+                Stroke::new(1.0, tokens.separator),
+            );
+            ui.add_space(2.0);
+
+            let height = ui.available_height().max(120.0);
+            let total_w = ui.available_width();
+            let inspector_w = inspector_width(total_w).min((total_w - 180.0).max(180.0));
+            let left_w = (total_w - inspector_w - PANE_GAP).max(180.0);
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(vec2(left_w, height), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_width(left_w);
+                    thumbnail = grid_pane(app, ui, counts, &tokens);
+                });
+                let (sep_rect, _) = ui.allocate_exact_size(vec2(PANE_GAP, height), Sense::hover());
+                ui.painter().line_segment(
+                    [pos2(sep_rect.center().x, sep_rect.top()), pos2(sep_rect.center().x, sep_rect.bottom())],
+                    Stroke::new(1.0, tokens.separator),
+                );
+                ui.allocate_ui_with_layout(vec2(inspector_w, height), Layout::top_down(Align::Min), |ui| {
+                    ui.set_min_width(inspector_w);
+                    ui.set_min_height(height);
+                    detail_pane(app, ui, height, &tokens, true);
+                });
             });
-        });
+        }
 
         tick(app, ui);
         if let Some((entry, draft)) = thumbnail
@@ -545,6 +960,74 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     });
 
     storage_modal(app, ui.ctx(), &tokens, was_storage_open);
+
+    let modal_or_confirm = was_storage_open
+        || app.ui.gallery.storage_open
+        || had_confirm
+        || app.ui.gallery.confirm_empty_trash
+        || app.ui.gallery.confirm_delete.is_some()
+        || had_other_modal
+        || app.ui.account.modal_open
+        || app.ui.updates_open
+        || !app.ui.dialogs.is_empty()
+        || app.discard.is_some();
+    let now_popup_open = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().any_popup_open();
+    let now_text_focus = ui.ctx().text_edit_focused();
+    let popup_open = had_popup_open || now_popup_open;
+    let text_focused = had_text_focus || now_text_focus;
+    if was_enlarged
+        && app.ui.gallery.enlarged
+        && !modal_or_confirm
+        && !popup_open
+        && !text_focused
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        exit_enlarged(app, ui.ctx());
+    }
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::unique(TEXT_FOCUS_PREV_KEY), now_text_focus);
+        data.insert_temp(egui::Id::unique(POPUP_OPEN_PREV_KEY), now_popup_open);
+    });
+}
+
+fn viewer_top_bar(
+    app: &PhotocraftApp,
+    ui: &mut egui::Ui,
+    manifest: &GalleryManifest,
+    kind: DetailKind,
+    corpse_chain: Option<&CorpseChain>,
+    tokens: &Tokens,
+) -> bool {
+    let total_w = ui.available_width().max(1.0);
+    let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, 32.0), Sense::hover());
+    let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect).layout(Layout::left_to_right(Align::Center)));
+    left_ui.spacing_mut().item_spacing.x = 10.0;
+    let back = back_to_gallery_button(&mut left_ui, tokens);
+    remember(&left_ui, "gallery.viewer.back", &back);
+
+    let title = display_title(&manifest.title);
+    left_ui.add(egui::Label::new(RichText::new(title).strong().size(15.0).color(tokens.text)).selectable(false).truncate()).on_hover_text(title);
+
+    let subtitle = if kind.creature {
+        if let Some(part_idx) = app.ui.gallery.corpse_part
+            && let Some(chain) = corpse_chain
+            && let Some(part) = chain.parts.get(usize::from(part_idx))
+        {
+            format!("Exquisite Corpse · {} · {}", corpse::part_name(part.assignment.round), part.author_name)
+        } else if app.ui.gallery.replay_mode {
+            format!("Exquisite Corpse · {} replay", part_short_name(app.ui.gallery.frame))
+        } else {
+            "Exquisite Corpse".to_owned()
+        }
+    } else if kind.is_animation {
+        let total = kind.frames.max(1);
+        let cur = app.ui.gallery.frame.min(total.saturating_sub(1)).saturating_add(1);
+        format!("Animation · Frame {cur}/{total}")
+    } else {
+        "Saved drawing".to_owned()
+    };
+    left_ui.add(egui::Label::new(RichText::new(subtitle).size(11.5).color(tokens.text_dim)).selectable(false).truncate());
+    back.clicked()
 }
 
 fn top_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, counts: SectionCounts, tokens: &Tokens) {
@@ -649,6 +1132,7 @@ fn section_tab_strip(app: &mut PhotocraftApp, ui: &mut egui::Ui, counts: Section
             app.ui.gallery.section = section;
             app.ui.gallery.confirm_empty_trash = false;
             app.ui.gallery.confirm_delete = None;
+            app.ui.gallery.pending_enlarge = None;
         }
     }
 }
@@ -776,6 +1260,7 @@ fn grid_pane(app: &mut PhotocraftApp, ui: &mut egui::Ui, counts: SectionCounts, 
     let footer_reserve = if show_room_history { 104.0 } else { 4.0 };
     let mut thumbnail: Option<(ProjectId, bool)> = None;
     let mut clicked: Option<(ProjectId, bool, bool)> = None;
+    let mut double_clicked: Option<(ProjectId, bool, bool, bool)> = None;
 
     egui::ScrollArea::vertical().id_salt("gallery-list").auto_shrink([false, false]).max_height((ui.available_height() - footer_reserve).max(80.0)).show(
         ui,
@@ -792,8 +1277,10 @@ fn grid_pane(app: &mut PhotocraftApp, ui: &mut egui::Ui, counts: SectionCounts, 
                     for item in row_items {
                         let selected =
                             app.session.gallery.active.as_ref().is_some_and(|active| active.id == item.id) && app.session.gallery.active_draft == item.draft;
-                        let (rect, is_clicked) = thumbnail_card(app, ui, item, section, selected, tokens);
-                        if is_clicked {
+                        let (rect, is_clicked, is_double_clicked) = thumbnail_card(app, ui, item, section, selected, tokens);
+                        if is_double_clicked {
+                            double_clicked = Some((item.id, item.draft, selected, item.trashed));
+                        } else if is_clicked {
                             clicked = Some((item.id, item.draft, selected));
                         }
                         if thumbnail.is_none() && ui.is_rect_visible(rect) && !app.session.gallery.thumbnails.contains_key(&(item.id, item.draft)) {
@@ -805,17 +1292,34 @@ fn grid_pane(app: &mut PhotocraftApp, ui: &mut egui::Ui, counts: SectionCounts, 
         },
     );
 
-    if let Some((entry, draft, selected)) = clicked
-        && !app.session.gallery.busy()
-    {
-        if !selected {
+    if let Some((entry, draft, selected, trashed)) = double_clicked {
+        if selected {
+            enter_enlarged(app, ui.ctx(), Some(trashed), true);
+        } else {
             app.ui.gallery.playing_animation = false;
             app.ui.gallery.playing_replay = false;
             app.ui.gallery.accumulator = 0.0;
             app.ui.gallery.confirm_delete = None;
+            app.ui.gallery.pending_enlarge = Some((entry, draft));
             close_world_pickers(ui.ctx());
+            if !app.session.gallery.busy() {
+                run(app, "komaphone.gallery.open", json!({"entry": entry, "draft": draft}));
+            }
         }
-        run(app, "komaphone.gallery.open", json!({"entry": entry, "draft": draft}));
+    } else if let Some((entry, draft, selected)) = clicked {
+        if app.ui.gallery.pending_enlarge != Some((entry, draft)) {
+            app.ui.gallery.pending_enlarge = None;
+        }
+        if !app.session.gallery.busy() {
+            if !selected {
+                app.ui.gallery.playing_animation = false;
+                app.ui.gallery.playing_replay = false;
+                app.ui.gallery.accumulator = 0.0;
+                app.ui.gallery.confirm_delete = None;
+                close_world_pickers(ui.ctx());
+            }
+            run(app, "komaphone.gallery.open", json!({"entry": entry, "draft": draft}));
+        }
     }
 
     if show_room_history {
@@ -846,7 +1350,7 @@ fn grid_empty_state(ui: &mut egui::Ui, section: GallerySection, filtered: bool, 
         });
 }
 
-fn thumbnail_card(app: &PhotocraftApp, ui: &mut egui::Ui, item: &GalleryItem, section: GallerySection, selected: bool, tokens: &Tokens) -> (Rect, bool) {
+fn thumbnail_card(app: &PhotocraftApp, ui: &mut egui::Ui, item: &GalleryItem, section: GallerySection, selected: bool, tokens: &Tokens) -> (Rect, bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     remember(ui, &format!("gallery.item.{}.{}", item.id.as_str(), if item.draft { "draft" } else { "original" }), &resp);
@@ -905,7 +1409,7 @@ fn thumbnail_card(app: &PhotocraftApp, ui: &mut egui::Ui, item: &GalleryItem, se
 
     let tooltip = card_tooltip(item, section, &updated);
     let resp = resp.on_hover_text(tooltip);
-    (rect, resp.clicked())
+    (rect, resp.clicked(), resp.double_clicked())
 }
 
 fn card_tooltip(item: &GalleryItem, section: GallerySection, updated: &crate::komaphone_time::FormattedTimestamp) -> String {
@@ -921,6 +1425,7 @@ fn card_tooltip(item: &GalleryItem, section: GallerySection, updated: &crate::ko
     if item.has_unsaved_edits && !item.draft {
         lines.push("Newer unsaved draft in Temp".to_owned());
     }
+    lines.push("Double-click to enlarge".to_owned());
     lines.join("\n")
 }
 
@@ -978,7 +1483,7 @@ fn room_history_strip(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Token
     });
 }
 
-fn detail_pane(app: &mut PhotocraftApp, ui: &mut egui::Ui, height: f32, tokens: &Tokens) {
+fn detail_pane(app: &mut PhotocraftApp, ui: &mut egui::Ui, height: f32, tokens: &Tokens, show_preview: bool) {
     egui::Frame::NONE
         .fill(tokens.dock)
         .stroke(Stroke::new(1.0, tokens.card_border))
@@ -988,12 +1493,40 @@ fn detail_pane(app: &mut PhotocraftApp, ui: &mut egui::Ui, height: f32, tokens: 
             let inner_h = (height - 12.0).max(80.0);
             ui.set_min_width(ui.available_width().max(1.0));
             ui.set_min_height(inner_h);
-            detail(app, ui, inner_h, tokens);
+            detail(app, ui, inner_h, tokens, show_preview);
         });
 }
 
-fn sync_selected_manifest(app: &mut PhotocraftApp, manifest: &GalleryManifest) {
-    if app.ui.gallery.selected != Some((manifest.id, app.session.gallery.active_draft)) {
+fn detail_kind(app: &PhotocraftApp, manifest: &GalleryManifest) -> DetailKind {
+    let is_game = matches!(manifest.content, GalleryContent::Game { .. });
+    let (chains, frames, creature) = match &manifest.content {
+        GalleryContent::Game { room } => {
+            (room.members.len(), room.mode.rounds(room.members.len()).unwrap_or(1), room.mode == photocraft_engine::party::Mode::ExquisiteCorpse)
+        }
+        GalleryContent::Project { .. } => (1, app.session.gallery.frame_count.clamp(1, 36) as u8, false),
+    };
+    DetailKind { is_game, chains, frames, creature, is_animation: !creature && frames > 1 }
+}
+
+fn clamp_chain_and_corpse_part(app: &mut PhotocraftApp, manifest: &GalleryManifest, kind: DetailKind) {
+    if usize::from(app.ui.gallery.chain) >= kind.chains {
+        app.ui.gallery.chain = 0;
+        app.ui.gallery.frame = 0;
+        app.ui.gallery.replay_step = 0;
+        app.ui.gallery.playing_animation = false;
+        app.ui.gallery.playing_replay = false;
+        app.ui.gallery.accumulator = 0.0;
+        app.ui.gallery.corpse_part = None;
+    }
+    if !kind.creature || app.ui.gallery.corpse_part.is_some_and(|p| p >= 3) || active_corpse_chain(manifest, app.ui.gallery.chain).is_none() {
+        app.ui.gallery.corpse_part = None;
+    }
+}
+
+fn sync_selected_manifest(app: &mut PhotocraftApp, manifest: &GalleryManifest, keep_enlarged: bool) {
+    let previous = app.ui.gallery.selected;
+    if previous != Some((manifest.id, app.session.gallery.active_draft)) {
+        let switched_from_existing = previous.is_some();
         app.ui.gallery.selected = Some((manifest.id, app.session.gallery.active_draft));
         app.ui.gallery.chain = 0;
         app.ui.gallery.frame = 0;
@@ -1006,6 +1539,14 @@ fn sync_selected_manifest(app: &mut PhotocraftApp, manifest: &GalleryManifest) {
         app.ui.gallery.gif_preview = false;
         app.ui.gallery.pending_playback = false;
         app.ui.gallery.confirm_delete = None;
+        if switched_from_existing {
+            app.ui.gallery.corpse_part = None;
+            if !keep_enlarged {
+                app.ui.gallery.enlarged = false;
+                app.ui.gallery.enlarged_was_trashed = None;
+                app.ui.gallery.enlarged_had_item = false;
+            }
+        }
         app.ui.gallery.fps = manifest.fps;
         app.ui.gallery.looping = manifest.looping;
         app.ui.gallery.name = manifest.title.clone();
@@ -1026,39 +1567,32 @@ fn sync_selected_manifest(app: &mut PhotocraftApp, manifest: &GalleryManifest) {
     }
 }
 
-fn detail(app: &mut PhotocraftApp, ui: &mut egui::Ui, inner_h: f32, tokens: &Tokens) {
+fn detail(app: &mut PhotocraftApp, ui: &mut egui::Ui, inner_h: f32, tokens: &Tokens, show_preview: bool) {
     let Some(manifest) = app.session.gallery.active.clone() else {
         close_world_pickers(ui.ctx());
+        forget_corpse_part_controls(ui.ctx());
+        forget_rects(ui.ctx(), DETAIL_CONTROL_IDS);
         detail_empty_state(app, ui, inner_h, tokens);
         return;
     };
-    sync_selected_manifest(app, &manifest);
-
-    let is_game = matches!(manifest.content, GalleryContent::Game { .. });
-    let (chains, frames, creature) = match &manifest.content {
-        GalleryContent::Game { room } => {
-            (room.members.len(), room.mode.rounds(room.members.len()).unwrap_or(1), room.mode == photocraft_engine::party::Mode::ExquisiteCorpse)
-        }
-        GalleryContent::Project { .. } => (1, app.session.gallery.frame_count.clamp(1, 36) as u8, false),
-    };
-    let kind = DetailKind { is_game, chains, frames, creature, is_animation: !creature && frames > 1 };
-    if usize::from(app.ui.gallery.chain) >= kind.chains {
-        app.ui.gallery.chain = 0;
-        app.ui.gallery.frame = 0;
-        app.ui.gallery.replay_step = 0;
-        app.ui.gallery.playing_animation = false;
-        app.ui.gallery.playing_replay = false;
-        app.ui.gallery.accumulator = 0.0;
-    }
-
+    let kind = detail_kind(app, &manifest);
+    clamp_chain_and_corpse_part(app, &manifest, kind);
+    let corpse_chain = if kind.creature && !app.ui.gallery.replay_mode { active_corpse_chain(&manifest, app.ui.gallery.chain) } else { None };
     let item = app.session.gallery.items.iter().find(|entry| entry.id == manifest.id && entry.draft == app.session.gallery.active_draft).cloned();
 
     egui::ScrollArea::vertical().id_salt("gallery-detail").auto_shrink([false, false]).max_height(inner_h).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.spacing_mut().button_padding = vec2(6.0, 2.0);
         detail_header(app, ui, &manifest, tokens);
-        preview_frame(app, ui, kind, tokens);
+        if show_preview {
+            preview_frame(app, ui, kind, corpse_chain.as_ref(), item.as_ref(), tokens);
+        }
         mode_and_chain_row(app, ui, kind, tokens);
+        if let Some(chain) = &corpse_chain {
+            corpse_part_controls(app, ui, chain, tokens);
+        } else {
+            forget_corpse_part_controls(ui.ctx());
+        }
         if app.ui.gallery.replay_mode {
             forget_rects(ui.ctx(), ["gallery.animationPlay", "gallery.fps", "gallery.loop", "gallery.gifPreview"]);
             replay_controls(app, ui, &manifest, kind, tokens);
@@ -1070,6 +1604,7 @@ fn detail(app: &mut PhotocraftApp, ui: &mut egui::Ui, inner_h: f32, tokens: &Tok
                 ui.ctx(),
                 [
                     "gallery.animationPlay",
+                    "gallery.frame",
                     "gallery.fps",
                     "gallery.loop",
                     "gallery.gifPreview",
@@ -1159,36 +1694,271 @@ fn detail_header(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &GalleryM
     });
 }
 
-fn preview_frame(app: &PhotocraftApp, ui: &mut egui::Ui, kind: DetailKind, tokens: &Tokens) {
-    let Some(image) = &app.session.gallery.image else {
+struct PreviewCrop {
+    uv: Rect,
+    source_size: egui::Vec2,
+    missing_reason: Option<String>,
+    stale_single_part: bool,
+}
+
+fn preview_crop(app: &PhotocraftApp, image: &RoomImage, corpse_chain: Option<&CorpseChain>) -> PreviewCrop {
+    let unit = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let full_size = vec2(image.width as f32, image.height as f32);
+    let Some(chain) = corpse_chain else {
+        return PreviewCrop { uv: unit, source_size: full_size, missing_reason: None, stale_single_part: false };
+    };
+    let expected_total_h = chain.total_height().max(1);
+    let stale_single_part = app.session.gallery.busy() && image.width == corpse::WIDTH && image.height != expected_total_h;
+    let Some(part_idx) = app.ui.gallery.corpse_part else {
+        return PreviewCrop { uv: unit, source_size: full_size, missing_reason: None, stale_single_part };
+    };
+    let heights = chain.parts.each_ref().map(|part| part.height);
+    let uv = band_uv_rect(heights, part_idx);
+    let source_h = (full_size.y * uv.height()).max(1.0);
+    let missing_reason = chain.parts.get(usize::from(part_idx)).and_then(|part| part.missing.clone());
+    PreviewCrop { uv, source_size: vec2(full_size.x.max(1.0), source_h), missing_reason, stale_single_part }
+}
+
+fn fit_preview_size(source: egui::Vec2, bounds: egui::Vec2, max_scale: f32) -> egui::Vec2 {
+    if source.x > 0.0 && source.y > 0.0 && source.is_finite() && bounds.x > 0.0 && bounds.y > 0.0 && bounds.is_finite() {
+        let scale = (bounds.x / source.x).min(bounds.y / source.y).min(max_scale).max(1e-4);
+        source * scale
+    } else {
+        vec2(bounds.x.clamp(1.0, 160.0), bounds.y.clamp(1.0, 120.0))
+    }
+}
+
+fn preview_frame(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    kind: DetailKind,
+    corpse_chain: Option<&CorpseChain>,
+    item: Option<&GalleryItem>,
+    tokens: &Tokens,
+) {
+    let Some(image) = app.session.gallery.image.clone() else {
+        forget_rects(ui.ctx(), ["gallery.preview", "gallery.enlarge"]);
         return;
     };
-    if !is_valid_room_image(image) {
+    if !is_valid_room_image(&image) {
+        forget_rects(ui.ctx(), ["gallery.preview", "gallery.enlarge"]);
         return;
     }
-    let handle = texture(ui, egui::Id::unique("gallery-preview"), app.session.gallery.image_revision, image);
+    let handle = texture(ui, egui::Id::unique("gallery-preview"), app.session.gallery.image_revision, &image);
+    let crop = preview_crop(app, &image, corpse_chain);
     let viewport_h = ui.ctx().content_rect().height();
     let preview_max_h = if kind.is_game {
-        (viewport_h - 580.0).clamp(120.0, 280.0)
+        (viewport_h - 624.0).clamp(92.0, 250.0)
     } else if kind.is_animation {
-        (viewport_h - 510.0).clamp(140.0, 300.0)
+        (viewport_h - 545.0).clamp(112.0, 276.0)
     } else {
-        (viewport_h - 500.0).clamp(140.0, 320.0)
+        (viewport_h - 525.0).clamp(120.0, 300.0)
     };
     let frame_w = ui.available_width().max(120.0);
     let inner_w = (frame_w - 8.0).max(80.0);
-    let sz = handle.size_vec2();
-    let draw_size = if sz.x > 0.0 && sz.y > 0.0 {
-        let scale = (inner_w / sz.x).min(preview_max_h / sz.y).min(1.0);
-        sz * scale
-    } else {
-        vec2(inner_w.min(160.0), preview_max_h.min(120.0))
-    };
-    let box_h = (draw_size.y + 8.0).max(92.0);
-    let (box_rect, _) = ui.allocate_exact_size(vec2(frame_w, box_h), Sense::hover());
-    ui.painter().rect(box_rect, CornerRadius::same(CARD_RADIUS), tokens.canvas, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+    let draw_size = fit_preview_size(crop.source_size, vec2(inner_w, preview_max_h), 1.0);
+    let box_h = (draw_size.y + 8.0).max(80.0);
+    let (box_rect, resp) = ui.allocate_exact_size(vec2(frame_w, box_h), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Double-click to enlarge");
+    remember(ui, "gallery.preview", &resp);
+    let border = if resp.hovered() { tokens.accent_border } else { tokens.card_border };
+    let painter = ui.painter();
+    painter.rect(box_rect, CornerRadius::same(CARD_RADIUS), tokens.canvas, Stroke::new(1.0, border), StrokeKind::Inside);
     let draw_rect = Rect::from_center_size(box_rect.center(), draw_size);
-    ui.painter().image(handle.id(), draw_rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    if crop.stale_single_part {
+        painter.text(box_rect.center(), Align2::CENTER_CENTER, "Rendering creature…", FontId::proportional(11.5), tokens.text_dim);
+    } else if crop.missing_reason.is_some() {
+        painter.rect_filled(draw_rect, 0.0, tokens.card);
+        painter.text(draw_rect.center(), Align2::CENTER_CENTER, "Missing submission", FontId::proportional(11.5), tokens.text);
+    } else {
+        painter.image(handle.id(), draw_rect, crop.uv, Color32::WHITE);
+    }
+
+    let mut want_enlarge = resp.double_clicked();
+    let (row_rect, _) = ui.allocate_exact_size(vec2(frame_w, 20.0), Sense::hover());
+    let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect).layout(Layout::left_to_right(Align::Center)));
+    left_ui.add(egui::Label::new(RichText::new("Double-click to enlarge").size(10.0).color(tokens.text_dim)).selectable(false).truncate());
+    let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect).layout(Layout::right_to_left(Align::Center)));
+    let enlarge_resp = enlarge_button(&mut right_ui, tokens);
+    remember(&right_ui, "gallery.enlarge", &enlarge_resp);
+    if enlarge_resp.clicked() {
+        want_enlarge = true;
+    }
+    if want_enlarge {
+        enter_enlarged(app, ui.ctx(), item.map(|e| e.trashed), item.is_some());
+    }
+}
+
+fn frame_artist_name(manifest: &GalleryManifest, chain: u8, frame: u8) -> Option<&str> {
+    let GalleryContent::Game { room } = &manifest.content else {
+        return None;
+    };
+    let player = room.reveal.iter().find_map(|entry| {
+        let assignment = match entry {
+            photocraft_engine::party::room::RevealedEntry::Artwork { assignment, .. }
+            | photocraft_engine::party::room::RevealedEntry::Missing { assignment, .. } => assignment,
+        };
+        (assignment.id.chain == chain && assignment.id.round == frame).then_some(assignment.player)
+    })?;
+    room.members.iter().find(|m| m.participant.id == player).map(|m| m.participant.display_name.as_str())
+}
+
+fn enlarged_preview_stage(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    manifest: &GalleryManifest,
+    kind: DetailKind,
+    corpse_chain: Option<&CorpseChain>,
+    height: f32,
+    tokens: &Tokens,
+) {
+    let stage_w = ui.available_width().max(120.0);
+    let caption_h = 20.0;
+    let box_h = (height - caption_h - 4.0).max(100.0);
+    let (box_rect, resp) = ui.allocate_exact_size(vec2(stage_w, box_h), Sense::click());
+    remember(ui, "gallery.viewer.preview", &resp);
+
+    let frame_painter = ui.painter_at(box_rect);
+    frame_painter.rect(box_rect, CornerRadius::same(CARD_RADIUS), tokens.canvas, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+
+    let image = app.session.gallery.image.clone();
+    let mut caption = String::new();
+    if let Some(image) = image
+        && is_valid_room_image(&image)
+    {
+        let handle = texture(ui, egui::Id::unique("gallery-preview"), app.session.gallery.image_revision, &image);
+        let crop = preview_crop(app, &image, corpse_chain);
+        let inner = box_rect.shrink(12.0);
+        let draw_size = fit_preview_size(crop.source_size, vec2(inner.width().max(1.0), inner.height().max(1.0)), ENLARGED_MAX_SCALE);
+        let draw_rect = Rect::from_center_size(inner.center(), draw_size);
+        let painter = ui.painter_at(box_rect.shrink(1.0));
+
+        if crop.stale_single_part {
+            painter.text(box_rect.center(), Align2::CENTER_CENTER, "Rendering creature…", FontId::proportional(13.0), tokens.text_dim);
+        } else if let Some(reason) = &crop.missing_reason {
+            painter.rect_filled(draw_rect, 0.0, tokens.card);
+            painter.rect_stroke(draw_rect, 0.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Outside);
+            painter.text(draw_rect.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, "Missing submission", FontId::proportional(13.5), tokens.text);
+            painter.text(draw_rect.center() + vec2(0.0, 9.0), Align2::CENTER_CENTER, reason, FontId::proportional(11.0), tokens.text_dim);
+        } else {
+            painter.image(handle.id(), draw_rect, crop.uv, Color32::WHITE);
+            painter.rect_stroke(draw_rect, 0.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Outside);
+        }
+
+        if let Some(chain) = corpse_chain
+            && !crop.stale_single_part
+        {
+            let heights = chain.parts.each_ref().map(|part| part.height);
+            if let Some(part_idx) = app.ui.gallery.corpse_part {
+                if resp.hovered() && resp.hover_pos().is_some_and(|p| draw_rect.contains(p)) {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.double_clicked() {
+                    app.ui.gallery.corpse_part = None;
+                    ui.ctx().request_repaint();
+                }
+                if let Some(part) = chain.parts.get(usize::from(part_idx)) {
+                    caption = format!(
+                        "{} · {} · {} × {} px · Double-click to show full creature",
+                        corpse::part_name(part.assignment.round),
+                        part.author_name,
+                        corpse::WIDTH,
+                        part.height
+                    );
+                }
+            } else {
+                let hovered = resp.hover_pos().and_then(|pos| hit_test_band(draw_rect, heights, pos));
+                if let Some(idx) = hovered {
+                    let bands = band_rects(draw_rect, heights);
+                    if let Some(&band) = bands.get(usize::from(idx)) {
+                        painter.rect_stroke(band, 0.0, Stroke::new(1.5, tokens.accent_border), StrokeKind::Inside);
+                    }
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.double_clicked()
+                    && let Some(pos) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
+                    && let Some(hit) = hit_test_band(draw_rect, heights, pos)
+                {
+                    app.ui.gallery.corpse_part = Some(hit);
+                    app.ui.gallery.frame = hit;
+                    ui.ctx().request_repaint();
+                }
+                let total_h = chain.total_height();
+                caption = format!("Double-click a part to inspect · {} × {} px ({} + {} + {})", corpse::WIDTH, total_h, heights[0], heights[1], heights[2]);
+            }
+        } else if app.ui.gallery.replay_mode {
+            let count = app.session.gallery.replay.as_ref().map_or(0, |r| r.moments.len());
+            let prefix = if kind.creature {
+                format!("{} · ", corpse::part_name(app.ui.gallery.frame))
+            } else if kind.frames > 1 {
+                format!("Frame {}/{} · ", app.ui.gallery.frame.saturating_add(1), kind.frames)
+            } else {
+                String::new()
+            };
+            if count > 0 {
+                caption = format!("{prefix}Step {}/{}", app.ui.gallery.replay_step.min(count.saturating_sub(1)).saturating_add(1), count);
+            } else {
+                caption = format!("{prefix}Drawing replay");
+            }
+        } else if kind.is_animation {
+            let total = kind.frames.max(1);
+            let cur = app.ui.gallery.frame.min(total.saturating_sub(1));
+            if let Some(artist) = frame_artist_name(manifest, app.ui.gallery.chain, cur) {
+                caption = format!("Frame {}/{total} · {artist} · {} × {} px", cur.saturating_add(1), image.width, image.height);
+            } else {
+                caption = format!("Frame {}/{total} · {} × {} px", cur.saturating_add(1), image.width, image.height);
+            }
+        } else {
+            caption = format!("{} × {} px", image.width, image.height);
+        }
+    } else {
+        frame_painter.text(box_rect.center(), Align2::CENTER_CENTER, "Loading preview…", FontId::proportional(13.0), tokens.text_dim);
+    }
+
+    let (cap_rect, _) = ui.allocate_exact_size(vec2(stage_w, caption_h), Sense::hover());
+    let mut cap_ui = ui.new_child(egui::UiBuilder::new().max_rect(cap_rect).layout(Layout::left_to_right(Align::Center)));
+    cap_ui.add(egui::Label::new(RichText::new(caption).size(11.0).color(tokens.text_dim)).selectable(false).truncate());
+}
+
+fn corpse_part_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, chain: &CorpseChain, tokens: &Tokens) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+        let full = ui.add(matte_toggle_button(tokens, "Full", app.ui.gallery.corpse_part.is_none())).on_hover_text("Show the assembled creature");
+        remember(ui, "gallery.corpse.part.full", &full);
+        if full.clicked() {
+            app.ui.gallery.corpse_part = None;
+        }
+        for index in 0..3u8 {
+            let selected = app.ui.gallery.corpse_part == Some(index);
+            let btn = ui
+                .add(matte_toggle_button(tokens, part_short_name(index), selected))
+                .on_hover_text(format!("Inspect {} on its own", corpse::part_name(index).to_lowercase()));
+            remember(ui, &format!("gallery.corpse.part.{index}"), &btn);
+            if btn.clicked() {
+                app.ui.gallery.corpse_part = Some(index);
+                app.ui.gallery.frame = index;
+            }
+        }
+    });
+    if let Some(part_idx) = app.ui.gallery.corpse_part
+        && let Some(part) = chain.parts.get(usize::from(part_idx))
+    {
+        egui::Frame::NONE
+            .fill(tokens.card)
+            .stroke(Stroke::new(1.0, tokens.accent_border))
+            .corner_radius(CornerRadius::same(CARD_RADIUS))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width().max(1.0));
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(format!("{} · {}", corpse::part_name(part.assignment.round), part.author_name)).strong().size(11.5).color(tokens.text));
+                ui.label(RichText::new(format!("{} × {} px", corpse::WIDTH, part.height)).size(10.0).color(tokens.text_dim));
+                if let Some(reason) = &part.missing {
+                    ui.label(RichText::new(format!("Missing: {reason}")).size(10.0).color(tokens.warning));
+                }
+            });
+    }
 }
 
 fn mode_and_chain_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, kind: DetailKind, tokens: &Tokens) {
@@ -1208,6 +1978,7 @@ fn mode_and_chain_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, kind: DetailKi
                     app.ui.gallery.playing_animation = false;
                     app.ui.gallery.playing_replay = false;
                     app.ui.gallery.accumulator = 0.0;
+                    app.ui.gallery.corpse_part = None;
                 }
             }
         }
@@ -1226,6 +1997,9 @@ fn mode_and_chain_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, kind: DetailKi
             app.ui.gallery.replay_mode = false;
             reset_playback(app);
         } else if replay.clicked() && !app.ui.gallery.replay_mode {
+            if let Some(part) = app.ui.gallery.corpse_part {
+                app.ui.gallery.frame = part;
+            }
             app.ui.gallery.replay_mode = true;
             reset_playback(app);
         }
@@ -1240,29 +2014,23 @@ fn reset_playback(app: &mut PhotocraftApp) {
 }
 
 fn replay_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &GalleryManifest, kind: DetailKind, tokens: &Tokens) {
+    let total_frames = kind.frames.max(1);
+    app.ui.gallery.frame = app.ui.gallery.frame.min(total_frames.saturating_sub(1));
+    let missing = selected_missing(manifest, app.ui.gallery.chain, app.ui.gallery.frame) || app.session.gallery.replay.as_ref().is_some_and(|r| r.missing);
+    let moment_count = app.session.gallery.replay.as_ref().map_or(0, |replay| replay.moments.len());
+    app.ui.gallery.replay_step = app.ui.gallery.replay_step.min(moment_count.saturating_sub(1));
+    let can_play = !missing && moment_count > 1;
+    let disabled_tip = if missing {
+        "Missing submission — no drawing history"
+    } else if app.session.gallery.replay.is_none() {
+        "Loading drawing history…"
+    } else {
+        "Only one captured step — nothing to play back"
+    };
+
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-        if kind.frames > 1 || kind.is_game {
-            let frame_label = ui.label(RichText::new(if kind.creature { "Part" } else { "Frame" }).size(11.0).color(tokens.text_dim));
-            let response = ui.add(egui::DragValue::new(&mut app.ui.gallery.frame).range(0..=kind.frames.saturating_sub(1))).labelled_by(frame_label.id);
-            remember(ui, "gallery.frame", &response);
-            if response.changed() {
-                app.ui.gallery.replay_step = 0;
-                app.ui.gallery.playing_replay = false;
-                app.ui.gallery.accumulator = 0.0;
-            }
-        }
-        let missing = selected_missing(manifest, app.ui.gallery.chain, app.ui.gallery.frame);
-        let moment_count = app.session.gallery.replay.as_ref().map_or(0, |replay| replay.moments.len());
-        let can_play = !missing && moment_count > 1;
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
         let play_label = if app.ui.gallery.playing_replay { "Pause drawing" } else { "Play drawing" };
-        let disabled_tip = if missing {
-            "Missing submission — no drawing history"
-        } else if app.session.gallery.replay.is_none() {
-            "Loading drawing history…"
-        } else {
-            "Only one captured step — nothing to play back"
-        };
         let response = ui.add_enabled(can_play, matte_secondary_button(tokens, play_label)).on_disabled_hover_text(disabled_tip);
         remember(ui, "gallery.replayPlay", &response);
         if response.clicked() {
@@ -1280,32 +2048,108 @@ fn replay_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &Galler
         let response = ui.add(egui::DragValue::new(&mut app.ui.gallery.replay_speed).range(0.25..=8.0).speed(0.25).suffix("×")).labelled_by(speed_label.id);
         remember(ui, "gallery.replaySpeed", &response);
     });
+
+    let show_frame_slider = kind.frames > 1 || kind.is_game;
+    // Leave clearance for the right-edge floating scrollbar inside `gallery-detail` so the
+    // slider knob and counter are never overlapped when scrubbing to the max position.
+    let avail_w = (ui.available_width() - 10.0).max(120.0);
+    let step_counter = if missing || moment_count == 0 { "—".to_owned() } else { format!("{}/{moment_count}", app.ui.gallery.replay_step.saturating_add(1)) };
+    let mut frame_changed = false;
+    let mut step_changed = false;
+    let mut frame_val = usize::from(app.ui.gallery.frame);
+    let frame_max = usize::from(total_frames.saturating_sub(1));
+    let frame_label = if kind.creature { "Part" } else { "Frame" };
+    let frame_counter = if kind.creature {
+        format!("{} ({}/{total_frames})", part_short_name(app.ui.gallery.frame), frame_val.saturating_add(1))
+    } else {
+        format!("{}/{total_frames}", frame_val.saturating_add(1))
+    };
+    let mut render_frame = |ui: &mut egui::Ui, w: f32| {
+        let resp = labeled_scrub_slider(
+            ui,
+            tokens,
+            ScrubSliderSpec {
+                label: frame_label,
+                counter: &frame_counter,
+                max_value: frame_max,
+                enabled: total_frames > 1,
+                disabled_tip: Some("Only one frame"),
+                width: w,
+            },
+            &mut frame_val,
+        );
+        remember(ui, "gallery.frame", &resp);
+        if resp.changed() {
+            frame_changed = true;
+        }
+    };
+    let mut step_val = app.ui.gallery.replay_step;
+    let step_max = moment_count.saturating_sub(1);
+    let mut render_step = |ui: &mut egui::Ui, w: f32| {
+        let resp = labeled_scrub_slider(
+            ui,
+            tokens,
+            ScrubSliderSpec { label: "Timelapse", counter: &step_counter, max_value: step_max, enabled: can_play, disabled_tip: Some(disabled_tip), width: w },
+            &mut step_val,
+        );
+        remember(ui, "gallery.replayStep", &resp);
+        if resp.changed() {
+            step_changed = true;
+        }
+    };
+
+    if show_frame_slider {
+        let gap = 10.0;
+        if avail_w >= 240.0 {
+            let col_w = ((avail_w - gap) * 0.5).floor().max(80.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                render_frame(ui, col_w);
+                render_step(ui, col_w);
+            });
+        } else {
+            render_frame(ui, avail_w);
+            render_step(ui, avail_w);
+        }
+    } else {
+        forget_rect(ui.ctx(), "gallery.frame");
+        render_step(ui, avail_w);
+    }
+
+    if frame_changed {
+        app.ui.gallery.frame = frame_val.min(frame_max) as u8;
+        app.ui.gallery.replay_step = 0;
+        app.ui.gallery.playing_replay = false;
+        app.ui.gallery.accumulator = 0.0;
+        if app.session.gallery.available() {
+            app.session.gallery.replay = None;
+        }
+        ui.ctx().request_repaint();
+    } else if step_changed {
+        app.ui.gallery.replay_step = step_val.min(step_max);
+        app.ui.gallery.playing_replay = false;
+        app.ui.gallery.accumulator = 0.0;
+    }
+
     if let Some(replay) = &app.session.gallery.replay {
         if replay.missing {
             ui.label(RichText::new("Missing submission · no drawing history").size(10.5).color(tokens.text_dim));
         } else if replay.baseline_only {
             ui.label(RichText::new("Current-state baseline · no earlier drawing history").size(10.5).color(tokens.text_dim));
         }
-        let count = replay.moments.len();
-        app.ui.gallery.replay_step = app.ui.gallery.replay_step.min(count.saturating_sub(1));
-        let response = ui.add_enabled(
-            !selected_missing(manifest, app.ui.gallery.chain, app.ui.gallery.frame) && count > 1,
-            egui::Slider::new(&mut app.ui.gallery.replay_step, 0..=count.saturating_sub(1)).text("Edit"),
-        );
-        remember(ui, "gallery.replayStep", &response);
-        if response.changed() {
-            app.ui.gallery.playing_replay = false;
-            app.ui.gallery.accumulator = 0.0;
-        }
         if let Some(moment) = replay.moments.get(app.ui.gallery.replay_step) {
             ui.label(
                 RichText::new(format!("{:.2}s · {} · {}", moment.elapsed_ms as f64 / 1000.0, moment.kind, moment.command)).size(10.0).color(tokens.text_dim),
             );
         }
+    } else if missing {
+        ui.label(RichText::new("Missing submission · no drawing history").size(10.5).color(tokens.text_dim));
     }
 }
 
 fn animation_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, frames: u8, tokens: &Tokens) {
+    let total = frames.max(1);
+    app.ui.gallery.frame = app.ui.gallery.frame.min(total.saturating_sub(1));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         let play_label = if app.ui.gallery.playing_animation { "Pause animation" } else { "Play animation" };
@@ -1322,13 +2166,6 @@ fn animation_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, frames: u8, to
                 ui.ctx().request_repaint();
             }
         }
-        let response =
-            ui.add(egui::DragValue::new(&mut app.ui.gallery.frame).range(0..=frames.saturating_sub(1)).prefix("Frame ")).accessible_name("Animation frame");
-        remember(ui, "gallery.frame", &response);
-        if response.changed() {
-            app.ui.gallery.playing_animation = false;
-            app.ui.gallery.accumulator = 0.0;
-        }
         let fps = ui.add(egui::DragValue::new(&mut app.ui.gallery.fps).range(1..=24).suffix(" fps")).accessible_name("Animation frame rate");
         remember(ui, "gallery.fps", &fps);
         let looping = ui.checkbox(&mut app.ui.gallery.looping, RichText::new("Loop").size(11.0));
@@ -1338,6 +2175,32 @@ fn animation_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, frames: u8, to
         }
         let response = ui.checkbox(&mut app.ui.gallery.gif_preview, RichText::new("Preview GIF colors").size(11.0));
         remember(ui, "gallery.gifPreview", &response);
+    });
+    let row_w = (ui.available_width() - 10.0).max(120.0);
+    let counter = format!("{}/{total}", app.ui.gallery.frame.saturating_add(1));
+    let mut frame_val = usize::from(app.ui.gallery.frame);
+    let max_frame = usize::from(total.saturating_sub(1));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let label = ui.label(RichText::new("Frame").size(11.0).color(tokens.text_dim));
+        let track_w = (row_w - label.rect.width().max(34.0) - 48.0).clamp(48.0, 280.0);
+        ui.spacing_mut().slider_width = track_w;
+        let response = ui
+            .add_enabled(
+                frames > 1,
+                egui::Slider::new(&mut frame_val, 0..=max_frame).show_value(false).step_by(1.0).custom_formatter(|v, _| {
+                    let idx = if v.is_finite() { v.round().max(0.0) as usize } else { 0 };
+                    format!("{}", idx.saturating_add(1))
+                }),
+            )
+            .labelled_by(label.id);
+        remember(ui, "gallery.frame", &response);
+        if response.changed() {
+            app.ui.gallery.frame = frame_val.min(max_frame) as u8;
+            app.ui.gallery.playing_animation = false;
+            app.ui.gallery.accumulator = 0.0;
+        }
+        ui.label(RichText::new(&counter).size(11.0).color(tokens.text));
     });
 }
 
@@ -1356,6 +2219,7 @@ fn primary_actions_group(app: &mut PhotocraftApp, ui: &mut egui::Ui, manifest: &
                     app.ui.gallery.open = false;
                     app.ui.komaphone.home_open = false;
                     app.ui.rooms.view_reveal = false;
+                    clear_closed_state(app, ui.ctx());
                 }
                 let save_enabled = app.session.is_enabled("komaphone.gallery.save");
                 let response =
@@ -1397,7 +2261,11 @@ fn trash_action_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui, item: &Galle
             remember(ui, "komaphone.gallery.delete", &confirm);
             if confirm.clicked() {
                 app.ui.gallery.confirm_delete = None;
-                run(app, "komaphone.gallery.delete", json!({"entry": item.id, "draft": item.draft}));
+                match app.run("komaphone.gallery.delete", json!({"entry": item.id, "draft": item.draft})) {
+                    Ok(_) if app.ui.gallery.enlarged => exit_enlarged(app, ui.ctx()),
+                    Ok(_) => {}
+                    Err(error) => app.ui.status = error,
+                }
             }
             let cancel = ui.add(matte_secondary_button(tokens, "Cancel"));
             remember(ui, "gallery.delete.cancel", &cancel);
@@ -1421,7 +2289,11 @@ fn trash_action_buttons(app: &mut PhotocraftApp, ui: &mut egui::Ui, item: &Galle
         let response = ui.add_enabled(!app.session.gallery.busy(), matte_secondary_button(tokens, "Move to trash"));
         remember(ui, "gallery.trash", &response);
         if response.clicked() {
-            run(app, "komaphone.gallery.update", json!({"entry": item.id, "draft": item.draft, "trashed": true}));
+            match app.run("komaphone.gallery.update", json!({"entry": item.id, "draft": item.draft, "trashed": true})) {
+                Ok(_) if app.ui.gallery.enlarged => exit_enlarged(app, ui.ctx()),
+                Ok(_) => {}
+                Err(error) => app.ui.status = error,
+            }
         }
     }
 }
@@ -1901,7 +2773,7 @@ fn tick(app: &mut PhotocraftApp, ui: &egui::Ui) {
         }
     }
     let step = (app.ui.gallery.replay_mode && !selected_missing(manifest, app.ui.gallery.chain, app.ui.gallery.frame)).then_some(app.ui.gallery.replay_step);
-    let frame = if project && step.is_some() { 0 } else { app.ui.gallery.frame };
+    let frame = if (project && step.is_some()) || (creature && !app.ui.gallery.replay_mode) { 0 } else { app.ui.gallery.frame };
     let key = (
         app.ui.gallery.chain,
         frame,

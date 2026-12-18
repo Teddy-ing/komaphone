@@ -122,6 +122,9 @@ impl PhotocraftApp {
                         crate::komaphone_world::shortcuts(self, ctx);
                     } else if self.ui.canvas.open {
                         crate::komaphone_canvas::shortcuts(self, ctx);
+                    } else if self.ui.gallery.open && self.ui.komaphone.enabled && !crate::komaphone_rooms::is_lobby_active(self) {
+                        // Gallery owns Escape (exiting enlarged view or closing Import & Backups);
+                        // keep underlying canvas shortcuts from stealing keys while browsing.
                     } else {
                         shortcuts::handle(self, ctx);
                     }
@@ -342,6 +345,7 @@ impl PhotocraftApp {
         if !self.ui.world.open {
             crate::komaphone_world::clear_closed_state(self, &ctx);
         }
+        let mut gallery_shown = false;
         if self.ui.world.open {
             crate::komaphone_world::show(self, ui);
             if self.ui.world.open {
@@ -362,6 +366,7 @@ impl PhotocraftApp {
                 if lobby_active {
                     crate::komaphone_rooms::show(self, ui);
                 } else if self.ui.gallery.open {
+                    gallery_shown = true;
                     crate::komaphone_gallery::show(self, ui);
                 } else if reveal_active {
                     crate::komaphone_game_view::reveal(self, ui);
@@ -403,6 +408,12 @@ impl PhotocraftApp {
                 });
                 panels::properties_window(self, &ctx);
             }
+        }
+        if !gallery_shown || !self.ui.gallery.open {
+            crate::komaphone_gallery::clear_closed_state(self, &ctx);
+        }
+        if !crate::komaphone_game_view::has_reveal(self) {
+            self.ui.rooms.corpse_view.isolated_part = None;
         }
         if (self.ui.komaphone.enabled && was_live_paint && self.live_stroke.is_none()) || (self.ui.world.open && was_world_paint && !self.ui.world.unfinished())
         {

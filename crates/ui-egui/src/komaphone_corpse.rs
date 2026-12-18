@@ -40,6 +40,9 @@ pub struct CorpseUi {
     /// Viewer-only reveal pan offset in viewport points from the centered stage origin.
     #[serde(skip)]
     pub reveal_pan: [f32; 2],
+    /// Viewer-only isolated segment (`0 = Head`, `1 = Torso`, `2 = Legs`, `None = assembled view`).
+    #[serde(skip)]
+    pub isolated_part: Option<u8>,
     /// Active bottom-edge resize drag preview (never persisted or serialized).
     #[serde(skip)]
     pub height_drag: Option<CorpseHeightDrag>,
@@ -64,6 +67,7 @@ impl Default for CorpseUi {
             visible_parts: 1,
             reveal_zoom: 0.0,
             reveal_pan: [0.0, 0.0],
+            isolated_part: None,
             height_drag: None,
             draft_height: BAND_HEIGHT,
             draft_height_sync: None,
@@ -78,6 +82,7 @@ impl CorpseUi {
         if self.chain != chain {
             self.chain = chain;
             self.visible_parts = 1;
+            self.isolated_part = None;
             self.reset_reveal_view();
         }
     }
@@ -88,6 +93,16 @@ impl CorpseUi {
     }
     pub fn cancel_height_drag(&mut self) {
         self.height_drag = None;
+    }
+}
+
+/// Compact button label for an Exquisite Corpse segment (`0 = Head`, `1 = Torso`, `2 = Legs`).
+pub(crate) fn part_short_name(round: u8) -> &'static str {
+    match round {
+        0 => "Head",
+        1 => "Torso",
+        2 => "Legs",
+        _ => "Part",
     }
 }
 
@@ -523,7 +538,7 @@ const REVEAL_ZOOM_STEP: f32 = 1.25;
 const REVEAL_SIDE_PANEL_WIDTH: f32 = 248.0;
 const REVEAL_STAGE_PAD: f32 = 12.0;
 
-fn tracked_choice(ui: &mut egui::Ui, value: &mut u8, next: u8, label: &str, control: &str) {
+fn tracked_choice(ui: &mut egui::Ui, value: &mut u8, next: u8, label: &str, control: &str) -> bool {
     let tokens = Tokens::get(ui.ctx());
     let selected = *value == next;
     let fill = if selected { tokens.primary_bg } else { tokens.field };
@@ -539,7 +554,32 @@ fn tracked_choice(ui: &mut egui::Ui, value: &mut u8, next: u8, label: &str, cont
     crate::komaphone_workspace::remember(ui, control, &response);
     if response.clicked() {
         *value = next;
+        true
+    } else {
+        false
     }
+}
+
+fn inspect_part_button(ui: &mut egui::Ui, label: &str, control: &str, selected: bool, enabled: bool, tokens: &Tokens) -> egui::Response {
+    let (fill, border, color) = if !enabled {
+        (tokens.field, tokens.field_border, tokens.text_dim)
+    } else if selected {
+        (tokens.primary_bg, tokens.accent_border, tokens.primary_text)
+    } else {
+        (tokens.field, tokens.field_border, tokens.text)
+    };
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).size(11.5).color(color))
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(3))
+                .min_size(vec2(0.0, 24.0)),
+        )
+        .on_disabled_hover_text("Reveal this part first to inspect it");
+    crate::komaphone_workspace::remember(ui, control, &response);
+    response
 }
 
 fn reveal_zoom_button(ui: &mut egui::Ui, label: &str, control: &str, enabled: bool, active: bool, tokens: &Tokens) -> egui::Response {
@@ -621,11 +661,45 @@ fn reveal_stage_dimensions(available_size: Vec2) -> (bool, Vec2) {
     }
 }
 
-fn render_credits_card(ui: &mut egui::Ui, chain: &corpse::CorpseChain, visible_parts: u8, heights: [u32; 3], total_height: u32, tokens: &Tokens) {
+fn render_credits_card(
+    ui: &mut egui::Ui,
+    chain: &corpse::CorpseChain,
+    visible_parts: u8,
+    isolated_part: Option<u8>,
+    heights: [u32; 3],
+    total_height: u32,
+    tokens: &Tokens,
+) {
     egui::Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, tokens.card_border)).corner_radius(CornerRadius::same(4)).inner_margin(Margin::same(12)).show(
         ui,
         |ui| {
             ui.set_min_width(ui.available_width().max(1.0));
+            if let Some(part_idx) = isolated_part.filter(|&p| usize::from(p) < usize::from(visible_parts))
+                && let Some(part) = chain.parts.get(usize::from(part_idx))
+            {
+                egui::Frame::NONE
+                    .fill(tokens.field)
+                    .stroke(Stroke::new(1.0, tokens.accent_border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(1.0));
+                        ui.label(RichText::new("Inspecting part").small().strong().color(tokens.text_dim));
+                        ui.label(
+                            RichText::new(format!("{} · {}", corpse::part_name(part.assignment.round), part.author_name))
+                                .strong()
+                                .size(13.0)
+                                .color(tokens.text),
+                        );
+                        ui.label(RichText::new(format!("{WIDTH} × {} px", part.height)).small().color(tokens.text_dim));
+                        if let Some(reason) = &part.missing {
+                            ui.label(RichText::new(format!("Missing: {reason}")).small().color(tokens.warning));
+                        }
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Double-click preview or choose Full to return.").small().color(tokens.text_dim));
+                    });
+                ui.add_space(8.0);
+            }
             ui.label(RichText::new("Credits & Dimensions").strong().size(13.0).color(tokens.text));
             ui.add_space(6.0);
             for part in chain.parts.iter().take(usize::from(visible_parts)) {
@@ -650,9 +724,31 @@ fn render_credits_card(ui: &mut egui::Ui, chain: &corpse::CorpseChain, visible_p
                     .color(tokens.text_dim),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new("Scroll to zoom, drag to pan.").small().color(tokens.text_dim));
+            ui.label(RichText::new("Double-click a revealed part to inspect. Scroll to zoom, drag to pan.").small().color(tokens.text_dim));
         },
     );
+}
+
+fn paint_part_band(
+    painter: &egui::Painter,
+    band: Rect,
+    part: &corpse::CorpsePart,
+    texture: &mut impl FnMut(AssetHash) -> Option<(TextureId, Vec2)>,
+    tokens: &Tokens,
+) {
+    if let Some(image) = part.image {
+        if let Some((id, dimensions)) = texture(image.hash) {
+            if dimensions == vec2(WIDTH as f32, part.height as f32) {
+                painter.image(id, band, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                painter.text(band.center(), Align2::CENTER_CENTER, "Invalid part dimensions", FontId::proportional(13.0), tokens.text);
+            }
+        } else {
+            painter.text(band.center(), Align2::CENTER_CENTER, "Loading saved part…", FontId::proportional(13.0), tokens.text_dim);
+        }
+    } else {
+        painter.text(band.center(), Align2::CENTER_CENTER, "Missing submission", FontId::proportional(13.0), tokens.text);
+    }
 }
 
 fn paint_reveal_stage(
@@ -664,8 +760,13 @@ fn paint_reveal_stage(
     tokens: &Tokens,
 ) -> Rect {
     let heights = chain.parts.each_ref().map(|part| part.height);
-    let total_height = chain.total_height().max(1);
+    let isolated = state.isolated_part.filter(|&p| usize::from(p) < usize::from(state.visible_parts) && usize::from(p) < chain.parts.len());
+    let total_height = match isolated {
+        Some(idx) => chain.parts.get(usize::from(idx)).map_or(BAND_HEIGHT, |part| part.height).max(1),
+        None => chain.total_height().max(1),
+    };
     let (stage_rect, stage_resp) = ui.allocate_exact_size(stage_size, Sense::click_and_drag());
+    crate::komaphone_workspace::remember(ui, "corpse.reveal.stage", &stage_resp);
     let inner_size = vec2((stage_rect.width() - REVEAL_STAGE_PAD * 2.0).max(1.0), (stage_rect.height() - REVEAL_STAGE_PAD * 2.0).max(1.0));
     let fit_scale = reveal_fit_scale(inner_size, total_height);
     let mut effective = if state.reveal_zoom <= 0.0 { fit_scale } else { state.reveal_zoom.clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM) };
@@ -699,7 +800,8 @@ fn paint_reveal_stage(
     }
 
     let art_size = vec2(WIDTH as f32 * effective, total_height as f32 * effective);
-    if stage_resp.dragged_by(egui::PointerButton::Primary) {
+    let dragging = stage_resp.dragged_by(egui::PointerButton::Primary);
+    if dragging {
         let delta = stage_resp.drag_delta();
         if delta.is_finite() {
             state.reveal_pan[0] += delta.x;
@@ -708,13 +810,6 @@ fn paint_reveal_stage(
     }
     state.reveal_pan = clamp_reveal_pan(state.reveal_pan, inner_size, art_size);
     let pannable = art_size.x > inner_size.x + 0.5 || art_size.y > inner_size.y + 0.5;
-    if pannable {
-        if stage_resp.dragged_by(egui::PointerButton::Primary) {
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        } else if stage_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
-        }
-    }
 
     let art_center = stage_rect.center() + vec2(state.reveal_pan[0], state.reveal_pan[1]);
     let art_rect = Rect::from_center_size(art_center, art_size);
@@ -724,30 +819,63 @@ fn paint_reveal_stage(
 
     let painter = ui.painter_at(stage_rect.shrink(1.0));
     painter.rect_filled(art_rect, 0.0, tokens.canvas);
-    let bands = band_rects(art_rect, heights);
-    for (index, part) in chain.parts.iter().enumerate() {
-        let band = bands[index];
-        if index >= usize::from(state.visible_parts) {
-            painter.rect_filled(band, 0.0, tokens.card);
-            if index > 0 {
-                painter.hline(band.x_range(), band.top(), Stroke::new(1.0, tokens.card_border));
-            }
-            painter.text(band.center(), Align2::CENTER_CENTER, "Not revealed yet", FontId::proportional(13.0), tokens.text_dim);
-        } else if let Some(image) = part.image {
-            if let Some((id, dimensions)) = texture(image.hash) {
-                if dimensions == vec2(WIDTH as f32, part.height as f32) {
-                    painter.image(id, band, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                } else {
-                    painter.text(band.center(), Align2::CENTER_CENTER, "Invalid part dimensions", FontId::proportional(13.0), tokens.text);
+    let hovered_band = if !dragging && isolated.is_none() {
+        stage_resp.hover_pos().and_then(|pos| hit_test_band(art_rect, heights, pos)).filter(|&idx| usize::from(idx) < usize::from(state.visible_parts))
+    } else {
+        None
+    };
+
+    if let Some(idx) = isolated {
+        if let Some(part) = chain.parts.get(usize::from(idx)) {
+            paint_part_band(&painter, art_rect, part, texture, tokens);
+        }
+    } else {
+        let bands = band_rects(art_rect, heights);
+        for (index, part) in chain.parts.iter().enumerate() {
+            let band = bands[index];
+            if index >= usize::from(state.visible_parts) {
+                painter.rect_filled(band, 0.0, tokens.card);
+                if index > 0 {
+                    painter.hline(band.x_range(), band.top(), Stroke::new(1.0, tokens.card_border));
                 }
+                painter.text(band.center(), Align2::CENTER_CENTER, "Not revealed yet", FontId::proportional(13.0), tokens.text_dim);
             } else {
-                painter.text(band.center(), Align2::CENTER_CENTER, "Loading saved part…", FontId::proportional(13.0), tokens.text_dim);
+                paint_part_band(&painter, band, part, texture, tokens);
             }
-        } else {
-            painter.text(band.center(), Align2::CENTER_CENTER, "Missing submission", FontId::proportional(13.0), tokens.text);
+        }
+        if let Some(idx) = hovered_band
+            && let Some(&band) = bands.get(usize::from(idx))
+        {
+            painter.rect_stroke(band, 0.0, Stroke::new(1.5, tokens.accent_border), StrokeKind::Inside);
         }
     }
     painter.rect_stroke(art_rect, 0.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Outside);
+
+    if stage_resp.double_clicked() {
+        if isolated.is_some() {
+            state.isolated_part = None;
+            state.reset_reveal_view();
+            ui.ctx().request_repaint();
+        } else if let Some(pos) = stage_resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
+            && let Some(hit) = hit_test_band(art_rect, heights, pos)
+            && usize::from(hit) < usize::from(state.visible_parts)
+        {
+            state.isolated_part = Some(hit);
+            state.reset_reveal_view();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if pannable {
+        if dragging {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if stage_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+    } else if hovered_band.is_some() || (isolated.is_some() && stage_resp.hover_pos().is_some_and(|p| art_rect.contains(p))) {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
     art_rect
 }
 
@@ -773,13 +901,20 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
         state.select_chain(0);
     }
     state.visible_parts = state.visible_parts.clamp(1, 3);
+    if state.isolated_part.is_some_and(|p| p >= 3 || usize::from(p) >= usize::from(state.visible_parts)) {
+        state.isolated_part = None;
+        state.reset_reveal_view();
+    }
     sanitize_reveal_view(state);
 
     let tokens = Tokens::get(ui.ctx());
     let mut selected_chain = state.chain;
 
     let preview_chain = corpse::reveal_chain(room, selected_chain).ok();
-    let preview_total_h = preview_chain.as_ref().map_or(BAND_HEIGHT * 3, |c| c.total_height().max(1));
+    let preview_total_h = preview_chain.as_ref().map_or(BAND_HEIGHT * 3, |c| match state.isolated_part {
+        Some(idx) => c.parts.get(usize::from(idx)).map_or(BAND_HEIGHT, |part| part.height).max(1),
+        None => c.total_height().max(1),
+    });
     let est_avail = vec2(ui.available_width(), (ui.available_height() - 36.0).max(1.0));
     let (_, est_stage) = reveal_stage_dimensions(est_avail);
     let est_inner = vec2((est_stage.x - REVEAL_STAGE_PAD * 2.0).max(1.0), (est_stage.y - REVEAL_STAGE_PAD * 2.0).max(1.0));
@@ -791,12 +926,37 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
         for index in 0..room.members.len().min(3) {
             tracked_choice(ui, &mut selected_chain, index as u8, &format!("Creature {}", index + 1), &format!("corpse.chain.{index}"));
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.separator();
-        ui.add_space(6.0);
-        tracked_choice(ui, &mut state.visible_parts, 1, "1. Head", "corpse.reveal.head");
-        tracked_choice(ui, &mut state.visible_parts, 2, "2. + Torso", "corpse.reveal.torso");
-        tracked_choice(ui, &mut state.visible_parts, 3, "3. Full Creature", "corpse.reveal.full");
+        ui.add_space(4.0);
+        let c1 = tracked_choice(ui, &mut state.visible_parts, 1, "1. Head", "corpse.reveal.head");
+        let c2 = tracked_choice(ui, &mut state.visible_parts, 2, "2. + Torso", "corpse.reveal.torso");
+        let c3 = tracked_choice(ui, &mut state.visible_parts, 3, "3. Full Creature", "corpse.reveal.full");
+        if (c1 || c2 || c3) && state.isolated_part.is_some() {
+            state.isolated_part = None;
+            state.reset_reveal_view();
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let mut next_isolated = state.isolated_part;
+        let full_btn =
+            inspect_part_button(ui, "Full", "corpse.inspect.full", state.isolated_part.is_none(), true, &tokens).on_hover_text("Show the assembled creature");
+        if full_btn.clicked() {
+            next_isolated = None;
+        }
+        for (index, label) in [(0u8, "Head"), (1, "Torso"), (2, "Legs")] {
+            let revealed = usize::from(index) < usize::from(state.visible_parts);
+            let btn = inspect_part_button(ui, label, &format!("corpse.inspect.{index}"), state.isolated_part == Some(index), revealed, &tokens)
+                .on_hover_text(format!("Inspect {} on its own", corpse::part_name(index).to_lowercase()));
+            if btn.clicked() && revealed {
+                next_isolated = Some(index);
+            }
+        }
+        if next_isolated != state.isolated_part {
+            state.isolated_part = next_isolated;
+            state.reset_reveal_view();
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let zoom_in = reveal_zoom_button(ui, "+", "corpse.reveal.zoomIn", est_effective < MAX_REVEAL_ZOOM - 1e-4, false, &tokens);
@@ -839,7 +999,7 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
             rect = paint_reveal_stage(ui, stage_size, &chain, state, texture, &tokens);
             ui.allocate_ui_with_layout(vec2(REVEAL_SIDE_PANEL_WIDTH, stage_size.y), egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::ScrollArea::vertical().id_salt("corpse-reveal-credits").auto_shrink([false, true]).show(ui, |ui| {
-                    render_credits_card(ui, &chain, state.visible_parts, heights, total_height, &tokens);
+                    render_credits_card(ui, &chain, state.visible_parts, state.isolated_part, heights, total_height, &tokens);
                 });
             });
         });
@@ -847,7 +1007,7 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
     } else {
         let rect = paint_reveal_stage(ui, stage_size, &chain, state, texture, &tokens);
         ui.add_space(8.0);
-        render_credits_card(ui, &chain, state.visible_parts, heights, total_height, &tokens);
+        render_credits_card(ui, &chain, state.visible_parts, state.isolated_part, heights, total_height, &tokens);
         rect
     };
     #[cfg(test)]
@@ -856,18 +1016,64 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
     let _ = art_rect;
 }
 
-fn band_rects(rect: Rect, heights: [u32; 3]) -> [Rect; 3] {
-    let total = f64::from(heights[0]) + f64::from(heights[1]) + f64::from(heights[2]);
-    let total = if total > 0.0 { total } else { 3.0 };
+/// Split `rect` vertically into three contiguous, gap-free segment bands proportional to each
+/// accepted Exquisite Corpse segment height (`128–2048 px`). Falls back to equal thirds if the
+/// heights sum to zero.
+pub(crate) fn band_rects(rect: Rect, heights: [u32; 3]) -> [Rect; 3] {
+    let h0 = f64::from(heights[0]);
+    let h1 = f64::from(heights[1]);
+    let h2 = f64::from(heights[2]);
+    let total = h0 + h1 + h2;
+    let (f0, f1) = if total > 0.0 && total.is_finite() { (h0 / total, (h0 + h1) / total) } else { (1.0 / 3.0, 2.0 / 3.0) };
     let y0 = rect.top();
-    let y1 = y0 + (f64::from(rect.height()) * (f64::from(heights[0]) / total)) as f32;
-    let y2 = y0 + (f64::from(rect.height()) * ((f64::from(heights[0]) + f64::from(heights[1])) / total)) as f32;
-    let y3 = rect.bottom();
+    let h = f64::from(rect.height().max(0.0));
+    let y1 = y0 + (h * f0) as f32;
+    let y2 = y0 + (h * f1) as f32;
+    let y3 = rect.bottom().max(y0);
     [
         Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1)),
         Rect::from_min_max(pos2(rect.left(), y1), pos2(rect.right(), y2)),
         Rect::from_min_max(pos2(rect.left(), y2), pos2(rect.right(), y3)),
     ]
+}
+
+/// Return the segment index (`0 = Head`, `1 = Torso`, `2 = Legs`) containing `pos` inside
+/// `art_rect` using proportional segment heights, or `None` when outside or degenerate.
+pub(crate) fn hit_test_band(art_rect: Rect, heights: [u32; 3], pos: Pos2) -> Option<u8> {
+    if !pos.is_finite() || art_rect.width() <= 0.0 || art_rect.height() <= 0.0 || !art_rect.contains(pos) {
+        return None;
+    }
+    let bands = band_rects(art_rect, heights);
+    if pos.y < bands[1].top() {
+        Some(0)
+    } else if pos.y < bands[2].top() {
+        Some(1)
+    } else {
+        Some(2)
+    }
+}
+
+/// Normalized vertical UV crop rectangle for one segment (`0 = Head`, `1 = Torso`, `2 = Legs`)
+/// inside an assembled Exquisite Corpse texture. Falls back to the full UV rect `(0,0)..=(1,1)`
+/// if `part >= 3`, heights sum to zero, or the segment itself has zero height.
+pub(crate) fn band_uv_rect(heights: [u32; 3], part: u8) -> Rect {
+    let unit = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let h0 = f64::from(heights[0]);
+    let h1 = f64::from(heights[1]);
+    let h2 = f64::from(heights[2]);
+    let total = h0 + h1 + h2;
+    if !(total > 0.0 && total.is_finite()) {
+        return unit;
+    }
+    let (v0, v1) = match part {
+        0 => (0.0, h0 / total),
+        1 => (h0 / total, (h0 + h1) / total),
+        2 => ((h0 + h1) / total, 1.0),
+        _ => return unit,
+    };
+    let v0 = (v0 as f32).clamp(0.0, 1.0);
+    let v1 = (v1 as f32).clamp(0.0, 1.0);
+    if v1 <= v0 { unit } else { Rect::from_min_max(pos2(0.0, v0), pos2(1.0, v1)) }
 }
 
 #[cfg(test)]
@@ -1045,14 +1251,137 @@ mod tests {
 
     #[test]
     fn select_chain_resets_reveal_zoom_and_pan() {
-        let mut state = CorpseUi { chain: 0, visible_parts: 3, reveal_zoom: 2.0, reveal_pan: [120.0, -340.0], ..Default::default() };
+        let mut state = CorpseUi { chain: 0, visible_parts: 3, reveal_zoom: 2.0, reveal_pan: [120.0, -340.0], isolated_part: Some(2), ..Default::default() };
         state.select_chain(0);
         assert_eq!(state.reveal_zoom, 2.0);
         assert_eq!(state.reveal_pan, [120.0, -340.0]);
+        assert_eq!(state.isolated_part, Some(2));
         state.select_chain(1);
         assert_eq!(state.chain, 1);
         assert_eq!(state.visible_parts, 1);
         assert_eq!(state.reveal_zoom, 0.0);
         assert_eq!(state.reveal_pan, [0.0, 0.0]);
+        assert_eq!(state.isolated_part, None);
+    }
+
+    #[test]
+    fn variable_height_hit_test_and_uv_crop_never_divide_by_zero() {
+        // Variable heights 128 + 512 + 1280 = 1920 -> fractions 1/15, 4/15, 10/15.
+        let heights = [128, 512, 1280];
+        let art = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 192.0));
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 19.9)), None);
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 25.0)), Some(0)); // y in [20, 32.8)
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 33.5)), Some(1)); // y in [32.8, 84.0)
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 83.0)), Some(1));
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 85.0)), Some(2)); // y in [84.0, 212.0]
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 212.0)), Some(2));
+        assert_eq!(hit_test_band(art, heights, pos2(100.0, 212.5)), None);
+        assert_eq!(hit_test_band(art, heights, pos2(f32::NAN, 50.0)), None);
+        assert_eq!(hit_test_band(Rect::from_min_size(Pos2::ZERO, vec2(0.0, 100.0)), heights, pos2(0.0, 50.0)), None);
+
+        let uv0 = band_uv_rect(heights, 0);
+        let uv1 = band_uv_rect(heights, 1);
+        let uv2 = band_uv_rect(heights, 2);
+        assert!((uv0.top() - 0.0).abs() < 1e-5 && (uv0.bottom() - 128.0 / 1920.0).abs() < 1e-5);
+        assert!((uv1.top() - 128.0 / 1920.0).abs() < 1e-5 && (uv1.bottom() - 640.0 / 1920.0).abs() < 1e-5);
+        assert!((uv2.top() - 640.0 / 1920.0).abs() < 1e-5 && (uv2.bottom() - 1.0).abs() < 1e-5);
+        // Out-of-range part index and zero-height inputs fall back cleanly without NaN.
+        let unit = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        assert_eq!(band_uv_rect(heights, 3), unit);
+        assert_eq!(band_uv_rect([0, 0, 0], 1), unit);
+        assert_eq!(band_uv_rect([0, 512, 512], 0), unit);
+        let zero_bands = band_rects(Rect::from_min_size(Pos2::ZERO, vec2(90.0, 90.0)), [0, 0, 0]);
+        assert!((zero_bands[0].height() - 30.0).abs() < 0.01);
+        assert!((zero_bands[1].height() - 30.0).abs() < 0.01);
+        assert!((zero_bands[2].height() - 30.0).abs() < 0.01);
+        // Legacy fixed-height 512/512/512 produces exact thirds.
+        let legacy = [512, 512, 512];
+        assert!((band_uv_rect(legacy, 1).height() - 1.0 / 3.0).abs() < 1e-5);
+        assert_eq!(hit_test_band(Rect::from_min_size(Pos2::ZERO, vec2(100.0, 300.0)), legacy, pos2(50.0, 150.0)), Some(1));
+    }
+
+    #[test]
+    fn reveal_part_isolation_respects_curtain_variable_heights_and_shows_author_credit() {
+        let room = fixture_corpse_room([192, 512, 1216]);
+        let mut state = CorpseUi { visible_parts: 1, ..Default::default() };
+        let ctx = egui::Context::default();
+        crate::PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let run = |state: &mut CorpseUi, time: f64, events: Vec<egui::Event>| -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(time), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| reveal(ui, &room, state, &mut |_| None));
+            });
+            fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            for s in &out.shapes {
+                collect(&s.shape, &mut texts);
+            }
+            out.textures_delta.clear();
+            texts
+        };
+        let click_pos = |state: &mut CorpseUi, pos: Pos2, t: f64| {
+            run(
+                state,
+                t,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                ],
+            );
+            run(state, t + 0.02, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        };
+
+        // Initially only Head is revealed: Torso/Legs cannot be isolated via button or double-click.
+        run(&mut state, 0.0, vec![]);
+        let torso_btn = crate::komaphone_workspace::control_rect(&ctx, "corpse.inspect.1").expect("torso inspect button").center();
+        click_pos(&mut state, torso_btn, 0.1);
+        assert_eq!(state.isolated_part, None, "unrevealed torso must not be isolatable");
+        let art = ctx.data(|d| d.get_temp::<LastRevealArtRect>(egui::Id::unique("corpse-last-reveal-art-rect"))).unwrap().0;
+        let bands = band_rects(art, [192, 512, 1216]);
+        click_pos(&mut state, bands[2].center(), 0.2);
+        click_pos(&mut state, bands[2].center(), 0.28);
+        assert_eq!(state.isolated_part, None, "double-clicking unrevealed legs must not isolate them");
+
+        // Reveal all 3 parts; double-click the variable-height legs band (1216 px) to isolate it.
+        // Advance time well past egui's multi-click window (0.5 s) so this is a fresh double-click.
+        state.visible_parts = 3;
+        run(&mut state, 0.9, vec![]);
+        let art = ctx.data(|d| d.get_temp::<LastRevealArtRect>(egui::Id::unique("corpse-last-reveal-art-rect"))).unwrap().0;
+        let bands = band_rects(art, [192, 512, 1216]);
+        // Toolbar inspect buttons must not overlap Fit at 1280x720.
+        let legs_btn_r = crate::komaphone_workspace::control_rect(&ctx, "corpse.inspect.2").unwrap();
+        let fit_r = crate::komaphone_workspace::control_rect(&ctx, "corpse.reveal.fit").unwrap();
+        assert!(legs_btn_r.right() + 2.0 <= fit_r.left() || legs_btn_r.bottom() <= fit_r.top(), "toolbar overlap: {legs_btn_r:?} vs {fit_r:?}");
+
+        click_pos(&mut state, bands[2].center(), 1.0);
+        click_pos(&mut state, bands[2].center(), 1.08);
+        assert_eq!(state.isolated_part, Some(2));
+        let texts = run(&mut state, 1.2, vec![]);
+        assert!(texts.iter().any(|t| t == "Inspecting part"));
+        assert!(texts.iter().any(|t| t.contains("Legs and feet") && t.contains("Artist 3")));
+        assert!(texts.iter().any(|t| t.contains("1024 × 1216 px")));
+
+        // Double-clicking the isolated preview returns to Full.
+        let iso_art = ctx.data(|d| d.get_temp::<LastRevealArtRect>(egui::Id::unique("corpse-last-reveal-art-rect"))).unwrap().0;
+        click_pos(&mut state, iso_art.center(), 2.0);
+        click_pos(&mut state, iso_art.center(), 2.08);
+        assert_eq!(state.isolated_part, None);
+
+        // Button selects Head (192 px); stepping curtain back to 1. Head clears isolation.
+        let head_btn = crate::komaphone_workspace::control_rect(&ctx, "corpse.inspect.0").unwrap().center();
+        click_pos(&mut state, head_btn, 2.8);
+        assert_eq!(state.isolated_part, Some(0));
+        let head_texts = run(&mut state, 2.9, vec![]);
+        assert!(head_texts.iter().any(|t| t.contains("1024 × 192 px")));
+        let curtain_head = crate::komaphone_workspace::control_rect(&ctx, "corpse.reveal.head").unwrap().center();
+        click_pos(&mut state, curtain_head, 3.6);
+        assert_eq!(state.visible_parts, 1);
+        assert_eq!(state.isolated_part, None);
     }
 }

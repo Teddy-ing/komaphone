@@ -540,3 +540,345 @@ fn play_after_long_idle_pause_does_not_skip_to_end() {
     assert!(app.ui.gallery.playing_animation, "Play animation must not skip to the end on the click frame");
     assert_eq!(app.ui.gallery.frame, 0);
 }
+
+fn double_click_at(app: &mut PhotocraftApp, ctx: &egui::Context, pos: egui::Pos2, now: f64) {
+    paint(
+        app,
+        ctx,
+        now,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+    );
+    paint(app, ctx, now + 0.01, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    paint(app, ctx, now + 0.06, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    paint(app, ctx, now + 0.07, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+}
+
+fn press_escape(app: &mut PhotocraftApp, ctx: &egui::Context, now: f64) {
+    paint(app, ctx, now, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+}
+
+fn variable_corpse_manifest(entry_num: u64, heights: [u32; 3], missing_round: Option<u8>) -> GalleryManifest {
+    let game = GameId::new(&format!("{entry_num:032x}")).unwrap();
+    let mut reveal = Vec::new();
+    for chain in 0..3u8 {
+        for (round, &h) in heights.iter().enumerate() {
+            let round = round as u8;
+            let project = id(entry_num * 100 + u64::from(chain) * 3 + u64::from(round) + 1);
+            let assignment = Assignment { id: AssignmentId { game, chain, round }, player: author(u64::from((chain + round) % 3) + 1).id, project };
+            if missing_round == Some(round) {
+                reveal.push(RevealedEntry::Missing { assignment, reason: "Skipped round".into() });
+            } else {
+                let checkpoint = CheckpointRef { id: CheckpointId::new(project.as_str()).unwrap(), asset: asset(2) };
+                reveal.push(RevealedEntry::Artwork {
+                    assignment,
+                    revision: 1,
+                    image: asset(1),
+                    checkpoint,
+                    replay: Box::new(ReplayRef {
+                        id: ReplayId::new(project.as_str()).unwrap(),
+                        manifest: None,
+                        baseline: checkpoint,
+                        end_event: None,
+                        event_count: 0,
+                        duration_ms: 0,
+                    }),
+                    assets: vec![asset(1), asset(2)],
+                    extent: Some(photocraft_engine::party::ImageExtent { width: 1024, height: h }),
+                });
+            }
+        }
+    }
+    let room = RoomView {
+        id: RoomId::new(id(entry_num + 50).as_str()).unwrap(),
+        revision: 12,
+        epoch: 3,
+        phase: Phase::Reveal,
+        round: 2,
+        mode: Mode::ExquisiteCorpse,
+        timer_ms: None,
+        moderator: author(1).id,
+        members: (0..3u8).map(|i| MemberView { participant: author(u64::from(i) + 1), connected: true, ready: true }).collect(),
+        waiting: Vec::new(),
+        paused: None,
+        deadline_ms: None,
+        assignment: None,
+        reveal,
+    };
+    GalleryManifest::from_reveal(id(entry_num), &room, author(1).id, "2026-12-17T00:00:00Z".into()).unwrap()
+}
+
+#[test]
+fn gallery_replay_shows_side_by_side_frame_and_timelapse_sliders_and_scrubs() {
+    let mut app = app(true);
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
+    paint(&mut app, &ctx, 0.0, Vec::new());
+    click(&mut app, &ctx, "gallery.replayMode", 0.1);
+    paint(&mut app, &ctx, 0.2, Vec::new());
+    let texts = paint(&mut app, &ctx, 0.25, Vec::new());
+    assert!(texts.iter().any(|t| t == "Frame"));
+    assert!(texts.iter().any(|t| t == "Timelapse"));
+    assert!(texts.iter().any(|t| t == "1/8"));
+    assert!(texts.iter().any(|t| t == "1/5"));
+
+    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let frame_r = crate::komaphone_workspace::control_rect(&ctx, "gallery.frame").expect("gallery.frame");
+    let step_r = crate::komaphone_workspace::control_rect(&ctx, "gallery.replayStep").expect("gallery.replayStep");
+    assert!(viewport.contains_rect(frame_r), "frame slider clipped: {frame_r:?}");
+    assert!(viewport.contains_rect(step_r), "timelapse slider clipped: {step_r:?}");
+    assert!(frame_r.right() + 4.0 <= step_r.left(), "expected side-by-side sliders: {frame_r:?} vs {step_r:?}");
+
+    // Scrubbing Timelapse slider advances replay_step and pauses playback.
+    app.ui.gallery.playing_replay = true;
+    let step_target = step_r.lerp_inside(egui::vec2(0.85, 0.5));
+    paint(
+        &mut app,
+        &ctx,
+        0.3,
+        vec![
+            egui::Event::PointerMoved(step_target),
+            egui::Event::PointerButton { pos: step_target, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+    );
+    paint(
+        &mut app,
+        &ctx,
+        0.35,
+        vec![egui::Event::PointerButton { pos: step_target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+    );
+    assert!(!app.ui.gallery.playing_replay, "expected timelapse scrub to pause replay (step_r={step_r:?}, step={})", app.ui.gallery.replay_step);
+    assert!(app.ui.gallery.replay_step > 0, "expected timelapse scrub to advance replay_step (step_r={step_r:?})");
+
+    // Scrubbing Frame slider changes frame and resets replay_step to 0.
+    app.ui.gallery.playing_replay = true;
+    let frame_target = frame_r.lerp_inside(egui::vec2(0.85, 0.5));
+    paint(
+        &mut app,
+        &ctx,
+        0.4,
+        vec![
+            egui::Event::PointerMoved(frame_target),
+            egui::Event::PointerButton { pos: frame_target, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+    );
+    paint(
+        &mut app,
+        &ctx,
+        0.45,
+        vec![egui::Event::PointerButton { pos: frame_target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+    );
+    assert!(app.ui.gallery.frame > 0);
+    assert_eq!(app.ui.gallery.replay_step, 0);
+    assert!(!app.ui.gallery.playing_replay);
+
+    // Single-moment replay disables Play and Timelapse cleanly without panicking.
+    app.session.gallery.replay = Some(ReplayInfo {
+        duration_ms: 0,
+        baseline_only: true,
+        missing: false,
+        moments: vec![ReplayMoment { revision: 1, elapsed_ms: 0, command: "file.new".into(), kind: "baseline".into() }],
+    });
+    let texts = paint(&mut app, &ctx, 0.5, Vec::new());
+    assert!(texts.iter().any(|t| t == "1/1"));
+    click(&mut app, &ctx, "gallery.replayPlay", 0.55);
+    assert!(!app.ui.gallery.playing_replay);
+
+    // Narrow 300px viewport stacks gracefully without crashing or NaN.
+    let mut out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 720.0))), time: Some(0.6), ..Default::default() },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(&mut app, ui));
+        },
+    );
+    out.textures_delta.clear();
+}
+
+#[test]
+fn gallery_enlarged_viewer_entry_exit_escape_guards_and_resets() {
+    let mut app = app(true);
+    app.ui.gallery.section = GallerySection::Completed;
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
+    let texts = paint(&mut app, &ctx, 0.0, Vec::new());
+    let _ = texts;
+    let texts = paint(&mut app, &ctx, 0.1, Vec::new());
+    assert!(texts.iter().any(|t| t == "Double-click to enlarge"));
+    let small_preview = crate::komaphone_workspace::control_rect(&ctx, "gallery.preview").expect("gallery.preview");
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.enlarge").is_some());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.viewer.back").is_none());
+
+    // 1. Enter via Enlarge button.
+    click(&mut app, &ctx, "gallery.enlarge", 0.2);
+    assert!(app.ui.gallery.enlarged);
+    paint(&mut app, &ctx, 0.25, Vec::new());
+    paint(&mut app, &ctx, 0.3, Vec::new());
+    let big_preview = crate::komaphone_workspace::control_rect(&ctx, "gallery.viewer.preview").expect("gallery.viewer.preview");
+    assert!(big_preview.width() > small_preview.width() * 2.0, "enlarged preview should dominate viewport: {big_preview:?} vs {small_preview:?}");
+    assert!(big_preview.height() > 500.0, "enlarged preview should use full height: {big_preview:?}");
+    // Stale grid controls are forgotten; all inspector controls remain present.
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.filter").is_none());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.section.saved").is_none());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.preview").is_none());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.enlarge").is_none());
+    for id in [
+        "gallery.viewer.back",
+        "gallery.name",
+        "gallery.rename",
+        "gallery.finishedMode",
+        "gallery.replayMode",
+        "gallery.animationPlay",
+        "gallery.frame",
+        "gallery.fps",
+        "gallery.loop",
+        "gallery.trash",
+        "komaphone.gallery.remix",
+        "gallery.remixStill",
+        "gallery.exportName",
+        "gallery.export.gif",
+        "gallery.export.png",
+    ] {
+        assert!(crate::komaphone_workspace::control_rect(&ctx, id).is_some(), "missing enlarged inspector control `{id}`");
+    }
+
+    // 2. Escape suppressed while storage modal is open (first Escape closes modal only).
+    app.ui.gallery.storage_open = true;
+    paint(&mut app, &ctx, 0.4, Vec::new());
+    press_escape(&mut app, &ctx, 0.45);
+    assert!(!app.ui.gallery.storage_open);
+    assert!(app.ui.gallery.enlarged, "Escape must not exit enlarged while closing Import & Backups");
+
+    // 3. Escape suppressed while delete confirmation is open.
+    app.ui.gallery.confirm_delete = Some((id(100), false));
+    paint(&mut app, &ctx, 0.5, Vec::new());
+    press_escape(&mut app, &ctx, 0.55);
+    assert!(app.ui.gallery.enlarged, "Escape must not exit enlarged while delete confirmation is open");
+    app.ui.gallery.confirm_delete = None;
+
+    // 4. Escape suppressed while a text edit has focus.
+    click(&mut app, &ctx, "gallery.name", 0.6);
+    paint(&mut app, &ctx, 0.65, Vec::new());
+    assert!(ctx.text_edit_focused(), "gallery.name should be focused");
+    press_escape(&mut app, &ctx, 0.7);
+    assert!(app.ui.gallery.enlarged, "Escape must not exit enlarged while blurring focused text edit");
+    paint(&mut app, &ctx, 0.75, Vec::new());
+
+    // 5. Plain Escape exits enlarged view cleanly and forgets viewer controls.
+    press_escape(&mut app, &ctx, 0.8);
+    assert!(!app.ui.gallery.enlarged, "Escape should exit enlarged viewer when unguarded");
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "gallery.viewer.back").is_none());
+    paint(&mut app, &ctx, 0.85, Vec::new());
+    paint(&mut app, &ctx, 0.9, Vec::new());
+
+    // 6. Double-click preview enters enlarged; Back to Gallery exits.
+    let preview_center = crate::komaphone_workspace::control_rect(&ctx, "gallery.preview").unwrap().center();
+    double_click_at(&mut app, &ctx, preview_center, 1.0);
+    assert!(app.ui.gallery.enlarged, "double-clicking preview must enlarge");
+    paint(&mut app, &ctx, 1.2, Vec::new());
+    click(&mut app, &ctx, "gallery.viewer.back", 1.3);
+    assert!(!app.ui.gallery.enlarged, "Back to Gallery must exit enlarged view");
+    paint(&mut app, &ctx, 1.4, Vec::new());
+    paint(&mut app, &ctx, 1.45, Vec::new());
+
+    // 7. Double-click selected Gallery card enters enlarged; trashing or clearing active resets it.
+    let card_center = crate::komaphone_workspace::control_rect(&ctx, &format!("gallery.item.{}.original", id(100).as_str())).unwrap().center();
+    double_click_at(&mut app, &ctx, card_center, 1.6);
+    assert!(app.ui.gallery.enlarged, "double-clicking selected card must enlarge");
+    paint(&mut app, &ctx, 1.8, Vec::new());
+    app.session.gallery.items[0].trashed = true;
+    paint(&mut app, &ctx, 1.9, Vec::new());
+    assert!(!app.ui.gallery.enlarged, "trashing viewed item must exit enlarged mode");
+
+    // 8. Removing active item from items exits enlarged mode.
+    app.session.gallery.items[0].trashed = false;
+    paint(&mut app, &ctx, 2.0, Vec::new());
+    click(&mut app, &ctx, "gallery.enlarge", 2.1);
+    assert!(app.ui.gallery.enlarged);
+    paint(&mut app, &ctx, 2.2, Vec::new());
+    app.session.gallery.items.clear();
+    paint(&mut app, &ctx, 2.3, Vec::new());
+    assert!(!app.ui.gallery.enlarged, "deleting viewed item must exit enlarged mode");
+
+    // 9. Clearing selection exits enlarged mode; Escape suppressed when account modal is open.
+    click(&mut app, &ctx, "gallery.enlarge", 2.4);
+    assert!(app.ui.gallery.enlarged);
+    app.ui.account.modal_open = true;
+    paint(&mut app, &ctx, 2.5, Vec::new());
+    press_escape(&mut app, &ctx, 2.55);
+    assert!(app.ui.gallery.enlarged);
+    app.ui.account.modal_open = false;
+    app.session.gallery.active = None;
+    paint(&mut app, &ctx, 2.6, Vec::new());
+    assert!(!app.ui.gallery.enlarged);
+}
+
+#[test]
+fn gallery_corpse_part_inspection_uses_variable_heights_and_resets_cleanly() {
+    let mut app = app(true);
+    app.ui.gallery.section = GallerySection::Completed;
+    let game_a = Arc::new(variable_corpse_manifest(300, [192, 512, 1216], Some(1)));
+    let game_b = Arc::new(corpse_game_manifest(301, 2));
+    app.session.gallery.active = Some(game_a);
+    app.session.gallery.items = vec![
+        GalleryItem { kind: "creature".into(), ..item(300, "Tall creature", "Artist 1", false, false) },
+        GalleryItem { kind: "creature".into(), ..item(301, "Legacy creature", "Artist 1", false, false) },
+    ];
+    app.session.gallery.image = Some(Arc::new(RoomImage { width: 1024, height: 1920, rgba: [180, 200, 220, 255].repeat(1024 * 1920) }));
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, app.ui.theme);
+    paint(&mut app, &ctx, 0.0, Vec::new());
+    paint(&mut app, &ctx, 0.1, Vec::new());
+
+    // Part buttons appear in normal mode and isolate Head (192 px) with author credit & dimensions.
+    for ctrl in ["gallery.corpse.part.full", "gallery.corpse.part.0", "gallery.corpse.part.1", "gallery.corpse.part.2"] {
+        assert!(crate::komaphone_workspace::control_rect(&ctx, ctrl).is_some(), "missing `{ctrl}`");
+    }
+    let requested_before = app.ui.gallery.requested;
+    click(&mut app, &ctx, "gallery.corpse.part.0", 0.2);
+    assert_eq!(app.ui.gallery.corpse_part, Some(0));
+    assert_eq!(app.ui.gallery.frame, 0);
+    let texts = paint(&mut app, &ctx, 0.3, Vec::new());
+    assert!(texts.iter().any(|t| t.contains("Head") && t.contains("Artist 1")));
+    assert!(texts.iter().any(|t| t.contains("1024 × 192 px")));
+    assert_eq!(app.ui.gallery.requested, requested_before, "isolating a part must crop client-side without re-rendering");
+
+    // Isolating missing Torso displays Missing submission placeholder & reason.
+    click(&mut app, &ctx, "gallery.corpse.part.1", 0.4);
+    assert_eq!(app.ui.gallery.corpse_part, Some(1));
+    let texts = paint(&mut app, &ctx, 0.5, Vec::new());
+    assert!(texts.iter().any(|t| t.contains("Missing submission")));
+    assert!(texts.iter().any(|t| t.contains("Skipped round")));
+
+    // Return to Full, open enlarged viewer, double-click the variable-height Legs band.
+    click(&mut app, &ctx, "gallery.corpse.part.full", 0.6);
+    assert_eq!(app.ui.gallery.corpse_part, None);
+    click(&mut app, &ctx, "gallery.enlarge", 0.7);
+    paint(&mut app, &ctx, 0.8, Vec::new());
+    paint(&mut app, &ctx, 0.85, Vec::new());
+    let stage = crate::komaphone_workspace::control_rect(&ctx, "gallery.viewer.preview").unwrap();
+    let inner = stage.shrink(12.0);
+    let draw_size = fit_preview_size(egui::vec2(1024.0, 1920.0), inner.size(), ENLARGED_MAX_SCALE);
+    let draw_rect = egui::Rect::from_center_size(inner.center(), draw_size);
+    let bands = band_rects(draw_rect, [192, 512, 1216]);
+    double_click_at(&mut app, &ctx, bands[2].center(), 1.0);
+    assert_eq!(app.ui.gallery.corpse_part, Some(2));
+    assert_eq!(app.ui.gallery.frame, 2);
+    let texts = paint(&mut app, &ctx, 1.2, Vec::new());
+    assert!(texts.iter().any(|t| t.contains("Legs and feet") && t.contains("Artist 3")));
+    assert!(texts.iter().any(|t| t.contains("1024 × 1216 px")));
+
+    // Switching creature chain resets corpse_part to None.
+    click(&mut app, &ctx, "gallery.chain.1", 1.3);
+    assert_eq!(app.ui.gallery.chain, 1);
+    assert_eq!(app.ui.gallery.corpse_part, None);
+
+    // Switching to another gallery game resets both corpse_part and enlarged mode.
+    click(&mut app, &ctx, "gallery.corpse.part.2", 1.4);
+    assert_eq!(app.ui.gallery.corpse_part, Some(2));
+    app.session.gallery.active = Some(game_b);
+    paint(&mut app, &ctx, 1.5, Vec::new());
+    assert_eq!(app.ui.gallery.corpse_part, None);
+    assert!(!app.ui.gallery.enlarged);
+}

@@ -1269,8 +1269,16 @@ fn full_window_party_reveal_stage_corpse_and_animation() {
     assert_eq!(harness.state().ui.rooms.corpse_view.visible_parts, 2);
     click_control(&mut harness, size, "corpse.reveal.full");
     assert_eq!(harness.state().ui.rooms.corpse_view.visible_parts, 3);
+    // Per-part inspection buttons isolate Head/Torso/Legs and return to Full; stepping curtain clears isolation.
+    click_control(&mut harness, size, "corpse.inspect.1");
+    assert_eq!(harness.state().ui.rooms.corpse_view.isolated_part, Some(1));
+    click_control(&mut harness, size, "corpse.inspect.full");
+    assert_eq!(harness.state().ui.rooms.corpse_view.isolated_part, None);
+    click_control(&mut harness, size, "corpse.inspect.2");
+    assert_eq!(harness.state().ui.rooms.corpse_view.isolated_part, Some(2));
     click_control(&mut harness, size, "corpse.reveal.head");
     assert_eq!(harness.state().ui.rooms.corpse_view.visible_parts, 1);
+    assert_eq!(harness.state().ui.rooms.corpse_view.isolated_part, None);
 
     click_control(&mut harness, size, "corpse.reveal.zoomIn");
     let zoomed_in = harness.state().ui.rooms.corpse_view.reveal_zoom;

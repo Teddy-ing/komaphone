@@ -13,9 +13,9 @@ use photocraft_engine::party::{GameId, Mode, ProjectId};
 use serde_json::{Value, json};
 
 use crate::komaphone_account::semantic_emerald;
-use crate::komaphone_gallery::{GallerySection, find_saved_game, preview_texture};
+use crate::komaphone_gallery::{GallerySection, ScrubSliderSpec, find_saved_game, labeled_scrub_slider, preview_texture};
 use crate::komaphone_rooms::RevealPendingAction;
-use crate::komaphone_workspace::{forget_rects, home_back_button, open_home, remember};
+use crate::komaphone_workspace::{forget_rect, forget_rects, home_back_button, open_home, remember};
 use crate::{PhotocraftApp, theme::Tokens};
 
 const TOP_BAR_HEIGHT: f32 = 48.0;
@@ -38,6 +38,7 @@ const REVEAL_CONTROL_IDS: &[&str] = &[
     "reveal.partReplay.1",
     "reveal.partReplay.2",
     "reveal.replay.play",
+    "reveal.replay.frame",
     "reveal.replay.step",
     "reveal.room",
     "reveal.returnHome",
@@ -47,6 +48,11 @@ const REVEAL_CONTROL_IDS: &[&str] = &[
     "corpse.reveal.head",
     "corpse.reveal.torso",
     "corpse.reveal.full",
+    "corpse.reveal.stage",
+    "corpse.inspect.full",
+    "corpse.inspect.0",
+    "corpse.inspect.1",
+    "corpse.inspect.2",
     "corpse.chain.0",
     "corpse.chain.1",
     "corpse.chain.2",
@@ -186,6 +192,7 @@ fn sync_reveal_gallery(app: &mut PhotocraftApp, ctx: &egui::Context, game: GameI
         app.ui.rooms.view_reveal = false;
         app.ui.rooms.reveal_timelapse_active = false;
         app.ui.rooms.reveal_pending_action = None;
+        app.ui.rooms.corpse_view.isolated_part = None;
         return;
     }
 
@@ -241,7 +248,9 @@ fn sync_reveal_gallery(app: &mut PhotocraftApp, ctx: &egui::Context, game: GameI
                 app.ui.rooms.reveal_pending_action = None;
                 app.ui.rooms.reveal_timelapse_active = false;
                 app.ui.rooms.view_reveal = false;
+                app.ui.rooms.corpse_view.isolated_part = None;
                 app.ui.gallery.section = GallerySection::Completed;
+                app.ui.gallery.reset_viewer();
                 app.ui.gallery.open = true;
                 app.ui.komaphone.home_open = false;
                 local.reset_pending_requests();
@@ -254,9 +263,11 @@ fn sync_reveal_gallery(app: &mut PhotocraftApp, ctx: &egui::Context, game: GameI
                     match app.run("komaphone.gallery.remix", json!({"chain": chain})) {
                         Ok(_) => {
                             app.ui.gallery.section = GallerySection::Completed;
+                            app.ui.gallery.reset_viewer();
                             app.ui.gallery.open = true;
                             app.ui.rooms.view_reveal = false;
                             app.ui.rooms.reveal_timelapse_active = false;
+                            app.ui.rooms.corpse_view.isolated_part = None;
                             app.ui.komaphone.home_open = false;
                         }
                         Err(error) => {
@@ -367,6 +378,7 @@ pub fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                         app.ui.rooms.view_reveal = false;
                         app.ui.rooms.reveal_timelapse_active = false;
                         app.ui.rooms.reveal_pending_action = None;
+                        app.ui.rooms.corpse_view.isolated_part = None;
                         open_home(app);
                     }
                     ui.label(RichText::new("Finished Game").strong().size(14.5).color(tokens.text));
@@ -390,6 +402,7 @@ pub fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
             if open_gallery.clicked() {
                 app.ui.rooms.reveal_timelapse_active = false;
                 app.ui.rooms.reveal_pending_action = None;
+                app.ui.rooms.corpse_view.isolated_part = None;
                 crate::komaphone_gallery::open(app);
             }
 
@@ -471,6 +484,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
         app.ui.rooms.animation.pause();
         app.ui.rooms.animation.show_notes = false;
         app.ui.rooms.corpse_view.game = Some(game);
+        app.ui.rooms.corpse_view.isolated_part = None;
         app.ui.rooms.corpse_view.reset_reveal_view();
         app.ui.rooms.reveal_timelapse_active = false;
         app.ui.rooms.reveal_pending_action = None;
@@ -527,18 +541,34 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
 
             let preparing_timelapse = app.ui.rooms.reveal_timelapse_active || app.ui.rooms.reveal_pending_action == Some(RevealPendingAction::Timelapse);
             if app.ui.rooms.reveal_timelapse_active {
+                forget_rects(ui.ctx(), ["corpse.reveal.stage", "corpse.inspect.full", "corpse.inspect.0", "corpse.inspect.1", "corpse.inspect.2"]);
                 if let Some(project_id) = saved_id
                     && active_matches_game(app, project_id)
                 {
                     show_inline_replay(app, ui, &room, project_id, &mut local, &tokens);
                 } else {
+                    forget_rects(ui.ctx(), ["reveal.replay.play", "reveal.replay.frame", "reveal.replay.step"]);
                     show_preparing_card(app, ui, &tokens);
                 }
                 app.ui.rooms.requested_notes = None;
             } else if preparing_timelapse && app.session.gallery.available() {
+                forget_rects(
+                    ui.ctx(),
+                    [
+                        "reveal.replay.play",
+                        "reveal.replay.frame",
+                        "reveal.replay.step",
+                        "corpse.reveal.stage",
+                        "corpse.inspect.full",
+                        "corpse.inspect.0",
+                        "corpse.inspect.1",
+                        "corpse.inspect.2",
+                    ],
+                );
                 show_preparing_card(app, ui, &tokens);
                 app.ui.rooms.requested_notes = None;
             } else {
+                forget_rects(ui.ctx(), ["reveal.replay.play", "reveal.replay.frame", "reveal.replay.step"]);
                 let ctx = ui.ctx().clone();
                 match room.mode {
                     Mode::Animation { .. } => {
@@ -639,6 +669,7 @@ fn activate_timelapse_mode(app: &mut PhotocraftApp, ctx: &egui::Context, saved_i
         return;
     }
     app.ui.rooms.animation.pause();
+    app.ui.rooms.corpse_view.isolated_part = None;
     local.reset_replay_cursor();
     if let Some(project_id) = saved_id
         && active_matches_game(app, project_id)
@@ -700,8 +731,29 @@ fn selected_entry_missing(app: &PhotocraftApp, chain: u8, frame: u8) -> bool {
     )
 }
 
+fn reveal_frame_artist(room: &RoomView, chain: u8, frame: u8) -> Option<&str> {
+    let player = room.reveal.iter().find_map(|entry| {
+        let assignment = match entry {
+            RevealedEntry::Artwork { assignment, .. } | RevealedEntry::Missing { assignment, .. } => assignment,
+        };
+        (assignment.id.chain == chain && assignment.id.round == frame).then_some(assignment.player)
+    })?;
+    room.members.iter().find(|m| m.participant.id == player).map(|m| m.participant.display_name.as_str())
+}
+
+fn render_speed_chips(ui: &mut Ui, replay_speed: &mut f32, tokens: &Tokens) {
+    ui.label(RichText::new("Speed").size(12.0).color(tokens.text_dim));
+    for &(speed, label) in REPLAY_SPEEDS {
+        let active = (*replay_speed - speed).abs() < 0.01;
+        let chip = selectable_chip(ui, label, active, tokens);
+        if chip.clicked() {
+            *replay_speed = speed;
+        }
+    }
+}
+
 fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, project_id: ProjectId, local: &mut RevealLocalState, tokens: &Tokens) {
-    let (chain, frame) = match room.mode {
+    let (chain, frame, anim_frames) = match room.mode {
         Mode::Animation { .. } => {
             if usize::from(app.ui.rooms.animation.chain) >= room.members.len() {
                 app.ui.rooms.animation.chain = 0;
@@ -709,7 +761,8 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
             }
             let frames = room.mode.rounds(room.members.len()).unwrap_or(1).max(1);
             app.ui.rooms.animation.frame = app.ui.rooms.animation.frame.min(usize::from(frames.saturating_sub(1)));
-            ui.horizontal_wrapped(|ui| {
+            let row_right = ui.max_rect().right();
+            let chain_row = ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (index, member) in room.members.iter().enumerate().take(3) {
                     let selected = usize::from(app.ui.rooms.animation.chain) == index;
@@ -719,24 +772,27 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
                         app.ui.rooms.animation.chain = index as u8;
                         app.ui.rooms.animation.frame = 0;
                         local.reset_replay_cursor();
+                        if app.session.gallery.available() {
+                            app.session.gallery.replay = None;
+                        }
                     }
                 }
-                if frames > 1 {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Frame").size(12.0).color(tokens.text_dim));
-                    let mut current = app.ui.rooms.animation.frame as u8;
-                    let drag = ui.add(
-                        egui::DragValue::new(&mut current)
-                            .range(0..=frames.saturating_sub(1))
-                            .custom_formatter(|v, _| format!("{}", (v as u32).saturating_add(1))),
-                    );
-                    if drag.changed() {
-                        app.ui.rooms.animation.frame = usize::from(current);
-                        local.reset_replay_cursor();
-                    }
-                }
+                ui.cursor().left()
             });
-            (app.ui.rooms.animation.chain, app.ui.rooms.animation.frame as u8)
+            let cur_chain = app.ui.rooms.animation.chain;
+            let cur_frame = app.ui.rooms.animation.frame as u8;
+            let artist = reveal_frame_artist(room, cur_chain, cur_frame).unwrap_or("Unknown artist");
+            let caption = format!("Frame {} of {frames} · {artist}", usize::from(cur_frame).saturating_add(1));
+            let right_min_x = (chain_row.inner + 12.0).min(row_right);
+            let right_rect = Rect::from_min_max(pos2(right_min_x, chain_row.response.rect.top()), pos2(row_right, chain_row.response.rect.bottom()));
+            if right_rect.width() >= 140.0 {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
+                    ui.label(RichText::new(caption).size(12.0).color(tokens.text_dim));
+                });
+            } else {
+                ui.label(RichText::new(caption).size(12.0).color(tokens.text_dim));
+            }
+            (cur_chain, cur_frame, Some(frames))
         }
         Mode::ExquisiteCorpse => {
             if usize::from(app.ui.rooms.corpse_view.chain) >= room.members.len() {
@@ -755,7 +811,7 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
                 }
             });
             app.ui.rooms.reveal_part_replay_index = app.ui.rooms.reveal_part_replay_index.min(2);
-            (app.ui.rooms.corpse_view.chain, app.ui.rooms.reveal_part_replay_index)
+            (app.ui.rooms.corpse_view.chain, app.ui.rooms.reveal_part_replay_index, None)
         }
     };
 
@@ -805,7 +861,7 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
 
     ui.add_space(8.0);
     let avail_h = ui.available_height();
-    let stage_h = if avail_h.is_finite() { (avail_h - 104.0).clamp(200.0, 640.0) } else { 380.0 };
+    let stage_h = if avail_h.is_finite() { (avail_h - 122.0).clamp(180.0, 640.0) } else { 380.0 };
     let (stage_rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), stage_h), Sense::hover());
     let painter = ui.painter_at(stage_rect);
     painter.rect(stage_rect, CornerRadius::same(CARD_RADIUS), tokens.card, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
@@ -840,52 +896,144 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(1.0));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let can_play = !is_missing && moment_count > 1;
-                let disabled_tip = if is_missing {
-                    "Missing submission — no drawing history"
-                } else if replay_snapshot.is_none() {
-                    "Loading drawing history…"
-                } else {
-                    "Only one captured step — nothing to play back"
-                };
+            let bar_w = ui.available_width().max(120.0);
+            let can_play = !is_missing && moment_count > 1;
+            let disabled_tip = if is_missing {
+                "Missing submission — no drawing history"
+            } else if replay_snapshot.is_none() {
+                "Loading drawing history…"
+            } else {
+                "Only one captured step — nothing to play back"
+            };
+            let step_counter =
+                if is_missing || moment_count == 0 { "—".to_owned() } else { format!("{}/{moment_count}", local.replay_step.saturating_add(1)) };
+            let step_max = moment_count.saturating_sub(1);
+            let mut play_clicked = false;
+            let mut frame_changed = false;
+            let mut step_changed = false;
+            let mut frame_val = usize::from(frame);
+            let mut step_val = local.replay_step;
+
+            let mut draw_play = |ui: &mut Ui| {
                 let play_resp = play_pause_button(ui, local.replay_playing, can_play, tokens).on_disabled_hover_text(disabled_tip);
                 remember(ui, "reveal.replay.play", &play_resp);
                 if play_resp.clicked() {
-                    if !local.replay_playing && local.replay_step.saturating_add(1) >= moment_count {
-                        local.replay_step = 0;
-                    }
-                    local.replay_playing = !local.replay_playing;
-                    local.replay_accum_ms = 0.0;
-                    local.replay_last_time = Some(ui.input(|input| input.time));
-                    if local.replay_playing {
-                        ui.ctx().request_repaint();
-                    }
+                    play_clicked = true;
                 }
-
-                let slider = ui.add_enabled(
-                    can_play,
-                    egui::Slider::new(&mut local.replay_step, 0..=moment_count.saturating_sub(1))
-                        .text("Step")
-                        .custom_formatter(|v, _| format!("{}", (v as u32).saturating_add(1))),
+            };
+            let mut draw_step = |ui: &mut Ui, w: f32| {
+                let slider = labeled_scrub_slider(
+                    ui,
+                    tokens,
+                    ScrubSliderSpec {
+                        label: "Timelapse",
+                        counter: &step_counter,
+                        max_value: step_max,
+                        enabled: can_play,
+                        disabled_tip: Some(disabled_tip),
+                        width: w,
+                    },
+                    &mut step_val,
                 );
                 remember(ui, "reveal.replay.step", &slider);
                 if slider.changed() {
-                    local.replay_playing = false;
-                    local.replay_accum_ms = 0.0;
+                    step_changed = true;
                 }
+            };
 
-                ui.add_space(4.0);
-                ui.label(RichText::new("Speed").size(12.0).color(tokens.text_dim));
-                for &(speed, label) in REPLAY_SPEEDS {
-                    let active = (local.replay_speed - speed).abs() < 0.01;
-                    let chip = selectable_chip(ui, label, active, tokens);
-                    if chip.clicked() {
-                        local.replay_speed = speed;
+            if let Some(frames) = anim_frames {
+                let total_frames = frames.max(1);
+                let frame_max = usize::from(total_frames.saturating_sub(1));
+                frame_val = frame_val.min(frame_max);
+                let frame_counter = format!("{}/{total_frames}", frame_val.saturating_add(1));
+                let mut draw_frame = |ui: &mut Ui, w: f32| {
+                    let slider = labeled_scrub_slider(
+                        ui,
+                        tokens,
+                        ScrubSliderSpec {
+                            label: "Frame",
+                            counter: &frame_counter,
+                            max_value: frame_max,
+                            enabled: total_frames > 1,
+                            disabled_tip: Some("Only one frame"),
+                            width: w,
+                        },
+                        &mut frame_val,
+                    );
+                    remember(ui, "reveal.replay.frame", &slider);
+                    if slider.changed() {
+                        frame_changed = true;
+                    }
+                };
+                if bar_w >= 820.0 {
+                    let slider_budget = (bar_w - 330.0).max(260.0);
+                    let frame_w = (slider_budget * 0.42).clamp(140.0, 300.0);
+                    let step_w = (slider_budget * 0.58).clamp(180.0, 420.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        draw_play(ui);
+                        draw_frame(ui, frame_w);
+                        draw_step(ui, step_w);
+                        ui.add_space(4.0);
+                        render_speed_chips(ui, &mut local.replay_speed, tokens);
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        draw_play(ui);
+                        ui.add_space(4.0);
+                        render_speed_chips(ui, &mut local.replay_speed, tokens);
+                    });
+                    ui.add_space(4.0);
+                    let gap = 10.0;
+                    if bar_w >= 260.0 {
+                        let col_w = ((bar_w - gap) * 0.5).floor().max(80.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            draw_frame(ui, col_w);
+                            draw_step(ui, col_w);
+                        });
+                    } else {
+                        draw_frame(ui, bar_w);
+                        draw_step(ui, bar_w);
                     }
                 }
-            });
+            } else {
+                forget_rect(ui.ctx(), "reveal.replay.frame");
+                let step_w = (bar_w - 320.0).clamp(140.0, 420.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+                    draw_play(ui);
+                    draw_step(ui, step_w);
+                    render_speed_chips(ui, &mut local.replay_speed, tokens);
+                });
+            }
+
+            if play_clicked {
+                if !local.replay_playing && local.replay_step.saturating_add(1) >= moment_count {
+                    local.replay_step = 0;
+                }
+                local.replay_playing = !local.replay_playing;
+                local.replay_accum_ms = 0.0;
+                local.replay_last_time = Some(ui.input(|input| input.time));
+                if local.replay_playing {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if frame_changed && let Some(frames) = anim_frames {
+                app.ui.rooms.animation.frame = frame_val.min(usize::from(frames.saturating_sub(1)));
+                app.ui.rooms.animation.pause();
+                local.reset_replay_cursor();
+                if app.session.gallery.available() {
+                    app.session.gallery.replay = None;
+                }
+                ui.ctx().request_repaint();
+            } else if step_changed {
+                local.replay_step = step_val.min(step_max);
+                local.replay_playing = false;
+                local.replay_accum_ms = 0.0;
+                ui.ctx().request_repaint();
+            }
             ui.add_space(2.0);
             if is_missing {
                 ui.label(RichText::new("Missing submission · no drawing history").small().color(tokens.text_dim));
@@ -970,6 +1118,7 @@ fn render_bottom_bar(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, rect
                             app.ui.rooms.view_reveal = false;
                             app.ui.rooms.reveal_timelapse_active = false;
                             app.ui.rooms.reveal_pending_action = None;
+                            app.ui.rooms.corpse_view.isolated_part = None;
                             open_home(app);
                         }
                         Err(error) => app.ui.status = error,
@@ -989,11 +1138,13 @@ fn render_bottom_bar(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, rect
             app.ui.rooms.view_reveal = false;
             app.ui.rooms.reveal_timelapse_active = false;
             app.ui.rooms.reveal_pending_action = None;
+            app.ui.rooms.corpse_view.isolated_part = None;
         }
 
         let back_room = secondary_button(ui, "Back to Room", true, tokens).on_hover_text("Open the Party Game room view");
         remember(ui, "reveal.room", &back_room);
         if back_room.clicked() {
+            app.ui.rooms.corpse_view.isolated_part = None;
             app.ui.rooms.open = true;
         }
     });
@@ -1498,5 +1649,135 @@ mod tests {
         assert_eq!(local.replay_last_time, Some(12.05), "clicking Play must anchor replay_last_time to the click frame");
         let repaint_delay = release.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
         assert_eq!(repaint_delay, Some(std::time::Duration::ZERO), "clicking Play must schedule an immediate repaint");
+    }
+
+    #[test]
+    fn reveal_timelapse_shows_side_by_side_frame_and_timelapse_sliders_and_scrubs() {
+        use photocraft_engine::gallery_media::{ReplayInfo, ReplayMoment};
+        use photocraft_engine::party::gallery::GalleryManifest;
+        use std::sync::Arc;
+
+        for size in [vec2(1280.0, 720.0), vec2(1600.0, 900.0), vec2(640.0, 720.0)] {
+            let mut app = fixture_app(Mode::Animation { rotations: 2 });
+            let room = app.session.rooms.status.room.clone().unwrap();
+            let game = first_reveal_game(&room).unwrap();
+            let entry_id = ProjectId::new(game.as_str()).unwrap();
+            let actor = room.members[0].participant.id;
+            let mut manifest = GalleryManifest::from_reveal(entry_id, &room, actor, "2026-12-16T00:00:00Z".into()).unwrap();
+            if let GalleryContent::Game { room: ref mut r } = manifest.content {
+                r.reveal.clear();
+            }
+            app.session.gallery.active = Some(Arc::new(manifest));
+            app.session.gallery.replay = Some(ReplayInfo {
+                duration_ms: 400,
+                moments: (0..5)
+                    .map(|i| ReplayMoment { revision: i + 1, elapsed_ms: i * 100, kind: "resolved".into(), command: "paint.stroke".into() })
+                    .collect(),
+                baseline_only: false,
+                missing: false,
+            });
+            let mut local = RevealLocalState::default();
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+            let tokens = Tokens::for_kind(ThemeKind::Pro);
+            let viewport = Rect::from_min_size(Pos2::ZERO, size);
+            let step = |app: &mut PhotocraftApp, local: &mut RevealLocalState, time: f64, events: Vec<Event>| -> Vec<String> {
+                let mut texts = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(time), events, ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tokens.canvas)).show(ui, |ui| {
+                        show_inline_replay(app, ui, &room, entry_id, local, &tokens);
+                    });
+                });
+                for shape in &out.shapes {
+                    collect_text(&shape.shape, &mut texts);
+                }
+                out.textures_delta.clear();
+                texts
+            };
+            let _ = step(&mut app, &mut local, 0.0, vec![]);
+            let texts = step(&mut app, &mut local, 0.1, vec![]);
+            assert!(texts.iter().any(|t| t == "Frame"));
+            assert!(texts.iter().any(|t| t == "Timelapse"));
+            assert!(texts.iter().any(|t| t == "1/6"));
+            assert!(texts.iter().any(|t| t == "1/5"));
+
+            let frame_r = control_rect(&ctx, "reveal.replay.frame").expect("reveal.replay.frame");
+            let step_r = control_rect(&ctx, "reveal.replay.step").expect("reveal.replay.step");
+            assert!(viewport.contains_rect(frame_r), "{size:?}: frame slider clipped {frame_r:?}");
+            assert!(viewport.contains_rect(step_r), "{size:?}: step slider clipped {step_r:?}");
+            assert!(frame_r.right() + 4.0 <= step_r.left(), "{size:?}: expected side-by-side frame/timelapse sliders: {frame_r:?} vs {step_r:?}");
+
+            if size.x == 1280.0 {
+                // Scrubbing Timelapse slider jumps replay_step and pauses playback.
+                local.replay_playing = true;
+                let target_step = pos2(step_r.right() - 2.0, step_r.center().y);
+                let _ = step(
+                    &mut app,
+                    &mut local,
+                    0.2,
+                    vec![
+                        Event::PointerMoved(target_step),
+                        Event::PointerButton { pos: target_step, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                    ],
+                );
+                let _ = step(
+                    &mut app,
+                    &mut local,
+                    0.25,
+                    vec![Event::PointerButton { pos: target_step, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                );
+                assert!(!local.replay_playing);
+                assert!(local.replay_step > 0, "expected timelapse slider click to advance step");
+
+                // Scrubbing Frame slider changes animation.frame and resets replay_step to 0.
+                local.replay_playing = true;
+                let target_frame = pos2(frame_r.right() - 2.0, frame_r.center().y);
+                let _ = step(
+                    &mut app,
+                    &mut local,
+                    0.3,
+                    vec![
+                        Event::PointerMoved(target_frame),
+                        Event::PointerButton { pos: target_frame, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                    ],
+                );
+                let _ = step(
+                    &mut app,
+                    &mut local,
+                    0.35,
+                    vec![Event::PointerButton { pos: target_frame, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                );
+                assert!(app.ui.rooms.animation.frame > 0, "expected frame slider click to advance frame");
+                assert_eq!(local.replay_step, 0, "changing frame must reset replay_step");
+                assert!(!local.replay_playing);
+
+                // Single-moment replay disables Play and Timelapse slider without panicking.
+                app.session.gallery.replay = Some(ReplayInfo {
+                    duration_ms: 0,
+                    moments: vec![ReplayMoment { revision: 1, elapsed_ms: 0, kind: "baseline".into(), command: "file.new".into() }],
+                    baseline_only: true,
+                    missing: false,
+                });
+                let single_texts = step(&mut app, &mut local, 0.4, vec![]);
+                assert!(single_texts.iter().any(|t| t == "1/1"));
+                let play_pos = control_rect(&ctx, "reveal.replay.play").unwrap().center();
+                let _ = step(
+                    &mut app,
+                    &mut local,
+                    0.5,
+                    vec![
+                        Event::PointerMoved(play_pos),
+                        Event::PointerButton { pos: play_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                    ],
+                );
+                let _ = step(
+                    &mut app,
+                    &mut local,
+                    0.55,
+                    vec![Event::PointerButton { pos: play_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                );
+                assert!(!local.replay_playing, "single-moment replay must stay disabled");
+            }
+        }
     }
 }

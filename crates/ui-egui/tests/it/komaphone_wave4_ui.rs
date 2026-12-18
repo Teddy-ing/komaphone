@@ -1839,3 +1839,341 @@ fn wave4_visual_screenshots_when_dir_requested() {
         },
     );
 }
+
+// ========================================================================= Batch 5: Enlarged Gallery Viewer, Corpse Part Zoom & Timelapse Sliders
+
+fn make_variable_corpse_fixture(project_seed: u64, title: &str, heights: [u32; 3]) -> (GalleryManifest, RoomView, GameId, Arc<RoomImage>) {
+    let pid = ProjectId::new(&hex32(u128::from(project_seed))).expect("pid");
+    let game = GameId::new(&hex32(0x5500 + u128::from(project_seed))).expect("game");
+    let room_id = RoomId::new(&hex32(0x6600 + u128::from(project_seed))).expect("room");
+    let authors = [make_participant(0, "Maya"), make_participant(1, "Alex"), make_participant(2, "Sam")];
+    let asset = |n: u128| AssetRef { hash: AssetHash::new(&hex64(n)).expect("hash"), bytes: 256 };
+    let mut reveal = Vec::new();
+    for chain in 0..3u8 {
+        for (round, &h) in heights.iter().enumerate() {
+            let round = round as u8;
+            let assignment = Assignment {
+                id: AssignmentId { game, chain, round },
+                player: authors[usize::from((chain + round) % 3)].id,
+                project: ProjectId::new(&hex32(0xA000 + u128::from(chain) * 3 + u128::from(round))).expect("p"),
+            };
+            let checkpoint = CheckpointRef { id: CheckpointId::new(assignment.project.as_str()).expect("cp"), asset: asset(2) };
+            let img_asset = asset(100 + u128::from(chain) * 3 + u128::from(round));
+            reveal.push(RevealedEntry::Artwork {
+                assignment,
+                revision: 1,
+                image: img_asset,
+                checkpoint,
+                replay: Box::new(ReplayRef {
+                    id: ReplayId::new(&hex32(0xA500 + u128::from(round))).expect("rp"),
+                    manifest: None,
+                    baseline: checkpoint,
+                    end_event: None,
+                    event_count: 0,
+                    duration_ms: 0,
+                }),
+                assets: vec![img_asset, asset(2)],
+                extent: Some(photocraft_engine::party::ImageExtent { width: 1024, height: h }),
+            });
+        }
+    }
+    let room = RoomView {
+        id: room_id,
+        revision: 12,
+        epoch: 3,
+        phase: Phase::Reveal,
+        round: 2,
+        mode: Mode::ExquisiteCorpse,
+        timer_ms: None,
+        moderator: authors[0].id,
+        members: authors.iter().cloned().map(|participant| MemberView { participant, connected: true, ready: true }).collect(),
+        waiting: vec![],
+        paused: None,
+        deadline_ms: None,
+        assignment: None,
+        reveal,
+    };
+    let mut manifest = GalleryManifest::from_reveal(pid, &room, authors[0].id, "2026-12-17T12:00:00Z".into()).expect("manifest");
+    manifest.title = title.into();
+    let total_h = heights.iter().copied().sum::<u32>().max(1);
+    let mut rgba = Vec::with_capacity((1024 * total_h * 4) as usize);
+    let palette: [[u8; 4]; 3] = [[224, 134, 98, 255], [96, 166, 184, 255], [146, 178, 108, 255]];
+    for (idx, &h) in heights.iter().enumerate() {
+        let base = palette[idx];
+        for y in 0..h {
+            let stripe = if (y / 24) % 2 == 0 { 0i16 } else { 18 };
+            for x in 0..1024u32 {
+                let border = !(12..1012).contains(&x) || y < 6 || y + 6 >= h;
+                if border {
+                    rgba.extend_from_slice(&[38, 42, 48, 255]);
+                } else {
+                    rgba.push((i16::from(base[0]) + stripe).clamp(0, 255) as u8);
+                    rgba.push((i16::from(base[1]) + stripe).clamp(0, 255) as u8);
+                    rgba.push((i16::from(base[2]) + stripe).clamp(0, 255) as u8);
+                    rgba.push(255);
+                }
+            }
+        }
+    }
+    (manifest, room, game, Arc::new(RoomImage { width: 1024, height: total_h, rgba }))
+}
+
+#[test]
+fn batch5_gallery_enlarged_viewer_popup_guard_inspect_and_workspace_reset() {
+    let size = vec2(1280.0, 720.0);
+    let mut harness = build_harness(size, false, |app| {
+        let _ = populate_gallery_fixture(app);
+        app.ui.gallery.section = GallerySection::Completed;
+        set_signed_in_profile(app, make_participant(0, "Maya"), true);
+    });
+
+    // Enter enlarged viewer via explicit Enlarge button.
+    require_rect(&harness.ctx, size, "gallery.preview");
+    click_control(&mut harness, size, "gallery.enlarge");
+    assert!(harness.state().ui.gallery.enlarged);
+    let viewer_rect = require_rect(&harness.ctx, size, "gallery.viewer.preview");
+    assert!(viewer_rect.width() > 800.0 && viewer_rect.height() > 500.0, "expected full-window enlarged preview: {viewer_rect:?}");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "gallery.filter").is_none());
+
+    // control::inspect exposes the new enlarged viewer IDs.
+    let snap = control::inspect(harness.state(), &harness.ctx);
+    let controls = snap["roomControls"].as_object().expect("roomControls map");
+    assert!(controls.contains_key("gallery.viewer.back"));
+    assert!(controls.contains_key("gallery.viewer.preview"));
+    assert!(!controls.contains_key("gallery.enlarge"));
+
+    // Escape does NOT exit enlarged viewer while the Place in Shared Canvas popup is open.
+    click_control(&mut harness, size, "gallery.world");
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.state().ui.gallery.enlarged, "Escape while popup open must not exit enlarged viewer");
+
+    // Plain Escape exits enlarged viewer cleanly.
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert!(!harness.state().ui.gallery.enlarged);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "gallery.viewer.back").is_none());
+    require_rect(&harness.ctx, size, "gallery.preview");
+
+    // Re-enter enlarged view, then switch to Home -> clears enlarged mode and forgets viewer rects.
+    click_control(&mut harness, size, "gallery.enlarge");
+    assert!(harness.state().ui.gallery.enlarged);
+    click_control(&mut harness, size, "workspace.home");
+    assert!(!harness.state().ui.gallery.open);
+    assert!(!harness.state().ui.gallery.enlarged);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "gallery.viewer.preview").is_none());
+}
+
+#[test]
+fn batch5_visual_screenshots_when_dir_requested() {
+    let Ok(dir) = std::env::var("KOMAPHONE_BATCH5_SCREENSHOT_DIR") else {
+        return;
+    };
+    let _gpu = photocraft_testkit::gpu_lock();
+    let out_dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&out_dir).expect("create batch5 screenshot dir");
+
+    // 1. Enlarged Animation viewer in Drawing replay mode with side-by-side Frame & Timelapse sliders.
+    render_screenshot(
+        &out_dir,
+        "gallery-enlarged-animation-replay-1280x720.png",
+        vec2(1280.0, 720.0),
+        |app| {
+            let _ = populate_gallery_fixture(app);
+            app.ui.gallery.section = GallerySection::Completed;
+            app.ui.gallery.enlarged = true;
+            app.session.gallery.image = Some(make_procedural_image(768, 512, 3));
+            set_signed_in_profile(app, make_participant(0, "Maya"), true);
+        },
+        |harness| {
+            {
+                let st = harness.state_mut();
+                st.ui.gallery.replay_mode = true;
+                st.ui.gallery.frame = 1;
+                st.ui.gallery.replay_step = 3;
+                st.session.gallery.replay = Some(ReplayInfo {
+                    duration_ms: 800,
+                    baseline_only: false,
+                    missing: false,
+                    moments: (0..6)
+                        .map(|i| ReplayMoment {
+                            revision: i + 1,
+                            elapsed_ms: i * 160,
+                            command: if i == 0 { "file.new" } else { "paint.stroke" }.into(),
+                            kind: if i == 0 { "baseline" } else { "resolved" }.into(),
+                        })
+                        .collect(),
+                });
+            }
+            harness.run_steps(4);
+        },
+    );
+
+    // 2. Normal Gallery grid with variable-height Exquisite Corpse selected (hint, Enlarge, part buttons).
+    let (manifest_c, _room_c, _game_c, img_c) = make_variable_corpse_fixture(501, "Three-Headed Frog", [256, 512, 1024]);
+    let manifest_c = Arc::new(manifest_c);
+    {
+        let m = Arc::clone(&manifest_c);
+        let img = Arc::clone(&img_c);
+        render_screenshot(
+            &out_dir,
+            "gallery-grid-corpse-parts-1280x720.png",
+            vec2(1280.0, 720.0),
+            move |app| {
+                let _ = populate_gallery_fixture(app);
+                app.ui.gallery.section = GallerySection::Completed;
+                app.session.gallery.active = Some(m);
+                app.session.gallery.image = Some(img);
+                set_signed_in_profile(app, make_participant(0, "Maya"), true);
+            },
+            |harness| {
+                harness.run_steps(4);
+            },
+        );
+    }
+
+    // 3. Enlarged variable-height Exquisite Corpse full creature at 1600x900.
+    {
+        let m = Arc::clone(&manifest_c);
+        let img = Arc::clone(&img_c);
+        render_screenshot(
+            &out_dir,
+            "gallery-enlarged-corpse-full-1600x900.png",
+            vec2(1600.0, 900.0),
+            move |app| {
+                let _ = populate_gallery_fixture(app);
+                app.ui.gallery.section = GallerySection::Completed;
+                app.ui.gallery.enlarged = true;
+                app.session.gallery.active = Some(m);
+                app.session.gallery.image = Some(img);
+                set_signed_in_profile(app, make_participant(0, "Maya"), true);
+            },
+            |harness| {
+                harness.run_steps(4);
+            },
+        );
+    }
+
+    // 4. Enlarged variable-height Exquisite Corpse with Head isolated (256 px) & author credit.
+    {
+        let m = Arc::clone(&manifest_c);
+        let img = Arc::clone(&img_c);
+        render_screenshot(
+            &out_dir,
+            "gallery-enlarged-corpse-head-1280x720.png",
+            vec2(1280.0, 720.0),
+            move |app| {
+                let _ = populate_gallery_fixture(app);
+                app.ui.gallery.section = GallerySection::Completed;
+                app.ui.gallery.enlarged = true;
+                app.ui.gallery.corpse_part = Some(0);
+                app.session.gallery.active = Some(m);
+                app.session.gallery.image = Some(img);
+                set_signed_in_profile(app, make_participant(0, "Maya"), true);
+            },
+            |harness| {
+                harness.run_steps(4);
+            },
+        );
+    }
+
+    // 5. Post-game Reveal Animation Drawing Timelapse with side-by-side Frame & Timelapse sliders.
+    let tmp_gal = tempfile::tempdir().expect("gal tmp");
+    let gal_db = tmp_gal.path().join("drafts.sqlite3");
+    let (anim_manifest, _rid, gid) = make_game_manifest(800, "Bouncing Cat Loop", Mode::Animation { rotations: 1 });
+    let entry_id = ProjectId::new(gid.as_str()).expect("eid");
+    let mut anim_m = anim_manifest.clone();
+    anim_m.id = entry_id;
+    let anim_m = Arc::new(anim_m);
+    let anim_m_after = Arc::clone(&anim_m);
+    let anim_img = make_procedural_image(768, 512, 4);
+    let anim_img_after = Arc::clone(&anim_img);
+    render_screenshot(
+        &out_dir,
+        "reveal-animation-timelapse-1280x720.png",
+        vec2(1280.0, 720.0),
+        move |app| {
+            let _ = app.session.enable_local_projects(gal_db, Default::default());
+            let room = match &anim_manifest.content {
+                photocraft_engine::party::gallery::GalleryContent::Game { room } => room.clone(),
+                _ => unreachable!(),
+            };
+            app.session.rooms.status.room = Some(*room);
+            app.session.rooms.status.profile = Some(make_participant(0, "Maya"));
+            app.session.gallery.items.push(make_gallery_item(800, "Bouncing Cat Loop", "animation", false, false));
+            app.session.gallery.items[0].id = entry_id;
+            app.session.gallery.active = Some(anim_m);
+            app.session.gallery.image = Some(anim_img);
+            app.session.gallery.image_revision = 1;
+            app.ui.komaphone.home_open = false;
+            app.ui.rooms.open = false;
+            app.ui.rooms.view_reveal = true;
+            app.ui.rooms.announced_reveal = Some(gid);
+            app.ui.rooms.restored_reveal = Some(gid);
+            app.ui.rooms.reveal_timelapse_active = true;
+            app.ui.rooms.animation.frame = 1;
+        },
+        move |harness| {
+            for _ in 0..20 {
+                if !harness.state().session.gallery.busy() {
+                    break;
+                }
+                harness.run_steps(1);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            {
+                let st = harness.state_mut();
+                st.session.gallery.error = None;
+                st.session.gallery.notice = None;
+                if st.session.gallery.items.is_empty() {
+                    let mut it = make_gallery_item(800, "Bouncing Cat Loop", "animation", false, false);
+                    it.id = entry_id;
+                    st.session.gallery.items.push(it);
+                }
+                st.session.gallery.active = Some(anim_m_after);
+                st.session.gallery.image = Some(anim_img_after);
+                st.session.gallery.image_revision = 2;
+                st.session.gallery.replay = Some(ReplayInfo {
+                    duration_ms: 500,
+                    baseline_only: false,
+                    missing: false,
+                    moments: (0..5)
+                        .map(|i| ReplayMoment { revision: i + 1, elapsed_ms: i * 125, command: "paint.stroke".into(), kind: "resolved".into() })
+                        .collect(),
+                });
+                st.ui.rooms.reveal_timelapse_active = true;
+                st.ui.rooms.animation.frame = 1;
+            }
+            harness.run_steps(2);
+            harness.state_mut().session.gallery.error = None;
+        },
+    );
+
+    // 6. Post-game Reveal Exquisite Corpse with variable-height part (Torso) isolated.
+    let (_m_r, room_r, gid_r, _img_r) = make_variable_corpse_fixture(801, "Three-Headed Frog", [256, 512, 1024]);
+    let torso_img = make_procedural_image(1024, 512, 1);
+    let torso_hash = AssetHash::new(&hex64(101)).expect("torso hash");
+    render_screenshot(
+        &out_dir,
+        "reveal-corpse-part-isolated-1280x720.png",
+        vec2(1280.0, 720.0),
+        move |app| {
+            app.session.rooms.status.room = Some(room_r);
+            app.session.rooms.status.profile = Some(make_participant(0, "Maya"));
+            app.session.rooms.media.reconcile(&app.session.rooms.status);
+            app.session.rooms.media.images.insert(torso_hash, torso_img);
+            app.ui.komaphone.home_open = false;
+            app.ui.rooms.open = false;
+            app.ui.rooms.view_reveal = true;
+            app.ui.rooms.announced_reveal = Some(gid_r);
+            app.ui.rooms.restored_reveal = Some(gid_r);
+            app.ui.rooms.corpse_view.game = Some(gid_r);
+            app.ui.rooms.corpse_view.visible_parts = 3;
+            app.ui.rooms.corpse_view.isolated_part = Some(1);
+        },
+        |harness| {
+            harness.run_steps(4);
+        },
+    );
+}
