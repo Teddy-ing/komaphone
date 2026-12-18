@@ -247,6 +247,8 @@ fn schema7_to_schema8_auto_backup_preserves_all_data_and_passes_verify() {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
+             DROP TABLE IF EXISTS local_password_resets;
+             DROP TABLE IF EXISTS local_credentials;
              DROP TABLE world_canvas_blobs;
              DROP TABLE world_patch_staging;
              DROP TABLE world_patches_idx;
@@ -312,10 +314,10 @@ fn schema7_to_schema8_auto_backup_preserves_all_data_and_passes_verify() {
     let verified_copy = dir.path().join("verified-copy.sqlite3");
     Store::copy_verified(&backups[0], &verified_copy).unwrap();
 
-    // Verify upgraded DB is Schema 8 and preserves 100% of existing data & canonical hashes.
+    // Verify upgraded DB is Schema 9 (world_schema 8) and preserves 100% of existing data & canonical hashes.
     {
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0)).unwrap(), 8);
+        assert_eq!(conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0)).unwrap(), 9);
         assert_eq!(conn.query_row::<u32, _, _>("SELECT version FROM world_schema", [], |r| r.get(0)).unwrap(), 8);
     }
 

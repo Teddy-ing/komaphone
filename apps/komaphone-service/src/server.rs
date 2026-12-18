@@ -38,7 +38,7 @@ enum ServiceRequest {
 enum ServiceResponse {
     Room(RpcResponse),
     World(photocraft_scene::world_protocol::Response),
-    Identity(crate::identity::wire::Response),
+    Identity(crate::identity::wire::IdentityOutcome),
     WsAuth(crate::identity::AuthContext),
     WsVerifyCanvas(u64),
     WsVerifyRoom(u64, u64),
@@ -47,6 +47,7 @@ enum ServiceResponse {
 struct Shared {
     sender: mpsc::SyncSender<Job>,
     semaphore: Arc<Semaphore>,
+    password_hash_semaphore: Arc<Semaphore>,
     clock: Clock,
     rates: Arc<Mutex<Rates>>,
     google: Option<crate::identity::google::GoogleVerifier>,
@@ -61,6 +62,7 @@ const MAX_INVITE_IP_TRACKED: usize = 4096;
 struct Rates {
     entries: BTreeMap<(String, u8), (u64, u32)>,
     invite_ip_failures: BTreeMap<IpAddr, (u64, u32)>,
+    local_auth: crate::identity::local::LocalAuthRates,
 }
 impl Rates {
     fn invite_ip_allowed(&mut self, ip: IpAddr, now: u64) -> bool {
@@ -144,6 +146,7 @@ pub async fn spawn_hosted(
         return Err(Error::Invalid("hosted listener must be loopback behind the HTTPS proxy"));
     }
     options.hosted = true;
+    let _ = tokio::task::spawn_blocking(crate::identity::local::warm_dummy_hash).await;
     let clock = Clock::new()?;
     let store = Store::open(data_file, options, clock.now())?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -309,7 +312,12 @@ where
                                     }
                                     store.world_presence.remove_device(auth.device.as_str());
                                 }
-                            } else if let crate::identity::wire::Response::Session { profile, device, label, .. } = &outcome
+                            } else if let crate::identity::wire::IdentityOutcome::Public(crate::identity::wire::Response::Session {
+                                profile,
+                                device,
+                                label,
+                                ..
+                            }) = &outcome
                                 && let (Ok(owner), Ok(dev)) =
                                     (photocraft_scene::OwnerId::new(profile.as_str()), photocraft_scene::shared::DeviceId::new(device.as_str()))
                             {
@@ -431,7 +439,16 @@ where
     });
     let hosted = google.is_some();
     let shutdown_hub = Arc::clone(&ws_hub);
-    let shared = Shared { sender, semaphore: Arc::new(Semaphore::new(QUEUE)), clock, rates: Arc::new(Mutex::new(Rates::default())), google, ws_hub, verify_tx };
+    let shared = Shared {
+        sender,
+        semaphore: Arc::new(Semaphore::new(QUEUE)),
+        password_hash_semaphore: Arc::new(Semaphore::new(crate::identity::local::MAX_CONCURRENT_PASSWORD_HASHES)),
+        clock,
+        rates: Arc::new(Mutex::new(Rates::default())),
+        google,
+        ws_hub,
+        verify_tx,
+    };
     let router = Router::new()
         .route("/v1/rpc", post(rpc))
         .route("/v1/canvas", post(world_rpc))
@@ -612,11 +629,15 @@ async fn auth_config(State(shared): State<Shared>) -> Response {
     let Some(google) = shared.google else {
         return fault(Error::Invalid("hosted login is not configured"));
     };
-    ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({"protocol_version":1,"client_id":google.client_id(),"hosted":true}))).into_response()
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"protocol_version":1,"client_id":google.client_id(),"hosted":true,"local_password_enabled":true})),
+    )
+        .into_response()
 }
 
 async fn auth_rpc(State(shared): State<Shared>, request: Request) -> Response {
-    use crate::identity::wire::{Request as AuthRequest, VerifiedRequest};
+    use crate::identity::wire::{IdentityOutcome, Request as AuthRequest, VerifiedRequest};
     let Some(google) = &shared.google else {
         return fault(Error::Invalid("hosted login is not configured"));
     };
@@ -626,6 +647,7 @@ async fn auth_rpc(State(shared): State<Shared>, request: Request) -> Response {
     if request.headers().contains_key(header::ORIGIN) || request.headers().contains_key(header::CONTENT_ENCODING) {
         return fault(DomainError::Unauthorized.into());
     }
+    let ip = client_ip(&request);
     let allowed = {
         let mut rates = shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let minute = shared.clock.now() / 60000;
@@ -668,16 +690,302 @@ async fn auth_rpc(State(shared): State<Shared>, request: Request) -> Response {
                 Err(error) => return fault(error),
             }
         }
+        AuthRequest::LocalRegister { username, password, device, device_proof, admission, label } => {
+            return match auth_local_register(&shared, ip, username, password, device, device_proof, admission, label).await {
+                Ok(response) => ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response(),
+                Err(error) => fault(error),
+            };
+        }
+        AuthRequest::LocalLogin { username, password, device, device_proof } => {
+            return match auth_local_login(&shared, ip, username, password, device, device_proof).await {
+                Ok(response) => ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response(),
+                Err(error) => fault(error),
+            };
+        }
+        AuthRequest::LocalResetPassword { username, reset_token, new_password } => {
+            return match auth_local_reset(&shared, ip, username, reset_token, new_password).await {
+                Ok(response) => ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response(),
+                Err(error) => fault(error),
+            };
+        }
     };
+    match dispatch_identity(&shared, credential, verified).await {
+        Ok(IdentityOutcome::Public(response)) => ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response(),
+        Ok(_) => fault(Error::Storage),
+        Err(error) => fault(error),
+    }
+}
+
+async fn dispatch_identity(
+    shared: &Shared,
+    credential: Option<String>,
+    request: crate::identity::wire::VerifiedRequest,
+) -> Result<crate::identity::wire::IdentityOutcome> {
     let (reply, receive) = oneshot::channel();
-    if shared.sender.try_send(Job { credential, request: ServiceRequest::Identity(verified), reply }).is_err() {
-        return fault(Error::Busy);
+    if shared.sender.try_send(Job { credential, request: ServiceRequest::Identity(request), reply }).is_err() {
+        return Err(Error::Busy);
     }
     match tokio::time::timeout(Duration::from_secs(30), receive).await {
-        Ok(Ok(Ok(ServiceResponse::Identity(response)))) => ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response(),
-        Ok(Ok(Err(error))) => fault(error),
-        _ => fault(Error::Busy),
+        Ok(Ok(Ok(ServiceResponse::Identity(outcome)))) => Ok(outcome),
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Ok(_)) => Err(Error::Storage),
+        _ => Err(Error::Busy),
     }
+}
+
+async fn run_password_hash(shared: &Shared, mut password: String) -> Result<crate::identity::local::HashedPassword> {
+    use zeroize::Zeroize as _;
+    let permit = tokio::time::timeout(Duration::from_secs(2), Arc::clone(&shared.password_hash_semaphore).acquire_owned()).await;
+    let Ok(Ok(permit)) = permit else {
+        password.zeroize();
+        return Err(Error::Busy);
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let result = crate::identity::local::hash_password(&password);
+        password.zeroize();
+        result
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+}
+
+async fn run_password_verify(
+    shared: &Shared,
+    mut password: String,
+    lookup: Option<crate::identity::local::LoginLookup>,
+) -> Result<Option<photocraft_party::ParticipantId>> {
+    use zeroize::Zeroize as _;
+    let permit = tokio::time::timeout(Duration::from_secs(2), Arc::clone(&shared.password_hash_semaphore).acquire_owned()).await;
+    let Ok(Ok(permit)) = permit else {
+        password.zeroize();
+        drop(lookup);
+        return Err(Error::Busy);
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let matched = match &lookup {
+            Some(found) if !found.revoked => crate::identity::local::verify_password(&password, found.password_hash()).then_some(found.profile),
+            _ => {
+                let _ = crate::identity::local::verify_password(&password, crate::identity::local::dummy_password_hash());
+                None
+            }
+        };
+        password.zeroize();
+        drop(lookup);
+        matched
+    })
+    .await
+    .map_err(|_| Error::Storage)
+}
+
+fn check_local_rate(shared: &Shared, ip: IpAddr, canonical_username: Option<&str>) -> Result<()> {
+    let now = shared.clock.now();
+    let ok = shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).local_auth.check_and_record_attempt(ip, canonical_username, now);
+    if ok { Ok(()) } else { Err(Error::Busy) }
+}
+
+fn record_local_failure(shared: &Shared, ip: IpAddr, canonical_username: Option<&str>) {
+    let now = shared.clock.now();
+    shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).local_auth.record_failure(ip, canonical_username, now);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn auth_local_register(
+    shared: &Shared,
+    ip: IpAddr,
+    username: String,
+    mut password: String,
+    device: photocraft_party::DeviceId,
+    mut device_proof: String,
+    mut admission: String,
+    label: String,
+) -> Result<crate::identity::wire::Response> {
+    use crate::identity::wire::{IdentityOutcome, VerifiedRequest};
+    use zeroize::Zeroize as _;
+    let outcome = async {
+        check_local_rate(shared, ip, None)?;
+        let normalized = crate::identity::local::normalize_username(&username)?;
+        crate::identity::local::validate_password(&password)?;
+        if photocraft_party::protocol::validate_secret(&device_proof).is_err()
+            || photocraft_party::protocol::validate_secret(&admission).is_err()
+            || label.len() > 128
+        {
+            record_local_failure(shared, ip, None);
+            return Err(Error::Invalid("login credential or display label"));
+        }
+        let preflight = dispatch_identity(
+            shared,
+            None,
+            VerifiedRequest::LocalRegisterPreflight {
+                username: normalized.display.clone(),
+                device,
+                device_proof: device_proof.clone(),
+                admission: admission.clone(),
+                label: label.clone(),
+            },
+        )
+        .await;
+        let normalized = match preflight {
+            Ok(IdentityOutcome::RegisterPreflight(norm)) => norm,
+            Ok(_) => return Err(Error::Storage),
+            Err(error) => {
+                if matches!(error, Error::Domain(DomainError::Unauthorized)) {
+                    record_local_failure(shared, ip, None);
+                }
+                return Err(error);
+            }
+        };
+        let password_hash = run_password_hash(shared, std::mem::take(&mut password)).await?;
+        match dispatch_identity(
+            shared,
+            None,
+            VerifiedRequest::LocalRegisterCommit {
+                username: normalized,
+                password_hash,
+                device,
+                device_proof: device_proof.clone(),
+                admission: admission.clone(),
+                label,
+            },
+        )
+        .await
+        {
+            Ok(IdentityOutcome::Public(response)) => Ok(response),
+            Ok(_) => Err(Error::Storage),
+            Err(error) => {
+                if matches!(error, Error::Domain(DomainError::Unauthorized)) {
+                    record_local_failure(shared, ip, None);
+                }
+                Err(error)
+            }
+        }
+    }
+    .await;
+    password.zeroize();
+    device_proof.zeroize();
+    admission.zeroize();
+    outcome
+}
+
+async fn auth_local_login(
+    shared: &Shared,
+    ip: IpAddr,
+    username: String,
+    mut password: String,
+    device: photocraft_party::DeviceId,
+    mut device_proof: String,
+) -> Result<crate::identity::wire::Response> {
+    use crate::identity::wire::{IdentityOutcome, VerifiedRequest};
+    use zeroize::Zeroize as _;
+    let outcome = async {
+        let normalized = match crate::identity::local::normalize_username(&username) {
+            Ok(norm) => norm,
+            Err(error) => {
+                check_local_rate(shared, ip, None)?;
+                record_local_failure(shared, ip, None);
+                return Err(error);
+            }
+        };
+        check_local_rate(shared, ip, Some(&normalized.canonical))?;
+        if crate::identity::local::validate_password(&password).is_err() || photocraft_party::protocol::validate_secret(&device_proof).is_err() {
+            record_local_failure(shared, ip, Some(&normalized.canonical));
+            return Err(Error::Invalid("login credential"));
+        }
+        let lookup = match dispatch_identity(shared, None, VerifiedRequest::LocalLoginLookup { canonical_username: normalized.canonical.clone() }).await? {
+            IdentityOutcome::LoginLookup(found) => found,
+            _ => return Err(Error::Storage),
+        };
+        let verified_profile = run_password_verify(shared, std::mem::take(&mut password), lookup).await?;
+        let Some(profile) = verified_profile else {
+            record_local_failure(shared, ip, Some(&normalized.canonical));
+            return Err(DomainError::Unauthorized.into());
+        };
+        match dispatch_identity(shared, None, VerifiedRequest::LocalLoginCommit { profile, device, device_proof: device_proof.clone() }).await {
+            Ok(IdentityOutcome::Public(response)) => {
+                shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).local_auth.clear_username_failures(&normalized.canonical);
+                Ok(response)
+            }
+            Ok(_) => Err(Error::Storage),
+            Err(error) => {
+                if matches!(error, Error::Domain(DomainError::Unauthorized)) {
+                    record_local_failure(shared, ip, Some(&normalized.canonical));
+                }
+                Err(error)
+            }
+        }
+    }
+    .await;
+    password.zeroize();
+    device_proof.zeroize();
+    outcome
+}
+
+async fn auth_local_reset(
+    shared: &Shared,
+    ip: IpAddr,
+    username: String,
+    mut reset_token: String,
+    mut new_password: String,
+) -> Result<crate::identity::wire::Response> {
+    use crate::identity::wire::{IdentityOutcome, VerifiedRequest};
+    use zeroize::Zeroize as _;
+    let outcome = async {
+        let normalized = match crate::identity::local::normalize_username(&username) {
+            Ok(norm) => norm,
+            Err(error) => {
+                check_local_rate(shared, ip, None)?;
+                record_local_failure(shared, ip, None);
+                return Err(error);
+            }
+        };
+        check_local_rate(shared, ip, Some(&normalized.canonical))?;
+        crate::identity::local::validate_password(&new_password)?;
+        if photocraft_party::protocol::validate_secret(&reset_token).is_err() {
+            record_local_failure(shared, ip, Some(&normalized.canonical));
+            return Err(DomainError::Unauthorized.into());
+        }
+        match dispatch_identity(
+            shared,
+            None,
+            VerifiedRequest::LocalResetPreflight { canonical_username: normalized.canonical.clone(), reset_token: reset_token.clone() },
+        )
+        .await
+        {
+            Ok(IdentityOutcome::ResetPreflight) => {}
+            Ok(_) => return Err(Error::Storage),
+            Err(error) => {
+                if matches!(error, Error::Domain(DomainError::Unauthorized)) {
+                    record_local_failure(shared, ip, Some(&normalized.canonical));
+                }
+                return Err(error);
+            }
+        }
+        let new_hash = run_password_hash(shared, std::mem::take(&mut new_password)).await?;
+        match dispatch_identity(
+            shared,
+            None,
+            VerifiedRequest::LocalResetCommit { canonical_username: normalized.canonical.clone(), reset_token: reset_token.clone(), new_hash },
+        )
+        .await
+        {
+            Ok(IdentityOutcome::Public(response)) => {
+                shared.rates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).local_auth.clear_username_failures(&normalized.canonical);
+                Ok(response)
+            }
+            Ok(_) => Err(Error::Storage),
+            Err(error) => {
+                if matches!(error, Error::Domain(DomainError::Unauthorized)) {
+                    record_local_failure(shared, ip, Some(&normalized.canonical));
+                }
+                Err(error)
+            }
+        }
+    }
+    .await;
+    reset_token.zeroize();
+    new_password.zeroize();
+    outcome
 }
 enum VerifyReply {
     Canvas(oneshot::Sender<Result<u64>>),

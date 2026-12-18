@@ -102,10 +102,7 @@ impl Outbox {
     pub(super) fn check_hosted_access(&self) -> Result<()> {
         self.ensure_no_relocation()?;
         if self.state.status.hosted && !self.hosted_session_current() {
-            return Err(Error::Rejected {
-                code: "session".into(),
-                message: "Sign in with Google to reconnect this account; pending artwork is retained".into(),
-            });
+            return Err(Error::Rejected { code: "session".into(), message: "Sign in to reconnect this account; pending artwork is retained".into() });
         }
         Ok(())
     }
@@ -238,7 +235,7 @@ impl Outbox {
         if self.accounts.iter().any(|slot| {
             slot.id != self.state.slot && slot.endpoint.as_deref() == Some(&endpoint) && slot.profile.as_ref().is_some_and(|saved| saved.id == profile.id)
         }) {
-            return Err(Error::Invalid("This Google account already has a saved account slot. Select it and sign in there to preserve its queued work".into()));
+            return Err(Error::Invalid("This account already has a saved account slot. Select it and sign in there to preserve its queued work".into()));
         }
         let token_key = hosted_key("session", &self.state, &endpoint);
         self.register_credential(&token_key)?;
@@ -311,6 +308,13 @@ impl Outbox {
             self.credentials.remove(&self.state.namespace, &hosted_key("session", &self.state, endpoint))?;
         }
         self.refresh_counts()
+    }
+
+    pub fn set_notice(&mut self, notice: impl Into<String>) -> Result<()> {
+        let mut candidate = self.state.clone();
+        candidate.status.error = None;
+        candidate.status.notice = Some(notice.into());
+        self.commit_candidate(candidate)
     }
 
     pub fn select_account(&mut self, slot: Option<&str>) -> Result<()> {

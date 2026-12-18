@@ -21,6 +21,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
 getrandom = { workspace = true }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 clap = { workspace = true }
 sha2 = "0.10"
 flate2 = { workspace = true }

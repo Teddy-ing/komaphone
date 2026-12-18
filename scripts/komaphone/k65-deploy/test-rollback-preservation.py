@@ -151,6 +151,17 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual((backup / "service.sqlite3").read_bytes(), b"preserved-art")
         self.assertEqual(schema7_backup.read_bytes(), b"synthetic-schema7-sqlite-backup")
 
+    def test_schema9_pre_migration_backup_survives_release_activation_and_rollback(self):
+        data_dir = self.root / "var/lib/komaphone"
+        schema8_backup = data_dir / "service.sqlite3.before-schema9-20261218T210000Z.sqlite3"
+        schema8_backup.write_bytes(b"synthetic-schema8-sqlite-backup")
+        result = self.activate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        release = self.verify_preserved()
+        backup = pathlib.Path((release / "pre-update-backup.txt").read_text().strip())
+        self.assertEqual((backup / "service.sqlite3").read_bytes(), b"preserved-art")
+        self.assertEqual(schema8_backup.read_bytes(), b"synthetic-schema8-sqlite-backup")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

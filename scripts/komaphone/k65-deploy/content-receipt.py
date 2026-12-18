@@ -27,6 +27,13 @@ SCHEMA8_TABLES = {
     "world_patch_staging": "canvas,device,hash",
     "world_canvas_blobs": "canvas,hash",
 }
+SCHEMA9_TABLES = {
+    **SCHEMA8_TABLES,
+    "local_credentials": "profile",
+    "local_password_resets": "verifier",
+}
+LOCAL_ISSUER = "urn:komaphone:local"
+LOCAL_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{1,30})[a-z0-9]$")
 EVENT_ZLIB_MAGIC = b"KZ1\x00"
 MAX_CELL = 64 * 1024 * 1024
 
@@ -137,6 +144,12 @@ def inspect(path, expectations=None, require_populated=False):
         database.execute("BEGIN")
         require(database.execute("PRAGMA quick_check").fetchone()[0] == "ok", "Database integrity failed")
         wschema = world_schema_version(database)
+        user_ver = database.execute("PRAGMA user_version").fetchone()[0]
+        if user_ver > 9:
+            raise ValueError(f"Unsupported user_version: {user_ver}")
+        local_tables = database.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('local_credentials','local_password_resets')"
+        ).fetchone()[0]
         active_tables = dict(TABLES)
         if wschema == 6:
             active_tables.update(SCHEMA6_TABLES)
@@ -146,6 +159,12 @@ def inspect(path, expectations=None, require_populated=False):
             active_tables.update(SCHEMA8_TABLES)
         elif wschema is not None:
             raise ValueError(f"Unsupported world_schema version: {wschema}")
+        if user_ver == 9:
+            require(wschema is None or wschema == 8, "Schema 9 requires world_schema 8")
+            require(local_tables == 2, "Schema 9 local auth tables missing")
+            active_tables.update(SCHEMA9_TABLES)
+        elif user_ver != 0 and local_tables != 0:
+            raise ValueError("Unexpected Schema 9 local auth tables before user_version 9")
         tables = {table: table_receipt(database, table, order) for table, order in active_tables.items()}
         objects = {}
         complete_bytes = complete_count = 0
@@ -341,6 +360,57 @@ def inspect(path, expectations=None, require_populated=False):
                                     "stroke_ids_sha256": sha(encoded(sorted(state["strokes"]))),
                                     "stroke_metadata_sha256": sha(encoded(state["strokes"])),
                                     "media_count": len(state["media"]), "tour_count": len(state["tours"])}
+        if user_ver == 9:
+            cred_cols = {row[1] for row in database.execute('PRAGMA table_info("local_credentials")').fetchall()}
+            require(
+                {"profile", "username", "username_display", "password_hash", "created_ms", "updated_ms"}.issubset(cred_cols),
+                "Schema 9 local_credentials columns missing",
+            )
+            reset_cols = {row[1] for row in database.execute('PRAGMA table_info("local_password_resets")').fetchall()}
+            require(
+                {"verifier", "profile", "expires_ms", "revoked", "used_ms", "created_ms"}.issubset(reset_cols),
+                "Schema 9 local_password_resets columns missing",
+            )
+            has_identity_accounts = bool(
+                database.execute("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='identity_accounts')").fetchone()[0]
+            )
+            local_profiles = set()
+            for c_prof, c_user, c_disp, c_hash, c_created, c_updated in database.execute(
+                "SELECT profile,username,username_display,password_hash,created_ms,updated_ms FROM local_credentials"
+            ):
+                identifier(c_prof)
+                require(
+                    isinstance(c_user, str) and LOCAL_USERNAME_RE.fullmatch(c_user) and ".." not in c_user,
+                    "Invalid Schema 9 local_credentials username",
+                )
+                require(
+                    isinstance(c_disp, str) and c_disp.isascii() and c_disp.lower() == c_user,
+                    "Invalid Schema 9 local_credentials username_display",
+                )
+                require(
+                    isinstance(c_hash, str) and 32 <= len(c_hash.encode("utf-8")) <= 512 and c_hash.startswith("$argon2id$"),
+                    "Invalid Schema 9 local_credentials password_hash",
+                )
+                require(type(c_created) is int and c_created >= 0 and type(c_updated) is int and c_updated >= 0,
+                        "Invalid Schema 9 local_credentials timestamps")
+                if has_identity_accounts:
+                    linked = database.execute(
+                        "SELECT EXISTS(SELECT 1 FROM identity_accounts WHERE issuer=? AND profile=?)",
+                        (LOCAL_ISSUER, c_prof),
+                    ).fetchone()[0]
+                    require(linked == 1, "Schema 9 local_credentials missing identity_accounts mapping")
+                local_profiles.add(c_prof)
+            for r_ver, r_prof, r_exp, r_rev, r_used, r_created in database.execute(
+                "SELECT verifier,profile,expires_ms,revoked,used_ms,created_ms FROM local_password_resets"
+            ):
+                require(isinstance(r_ver, str) and re.fullmatch("[0-9a-f]{64}", r_ver),
+                        "Invalid Schema 9 local_password_resets verifier")
+                identifier(r_prof)
+                require(r_prof in local_profiles, "Schema 9 local_password_resets missing local_credentials profile")
+                require(type(r_exp) is int and r_exp > 0, "Invalid Schema 9 local_password_resets expires_ms")
+                require(r_rev in (0, 1), "Invalid Schema 9 local_password_resets revoked flag")
+                require(r_used is None or (type(r_used) is int and r_used >= 0), "Invalid Schema 9 local_password_resets used_ms")
+                require(type(r_created) is int and r_created >= 0, "Invalid Schema 9 local_password_resets created_ms")
         matched_games, matched_canvases = [], []
         if expectations is not None:
             require(expectations.get("schema") == 1, "Unknown expectation schema")

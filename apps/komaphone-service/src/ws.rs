@@ -29,7 +29,7 @@ const MAX_CACHED_PROFILES: usize = 4096;
 const MAX_CACHED_DEVICES: usize = 8192;
 const MAX_CACHED_CANVASES: usize = 4096;
 const MAX_CACHED_ROOMS: usize = 256;
-const PEER_TTL_MS: u64 = 2_000;
+pub const PEER_TTL_MS: u64 = 6_000;
 const MAX_COMPLETED_STROKES: usize = 128;
 
 #[derive(Clone)]
@@ -942,6 +942,16 @@ impl WsHub {
                 dev.active = false;
             }
         }
+        guard.ws_peers.retain(|_, entry| entry.profile != profile);
+        guard.http_peers.retain(|_, entry| entry.profile != profile);
+        let ids: Vec<u64> = guard.by_profile.get(&profile).map(|set| set.iter().copied().collect()).unwrap_or_default();
+        guard.kick_connection_ids(ids, KickSignal { canvas: None, room: None, reason: "revoked".into() });
+    }
+
+    /// Synchronously disconnect all active WS sessions for `profile` and drop ephemeral presence
+    /// without marking the profile or its devices permanently revoked (e.g. after password reset).
+    pub fn kick_profile_sessions(&self, profile: OwnerId) {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.ws_peers.retain(|_, entry| entry.profile != profile);
         guard.http_peers.retain(|_, entry| entry.profile != profile);
         let ids: Vec<u64> = guard.by_profile.get(&profile).map(|set| set.iter().copied().collect()).unwrap_or_default();

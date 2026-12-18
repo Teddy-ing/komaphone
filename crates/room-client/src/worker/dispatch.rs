@@ -23,6 +23,10 @@ fn room_and_revision(store: &Outbox) -> Result<(RoomId, u64)> {
 pub(super) fn handle(store: &mut Outbox, command: ClientCommand) -> Result<()> {
     match command {
         ClientCommand::SignIn { .. }
+        | ClientCommand::LocalRegister { .. }
+        | ClientCommand::LocalSignIn { .. }
+        | ClientCommand::LocalResetPassword { .. }
+        | ClientCommand::CheckAuthConfig { .. }
         | ClientCommand::Relocate { .. }
         | ClientCommand::CompleteRelocation { .. }
         | ClientCommand::CancelSignIn

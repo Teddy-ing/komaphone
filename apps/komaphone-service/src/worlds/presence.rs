@@ -8,7 +8,7 @@ use photocraft_scene::{CanvasId, OwnerId, StrokeId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-const PEER_TTL_MS: u64 = 2_000;
+pub(crate) const PEER_TTL_MS: u64 = 6_000;
 const LEASE_TTL_MS: u64 = 30_000;
 const MAX_COMPLETED: usize = 128;
 type Key = (CanvasId, DeviceId);

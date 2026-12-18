@@ -679,6 +679,8 @@ async fn probe_1_schema7_to_8_migration_backup_receipt_wire_v6_426_and_rollback(
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
+             DROP TABLE IF EXISTS local_password_resets;
+             DROP TABLE IF EXISTS local_credentials;
              DROP TABLE world_canvas_blobs;
              DROP TABLE world_patch_staging;
              DROP TABLE world_patches_idx;
@@ -759,7 +761,7 @@ async fn probe_1_schema7_to_8_migration_backup_receipt_wire_v6_426_and_rollback(
     let backup_receipt = run_content_receipt(&backups[0]);
     let s8_receipt = run_content_receipt(&db_path);
     let s8_tables = s8_receipt["tables"].as_object().unwrap();
-    assert_eq!(s8_tables.len(), 22, "Schema 8 receipt must cover 17 shared tables + 5 Schema 8 tables");
+    assert_eq!(s8_tables.len(), 24, "Schema 9 receipt must cover 22 shared tables + 2 Schema 9 local auth tables");
     for (table, expected_digest) in backup_receipt["tables"].as_object().unwrap() {
         assert_eq!(s8_tables.get(table), Some(expected_digest), "migrate_v8 altered shared table `{table}` relative to .before-schema8 backup!");
     }

@@ -160,6 +160,7 @@ impl Store {
         }
         tx.execute("UPDATE identity_sessions SET revoked=1 WHERE device IN (SELECT device FROM identity_devices WHERE profile=?1)", [profile.as_str()])?;
         tx.execute("UPDATE identity_devices SET revoked=1,legacy_disabled=1 WHERE profile=?1", [profile.as_str()])?;
+        super::local::revoke_pending_resets(&tx, profile.as_str())?;
         tx.commit()?;
         if let Ok(owner) = photocraft_scene::OwnerId::new(profile.as_str()) {
             self.world_presence.remove_profile(owner);
@@ -186,6 +187,7 @@ impl Store {
         tx.execute("UPDATE hosted_profiles SET revoked=1", [])?;
         tx.execute("DELETE FROM identity_logins", [])?;
         tx.execute("UPDATE hosted_admissions SET revoked=1", [])?;
+        super::local::revoke_all_pending_resets(&tx)?;
         tx.execute("UPDATE invitations SET revoked=1", [])?;
         // Canvas invitation table is part of the independently versioned K6 store.
         tx.execute("UPDATE world_invites SET status=2 WHERE status=0", [])?;

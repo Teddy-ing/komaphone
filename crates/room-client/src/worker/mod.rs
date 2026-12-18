@@ -29,6 +29,27 @@ pub enum ClientCommand {
         display_name: String,
         admission: Option<String>,
     },
+    LocalRegister {
+        endpoint: String,
+        username: String,
+        password: String,
+        display_name: String,
+        admission: String,
+    },
+    LocalSignIn {
+        endpoint: String,
+        username: String,
+        password: String,
+    },
+    LocalResetPassword {
+        endpoint: String,
+        username: String,
+        reset_token: String,
+        new_password: String,
+    },
+    CheckAuthConfig {
+        endpoint: String,
+    },
     Relocate {
         endpoint: String,
         display_name: String,
@@ -112,6 +133,10 @@ pub enum ClientEvent {
     OpenBrowser {
         handled_sequence: u64,
         url: String,
+    },
+    AuthConfig {
+        endpoint: String,
+        local_password_enabled: bool,
     },
     WorldAccess {
         handled_sequence: u64,
@@ -258,6 +283,9 @@ impl Worker {
                 | ClientCommand::SignOut
                 | ClientCommand::SelectAccount { .. }
                 | ClientCommand::SignIn { .. }
+                | ClientCommand::LocalRegister { .. }
+                | ClientCommand::LocalSignIn { .. }
+                | ClientCommand::LocalResetPassword { .. }
                 | ClientCommand::Relocate { .. }
                 | ClientCommand::Connect { .. }
                 | ClientCommand::Disconnect
@@ -288,6 +316,7 @@ impl Worker {
                         stamped.value,
                         ClientEvent::Status { .. }
                             | ClientEvent::OpenBrowser { .. }
+                            | ClientEvent::AuthConfig { .. }
                             | ClientEvent::RelocationReady { .. }
                             | ClientEvent::WorldAccess { access: None, .. }
                     ))
@@ -493,6 +522,122 @@ fn run(
                                 let _ = store.cancel_hosted_login();
                             }
                             result
+                        }
+                        ClientCommand::LocalRegister { endpoint, username, mut password, display_name, mut admission } => {
+                            use zeroize::Zeroize as _;
+                            room_ws.clear(true);
+                            gallery.cancel();
+                            downloads = crate::download::Downloads::default();
+                            pending_notes = None;
+                            pending_invitation = None;
+                            pending_access = None;
+                            pending_relocation = None;
+                            login_cancel.store(false, Ordering::Release);
+                            let result = run_local_session_auth(
+                                &mut store,
+                                &options,
+                                &events,
+                                &auth_fence,
+                                &login_cancel,
+                                envelope.sequence,
+                                envelope.ticket,
+                                &endpoint,
+                                &display_name,
+                                Some(admission.clone()),
+                                |client, login, cancel| {
+                                    client.local_register(
+                                        crate::hosted_auth::LocalRegisterOptions {
+                                            endpoint: login.endpoint,
+                                            device: login.device,
+                                            device_proof: login.device_proof,
+                                            username,
+                                            password: std::mem::take(&mut password),
+                                            admission: std::mem::take(&mut admission),
+                                            label: login.label,
+                                        },
+                                        cancel,
+                                    )
+                                },
+                            );
+                            password.zeroize();
+                            admission.zeroize();
+                            result
+                        }
+                        ClientCommand::LocalSignIn { endpoint, username, mut password } => {
+                            use zeroize::Zeroize as _;
+                            room_ws.clear(true);
+                            gallery.cancel();
+                            downloads = crate::download::Downloads::default();
+                            pending_notes = None;
+                            pending_invitation = None;
+                            pending_access = None;
+                            pending_relocation = None;
+                            login_cancel.store(false, Ordering::Release);
+                            let result = run_local_session_auth(
+                                &mut store,
+                                &options,
+                                &events,
+                                &auth_fence,
+                                &login_cancel,
+                                envelope.sequence,
+                                envelope.ticket,
+                                &endpoint,
+                                "Komaphone player",
+                                None,
+                                |client, login, cancel| {
+                                    client.local_sign_in(
+                                        crate::hosted_auth::LocalLoginOptions {
+                                            endpoint: login.endpoint,
+                                            device: login.device,
+                                            device_proof: login.device_proof,
+                                            username,
+                                            password: std::mem::take(&mut password),
+                                        },
+                                        cancel,
+                                    )
+                                },
+                            );
+                            password.zeroize();
+                            result
+                        }
+                        ClientCommand::LocalResetPassword { endpoint, username, mut reset_token, mut new_password } => {
+                            use zeroize::Zeroize as _;
+                            room_ws.clear(true);
+                            gallery.cancel();
+                            downloads = crate::download::Downloads::default();
+                            pending_notes = None;
+                            pending_invitation = None;
+                            pending_access = Some((envelope.sequence, None));
+                            pending_relocation = None;
+                            login_cancel.store(false, Ordering::Release);
+                            let result = (|| {
+                                if !auth_fence.current(envelope.ticket) {
+                                    return Err(Error::Invalid("Password reset canceled; local drawings are unchanged".into()));
+                                }
+                                let client = crate::hosted_auth::Client::new(options.trusted_certificate_pem.as_deref())?;
+                                client.local_reset_password(
+                                    crate::hosted_auth::LocalResetOptions {
+                                        endpoint,
+                                        username,
+                                        reset_token: std::mem::take(&mut reset_token),
+                                        new_password: std::mem::take(&mut new_password),
+                                    },
+                                    &login_cancel,
+                                )?;
+                                let _ = store.sign_out_local();
+                                store.set_notice("Password reset complete. Sign in with your new password.")
+                            })();
+                            reset_token.zeroize();
+                            new_password.zeroize();
+                            result
+                        }
+                        ClientCommand::CheckAuthConfig { endpoint } => {
+                            if let Ok(client) = crate::hosted_auth::Client::new(options.trusted_certificate_pem.as_deref())
+                                && let Ok(cfg) = client.configuration(&endpoint)
+                            {
+                                let _ = events.try_send(ClientEvent::AuthConfig { endpoint, local_password_enabled: cfg.local_password_enabled });
+                            }
+                            Ok(())
                         }
                         ClientCommand::CancelSignIn => {
                             let revocation = store.session_for_revocation().ok().flatten();
@@ -781,6 +926,55 @@ fn activate_completed_relocation(store: &mut Outbox, options: &ClientOptions, fe
     }
     let _ = sign_out_and_revoke(store, options);
     Err(Error::Invalid("Service move completion was canceled by an account action".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_session_auth(
+    store: &mut Outbox,
+    options: &ClientOptions,
+    events: &RoomEvents,
+    auth_fence: &AuthFence,
+    login_cancel: &AtomicBool,
+    sequence: u64,
+    ticket: u64,
+    endpoint: &str,
+    display_name: &str,
+    admission: Option<String>,
+    authenticate: impl FnOnce(&crate::hosted_auth::Client, crate::hosted_auth::LoginOptions, &AtomicBool) -> Result<crate::hosted_auth::Session>,
+) -> Result<()> {
+    let result = (|| {
+        if !auth_fence.current(ticket) {
+            return Err(Error::Invalid("Sign-in canceled; local drawings are unchanged".into()));
+        }
+        let login = store.prepare_hosted_login(endpoint, display_name, admission)?;
+        publish(store, events, sequence);
+        let client = crate::hosted_auth::Client::new(options.trusted_certificate_pem.as_deref())?;
+        let session = authenticate(&client, login, login_cancel)?;
+        if login_cancel.load(Ordering::Acquire) {
+            let _ = client.revoke(endpoint, &session.token);
+            return Err(Error::Invalid("Sign-in canceled; local drawings are unchanged".into()));
+        }
+        let installed = store.install_hosted_session(endpoint, &session);
+        if installed.is_err() {
+            let _ = client.revoke(endpoint, &session.token);
+        }
+        installed?;
+        if login_cancel.load(Ordering::Acquire) || !auth_fence.current(ticket) {
+            let _ = store.sign_out_local();
+            let _ = client.revoke(endpoint, &session.token);
+            return Err(Error::Invalid("Sign-in canceled; local drawings are unchanged".into()));
+        }
+        if !auth_fence.resume(ticket) {
+            let _ = store.sign_out_local();
+            let _ = client.revoke(endpoint, &session.token);
+            return Err(Error::Invalid("Sign-in superseded by a newer account action".into()));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = store.cancel_hosted_login();
+    }
+    result
 }
 
 fn publish(store: &Outbox, events: &RoomEvents, handled_sequence: u64) {

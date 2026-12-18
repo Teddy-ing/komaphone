@@ -193,3 +193,109 @@ fn unconfigured_build_does_not_start_browser_or_contact_service() {
     assert!(!opened);
     assert!(error.to_string().contains("Desktop client configuration"));
 }
+
+#[test]
+fn configuration_local_password_flag_is_additive_and_backward_compatible() {
+    let legacy: Configuration = serde_json::from_str(r#"{"protocol_version":1,"client_id":"cid","hosted":true}"#).unwrap();
+    assert!(!legacy.local_password_enabled);
+    let enabled: Configuration = serde_json::from_str(r#"{"protocol_version":1,"client_id":"cid","hosted":true,"local_password_enabled":true}"#).unwrap();
+    assert!(enabled.local_password_enabled);
+    let disabled: Configuration = serde_json::from_str(r#"{"protocol_version":1,"client_id":"cid","hosted":true,"local_password_enabled":false}"#).unwrap();
+    assert!(!disabled.local_password_enabled);
+    assert!(serde_json::from_str::<Configuration>(r#"{"protocol_version":1,"client_id":"cid","hosted":true,"unexpected":true}"#).is_err());
+}
+
+#[test]
+fn local_auth_options_redact_secrets_in_debug_and_cancel_before_network() {
+    let device = DeviceId::new(&"1".repeat(32)).unwrap();
+    let pw = "very-secret-passphrase-12345";
+    let proof = "a".repeat(64);
+    let admission = "b".repeat(64);
+    let reset = "c".repeat(64);
+    let reg = LocalRegisterOptions {
+        endpoint: "http://127.0.0.1:1".into(),
+        device,
+        device_proof: proof.clone(),
+        username: "hidden_user".into(),
+        password: pw.into(),
+        admission: admission.clone(),
+        label: "Alice".into(),
+    };
+    let login =
+        LocalLoginOptions { endpoint: "http://127.0.0.1:1".into(), device, device_proof: proof.clone(), username: "hidden_user".into(), password: pw.into() };
+    let rst = LocalResetOptions { endpoint: "http://127.0.0.1:1".into(), username: "hidden_user".into(), reset_token: reset.clone(), new_password: pw.into() };
+    for dbg in [format!("{reg:?}"), format!("{login:?}"), format!("{rst:?}")] {
+        for marker in [pw, &proof, &admission, &reset, "hidden_user"] {
+            assert!(!dbg.contains(marker), "Debug leaked `{marker}`: {dbg}");
+        }
+        assert!(dbg.contains("<redacted>"));
+    }
+    let cancel = AtomicBool::new(true);
+    let client = Client::new(None).unwrap();
+    assert!(client.local_register(reg, &cancel).err().unwrap().to_string().contains("canceled"));
+    assert!(client.local_sign_in(login, &cancel).err().unwrap().to_string().contains("canceled"));
+    assert!(client.local_reset_password(rst, &cancel).err().unwrap().to_string().contains("canceled"));
+}
+
+#[test]
+fn local_auth_errors_never_reflect_server_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (status, code) in [("403 Forbidden", "unauthorized"), ("409 Conflict", "conflict"), ("429 Too Many Requests", "busy")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = format!(r#"{{"code":"{code}","message":"SECRET_SERVER_LEAK_TOKEN"}}"#);
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let client = Client::new(None).unwrap();
+    let cancel = AtomicBool::new(false);
+    let device = DeviceId::new(&"1".repeat(32)).unwrap();
+    let err_403 = client
+        .local_sign_in(
+            LocalLoginOptions {
+                endpoint: endpoint.clone(),
+                device,
+                device_proof: "a".repeat(64),
+                username: "alice".into(),
+                password: "valid-password-123".into(),
+            },
+            &cancel,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(!err_403.contains("SECRET_SERVER_LEAK_TOKEN"));
+    assert!(err_403.contains("Invalid username or password"));
+    let err_409 = client
+        .local_register(
+            LocalRegisterOptions {
+                endpoint: endpoint.clone(),
+                device,
+                device_proof: "a".repeat(64),
+                username: "alice".into(),
+                password: "valid-password-123".into(),
+                admission: "b".repeat(64),
+                label: "Alice".into(),
+            },
+            &cancel,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(!err_409.contains("SECRET_SERVER_LEAK_TOKEN"));
+    assert!(err_409.contains("already taken"));
+    let err_429 = client
+        .local_reset_password(
+            LocalResetOptions { endpoint, username: "alice".into(), reset_token: "c".repeat(64), new_password: "valid-password-123".into() },
+            &cancel,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(!err_429.contains("SECRET_SERVER_LEAK_TOKEN"));
+    assert!(err_429.contains("Too many"));
+    server.join().unwrap();
+}

@@ -72,13 +72,13 @@ fn publications_and_snapshots_have_independent_monotonic_orders_without_duplicat
     let stream = open(&mut store, 1, 800, 1, 100);
     let first = snapshot(at(&mut store, 1, sample(stream, 20, Some(301)), 200).unwrap());
     assert_eq!(first.0, 1);
-    assert_eq!(first.1[0].expires_at_ms, 2200);
-    let stale = snapshot(at(&mut store, 1, sample(stream, 19, Some(302)), 2100).unwrap());
+    assert_eq!(first.1[0].expires_at_ms, 6200);
+    let stale = snapshot(at(&mut store, 1, sample(stream, 19, Some(302)), 6100).unwrap());
     assert_eq!(stale.0, 2);
     assert_eq!(stale.1[0].stroke.as_ref().unwrap().id, StrokeId::new(&hex(301)).unwrap());
-    assert_eq!(stale.1[0].expires_at_ms, 2200);
-    assert_eq!(open(&mut store, 1, 800, 1, 2150), stream);
-    let duplicate = snapshot(at(&mut store, 1, sample(stream, 20, None), 2200).unwrap());
+    assert_eq!(stale.1[0].expires_at_ms, 6200);
+    assert_eq!(open(&mut store, 1, 800, 1, 6150), stream);
+    let duplicate = snapshot(at(&mut store, 1, sample(stream, 20, None), 6200).unwrap());
     assert_eq!(duplicate.0, 3);
     assert!(duplicate.1.is_empty());
     assert_eq!(snapshot(read(&mut store, 1, stream, 30_199).unwrap()).0, 4);

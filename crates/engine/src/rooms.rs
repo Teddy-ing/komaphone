@@ -33,6 +33,8 @@ pub struct Rooms {
     submission_sending: Option<(u64, photocraft_party::ProjectId)>,
     account_transition: bool,
     browser_url: Option<String>,
+    /// In-memory advertised `/v1/auth/config` local-password flag for the last probed endpoint.
+    pub auth_config: Option<(String, bool)>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<photocraft_room_client::Worker>,
 }
@@ -43,6 +45,11 @@ impl Rooms {
     }
     pub fn busy(&self) -> bool {
         self.sending.is_some() || self.status.pending > 0
+    }
+    /// Returns `Some(true/false)` when `endpoint` was probed via `/v1/auth/config`, or `None` if unknown.
+    pub fn local_auth_enabled_for(&self, endpoint: &str) -> Option<bool> {
+        let trimmed = endpoint.trim().trim_end_matches('/');
+        self.auth_config.as_ref().and_then(|(ep, enabled)| (ep.trim().trim_end_matches('/') == trimmed).then_some(*enabled))
     }
     /// One-time native shell effect; never included in serialized room diagnostics.
     pub fn take_browser_url(&mut self) -> Option<String> {
@@ -166,7 +173,8 @@ impl Session {
                     photocraft_room_client::ClientEvent::Status { .. }
                     | photocraft_room_client::ClientEvent::WorldAccess { .. }
                     | photocraft_room_client::ClientEvent::RelocationReady { .. }
-                    | photocraft_room_client::ClientEvent::OpenBrowser { .. }))
+                    | photocraft_room_client::ClientEvent::OpenBrowser { .. }
+                    | photocraft_room_client::ClientEvent::AuthConfig { .. }))
             {
                 continue;
             }
@@ -182,6 +190,9 @@ impl Session {
                     if self.rooms.sending.is_none_or(|sequence| sequence <= handled_sequence) && self.rooms.status.signing_in {
                         self.rooms.browser_url = Some(url);
                     }
+                }
+                Some(Ok(photocraft_room_client::ClientEvent::AuthConfig { endpoint, local_password_enabled })) => {
+                    self.rooms.auth_config = Some((endpoint, local_password_enabled));
                 }
                 Some(Ok(photocraft_room_client::ClientEvent::Status { handled_sequence, status })) => {
                     let previous_room = self.rooms.status.room.as_ref().map(|r| r.id);
@@ -267,6 +278,9 @@ impl Session {
         let account_transition = matches!(
             command,
             photocraft_room_client::ClientCommand::SignIn { .. }
+                | photocraft_room_client::ClientCommand::LocalRegister { .. }
+                | photocraft_room_client::ClientCommand::LocalSignIn { .. }
+                | photocraft_room_client::ClientCommand::LocalResetPassword { .. }
                 | photocraft_room_client::ClientCommand::Relocate { .. }
                 | photocraft_room_client::ClientCommand::CancelSignIn
                 | photocraft_room_client::ClientCommand::SignOut
@@ -330,6 +344,13 @@ impl Session {
         }
         self.rooms.sending = Some(sequence);
         Ok(sequence)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn check_auth_config(&self, endpoint: String) -> Result<()> {
+        let worker = self.rooms.worker.as_ref().ok_or_else(|| EngineError::Other("Private rooms require the native Windows app".into()))?;
+        worker.send(photocraft_room_client::ClientCommand::CheckAuthConfig { endpoint }).map_err(|e| EngineError::Other(e.to_string()))?;
+        Ok(())
     }
 
     /// Called only after constructing the manifest from the exact acknowledged project

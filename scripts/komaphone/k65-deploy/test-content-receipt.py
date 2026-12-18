@@ -405,6 +405,111 @@ class ContentReceiptTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     receipt.inspect(tampered, expected_s8, True)
 
+    def test_schema9_local_auth_upgrade_comparability_privacy_and_tamper_rejection(self):
+        s8_db = self.database.with_name("schema8_for_s9.sqlite3")
+        ev1 = b'{"revision":1,"kind":"raw"}'
+        chain = receipt.chain_hash_init(CANVAS, AUTHOR, PRIVATE)
+        chain = receipt.chain_hash_step(chain, 1, receipt.sha(ev1))
+        image = b"synthetic accepted image bytes"
+        asset = {"hash": receipt.sha(image), "bytes": len(image)}
+        value = {"assignment": {"game": GAME, "round": 0, "chain": 0}, "author": AUTHOR,
+                 "assets": [asset], "image": asset, "note": PRIVATE}
+        state = {"id": ROOM, "game": GAME, "revision": 8, "phase": "reveal",
+                 "entries": [{"kind": "submitted", "value": value}], "private_label": PRIVATE,
+                 "members": [{"connected": True, "private_label": PRIVATE}], "waiting": [], "last_now_ms": 100}
+        with contextlib.closing(sqlite3.connect(s8_db)) as db:
+            with db:
+                db.executescript('''CREATE TABLE world_schema(version INTEGER NOT NULL);
+                    CREATE TABLE identity_accounts(issuer TEXT NOT NULL,subject TEXT NOT NULL,profile TEXT NOT NULL UNIQUE,PRIMARY KEY(issuer,subject));
+                    CREATE TABLE rooms(id TEXT PRIMARY KEY,snapshot BLOB);
+                    CREATE TABLE archives(room TEXT,revision INTEGER,snapshot BLOB,PRIMARY KEY(room,revision));
+                    CREATE TABLE objects(id INTEGER PRIMARY KEY,room TEXT,actor TEXT,hash TEXT,total INTEGER,received INTEGER,complete INTEGER,data BLOB);
+                    CREATE TABLE worlds(id TEXT PRIMARY KEY,owner TEXT,name TEXT,initial_name TEXT,revision INTEGER,state BLOB,hash TEXT);
+                    CREATE TABLE world_events(canvas TEXT,revision INTEGER,body BLOB,hash TEXT,PRIMARY KEY(canvas,revision));
+                    CREATE TABLE world_members(canvas TEXT,profile TEXT,epoch INTEGER,active INTEGER,PRIMARY KEY(canvas,profile));
+                    CREATE TABLE world_invites(canvas TEXT,id TEXT,recipient TEXT,verifier TEXT,expires INTEGER,status INTEGER,short_code_verifier TEXT,PRIMARY KEY(canvas,id));
+                    CREATE TABLE world_media_sources(source_key TEXT PRIMARY KEY,body BLOB,hash TEXT);
+                    CREATE TABLE world_blobs(canvas TEXT,hash TEXT,total INTEGER,data BLOB,PRIMARY KEY(canvas,hash));
+                    CREATE TABLE world_trash(canvas TEXT PRIMARY KEY,deleted_at_ms INTEGER,owner_epoch INTEGER);
+                    CREATE TABLE receipts(actor TEXT,id TEXT,hash TEXT,response BLOB,PRIMARY KEY(actor,id));
+                    CREATE TABLE world_meta(canvas TEXT PRIMARY KEY,schema_ver INTEGER,metadata_revision INTEGER,chain_hash TEXT,limits_json BLOB,stroke_count INTEGER,point_count INTEGER,media_count INTEGER,media_frame_count INTEGER,tour_count INTEGER,updated_ms INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE world_devices(canvas TEXT,device TEXT,author TEXT,last_sequence INTEGER,PRIMARY KEY(canvas,device));
+                    CREATE TABLE world_strokes_idx(canvas TEXT,stroke TEXT,owner TEXT,device TEXT,points INTEGER,visible INTEGER,created_revision INTEGER,changed_revision INTEGER,PRIMARY KEY(canvas,stroke));
+                    CREATE TABLE world_media_idx(canvas TEXT,media TEXT,owner TEXT,device TEXT,frame_count INTEGER,visible INTEGER,created_revision INTEGER,changed_revision INTEGER,PRIMARY KEY(canvas,media));
+                    CREATE TABLE world_tours_idx(canvas TEXT,tour TEXT,revision INTEGER,present INTEGER,PRIMARY KEY(canvas,tour));
+                    CREATE TABLE world_checkpoints(canvas TEXT,revision INTEGER,schema_ver INTEGER,chain_hash TEXT,state_hash TEXT,compressed_sha256 TEXT,compressed_bytes INTEGER,uncompressed_bytes INTEGER,body_zlib BLOB,PRIMARY KEY(canvas,revision));
+                    CREATE TABLE profile_prefs(profile TEXT NOT NULL,canvas TEXT NOT NULL,reviewed_revision INTEGER NOT NULL DEFAULT 0,bookmarks_json TEXT NOT NULL DEFAULT '[]',bookmarks_updated_ms INTEGER NOT NULL DEFAULT 0,updated_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile,canvas)) STRICT;
+                    CREATE TABLE world_layers_state(canvas TEXT PRIMARY KEY,layers_revision INTEGER NOT NULL,layers_json BLOB NOT NULL,layer_order_json BLOB NOT NULL,patch_count INTEGER NOT NULL);
+                    CREATE TABLE world_object_layers(canvas TEXT NOT NULL,kind INTEGER NOT NULL,id TEXT NOT NULL,layer INTEGER NOT NULL,PRIMARY KEY(canvas,kind,id));
+                    CREATE TABLE world_patches_idx(canvas TEXT NOT NULL,patch TEXT NOT NULL,owner TEXT NOT NULL,device TEXT NOT NULL,layer INTEGER NOT NULL,visible INTEGER NOT NULL,created_revision INTEGER NOT NULL,changed_revision INTEGER NOT NULL,PRIMARY KEY(canvas,patch));
+                    CREATE TABLE world_patch_staging(canvas TEXT NOT NULL,device TEXT NOT NULL,hash TEXT NOT NULL,profile TEXT NOT NULL,total_bytes INTEGER NOT NULL,received_bytes INTEGER NOT NULL,updated_ms INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(canvas,device,hash));
+                    CREATE TABLE world_canvas_blobs(canvas TEXT NOT NULL,hash TEXT NOT NULL,byte_len INTEGER NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,color_type INTEGER NOT NULL,PRIMARY KEY(canvas,hash));
+                    PRAGMA user_version=8;''')
+                db.execute("INSERT INTO world_schema VALUES(8)")
+                db.execute("INSERT INTO rooms VALUES(?,?)", (ROOM, receipt.encoded(state)))
+                db.execute("INSERT INTO archives VALUES(?,?,?)", (ROOM, 8, receipt.encoded(state)))
+                db.execute("INSERT INTO objects VALUES(1,?,?,?,?,?,?,?)", (ROOM, AUTHOR, asset["hash"], len(image), len(image), 1, image))
+                db.execute("INSERT INTO worlds VALUES(?,?,?,?,?,?,?)", (CANVAS, AUTHOR, PRIVATE, PRIVATE, 1, b"", chain))
+                db.execute("INSERT INTO world_events VALUES(?,?,?,?)", (CANVAS, 1, ev1, receipt.sha(ev1)))
+                db.execute("INSERT INTO world_members VALUES(?,?,1,1)", (CANVAS, AUTHOR))
+                db.execute("INSERT INTO world_meta VALUES(?,2,0,?,X'7b7d',1,2,0,0,0,12345)", (CANVAS, chain))
+                db.execute("INSERT INTO world_strokes_idx VALUES(?,?,?,?,'2',1,1,1)", (CANVAS, "s1", AUTHOR, "d1"))
+        expected = copy.deepcopy(self.expected)
+        expected["canvases"][0]["revision"] = 1
+        expected["canvases"][0]["state_sha256"] = chain
+        expected["canvases"][0]["patch_count"] = 0
+        before_s8 = receipt.inspect(s8_db, expected, True)
+        self.assertEqual(len(before_s8["tables"]), 22)
+
+        s9_db = self.database.with_name("schema9.sqlite3")
+        shutil.copyfile(s8_db, s9_db)
+        with contextlib.closing(sqlite3.connect(s9_db)) as db:
+            with db:
+                db.executescript('''
+                    CREATE TABLE local_credentials(profile TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE,username_display TEXT NOT NULL,password_hash TEXT NOT NULL,created_ms INTEGER NOT NULL,updated_ms INTEGER NOT NULL);
+                    CREATE TABLE local_password_resets(verifier TEXT PRIMARY KEY,profile TEXT NOT NULL,expires_ms INTEGER NOT NULL,revoked INTEGER NOT NULL,used_ms INTEGER,created_ms INTEGER NOT NULL);
+                    PRAGMA user_version=9;''')
+        after_s9 = receipt.inspect(s9_db, expected, True)
+        self.assertEqual(len(after_s9["tables"]), 24)
+        for table, digest in before_s8["tables"].items():
+            self.assertEqual(after_s9["tables"][table], digest, f"Schema 8->9 altered shared table {table}")
+
+        local_user = "secret_user_42"
+        phc_hash = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$c29tZWhhc2hzb21laGFzaHNvbWVoYXNoc29tZWhhc2g"
+        reset_verifier = receipt.sha(b"one-time-reset-secret")
+        opaque_subject = receipt.sha(b"opaque-local-subject")
+        with contextlib.closing(sqlite3.connect(s9_db)) as db:
+            with db:
+                db.execute("INSERT INTO identity_accounts VALUES(?,?,?)", ("urn:komaphone:local", opaque_subject, AUTHOR))
+                db.execute("INSERT INTO local_credentials VALUES(?,?,?,?,?,?)", (AUTHOR, local_user, "Secret_User_42", phc_hash, 100, 100))
+                db.execute("INSERT INTO local_password_resets VALUES(?,?,?,?,?,?)", (reset_verifier, AUTHOR, 5000, 0, None, 200))
+        populated = receipt.inspect(s9_db, expected, True)
+        self.assertEqual(populated["tables"]["local_credentials"]["rows"], 1)
+        self.assertEqual(populated["tables"]["local_password_resets"]["rows"], 1)
+        dumped = json.dumps(populated)
+        for secret in (local_user, "Secret_User_42", phc_hash, reset_verifier, opaque_subject, PRIVATE, AUTHOR):
+            self.assertNotIn(secret, dumped)
+
+        tamper_cases = [
+            ("UPDATE local_credentials SET password_hash='$argon2i$v=19$m=19456,t=2,p=1$abc$def012345678901234567890'", (), "password_hash"),
+            ("UPDATE local_credentials SET username='bad..name'", (), "username"),
+            ("UPDATE local_credentials SET username_display='other_user'", (), "username_display"),
+            ("DELETE FROM identity_accounts", (), "identity_accounts mapping"),
+            ("UPDATE local_password_resets SET verifier='not-hex'", (), "verifier"),
+            ("UPDATE local_password_resets SET revoked=2", (), "revoked flag"),
+            ("UPDATE local_password_resets SET profile=?", (f"{99:032x}",), "missing local_credentials"),
+            ("PRAGMA user_version=10", (), "Unsupported user_version"),
+        ]
+        for sql_stmt, sql_args, pattern in tamper_cases:
+            with self.subTest(pattern=pattern):
+                tampered = self.database.with_name(f"tampered_s9_{pattern.replace(' ', '_')}.sqlite3")
+                shutil.copyfile(s9_db, tampered)
+                with contextlib.closing(sqlite3.connect(tampered)) as db:
+                    with db:
+                        db.execute(sql_stmt, sql_args)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    receipt.inspect(tampered, expected, True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

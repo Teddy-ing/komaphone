@@ -52,7 +52,7 @@ pub(crate) fn initialize(db: &Connection, path: &std::path::Path, now_ms: u64) -
         }
         if version == 8 {
             let user_ver: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if user_ver != 8 {
+            if user_ver < 8 {
                 db.pragma_update(None, "user_version", 8)?;
             }
         }

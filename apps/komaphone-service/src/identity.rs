@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub mod google;
 pub mod hosted;
+pub mod local;
 pub mod wire;
 
 pub const IDENTITY_SCHEMA: u32 = 1;
@@ -53,6 +54,9 @@ pub struct IssuedSession {
     device_credential: String,
 }
 impl IssuedSession {
+    pub(crate) fn new(context: AuthContext, expires_at_ms: u64, token: String, device_credential: String) -> Self {
+        Self { context, expires_at_ms, token, device_credential }
+    }
     pub fn token(&self) -> &str {
         &self.token
     }
@@ -60,6 +64,16 @@ impl IssuedSession {
     /// expiring sessions. Existing writer reuse needs this possession proof.
     pub fn device_credential(&self) -> &str {
         &self.device_credential
+    }
+}
+impl std::fmt::Debug for IssuedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedSession")
+            .field("context", &self.context)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("token", &"<redacted>")
+            .field("device_credential", &"<redacted>")
+            .finish()
     }
 }
 
@@ -243,7 +257,6 @@ impl Store {
             return Err(denied());
         }
         let expires_at_ms = now_ms.checked_add(SESSION_LIFETIME_MS).ok_or(Error::Invalid("identity clock range"))?;
-        let expires = sql_time(expires_at_ms)?;
         let token = secret()?;
         let tx = self.db.transaction()?;
         let login: Option<(String, String, i64)> = tx
@@ -273,44 +286,7 @@ impl Store {
                 profile
             }
         };
-        let existing_device: Option<(String, String)> =
-            tx.query_row("SELECT profile,verifier FROM identity_devices WHERE device=?1", [device.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let device_credential = if let Some((existing_profile, verifier)) = existing_device {
-            let proof = device_proof.ok_or_else(denied)?;
-            photocraft_party::protocol::validate_secret(proof).map_err(|_| denied())?;
-            if existing_profile != profile.as_str() || crate::store::digest(proof.as_bytes()) != verifier {
-                return Err(denied());
-            }
-            proof.to_owned()
-        } else {
-            let count: u64 = tx.query_row("SELECT count(*) FROM identity_devices WHERE profile=?1", [profile.as_str()], |r| read_u64(r, 0))?;
-            if count >= MAX_DEVICES_PER_PROFILE {
-                return Err(DomainError::Limit("profile device writers").into());
-            }
-            let credential = if let Some(proof) = device_proof {
-                photocraft_party::protocol::validate_secret(proof).map_err(|_| denied())?;
-                proof.to_owned()
-            } else {
-                secret()?
-            };
-            tx.execute(
-                "INSERT INTO identity_devices(device,profile,verifier) VALUES(?1,?2,?3)",
-                params![device.as_str(), profile.as_str(), crate::store::digest(credential.as_bytes())],
-            )?;
-            credential
-        };
-        // A fresh verified login may reactivate this device, but previously
-        // revoked sessions remain revoked and cannot spring back to life.
-        tx.execute("UPDATE identity_devices SET revoked=0 WHERE device=?1", [device.as_str()])?;
-        tx.execute("DELETE FROM identity_sessions WHERE expires<=?1", [now])?;
-        let sessions: u64 = tx.query_row("SELECT count(*) FROM identity_sessions", [], |r| read_u64(r, 0))?;
-        if sessions >= MAX_SESSIONS {
-            return Err(DomainError::Limit("retained identity sessions").into());
-        }
-        tx.execute(
-            "INSERT INTO identity_sessions(verifier,device,expires) VALUES(?1,?2,?3)",
-            params![crate::store::digest(token.as_bytes()), device.as_str(), expires],
-        )?;
+        let device_credential = issue_device_session(&tx, profile, device, device_proof, now, expires_at_ms, &token)?;
         tx.execute("DELETE FROM identity_logins WHERE id=?1", [verified.transaction.as_str()])?;
         tx.commit()?;
         Ok(IssuedSession { context: AuthContext { profile, device }, expires_at_ms, token, device_credential })
@@ -344,3 +320,54 @@ impl Store {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn issue_device_session(
+    tx: &Transaction<'_>,
+    profile: ParticipantId,
+    device: DeviceId,
+    device_proof: Option<&str>,
+    now: i64,
+    expires_at_ms: u64,
+    token: &str,
+) -> Result<String> {
+    let expires = sql_time(expires_at_ms)?;
+    let existing_device: Option<(String, String)> =
+        tx.query_row("SELECT profile,verifier FROM identity_devices WHERE device=?1", [device.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let device_credential = if let Some((existing_profile, verifier)) = existing_device {
+        let proof = device_proof.ok_or_else(denied)?;
+        photocraft_party::protocol::validate_secret(proof).map_err(|_| denied())?;
+        if existing_profile != profile.as_str() || crate::store::digest(proof.as_bytes()) != verifier {
+            return Err(denied());
+        }
+        proof.to_owned()
+    } else {
+        let count: u64 = tx.query_row("SELECT count(*) FROM identity_devices WHERE profile=?1", [profile.as_str()], |r| read_u64(r, 0))?;
+        if count >= MAX_DEVICES_PER_PROFILE {
+            return Err(DomainError::Limit("profile device writers").into());
+        }
+        let credential = if let Some(proof) = device_proof {
+            photocraft_party::protocol::validate_secret(proof).map_err(|_| denied())?;
+            proof.to_owned()
+        } else {
+            secret()?
+        };
+        tx.execute(
+            "INSERT INTO identity_devices(device,profile,verifier) VALUES(?1,?2,?3)",
+            params![device.as_str(), profile.as_str(), crate::store::digest(credential.as_bytes())],
+        )?;
+        credential
+    };
+    // A fresh verified login may reactivate this device, but previously
+    // revoked sessions remain revoked and cannot spring back to life.
+    tx.execute("UPDATE identity_devices SET revoked=0 WHERE device=?1", [device.as_str()])?;
+    tx.execute("DELETE FROM identity_sessions WHERE expires<=?1", [now])?;
+    let sessions: u64 = tx.query_row("SELECT count(*) FROM identity_sessions", [], |r| read_u64(r, 0))?;
+    if sessions >= MAX_SESSIONS {
+        return Err(DomainError::Limit("retained identity sessions").into());
+    }
+    tx.execute(
+        "INSERT INTO identity_sessions(verifier,device,expires) VALUES(?1,?2,?3)",
+        params![crate::store::digest(token.as_bytes()), device.as_str(), expires],
+    )?;
+    Ok(device_credential)
+}

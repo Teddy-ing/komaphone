@@ -361,6 +361,8 @@ async fn probe_1_schema6_to_7_migration_backup_receipt_rollback_and_http_426() {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
+             DROP TABLE IF EXISTS local_password_resets;
+             DROP TABLE IF EXISTS local_credentials;
              DROP TABLE IF EXISTS world_canvas_blobs;
              DROP TABLE IF EXISTS world_patch_staging;
              DROP TABLE IF EXISTS world_patches_idx;
@@ -404,10 +406,10 @@ async fn probe_1_schema6_to_7_migration_backup_receipt_rollback_and_http_426() {
         assert_eq!(acct_count, 1);
     }
 
-    // Verify migrated DB has user_version=8, world_schema=8, and 100% preserved OIDC, devices, rooms, worlds, grants, invites.
+    // Verify migrated DB has user_version=9, world_schema=8, and 100% preserved OIDC, devices, rooms, worlds, grants, invites.
     {
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0)).unwrap(), 8);
+        assert_eq!(conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0)).unwrap(), 9);
         assert_eq!(conn.query_row::<u32, _, _>("SELECT version FROM world_schema", [], |r| r.get(0)).unwrap(), 8);
         let sub_prof: String = conn
             .query_row("SELECT profile FROM identity_accounts WHERE issuer='https://accounts.google.com' AND subject='google-sub-alice'", [], |r| r.get(0))

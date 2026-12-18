@@ -11,7 +11,7 @@ use std::{
 };
 
 const APPLICATION_ID: u32 = 0x4b504852;
-const SCHEMA: u32 = 8;
+const SCHEMA: u32 = 9;
 const MAX_IDENTITIES: u64 = 256;
 const MAX_ROOMS: u64 = 128;
 const MAX_RECEIPTS: u64 = 65536;
@@ -86,6 +86,7 @@ impl Store {
         // Hosted tables precede world-v4 so the global version barrier and the
         // import tables can commit together, including upgrades from v1/v2.
         crate::worlds::initialize(&db, path, now_ms)?;
+        crate::identity::local::initialize(&mut db, path, version == 0)?;
         let startup_jobs = crate::worlds::scan_pending_checkpoints(&db)?;
         let mut pending_checkpoints = BTreeMap::new();
         for job in startup_jobs {
@@ -381,6 +382,7 @@ pub(crate) fn verify_database(db: &Connection) -> Result<()> {
         crate::identity::verify(&tx)?;
         crate::identity::hosted::verify(&tx)?;
     }
+    crate::identity::local::verify(&tx)?;
     assets::verify_store(&tx)?;
     for room in all_rooms(&tx)? {
         assets::verify_room_dependencies(&tx, &room)?;

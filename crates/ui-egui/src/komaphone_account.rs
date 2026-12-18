@@ -1,7 +1,7 @@
 //! Decoupled Google Sign-In / Account Pill and Inline Sign-In Gate.
 //! All account and room mutations use the existing engine command seam.
 use crate::PhotocraftApp;
-use crate::komaphone_workspace::{forget_rect, remember};
+use crate::komaphone_workspace::{forget_rect, forget_rects, remember};
 use crate::theme::{self, ThemeKind, Tokens};
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,31 @@ pub enum PostSignInTarget {
     PartyGame { join_code: bool },
     DeepLinkInvite,
 }
+
+/// Selected authentication mode inside the Sign-In Gate and Party connection controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthMode {
+    #[default]
+    Google,
+    LocalSignIn,
+    LocalRegister,
+    LocalReset,
+}
+
+const LOCAL_CONTROL_IDS: &[&str] = &[
+    "account.mode.google",
+    "account.mode.localSignIn",
+    "account.mode.localRegister",
+    "account.mode.localReset",
+    "account.local.username",
+    "account.local.password",
+    "account.local.confirmPassword",
+    "account.local.resetToken",
+    "account.local.admission",
+    "komaphone.account.localSignIn",
+    "komaphone.account.localRegister",
+    "komaphone.account.localResetPassword",
+];
 
 /// Transient presentation state for the persistent Account Pill and Inline Sign-In Gate.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -33,6 +58,27 @@ pub struct AccountUi {
     action_error: Option<String>,
     #[serde(skip)]
     was_connected: bool,
+    #[serde(skip)]
+    pub mode: AuthMode,
+    #[serde(skip)]
+    username: String,
+    #[serde(skip)]
+    password: String,
+    #[serde(skip)]
+    confirm_password: String,
+    #[serde(skip)]
+    reset_token: String,
+    #[serde(skip)]
+    probed_endpoint: Option<String>,
+}
+
+impl AccountUi {
+    /// Wipe transient in-memory secret buffers (`HIC-09`).
+    pub fn clear_secrets(&mut self) {
+        self.password.clear();
+        self.confirm_password.clear();
+        self.reset_token.clear();
+    }
 }
 
 impl std::fmt::Debug for AccountUi {
@@ -41,10 +87,39 @@ impl std::fmt::Debug for AccountUi {
             .field("modal_open", &self.modal_open)
             .field("popover_open", &self.popover_open)
             .field("post_sign_in", &self.post_sign_in)
+            .field("mode", &self.mode)
+            .field("username", &(!self.username.is_empty()).then_some("<redacted>"))
+            .field("password", &(!self.password.is_empty()).then_some("<redacted>"))
+            .field("confirm_password", &(!self.confirm_password.is_empty()).then_some("<redacted>"))
+            .field("reset_token", &(!self.reset_token.is_empty()).then_some("<redacted>"))
             .field("gate_notice", &self.gate_notice.as_ref().map(|_| "<redacted>"))
             .field("action_error", &self.action_error.as_ref().map(|_| "<redacted>"))
             .finish_non_exhaustive()
     }
+}
+
+fn clear_all_secrets(app: &mut PhotocraftApp) {
+    app.ui.account.clear_secrets();
+    app.ui.rooms.admission.clear();
+}
+
+fn active_endpoint(app: &PhotocraftApp) -> &str {
+    if app.ui.rooms.advanced_connection { app.ui.rooms.endpoint.as_str() } else { DEFAULT_ENDPOINT }
+}
+
+fn maybe_probe_auth_config(app: &mut PhotocraftApp) {
+    if !app.session.rooms.available() {
+        return;
+    }
+    let endpoint = active_endpoint(app).to_owned();
+    if app.ui.account.probed_endpoint.as_deref() == Some(endpoint.as_str()) {
+        return;
+    }
+    if app.ui.rooms.advanced_connection && app.ui.account.probed_endpoint.is_some() {
+        return;
+    }
+    app.ui.account.probed_endpoint = Some(endpoint.clone());
+    let _ = app.session.execute("komaphone.account.checkAuthConfig", json!({"endpoint": endpoint}));
 }
 
 /// Calm semantic emerald reserved for Synced/Ready status indicators.
@@ -61,12 +136,16 @@ pub fn is_signed_in_or_paired(app: &PhotocraftApp) -> bool {
 
 /// Open the inline Sign-In Gate modal, optionally recording a post-sign-in destination and notice.
 pub fn open_sign_in_gate(app: &mut PhotocraftApp, target: Option<PostSignInTarget>, notice: Option<String>) {
+    clear_all_secrets(app);
     app.ui.account.modal_open = true;
     app.ui.account.popover_open = false;
     app.ui.account.post_sign_in = target;
     app.ui.account.gate_notice = notice;
     app.ui.account.action_error = None;
+    app.ui.account.mode = AuthMode::Google;
+    app.ui.account.probed_endpoint = None;
     app.ui.account.was_connected = is_signed_in_or_paired(app);
+    maybe_probe_auth_config(app);
 }
 
 /// Advance post-sign-in resume transitions and auto-close the modal after connecting.
@@ -74,10 +153,15 @@ pub fn sync_post_sign_in(app: &mut PhotocraftApp) {
     let now_connected = is_signed_in_or_paired(app);
     let was_connected = app.ui.account.was_connected;
     app.ui.account.was_connected = now_connected;
+    if was_connected && !now_connected {
+        clear_all_secrets(app);
+    }
 
     match app.ui.account.post_sign_in {
         Some(PostSignInTarget::SharedCanvases | PostSignInTarget::DeepLinkInvite) => {
             if app.session.worlds.connected() {
+                clear_all_secrets(app);
+                app.ui.account.mode = AuthMode::Google;
                 app.ui.account.modal_open = false;
                 app.ui.account.popover_open = false;
                 app.ui.account.post_sign_in = None;
@@ -89,6 +173,8 @@ pub fn sync_post_sign_in(app: &mut PhotocraftApp) {
         }
         Some(PostSignInTarget::PartyGame { .. }) => {
             if now_connected {
+                clear_all_secrets(app);
+                app.ui.account.mode = AuthMode::Google;
                 app.ui.account.modal_open = false;
                 app.ui.account.popover_open = false;
                 app.ui.account.post_sign_in = None;
@@ -104,6 +190,8 @@ pub fn sync_post_sign_in(app: &mut PhotocraftApp) {
         }
         None => {
             if app.ui.account.modal_open && !was_connected && now_connected {
+                clear_all_secrets(app);
+                app.ui.account.mode = AuthMode::Google;
                 app.ui.account.modal_open = false;
                 app.ui.account.gate_notice = None;
                 app.ui.account.action_error = None;
@@ -217,6 +305,7 @@ fn theme_hover_id() -> egui::Id {
 
 fn forget_popover_controls(ctx: &egui::Context) {
     forget_rect(ctx, "account.popover.signIn");
+    forget_rect(ctx, "account.popover.localSignIn");
     for kind in ThemeKind::ALL {
         forget_rect(ctx, &format!("account.theme.{}", kind.id()));
     }
@@ -234,8 +323,12 @@ pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         egui::Popup::close_id(ui.ctx(), popup_id);
         forget_popover_controls(ui.ctx());
         app.ui.account.popover_open = false;
-        let response = paint_status_pill(ui, &tokens, "Signing in…", "Signing in…", Some(tokens.accent), false, false)
-            .on_hover_text("Finish signing in with Google in your browser — click to view or cancel");
+        let hover = if app.ui.account.mode == AuthMode::Google {
+            "Finish signing in with Google in your browser — click to view or cancel"
+        } else {
+            "Signing in — click to view or cancel"
+        };
+        let response = paint_status_pill(ui, &tokens, "Signing in…", "Signing in…", Some(tokens.accent), false, false).on_hover_text(hover);
         remember(ui, "account.pill", &response);
         remember(ui, "komaphone.account.pill", &response);
         if response.clicked() {
@@ -290,6 +383,7 @@ pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 ui.set_max_width(304.0);
                 if has_account {
                     forget_rect(ui.ctx(), "account.popover.signIn");
+                    forget_rect(ui.ctx(), "account.popover.localSignIn");
                     account_popover_body(app, ui, &tokens);
                 } else {
                     signed_out_popover_body(app, ui, &tokens);
@@ -368,6 +462,19 @@ fn signed_out_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &
     if sign_in.clicked() {
         ui.close();
         open_sign_in_gate(app, None, None);
+    }
+    maybe_probe_auth_config(app);
+    if app.session.rooms.local_auth_enabled_for(active_endpoint(app)) == Some(true) {
+        ui.add_space(4.0);
+        let local = ui.add(matte_secondary_button(tokens, "Sign in with username").min_size(vec2(ui.available_width(), 26.0)));
+        remember(ui, "account.popover.localSignIn", &local);
+        if local.clicked() {
+            ui.close();
+            open_sign_in_gate(app, None, None);
+            app.ui.account.mode = AuthMode::LocalSignIn;
+        }
+    } else {
+        forget_rect(ui.ctx(), "account.popover.localSignIn");
     }
     ui.add_space(8.0);
     ui.separator();
@@ -526,6 +633,7 @@ fn account_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tok
                 ui.close();
             }
             if cmd_button(app, ui, tokens, "Sign out", "komaphone.account.signOut", json!({}), false) {
+                clear_all_secrets(app);
                 ui.close();
             }
         });
@@ -632,6 +740,7 @@ fn account_popover_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tok
         ui.separator();
         ui.add_space(6.0);
         if cmd_button(app, ui, tokens, "Sign out", "komaphone.account.signOut", json!({}), false) {
+            clear_all_secrets(app);
             ui.close();
         }
     }
@@ -643,6 +752,9 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     if !app.ui.account.modal_open {
         forget_rect(ctx, "account.modal.close");
+        if !app.ui.rooms.open {
+            forget_rects(ctx, LOCAL_CONTROL_IDS.iter().copied());
+        }
         return;
     }
 
@@ -661,7 +773,12 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         Some(PostSignInTarget::DeepLinkInvite) => "Sign in to join shared canvas",
         Some(PostSignInTarget::SharedCanvases) => "Sign in for Shared Canvases",
         Some(PostSignInTarget::PartyGame { .. }) => "Sign in for Party Game",
-        None => "Sign in with Google",
+        None => match app.ui.account.mode {
+            AuthMode::Google => "Sign in with Google",
+            AuthMode::LocalSignIn => "Sign in with username",
+            AuthMode::LocalRegister => "Create account",
+            AuthMode::LocalReset => "Reset password",
+        },
     };
 
     let modal_frame = egui::Frame::NONE
@@ -740,6 +857,8 @@ pub fn modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
     if dismiss {
         let was_deep_link = matches!(app.ui.account.post_sign_in, Some(PostSignInTarget::DeepLinkInvite));
+        clear_all_secrets(app);
+        app.ui.account.mode = AuthMode::Google;
         app.ui.account.modal_open = false;
         app.ui.account.post_sign_in = None;
         app.ui.account.gate_notice = None;
@@ -763,9 +882,12 @@ pub fn connection_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.rooms.display_name = profile.display_name.clone();
     }
     if status.signing_in {
+        forget_rects(ui.ctx(), LOCAL_CONTROL_IDS.iter().copied());
+        clear_all_secrets(app);
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Finish signing in with Google in your browser.");
+            let waiting_text = if app.ui.account.mode == AuthMode::Google { "Finish signing in with Google in your browser." } else { "Signing in…" };
+            ui.label(waiting_text);
         });
         ui.add_space(6.0);
         cmd_button(app, ui, &tokens, "Cancel sign-in", "komaphone.account.cancel", json!({}), false);
@@ -789,6 +911,7 @@ pub fn connection_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         return;
     }
     if status.paired {
+        forget_rects(ui.ctx(), LOCAL_CONTROL_IDS.iter().copied());
         let (status_text, dot_color) = if status.hosted && !status.signed_in {
             ("Sign in to reconnect", tokens.warning)
         } else if !status.polling {
@@ -813,33 +936,84 @@ pub fn connection_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     if !status.paired {
-        egui::Grid::new(ui.scope_id().with("room-connection")).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            let label = ui.label("Your name");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.display_name).char_limit(96)).labelled_by(label.id);
-            ui.end_row();
-        });
-        ui.add_space(4.0);
-        ui.collapsing("First-time service invitation", |ui| {
-            let label = ui.label("Enter the private invitation from your service administrator.");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.admission).password(true).char_limit(64)).labelled_by(label.id);
-        });
-        ui.add_space(6.0);
-        let sign_in_enabled = app.session.is_enabled("komaphone.account.signIn");
-        let sign_in_widget =
-            if sign_in_enabled { matte_primary_button(&tokens, "Sign in with Google") } else { matte_disabled_button(&tokens, "Sign in with Google") };
-        let response = ui.add_enabled(sign_in_enabled, sign_in_widget);
-        remember(ui, "komaphone.account.signIn", &response);
-        if response.clicked() {
-            let admission = std::mem::take(&mut app.ui.rooms.admission);
-            let endpoint = if app.ui.rooms.advanced_connection { app.ui.rooms.endpoint.as_str() } else { DEFAULT_ENDPOINT };
-            run(app, "komaphone.account.signIn", json!({"endpoint": endpoint, "display_name": app.ui.rooms.display_name, "admission": admission}));
+        maybe_probe_auth_config(app);
+        let local_enabled = app.session.rooms.local_auth_enabled_for(active_endpoint(app)) == Some(true);
+        if !local_enabled {
+            if app.ui.account.mode != AuthMode::Google {
+                app.ui.account.mode = AuthMode::Google;
+                clear_all_secrets(app);
+            }
+            forget_rects(ui.ctx(), LOCAL_CONTROL_IDS.iter().copied());
+        } else {
+            forget_rects(ui.ctx(), LOCAL_CONTROL_IDS.iter().skip(4).copied());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (mode, label, control_id) in [
+                    (AuthMode::Google, "Google", "account.mode.google"),
+                    (AuthMode::LocalSignIn, "Username", "account.mode.localSignIn"),
+                    (AuthMode::LocalRegister, "Create account", "account.mode.localRegister"),
+                    (AuthMode::LocalReset, "Reset password", "account.mode.localReset"),
+                ] {
+                    let selected = app.ui.account.mode == mode;
+                    let widget = if selected { matte_primary_button(&tokens, label) } else { matte_secondary_button(&tokens, label) };
+                    let resp = ui.add(widget);
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
+                    remember(ui, control_id, &resp);
+                    if resp.clicked() && !selected {
+                        clear_all_secrets(app);
+                        app.ui.account.action_error = None;
+                        app.ui.account.mode = mode;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+        let endpoint = active_endpoint(app).to_owned();
+        match app.ui.account.mode {
+            AuthMode::Google => {
+                egui::Grid::new(ui.scope_id().with("room-connection")).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    let label = ui.label("Your name");
+                    ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.display_name).char_limit(96)).labelled_by(label.id);
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.collapsing("First-time service invitation", |ui| {
+                    let label = ui.label("Enter the private invitation from your service administrator.");
+                    ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.admission).password(true).char_limit(64)).labelled_by(label.id);
+                });
+                ui.add_space(6.0);
+                let sign_in_enabled = app.session.is_enabled("komaphone.account.signIn");
+                let sign_in_widget =
+                    if sign_in_enabled { matte_primary_button(&tokens, "Sign in with Google") } else { matte_disabled_button(&tokens, "Sign in with Google") };
+                let response = ui.add_enabled(sign_in_enabled, sign_in_widget);
+                remember(ui, "komaphone.account.signIn", &response);
+                if response.clicked() {
+                    let admission = std::mem::take(&mut app.ui.rooms.admission);
+                    run(app, "komaphone.account.signIn", json!({"endpoint": endpoint, "display_name": app.ui.rooms.display_name, "admission": admission}));
+                }
+            }
+            AuthMode::LocalSignIn => {
+                forget_rect(ui.ctx(), "komaphone.account.signIn");
+                local_sign_in_form(app, ui, &tokens, &endpoint);
+            }
+            AuthMode::LocalRegister => {
+                forget_rect(ui.ctx(), "komaphone.account.signIn");
+                local_register_form(app, ui, &tokens, &endpoint);
+            }
+            AuthMode::LocalReset => {
+                forget_rect(ui.ctx(), "komaphone.account.signIn");
+                local_reset_form(app, ui, &tokens, &endpoint);
+            }
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Local drawing is available without signing in.").color(tokens.text_dim));
         ui.collapsing("Advanced connection", |ui| {
             let label = ui.label("Service address");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.endpoint).char_limit(2048)).labelled_by(label.id);
-            ui.checkbox(&mut app.ui.rooms.advanced_connection, "Use this custom service address");
+            let ep_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.endpoint).char_limit(2048)).labelled_by(label.id);
+            let toggle_resp = ui.checkbox(&mut app.ui.rooms.advanced_connection, "Use this custom service address");
+            if (ep_resp.lost_focus() && app.ui.rooms.advanced_connection) || toggle_resp.changed() {
+                app.ui.account.probed_endpoint = None;
+            }
             if app.ui.rooms.advanced_connection {
                 cmd_button(
                     app,
@@ -871,7 +1045,9 @@ pub fn connection_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if status.signed_in {
-                cmd_button(app, ui, &tokens, "Sign out", "komaphone.account.signOut", json!({}), false);
+                if cmd_button(app, ui, &tokens, "Sign out", "komaphone.account.signOut", json!({}), false) {
+                    clear_all_secrets(app);
+                }
             } else if status.paired {
                 cmd_button(
                     app,
@@ -911,6 +1087,144 @@ pub fn connection_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
 }
 
+fn local_sign_in_form(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, endpoint: &str) {
+    let mut submit_enter = false;
+    egui::Grid::new(ui.scope_id().with("local-sign-in")).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+        let user_label = ui.label("Username");
+        let user_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.account.username).char_limit(32)).labelled_by(user_label.id);
+        remember(ui, "account.local.username", &user_resp);
+        ui.end_row();
+        let pw_label = ui.label("Password");
+        let pw_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.account.password).password(true).char_limit(256)).labelled_by(pw_label.id);
+        remember(ui, "account.local.password", &pw_resp);
+        submit_enter = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    let enabled = app.session.is_enabled("komaphone.account.localSignIn");
+    let widget = if enabled { matte_primary_button(tokens, "Sign in with username") } else { matte_disabled_button(tokens, "Sign in with username") };
+    let resp = ui.add_enabled(enabled, widget);
+    remember(ui, "komaphone.account.localSignIn", &resp);
+    if resp.clicked() || (enabled && submit_enter) {
+        let username = app.ui.account.username.trim().to_owned();
+        let mut password = std::mem::take(&mut app.ui.account.password);
+        run(app, "komaphone.account.localSignIn", json!({"endpoint": endpoint, "username": username, "password": password}));
+        password.clear();
+    }
+}
+
+fn local_register_form(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, endpoint: &str) {
+    egui::Grid::new(ui.scope_id().with("local-register")).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+        let name_label = ui.label("Your name");
+        ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.display_name).char_limit(96)).labelled_by(name_label.id);
+        ui.end_row();
+        let user_label = ui.label("Username");
+        let user_resp = ui
+            .add(egui::TextEdit::singleline(&mut app.ui.account.username).char_limit(32).hint_text("3–32 letters, numbers, . _ -"))
+            .labelled_by(user_label.id);
+        remember(ui, "account.local.username", &user_resp);
+        ui.end_row();
+        let pw_label = ui.label("Password");
+        let pw_resp = ui
+            .add(egui::TextEdit::singleline(&mut app.ui.account.password).password(true).char_limit(256).hint_text("At least 12 characters"))
+            .labelled_by(pw_label.id);
+        remember(ui, "account.local.password", &pw_resp);
+        ui.end_row();
+        let confirm_label = ui.label("Confirm password");
+        let confirm_resp =
+            ui.add(egui::TextEdit::singleline(&mut app.ui.account.confirm_password).password(true).char_limit(256)).labelled_by(confirm_label.id);
+        remember(ui, "account.local.confirmPassword", &confirm_resp);
+        ui.end_row();
+        let invite_label = ui.label("Invite code");
+        let invite_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.admission).password(true).char_limit(64)).labelled_by(invite_label.id);
+        remember(ui, "account.local.admission", &invite_resp);
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    let enabled = app.session.is_enabled("komaphone.account.localRegister");
+    let widget = if enabled {
+        matte_primary_button(tokens, "Create account (with invite code)")
+    } else {
+        matte_disabled_button(tokens, "Create account (with invite code)")
+    };
+    let resp = ui.add_enabled(enabled, widget);
+    remember(ui, "komaphone.account.localRegister", &resp);
+    if resp.clicked() {
+        let mut password = std::mem::take(&mut app.ui.account.password);
+        let mut confirm = std::mem::take(&mut app.ui.account.confirm_password);
+        if password != confirm {
+            password.clear();
+            confirm.clear();
+            app.ui.account.action_error = Some("Passwords do not match.".into());
+            return;
+        }
+        confirm.clear();
+        let mut admission = std::mem::take(&mut app.ui.rooms.admission);
+        let username = app.ui.account.username.trim().to_owned();
+        let display_name = app.ui.rooms.display_name.clone();
+        run(
+            app,
+            "komaphone.account.localRegister",
+            json!({"endpoint": endpoint, "username": username, "password": password, "display_name": display_name, "admission": admission}),
+        );
+        password.clear();
+        admission.clear();
+    }
+}
+
+fn local_reset_form(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, endpoint: &str) {
+    egui::Grid::new(ui.scope_id().with("local-reset")).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+        let user_label = ui.label("Username");
+        let user_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.account.username).char_limit(32)).labelled_by(user_label.id);
+        remember(ui, "account.local.username", &user_resp);
+        ui.end_row();
+        let token_label = ui.label("Reset code");
+        let token_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.account.reset_token).password(true).char_limit(64)).labelled_by(token_label.id);
+        remember(ui, "account.local.resetToken", &token_resp);
+        ui.end_row();
+        let pw_label = ui.label("New password");
+        let pw_resp = ui
+            .add(egui::TextEdit::singleline(&mut app.ui.account.password).password(true).char_limit(256).hint_text("At least 12 characters"))
+            .labelled_by(pw_label.id);
+        remember(ui, "account.local.password", &pw_resp);
+        ui.end_row();
+        let confirm_label = ui.label("Confirm new password");
+        let confirm_resp =
+            ui.add(egui::TextEdit::singleline(&mut app.ui.account.confirm_password).password(true).char_limit(256)).labelled_by(confirm_label.id);
+        remember(ui, "account.local.confirmPassword", &confirm_resp);
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    let enabled = app.session.is_enabled("komaphone.account.localResetPassword");
+    let widget = if enabled {
+        matte_primary_button(tokens, "Reset password (with reset code)")
+    } else {
+        matte_disabled_button(tokens, "Reset password (with reset code)")
+    };
+    let resp = ui.add_enabled(enabled, widget);
+    remember(ui, "komaphone.account.localResetPassword", &resp);
+    if resp.clicked() {
+        let mut password = std::mem::take(&mut app.ui.account.password);
+        let mut confirm = std::mem::take(&mut app.ui.account.confirm_password);
+        if password != confirm {
+            password.clear();
+            confirm.clear();
+            app.ui.account.action_error = Some("Passwords do not match.".into());
+            return;
+        }
+        confirm.clear();
+        let mut reset_token = std::mem::take(&mut app.ui.account.reset_token);
+        let username = app.ui.account.username.trim().to_owned();
+        run(
+            app,
+            "komaphone.account.localResetPassword",
+            json!({"endpoint": endpoint, "username": username, "reset_token": reset_token, "new_password": password}),
+        );
+        password.clear();
+        reset_token.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +1247,9 @@ mod tests {
     #[test]
     fn account_ui_debug_and_serde_redact_notices_and_skip_transient_fields() {
         let secret = "invite-secret-bearer-token-98765";
+        let password = "correct-horse-battery-staple-99";
+        let reset = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let username = "private_local_user";
         let state = AccountUi {
             modal_open: true,
             popover_open: true,
@@ -940,14 +1257,89 @@ mod tests {
             gate_notice: Some(format!("Notice containing {secret}")),
             action_error: Some(format!("Error containing {secret}")),
             was_connected: true,
+            mode: AuthMode::LocalReset,
+            username: username.into(),
+            password: password.into(),
+            confirm_password: password.into(),
+            reset_token: reset.into(),
+            probed_endpoint: Some(DEFAULT_ENDPOINT.into()),
         };
         let debug = format!("{state:?}");
-        assert!(!debug.contains(secret), "Debug output must redact gate_notice (HIC-09): {debug}");
+        for marker in [secret, password, reset, username] {
+            assert!(!debug.contains(marker), "Debug output must redact secret `{marker}` (HIC-09): {debug}");
+        }
         assert!(debug.contains("<redacted>"));
         let saved = serde_json::to_string(&state).unwrap();
-        assert!(!saved.contains(secret), "Serialized state must never store transient gate notices");
+        for marker in [secret, password, reset, username] {
+            assert!(!saved.contains(marker), "Serialized state must never store `{marker}`");
+        }
         let restored: AccountUi = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored, AccountUi::default());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_auth_modes_gate_on_config_and_clear_secrets_on_switch_and_close() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = test_app();
+        open_sign_in_gate(&mut app, None, None);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 720.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                egui::CentralPanel::default().show(ui, |ui| pill(app, ui));
+                modal(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(2);
+        // Unknown config: local auth modes stay hidden.
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.mode.localSignIn").is_none());
+
+        // Server explicitly advertises `local_password_enabled: false`: stays hidden.
+        h.state_mut().session.rooms.auth_config = Some((DEFAULT_ENDPOINT.into(), false));
+        h.run_steps(2);
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.mode.localSignIn").is_none());
+
+        // Server advertises `local_password_enabled: true`: all 4 mode tabs appear.
+        h.state_mut().session.rooms.auth_config = Some((DEFAULT_ENDPOINT.into(), true));
+        h.run_steps(2);
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.mode.google").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.mode.localSignIn").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.mode.localRegister").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "account.mode.localReset").is_some());
+
+        // Switch to LocalSignIn, populate password, then switch to Create account -> password cleared.
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Username").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.account.mode, AuthMode::LocalSignIn);
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Sign in with username").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "komaphone.account.localSignIn").is_some());
+        h.state_mut().ui.account.password = "super-secret-password".into();
+        h.state_mut().ui.rooms.admission = "a".repeat(64);
+
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Create account").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.account.mode, AuthMode::LocalRegister);
+        assert!(h.state().ui.account.password.is_empty());
+        assert!(h.state().ui.rooms.admission.is_empty());
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Create account (with invite code)").is_some());
+
+        // Switch to Reset password, enter reset token, close modal -> cleared and mode reset to Google.
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Reset password").click();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.account.mode, AuthMode::LocalReset);
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "Reset password (with reset code)").is_some());
+        h.state_mut().ui.account.reset_token = "b".repeat(64);
+        h.state_mut().ui.account.password = "new-secret-password-1".into();
+        h.state_mut().ui.account.confirm_password = "new-secret-password-1".into();
+        h.get_by_label("Close").click();
+        h.run_steps(2);
+        assert!(!h.state().ui.account.modal_open);
+        assert_eq!(h.state().ui.account.mode, AuthMode::Google);
+        assert!(h.state().ui.account.reset_token.is_empty());
+        assert!(h.state().ui.account.password.is_empty());
+        assert!(h.state().ui.account.confirm_password.is_empty());
+        assert!(crate::komaphone_workspace::control_rect(&h.ctx, "komaphone.account.localResetPassword").is_none());
     }
 
     #[test]

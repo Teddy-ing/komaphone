@@ -5,12 +5,15 @@
 //! deliberately does not persist credentials or launch a shell: the caller supplies
 //! the system-browser effect and saves the returned session in Credential Manager.
 
+use crate::local_auth::{normalize_username, validate_password};
 use crate::{Error, Result, normalize_endpoint};
 use photocraft_party::{DeviceId, Participant, ParticipantId, RequestId};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroize as _;
 
 mod callback;
 mod installed_app;
@@ -24,12 +27,95 @@ const MAX_AUTH_BYTES: usize = 32 * 1024;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// This public configuration contains no account, nonce or credentials.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub protocol_version: u16,
     pub client_id: String,
     pub hosted: bool,
+    #[serde(default)]
+    pub local_password_enabled: bool,
+}
+
+/// Secret-bearing local registration inputs. Redacted in `Debug` and zeroized on drop (`HIC-09`).
+pub struct LocalRegisterOptions {
+    pub endpoint: String,
+    pub device: DeviceId,
+    pub device_proof: String,
+    pub username: String,
+    pub password: String,
+    pub admission: String,
+    pub label: String,
+}
+impl fmt::Debug for LocalRegisterOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalRegisterOptions")
+            .field("endpoint", &self.endpoint)
+            .field("device", &self.device)
+            .field("device_proof", &"<redacted>")
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("admission", &"<redacted>")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+impl Drop for LocalRegisterOptions {
+    fn drop(&mut self) {
+        self.device_proof.zeroize();
+        self.password.zeroize();
+        self.admission.zeroize();
+    }
+}
+
+/// Secret-bearing local login inputs. Redacted in `Debug` and zeroized on drop (`HIC-09`).
+pub struct LocalLoginOptions {
+    pub endpoint: String,
+    pub device: DeviceId,
+    pub device_proof: String,
+    pub username: String,
+    pub password: String,
+}
+impl fmt::Debug for LocalLoginOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalLoginOptions")
+            .field("endpoint", &self.endpoint)
+            .field("device", &self.device)
+            .field("device_proof", &"<redacted>")
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+impl Drop for LocalLoginOptions {
+    fn drop(&mut self) {
+        self.device_proof.zeroize();
+        self.password.zeroize();
+    }
+}
+
+/// Secret-bearing password reset inputs. Redacted in `Debug` and zeroized on drop (`HIC-09`).
+pub struct LocalResetOptions {
+    pub endpoint: String,
+    pub username: String,
+    pub reset_token: String,
+    pub new_password: String,
+}
+impl fmt::Debug for LocalResetOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalResetOptions")
+            .field("endpoint", &self.endpoint)
+            .field("username", &"<redacted>")
+            .field("reset_token", &"<redacted>")
+            .field("new_password", &"<redacted>")
+            .finish()
+    }
+}
+impl Drop for LocalResetOptions {
+    fn drop(&mut self) {
+        self.reset_token.zeroize();
+        self.new_password.zeroize();
+    }
 }
 
 /// Secret-bearing inputs intentionally have no Debug or Serialize implementation.
@@ -59,6 +145,9 @@ enum Request<'a> {
     Finish { transaction: RequestId, id_token: &'a str, device_proof: &'a str, admission: Option<&'a str>, label: &'a str },
     Cancel { transaction: RequestId, nonce: &'a str },
     Revoke,
+    LocalRegister { username: &'a str, password: &'a str, device: DeviceId, device_proof: &'a str, admission: &'a str, label: &'a str },
+    LocalLogin { username: &'a str, password: &'a str, device: DeviceId, device_proof: &'a str },
+    LocalResetPassword { username: &'a str, reset_token: &'a str, new_password: &'a str },
 }
 
 #[derive(Deserialize)]
@@ -195,12 +284,83 @@ impl Client {
         }
     }
 
+    pub fn local_register(&self, options: LocalRegisterOptions, cancel: &AtomicBool) -> Result<Session> {
+        check_cancel(cancel)?;
+        let endpoint = normalize_endpoint(&options.endpoint)?;
+        let username = normalize_username(&options.username)?;
+        validate_password(&options.password)?;
+        validate_secret(&options.device_proof)?;
+        validate_secret(&options.admission)?;
+        photocraft_party::contracts::validate_label(&options.label, photocraft_party::contracts::MAX_NAME_BYTES, false)
+            .map_err(|_| invalid("Choose a display name of at most 96 bytes"))?;
+        let reply = self.request_for(
+            &endpoint,
+            None,
+            &Request::LocalRegister {
+                username: &username,
+                password: &options.password,
+                device: options.device,
+                device_proof: &options.device_proof,
+                admission: &options.admission,
+                label: &options.label,
+            },
+            ErrorContext::LocalRegister,
+        )?;
+        let session = validate_session(reply, options.device, &options.device_proof)?;
+        if check_cancel(cancel).is_err() {
+            let _ = self.revoke(&endpoint, &session.token);
+            return Err(canceled());
+        }
+        Ok(session)
+    }
+
+    pub fn local_sign_in(&self, options: LocalLoginOptions, cancel: &AtomicBool) -> Result<Session> {
+        check_cancel(cancel)?;
+        let endpoint = normalize_endpoint(&options.endpoint)?;
+        let username = normalize_username(&options.username)?;
+        validate_password(&options.password)?;
+        validate_secret(&options.device_proof)?;
+        let reply = self.request_for(
+            &endpoint,
+            None,
+            &Request::LocalLogin { username: &username, password: &options.password, device: options.device, device_proof: &options.device_proof },
+            ErrorContext::LocalLogin,
+        )?;
+        let session = validate_session(reply, options.device, &options.device_proof)?;
+        if check_cancel(cancel).is_err() {
+            let _ = self.revoke(&endpoint, &session.token);
+            return Err(canceled());
+        }
+        Ok(session)
+    }
+
+    pub fn local_reset_password(&self, options: LocalResetOptions, cancel: &AtomicBool) -> Result<()> {
+        check_cancel(cancel)?;
+        let endpoint = normalize_endpoint(&options.endpoint)?;
+        let username = normalize_username(&options.username)?;
+        validate_secret(&options.reset_token)?;
+        validate_password(&options.new_password)?;
+        match self.request_for(
+            &endpoint,
+            None,
+            &Request::LocalResetPassword { username: &username, reset_token: &options.reset_token, new_password: &options.new_password },
+            ErrorContext::LocalReset,
+        )? {
+            Response::Done => Ok(()),
+            _ => Err(invalid("Service returned an incompatible password reset response")),
+        }
+    }
+
     fn request(&self, endpoint: &str, bearer: Option<&str>, request: &Request<'_>) -> Result<Response> {
+        self.request_for(endpoint, bearer, request, ErrorContext::Google)
+    }
+
+    fn request_for(&self, endpoint: &str, bearer: Option<&str>, request: &Request<'_>, context: ErrorContext) -> Result<Response> {
         let mut call = self.service.post(format!("{endpoint}/v1/auth")).json(request);
         if let Some(bearer) = bearer {
             call = call.bearer_auth(bearer);
         }
-        let bytes = response_bytes(call.send().map_err(|_| Error::Unavailable)?)?;
+        let bytes = response_bytes_for(call.send().map_err(|_| Error::Unavailable)?, context)?;
         serde_json::from_slice(&bytes).map_err(|_| invalid("Service returned an incompatible sign-in response"))
     }
 
@@ -269,7 +429,19 @@ fn http_builder() -> reqwest::blocking::ClientBuilder {
         .timeout(Duration::from_secs(10))
 }
 
+#[derive(Clone, Copy)]
+enum ErrorContext {
+    Google,
+    LocalLogin,
+    LocalRegister,
+    LocalReset,
+}
+
 fn response_bytes(response: reqwest::blocking::Response) -> Result<Vec<u8>> {
+    response_bytes_for(response, ErrorContext::Google)
+}
+
+fn response_bytes_for(response: reqwest::blocking::Response, context: ErrorContext) -> Result<Vec<u8>> {
     let status = response.status();
     if response.content_length().is_some_and(|length| length > MAX_AUTH_BYTES as u64) {
         return Err(invalid("Sign-in response exceeds its byte limit"));
@@ -281,12 +453,25 @@ fn response_bytes(response: reqwest::blocking::Response) -> Result<Vec<u8>> {
     }
     if !status.is_success() {
         // Never reflect provider/service text: it may contain a token or private account data.
-        return Err(match status.as_u16() {
-            401 => Error::Rejected { code: "session".into(), message: "Sign-in expired or was revoked; sign in again".into() },
-            403 => {
+        return Err(match (status.as_u16(), context) {
+            (401, _) => Error::Rejected { code: "session".into(), message: "Sign-in expired or was revoked; sign in again".into() },
+            (403, ErrorContext::Google) => {
                 Error::Rejected { code: "unauthorized".into(), message: "Sign-in was not admitted. Check your invitation and selected Google account".into() }
             }
-            429 => Error::Rejected { code: "busy".into(), message: "Too many sign-in attempts; wait briefly and try again".into() },
+            (403, ErrorContext::LocalLogin) => {
+                Error::Rejected { code: "unauthorized".into(), message: "Invalid username or password, or account access was revoked".into() }
+            }
+            (403, ErrorContext::LocalRegister) => {
+                Error::Rejected { code: "unauthorized".into(), message: "Registration was not admitted. Check your invite code and try again".into() }
+            }
+            (403, ErrorContext::LocalReset) => {
+                Error::Rejected { code: "unauthorized".into(), message: "Password reset failed. Check your username and reset code".into() }
+            }
+            (409, ErrorContext::LocalRegister) => {
+                Error::Rejected { code: "conflict".into(), message: "That username is already taken. Choose another username".into() }
+            }
+            (429, _) => Error::Rejected { code: "busy".into(), message: "Too many sign-in attempts; wait briefly and try again".into() },
+            (_, ErrorContext::LocalReset) => invalid("Password reset could not finish; check your details and try again"),
             _ => invalid("Sign-in could not finish; check the selected account and try again"),
         });
     }

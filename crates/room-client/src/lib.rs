@@ -120,6 +120,7 @@ pub struct RevealPosition {
     pub visible_parts: u8,
 }
 
+pub mod local_auth;
 pub mod media;
 pub mod world_replica;
 #[cfg(not(target_arch = "wasm32"))]

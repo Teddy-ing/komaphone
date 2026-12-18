@@ -351,7 +351,8 @@ fn unknown_world_schema_rejected_and_presence_capacity_separate_from_membership(
     store.world_execute_observed(&token(1), &presence, 100, limits, |_| {}).unwrap();
     assert!(store.world_execute_observed(&token(2), &presence, 100, limits, |_| {}).is_err());
     call(&mut store, 2, Action::Append { operation: op(2, 100, 1, 301) });
-    store.world_execute_observed(&token(2), &presence, 3000, limits, |_| {}).unwrap();
+    assert!(store.world_execute_observed(&token(2), &presence, 6099, limits, |_| {}).is_err());
+    store.world_execute_observed(&token(2), &presence, 6100, limits, |_| {}).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE world_schema SET version=999;").unwrap();

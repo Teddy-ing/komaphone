@@ -109,7 +109,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute("UPDATE worlds SET state=?1,hash=?2 WHERE id=?3", rusqlite::params![&legacy_bytes, &legacy_hash, c.as_str()]).unwrap();
     db.execute_batch(
-        "DROP TABLE IF EXISTS world_canvas_blobs; DROP TABLE IF EXISTS world_patch_staging; DROP TABLE IF EXISTS world_patches_idx; DROP TABLE IF EXISTS world_object_layers; DROP TABLE IF EXISTS world_layers_state; DROP TABLE IF EXISTS profile_prefs; DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=4)); INSERT INTO world_schema VALUES(4); PRAGMA user_version=4;",
+        "DROP TABLE IF EXISTS local_password_resets; DROP TABLE IF EXISTS local_credentials; DROP TABLE IF EXISTS world_canvas_blobs; DROP TABLE IF EXISTS world_patch_staging; DROP TABLE IF EXISTS world_patches_idx; DROP TABLE IF EXISTS world_object_layers; DROP TABLE IF EXISTS world_layers_state; DROP TABLE IF EXISTS profile_prefs; DROP TABLE world_checkpoints; DROP TABLE world_tours_idx; DROP TABLE world_media_idx; DROP TABLE world_strokes_idx; DROP TABLE world_devices; DROP TABLE world_meta; DROP TABLE world_schema; CREATE TABLE world_schema(version INTEGER NOT NULL CHECK(version=4)); INSERT INTO world_schema VALUES(4); PRAGMA user_version=4;",
     )
     .unwrap();
     drop(db);

@@ -41,10 +41,15 @@ struct Args {
     #[arg(long)]
     legacy_private_network: bool,
     /// Administrator: mint a single-use admission without starting the service.
-    #[arg(long, conflicts_with_all = ["backup_to", "restore_from", "revoke_profile", "admit_profile", "invalidate_restored_access"])]
+    #[arg(long, conflicts_with_all = ["backup_to", "restore_from", "create_password_reset", "revoke_profile", "admit_profile", "invalidate_restored_access"])]
     create_admission: bool,
     #[arg(long, default_value_t = 168)]
     admission_hours: u64,
+    /// Administrator: mint a single-use password-reset token for an existing local username or profile ID.
+    #[arg(long, conflicts_with_all = ["backup_to", "restore_from", "create_admission", "revoke_profile", "admit_profile", "invalidate_restored_access"])]
+    create_password_reset: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    reset_hours: u64,
     /// Administrator: revoke a stable profile and all its sessions/devices.
     #[arg(long, conflicts_with_all = ["backup_to", "restore_from", "admit_profile", "invalidate_restored_access"])]
     revoke_profile: Option<String>,
@@ -87,7 +92,12 @@ async fn run() -> photocraft_sync::Result<()> {
         return Ok(());
     }
     let quota = args.quota_mib.checked_mul(1024 * 1024).ok_or(photocraft_sync::Error::Invalid("quota"))?;
-    if args.create_admission || args.revoke_profile.is_some() || args.admit_profile.is_some() || args.invalidate_restored_access {
+    if args.create_admission
+        || args.create_password_reset.is_some()
+        || args.revoke_profile.is_some()
+        || args.admit_profile.is_some()
+        || args.invalidate_restored_access
+    {
         std::fs::create_dir_all(&args.data_dir)?;
         let _authority_lock = authority_lock(&args.data_dir)?;
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).map_err(|_| photocraft_sync::Error::Invalid("service clock"))?;
@@ -101,6 +111,14 @@ async fn run() -> photocraft_sync::Result<()> {
             let admission = store.identity_create_admission(lifetime, now)?;
             // This is the explicit administrator secret output, never a service log.
             println!("{}", serde_json::json!({"admission":admission,"expires_at_ms":now.saturating_add(lifetime)}));
+        } else if let Some(target) = args.create_password_reset {
+            let lifetime = args.reset_hours.checked_mul(60 * 60 * 1000).ok_or(photocraft_sync::Error::Invalid("password reset lifetime"))?;
+            let reset = store.identity_create_password_reset(&target, lifetime, now)?;
+            // This is the explicit administrator secret output, never a service log.
+            println!(
+                "{}",
+                serde_json::json!({"profile":reset.profile,"username":reset.username,"reset_token":reset.token(),"expires_at_ms":reset.expires_at_ms})
+            );
         } else if let Some(profile) = args.revoke_profile {
             store.identity_revoke_profile(photocraft_party::ParticipantId::new(&profile)?)?;
             println!("{}", serde_json::json!({"profile_revoked":true}));

@@ -99,6 +99,111 @@ fn simple(session: &mut Session, params: &Value, cancel: bool) -> Result<Value> 
         Err(error("Account actions require the native Windows app"))
     }
 }
+fn parse_endpoint(params: &Value) -> Result<&str> {
+    match params.get("endpoint") {
+        None => Ok("https://komaphone.tedsoftware.org"),
+        Some(Value::String(endpoint)) if !endpoint.is_empty() && endpoint.len() <= 2048 => Ok(endpoint),
+        _ => Err(error("Use a valid HTTPS service address")),
+    }
+}
+fn parse_local_username(params: &Value) -> Result<String> {
+    let raw = params.get("username").and_then(Value::as_str).ok_or_else(|| error("Enter a username"))?;
+    photocraft_room_client::local_auth::normalize_username(raw).map_err(|e| error(&e.to_string()))
+}
+fn parse_local_password<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
+    let raw = params.get(key).and_then(Value::as_str).ok_or_else(|| error("Enter a password"))?;
+    photocraft_room_client::local_auth::validate_password(raw).map_err(|e| error(&e.to_string()))?;
+    Ok(raw)
+}
+fn local_sign_in(session: &mut Session, params: &Value) -> Result<Value> {
+    fields(params, &["endpoint", "username", "password"], "account")?;
+    let endpoint = parse_endpoint(params)?;
+    let username = parse_local_username(params)?;
+    let password = parse_local_password(params, "password")?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let endpoint = photocraft_room_client::normalize_endpoint(endpoint).map_err(|_| error("Use a valid HTTPS service address"))?;
+        session.room_request(photocraft_room_client::ClientCommand::LocalSignIn { endpoint, username, password: password.to_owned() })?;
+        Ok(json!({"queued":true}))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (session, endpoint, username, password);
+        Err(error("Account sign-in requires the native Windows app"))
+    }
+}
+fn local_register(session: &mut Session, params: &Value) -> Result<Value> {
+    fields(params, &["endpoint", "username", "password", "display_name", "admission"], "account")?;
+    let endpoint = parse_endpoint(params)?;
+    let username = parse_local_username(params)?;
+    let password = parse_local_password(params, "password")?;
+    let label = params.get("display_name").and_then(Value::as_str).ok_or_else(|| error("Enter your display name"))?;
+    photocraft_party::validate_label(label, 96, false).map_err(|_| error("Enter a display name of at most 96 bytes"))?;
+    let admission = params
+        .get("admission")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty() && photocraft_party::protocol::validate_secret(text).is_ok())
+        .ok_or_else(|| error("Enter a valid private service invite code"))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let endpoint = photocraft_room_client::normalize_endpoint(endpoint).map_err(|_| error("Use a valid HTTPS service address"))?;
+        session.room_request(photocraft_room_client::ClientCommand::LocalRegister {
+            endpoint,
+            username,
+            password: password.to_owned(),
+            display_name: label.into(),
+            admission: admission.into(),
+        })?;
+        Ok(json!({"queued":true}))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (session, endpoint, username, password, label, admission);
+        Err(error("Account registration requires the native Windows app"))
+    }
+}
+fn local_reset_password(session: &mut Session, params: &Value) -> Result<Value> {
+    fields(params, &["endpoint", "username", "reset_token", "new_password"], "account")?;
+    let endpoint = parse_endpoint(params)?;
+    let username = parse_local_username(params)?;
+    let reset_token = params
+        .get("reset_token")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty() && photocraft_party::protocol::validate_secret(text).is_ok())
+        .ok_or_else(|| error("Enter a valid password reset code"))?;
+    let new_password = parse_local_password(params, "new_password")?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let endpoint = photocraft_room_client::normalize_endpoint(endpoint).map_err(|_| error("Use a valid HTTPS service address"))?;
+        session.room_request(photocraft_room_client::ClientCommand::LocalResetPassword {
+            endpoint,
+            username,
+            reset_token: reset_token.into(),
+            new_password: new_password.to_owned(),
+        })?;
+        Ok(json!({"queued":true}))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (session, endpoint, username, reset_token, new_password);
+        Err(error("Password reset requires the native Windows app"))
+    }
+}
+fn check_auth_config(session: &mut Session, params: &Value) -> Result<Value> {
+    fields(params, &["endpoint"], "account")?;
+    let endpoint = parse_endpoint(params)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let endpoint = photocraft_room_client::normalize_endpoint(endpoint).map_err(|_| error("Use a valid HTTPS service address"))?;
+        session.check_auth_config(endpoint)?;
+        Ok(json!({"queued":true}))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (session, endpoint);
+        Err(error("Account actions require the native Windows app"))
+    }
+}
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -119,6 +224,46 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r#"{"endpoint":string?,"display_name":string,"admission":secret?}"#,
             enabled: idle,
             run: sign_in,
+            journal: false,
+        },
+        CommandSpec {
+            id: "komaphone.account.localSignIn",
+            label: "Sign in with username",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"endpoint":string?,"username":string,"password":secret}"#,
+            enabled: idle,
+            run: local_sign_in,
+            journal: false,
+        },
+        CommandSpec {
+            id: "komaphone.account.localRegister",
+            label: "Create account with invite code",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"endpoint":string?,"username":string,"password":secret,"display_name":string,"admission":secret}"#,
+            enabled: idle,
+            run: local_register,
+            journal: false,
+        },
+        CommandSpec {
+            id: "komaphone.account.localResetPassword",
+            label: "Reset password with reset code",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"endpoint":string?,"username":string,"reset_token":secret,"new_password":secret}"#,
+            enabled: idle,
+            run: local_reset_password,
+            journal: false,
+        },
+        CommandSpec {
+            id: "komaphone.account.checkAuthConfig",
+            label: "Check service sign-in options",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"endpoint":string?}"#,
+            enabled: available,
+            run: check_auth_config,
             journal: false,
         },
         CommandSpec {
@@ -168,6 +313,22 @@ mod tests {
         }
         assert!(sign_in(&mut session, &json!({"display_name":"Test", "admission":"private-value"})).is_err());
         assert!(select(&mut session, &json!({"slot":"../other-account"})).is_err());
+        let secret_pw = "super-secret-password-99999";
+        let secret_tok = "1".repeat(64);
+        for (cmd, bad) in [
+            ("komaphone.account.localSignIn", json!({"username":"ab","password":secret_pw})),
+            ("komaphone.account.localSignIn", json!({"username":"alice","password":"short"})),
+            ("komaphone.account.localSignIn", json!({"username":"alice","password":secret_pw,"extra":1})),
+            ("komaphone.account.localRegister", json!({"username":"alice","password":secret_pw,"display_name":"Alice","admission":"not-hex"})),
+            ("komaphone.account.localRegister", json!({"username":"bad..name","password":secret_pw,"display_name":"Alice","admission":secret_tok})),
+            ("komaphone.account.localResetPassword", json!({"username":"alice","reset_token":"not-hex","new_password":secret_pw})),
+            ("komaphone.account.localResetPassword", json!({"username":"alice","reset_token":secret_tok,"new_password":"short"})),
+            ("komaphone.account.checkAuthConfig", json!({"endpoint":"ftp://invalid"})),
+        ] {
+            let err = session.execute(cmd, bad).unwrap_err().to_string();
+            assert!(!err.contains(secret_pw), "{cmd} error reflected password: {err}");
+            assert!(!err.contains(&secret_tok), "{cmd} error reflected secret token: {err}");
+        }
         assert!(session.journal.is_empty());
     }
 }
