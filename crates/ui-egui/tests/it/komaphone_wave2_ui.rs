@@ -520,7 +520,7 @@ fn setup_active_corpse_round(
         Phase::Drawing,
         round,
         members,
-        Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference }),
+        Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference, background: None }),
     );
     room.paused = paused;
     room.deadline_ms = Some(current_unix_ms().saturating_add(165_000));
@@ -764,7 +764,7 @@ fn auto_open_round_and_unsaved_solo_guard() {
                 Phase::Drawing,
                 0,
                 vec![MemberView { participant: maya.clone(), connected: true, ready: true }, MemberView { participant: alex, connected: true, ready: true }],
-                Some(AssignmentView { assignment: a0, submitted: false, reference: None }),
+                Some(AssignmentView { assignment: a0, submitted: false, reference: None, background: None }),
             );
             set_signed_in_profile(app, maya, true);
             app.session.rooms.status.room = Some(room);
@@ -802,7 +802,7 @@ fn auto_open_round_and_unsaved_solo_guard() {
     {
         let room = harness.state_mut().session.rooms.status.room.as_mut().expect("room");
         room.round = 1;
-        room.assignment = Some(AssignmentView { assignment: a1.clone(), submitted: false, reference: Some(Reference::Missing) });
+        room.assignment = Some(AssignmentView { assignment: a1.clone(), submitted: false, reference: Some(Reference::Missing), background: None });
     }
     // Evaluate lifecycle synchronously before the background local-project autosave completes.
     komaphone_game_view::sync_round_lifecycle(harness.state_mut(), 50.0);
@@ -1641,7 +1641,13 @@ fn batch6_visual_screenshots() {
                 Some(AssignmentView {
                     assignment: assignment.clone(),
                     submitted: false,
-                    reference: Some(Reference::Animation { image: prev_asset, note: "Bounce the ball along the blue arc!".into(), guide: Some(guide_asset) }),
+                    reference: Some(Reference::Animation {
+                        image: prev_asset,
+                        note: "Bounce the ball along the blue arc!".into(),
+                        guide: Some(guide_asset),
+                        foreground: None,
+                    }),
+                    background: None,
                 }),
             );
             room.deadline_ms = Some(current_unix_ms().saturating_add(142_000));

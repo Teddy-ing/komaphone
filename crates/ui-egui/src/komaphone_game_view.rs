@@ -756,8 +756,16 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
                     ui.label(RichText::new(format!("Round {round_num} is ready")).strong().color(tokens.text));
                     ui.label(RichText::new("Your open work stays safe.").color(tokens.text_dim));
                     let enabled = app.session.is_enabled("komaphone.room.openDraft");
+                    let disabled_reason = (!enabled).then(|| app.session.disabled_reason("komaphone.room.openDraft")).flatten();
                     let open_btn = ui.add_enabled(enabled, matte_primary_button(&tokens, &format!("Open Round {round_num}"), enabled));
                     remember(ui, "komaphone.room.openDraft", &open_btn);
+                    if let Some(reason) = disabled_reason.as_deref() {
+                        open_btn.clone().on_disabled_hover_text(reason);
+                        if reason.starts_with("Loading the inherited background") {
+                            ui.label(RichText::new(reason).color(tokens.text_dim));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    }
                     if open_btn.clicked() {
                         match app.run("komaphone.room.openDraft", json!({})) {
                             Ok(_) => {
@@ -918,15 +926,17 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
                 if let Some(actor) = app.session.rooms.status.profile.as_ref().map(|profile| profile.id) {
                     match room.mode {
                         Mode::Animation { .. } => {
-                            let (previous, incoming_guide) = match room.assignment.as_ref().and_then(|assignment| assignment.reference.as_ref()) {
-                                Some(Reference::Animation { image, guide, .. }) => {
+                            let (previous, incoming_guide, copy_ready) = match room.assignment.as_ref().and_then(|assignment| assignment.reference.as_ref()) {
+                                Some(Reference::Animation { image, guide, foreground, .. }) => {
                                     let prev = texture_or_decode(&mut app.session.rooms.media, ui.ctx(), image.hash);
                                     let inc = guide.as_ref().and_then(|g| texture_or_decode(&mut app.session.rooms.media, ui.ctx(), g.hash));
-                                    (prev, inc)
+                                    let copy_asset = foreground.as_ref().unwrap_or(image);
+                                    let ready = app.session.rooms.media.has_image(copy_asset.hash);
+                                    (prev, inc, ready)
                                 }
-                                _ => (None, None),
+                                _ => (None, None, false),
                             };
-                            let enabled = app.session.is_enabled("komaphone.animation.copyPrevious");
+                            let enabled = app.session.is_enabled("komaphone.animation.copyPrevious") && copy_ready;
                             if crate::komaphone_animation::reference(ui, &mut app.ui.rooms.animation, &room, actor, previous, incoming_guide, enabled) {
                                 run(app, "komaphone.animation.copyPrevious", json!({}));
                             }
@@ -1388,9 +1398,12 @@ pub fn overlay(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &crate::can
         return;
     }
     match reference.as_ref() {
-        Some(Reference::Animation { image, guide, .. }) => {
-            if let Some((tex, _)) = texture_or_decode(&mut app.session.rooms.media, painter.ctx(), image.hash) {
-                crate::komaphone_animation::onion_overlay(painter, &app.ui.rooms.animation, xf, tex);
+        Some(Reference::Animation { image, guide, foreground, .. }) => {
+            if app.ui.rooms.animation.onion_skin {
+                let onion_asset = foreground.as_ref().unwrap_or(image);
+                if let Some((tex, _)) = texture_or_decode(&mut app.session.rooms.media, painter.ctx(), onion_asset.hash) {
+                    crate::komaphone_animation::onion_overlay(painter, &app.ui.rooms.animation, xf, tex);
+                }
             }
             if app.ui.rooms.animation.guide_overlay
                 && let Some(guide_ref) = guide.as_ref()
@@ -1884,6 +1897,7 @@ mod tests {
                 assignment: Assignment { id: assignment, player: actor.id, project: ProjectId::new(&"5".repeat(32)).unwrap() },
                 submitted: false,
                 reference: None,
+                background: None,
             }),
         );
         app.ui.rooms.note = "Older preference snapshot".into();
@@ -1910,7 +1924,7 @@ mod tests {
             Phase::Drawing,
             0,
             vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
-            Some(AssignmentView { assignment: a0.clone(), submitted: false, reference: None }),
+            Some(AssignmentView { assignment: a0.clone(), submitted: false, reference: None, background: None }),
         );
         let (_dir, mut app) = setup_native_party_app(room, alice.clone());
         app.ui.rooms.open = true;
@@ -1944,7 +1958,7 @@ mod tests {
         let a1 = make_assignment(1, alice.id, 11);
         let r = app.session.rooms.status.room.as_mut().unwrap();
         r.round = 1;
-        r.assignment = Some(AssignmentView { assignment: a1.clone(), submitted: false, reference: Some(Reference::Missing) });
+        r.assignment = Some(AssignmentView { assignment: a1.clone(), submitted: false, reference: Some(Reference::Missing), background: None });
         sync_round_lifecycle(&mut app, 13.0);
         assert_eq!(app.ui.rooms.pending_round_guard, Some(a1.id));
         assert_eq!(app.ui.rooms.auto_opened_assignment, Some(a0.id));
@@ -1985,7 +1999,7 @@ mod tests {
             Phase::Drawing,
             0,
             vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
-            Some(AssignmentView { assignment: a0.clone(), submitted: false, reference: None }),
+            Some(AssignmentView { assignment: a0.clone(), submitted: false, reference: None, background: None }),
         );
         let (_dir, mut app) = setup_native_party_app(room, alice);
         app.session.open_room_draft().unwrap();
@@ -2089,7 +2103,7 @@ mod tests {
                 MemberView { participant: bob, connected: true, ready: true },
                 MemberView { participant: cara, connected: false, ready: true },
             ],
-            Some(AssignmentView { assignment: a1.clone(), submitted: false, reference: Some(Reference::Missing) }),
+            Some(AssignmentView { assignment: a1.clone(), submitted: false, reference: Some(Reference::Missing), background: None }),
         );
         room.deadline_ms = Some(current_unix_ms().unwrap_or(0).saturating_add(165_000));
         let (_dir, mut app) = setup_native_party_app(room, alice);
@@ -2175,7 +2189,7 @@ mod tests {
             Phase::Drawing,
             0,
             vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
-            Some(AssignmentView { assignment: a0, submitted: false, reference: None }),
+            Some(AssignmentView { assignment: a0, submitted: false, reference: None, background: None }),
         );
         let (_dir, mut app) = setup_native_party_app(room, alice);
         app.session.open_room_draft().unwrap();
@@ -2237,7 +2251,7 @@ mod tests {
                 MemberView { participant: bob, connected: true, ready: true },
                 MemberView { participant: cara, connected: false, ready: true },
             ],
-            Some(AssignmentView { assignment: a0, submitted: true, reference: None }),
+            Some(AssignmentView { assignment: a0, submitted: true, reference: None, background: None }),
         );
         room.paused = Some(PauseReason::Disconnected);
         let (_dir, mut app) = setup_native_party_app(room, alice);
@@ -2410,7 +2424,8 @@ mod tests {
             Some(AssignmentView {
                 assignment: a1.clone(),
                 submitted: false,
-                reference: Some(Reference::Animation { image: prev_asset, note: "Go right".into(), guide: Some(guide_asset) }),
+                reference: Some(Reference::Animation { image: prev_asset, note: "Go right".into(), guide: Some(guide_asset), foreground: None }),
+                background: None,
             }),
         );
         room.deadline_ms = Some(current_unix_ms().unwrap_or(0).saturating_add(25_000));
@@ -2467,6 +2482,7 @@ mod tests {
                 assignment: a1.clone(),
                 submitted: false,
                 reference: Some(Reference::Seam { image: seam, width: 1024, height: 24, source_height: Some(768) }),
+                background: None,
             }),
         );
         let (_dir, mut app) = setup_native_party_app(room, alice.clone());
@@ -2534,7 +2550,7 @@ mod tests {
             Phase::Drawing,
             0,
             vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
-            Some(AssignmentView { assignment: a0, submitted: false, reference: None }),
+            Some(AssignmentView { assignment: a0, submitted: false, reference: None, background: None }),
         );
         let (_dir, mut app) = setup_native_party_app(room.clone(), alice);
         app.ui.komaphone.enabled = true;
@@ -2609,8 +2625,13 @@ mod tests {
             (0..8).map(|i| MemberView { participant: make_participant(i, &format!("LongPlayerName{i}")), connected: i == 0, ready: true }).collect();
         let actor = members[0].participant.clone();
         let a0 = make_assignment(0, actor.id, 83);
-        let mut room =
-            make_room(Mode::Animation { rotations: 2 }, Phase::Drawing, 0, members, Some(AssignmentView { assignment: a0, submitted: false, reference: None }));
+        let mut room = make_room(
+            Mode::Animation { rotations: 2 },
+            Phase::Drawing,
+            0,
+            members,
+            Some(AssignmentView { assignment: a0, submitted: false, reference: None, background: None }),
+        );
         room.paused = Some(PauseReason::Disconnected);
         let (_dir, mut app) = setup_native_party_app(room, actor);
         app.custom_titlebar = true;
@@ -2645,7 +2666,7 @@ mod tests {
             Phase::Drawing,
             0,
             vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
-            Some(AssignmentView { assignment: a0, submitted: false, reference: None }),
+            Some(AssignmentView { assignment: a0, submitted: false, reference: None, background: None }),
         );
         let (_dir, mut app) = setup_native_party_app(room, alice);
         app.session.open_room_draft().unwrap();
@@ -2851,6 +2872,112 @@ mod tests {
         let (_, size) = texture_or_decode(&mut app.session.rooms.media, &ctx, evicted).expect("evicted frame must lazily re-decode");
         assert_eq!(size, vec2(ANIMATION_WIDTH as f32, ANIMATION_HEIGHT as f32));
         assert!(cached_hashes(&ctx).len() <= MAX_GPU_PARTY_TEXTURES);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn animation_onion_skin_and_copy_ready_prefer_foreground_with_legacy_fallback() {
+        use std::io::Write;
+        fn png_chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        fn solid(seed: u8, px: [u8; 4]) -> (photocraft_engine::party::AssetRef, std::sync::Arc<Vec<u8>>) {
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&ANIMATION_WIDTH.to_be_bytes());
+            ihdr.extend_from_slice(&ANIMATION_HEIGHT.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let mut row = Vec::with_capacity(1 + (ANIMATION_WIDTH as usize) * 4);
+            row.push(0);
+            for _ in 0..ANIMATION_WIDTH {
+                row.extend_from_slice(&px);
+            }
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            for _ in 0..ANIMATION_HEIGHT {
+                enc.write_all(&row).unwrap();
+            }
+            let idat = enc.finish().unwrap();
+            let mut out = Vec::from(*b"\x89PNG\r\n\x1a\n");
+            png_chunk(b"IHDR", &ihdr, &mut out);
+            png_chunk(b"IDAT", &idat, &mut out);
+            png_chunk(b"IEND", &[], &mut out);
+            let hash = AssetHash::new(&format!("{seed:064x}")).unwrap();
+            (photocraft_engine::party::AssetRef { hash, bytes: out.len() as u64 }, std::sync::Arc::new(out))
+        }
+        let members: Vec<MemberView> =
+            (0..2).map(|i| MemberView { participant: make_participant(i, &format!("P{i}")), connected: true, ready: true }).collect();
+        let actor = members[1].participant.clone();
+        let a1 = make_assignment(1, actor.id, 71);
+        let (img_ref, img_bytes) = solid(0x11, [100, 100, 100, 255]);
+        let (fg_ref, fg_bytes) = solid(0x22, [250, 40, 40, 128]);
+        let room = make_room(
+            Mode::Animation { rotations: 1 },
+            Phase::Drawing,
+            1,
+            members,
+            Some(AssignmentView {
+                assignment: a1,
+                submitted: false,
+                reference: Some(Reference::Animation { image: img_ref, note: String::new(), guide: None, foreground: Some(fg_ref) }),
+                background: None,
+            }),
+        );
+        let room_id = room.id;
+        let (_dir, mut app) = setup_native_party_app(room, actor);
+        app.session.open_room_draft().unwrap();
+        app.session.flush_local_projects(std::time::Duration::from_secs(20)).unwrap();
+        app.ui.rooms.animation.onion_skin = true;
+        // Only composite `image` arrived so far; `foreground` has NOT arrived yet.
+        app.session.rooms.media.accept(&app.session.rooms.status, room_id, img_ref, img_bytes).unwrap();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let xf = crate::canvas::ViewXform { rect: screen, zoom: 1.0, center: [768.0, 512.0], flip: false, rotation: 0.0, aspect: 1.0 };
+        let run_overlay = |app: &mut PhotocraftApp| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("test-onion")));
+                overlay(app, &painter, &xf, None);
+            });
+            out.textures_delta.clear();
+        };
+        // Onion skin must NOT decode/flash composite `image` while `foreground` is still missing.
+        run_overlay(&mut app);
+        assert!(texture(&ctx, fg_ref.hash).is_none());
+        assert!(texture(&ctx, img_ref.hash).is_none());
+
+        // Deliver `foreground`: onion skin decodes `fg_ref` (still not `img_ref`).
+        app.session.rooms.media.accept(&app.session.rooms.status, room_id, fg_ref, fg_bytes).unwrap();
+        run_overlay(&mut app);
+        assert!(texture(&ctx, fg_ref.hash).is_some());
+        assert!(texture(&ctx, img_ref.hash).is_none());
+
+        // Legacy fallback (`foreground: None`): onion skin decodes `img_ref`.
+        if let Some(Reference::Animation { foreground, .. }) = app.session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap().reference.as_mut() {
+            *foreground = None;
+        }
+        run_overlay(&mut app);
+        assert!(texture(&ctx, img_ref.hash).is_some());
+
+        // Skipped previous round (`Reference::Missing`) with carried-forward background surfaces dedicated copy.
+        let bg_ref = photocraft_engine::party::AssetRef { hash: AssetHash::new(&format!("{:064x}", 0x33)).unwrap(), bytes: 128 };
+        {
+            let a = app.session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap();
+            a.reference = Some(Reference::Missing);
+            a.background = Some(bg_ref);
+        }
+        app.ui.rooms.ref_drawer_open = true;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            reference_panel(&mut app, ui);
+        });
+        let texts = collect_shape_texts(&out.shapes);
+        out.textures_delta.clear();
+        assert!(texts.iter().any(|t| t.contains("carried-forward background")), "expected carried-forward background copy on skipped round: {texts:?}");
     }
 }
 

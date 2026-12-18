@@ -171,6 +171,8 @@ pub enum Reference {
         note: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guide: Option<AssetRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<AssetRef>,
     },
     /// A separately derived asset, never the full previous segment.
     Seam {
@@ -188,6 +190,10 @@ pub struct AssignmentView {
     pub assignment: Assignment,
     pub submitted: bool,
     pub reference: Option<Reference>,
+    /// Inherited persistent Animation background from the most recent submitted round in this chain
+    /// (carries forward across skipped/missing rounds; `None` on round 0, Corpse, or blank background).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<AssetRef>,
 }
 
 #[allow(clippy::large_enum_variant)] // Artwork is the common variant in a bounded reveal list (<= MAX_ASSIGNMENTS entries).
@@ -317,6 +323,66 @@ impl Room {
             }
         }
         guides
+    }
+    /// Returns the persistent Animation background carried into `assignment` from the most recent
+    /// submitted (non-missing) earlier round in the same chain, or `None` on round 0, Corpse,
+    /// all-missing predecessors, or when that most recent submitted frame left the background blank.
+    pub fn inherited_background_for_assignment(&self, assignment: AssignmentId) -> Option<AssetRef> {
+        if !matches!(self.state.mode, Mode::Animation { .. }) || assignment.round == 0 || self.state.game != Some(assignment.game) {
+            return None;
+        }
+        for round in (0..assignment.round).rev() {
+            if let Some(Entry::Submitted { value, .. }) = self.entry(AssignmentId { round, ..assignment }) {
+                return value.background;
+            }
+        }
+        None
+    }
+    /// Animation `background` and `foreground` layer assets required while an active round is in
+    /// progress: current round's already-submitted `background`/`foreground`, immediately preceding
+    /// round's `foreground`, and each chain's most recent submitted `background` before `round`
+    /// (surviving skipped/missing rounds). Empty in `Reveal`, `Archived`, `Lobby`, and Corpse.
+    pub fn active_layer_assets(&self) -> Vec<AssetRef> {
+        if !matches!(self.state.mode, Mode::Animation { .. }) || !matches!(self.phase(), Phase::Drawing | Phase::Transfer) {
+            return Vec::new();
+        }
+        let current = self.state.round;
+        let mut seen = BTreeSet::new();
+        let mut assets = Vec::new();
+        let mut push = |asset: AssetRef| {
+            if seen.insert((asset.hash, asset.bytes)) {
+                assets.push(asset);
+            }
+        };
+        for entry in &self.state.entries {
+            if let Entry::Submitted { value, .. } = entry {
+                if value.assignment.round == current {
+                    if let Some(bg) = value.background {
+                        push(bg);
+                    }
+                    if let Some(fg) = value.foreground {
+                        push(fg);
+                    }
+                } else if current > 0
+                    && value.assignment.round == current - 1
+                    && let Some(fg) = value.foreground
+                {
+                    push(fg);
+                }
+            }
+        }
+        if current > 0
+            && let Some(game) = self.state.game
+        {
+            for chain in 0..self.state.members.len() {
+                if let Ok(chain) = u8::try_from(chain)
+                    && let Some(bg) = self.inherited_background_for_assignment(AssignmentId { game, chain, round: current })
+                {
+                    push(bg);
+                }
+            }
+        }
+        assets
     }
     pub fn is_kicked(&self, participant: ParticipantId) -> bool {
         self.state.kicked.iter().any(|entry| entry.participant == participant)
@@ -539,6 +605,7 @@ impl Room {
                 submission.resolved_extent(self.state.mode)?;
                 let rounds = self.state.mode.rounds(self.state.members.len())?;
                 validate_submission_guide(self.state.mode, rounds, &submission)?;
+                validate_submission_animation_layers(self.state.mode, &submission)?;
                 if self.phase() == Phase::Transfer && !self.state.frozen.iter().any(|frozen| frozen == &submission) {
                     return Err(Error::Conflict);
                 }
@@ -567,6 +634,7 @@ impl Room {
                 submission.resolved_extent(self.state.mode)?;
                 let rounds = self.state.mode.rounds(self.state.members.len())?;
                 validate_submission_guide(self.state.mode, rounds, &submission)?;
+                validate_submission_animation_layers(self.state.mode, &submission)?;
                 let assignment = self.current_assignment(actor)?;
                 if submission.assignment != assignment.id || submission.author != actor || submission.project != assignment.project {
                     return Err(Error::Unauthorized);
@@ -742,7 +810,9 @@ impl Room {
                 let previous = AssignmentId { round: assignment.id.round - 1, ..assignment.id };
                 Some(match self.entry(previous) {
                     Some(Entry::Submitted { value, .. }) => match self.state.mode {
-                        Mode::Animation { .. } => Reference::Animation { image: value.image, note: value.note.clone(), guide: value.guide },
+                        Mode::Animation { .. } => {
+                            Reference::Animation { image: value.image, note: value.note.clone(), guide: value.guide, foreground: value.foreground }
+                        }
                         Mode::ExquisiteCorpse => Reference::Seam {
                             image: value.seam.ok_or(Error::Invalid("missing derived seam"))?,
                             width: CORPSE_WIDTH,
@@ -753,7 +823,8 @@ impl Room {
                     _ => Reference::Missing,
                 })
             };
-            Some(AssignmentView { submitted: self.entry(assignment.id).is_some(), assignment, reference })
+            let background = self.inherited_background_for_assignment(assignment.id);
+            Some(AssignmentView { submitted: self.entry(assignment.id).is_some(), assignment, reference, background })
         } else {
             None
         };
@@ -815,8 +886,13 @@ impl Room {
             return false;
         };
         if let Some(assignment) = &view.assignment {
+            if assignment.background.is_some_and(|asset| asset.hash == hash) {
+                return true;
+            }
             if assignment.reference.as_ref().is_some_and(|reference| match reference {
-                Reference::Animation { image, guide, .. } => image.hash == hash || guide.is_some_and(|asset| asset.hash == hash),
+                Reference::Animation { image, guide, foreground, .. } => {
+                    image.hash == hash || guide.is_some_and(|asset| asset.hash == hash) || foreground.is_some_and(|asset| asset.hash == hash)
+                }
                 Reference::Seam { image, .. } => image.hash == hash,
                 Reference::Missing => false,
             }) {
@@ -928,6 +1004,7 @@ impl Room {
             frozen.validate()?;
             frozen.resolved_extent(state.mode)?;
             validate_submission_guide(state.mode, rounds, frozen)?;
+            validate_submission_animation_layers(state.mode, frozen)?;
             let assignment = self.current_assignment(frozen.author)?;
             if frozen.assignment != assignment.id || frozen.project != assignment.project || !frozen_assignments.insert(frozen.assignment) {
                 return Err(Error::Invalid("frozen manifest ownership"));
@@ -949,6 +1026,7 @@ impl Room {
                     value.validate()?;
                     value.resolved_extent(state.mode)?;
                     validate_submission_guide(state.mode, rounds, value)?;
+                    validate_submission_animation_layers(state.mode, value)?;
                     if value.author != assignment.player
                         || id.round > state.round
                         || value.project != assignment.project
@@ -1103,6 +1181,13 @@ fn validate_submission_guide(mode: Mode, rounds: u8, submission: &Submission) ->
     Ok(())
 }
 
+fn validate_submission_animation_layers(mode: Mode, submission: &Submission) -> Result<()> {
+    if (submission.background.is_some() || submission.foreground.is_some()) && !matches!(mode, Mode::Animation { .. }) {
+        return Err(Error::Invalid("background and foreground assets are only permitted in animation mode"));
+    }
+    Ok(())
+}
+
 fn submission_has_asset(submission: &Submission, hash: AssetHash) -> bool {
     submission.image.hash == hash
         || submission.checkpoint.asset.hash == hash
@@ -1110,4 +1195,6 @@ fn submission_has_asset(submission: &Submission, hash: AssetHash) -> bool {
         || submission.assets.iter().any(|asset| asset.hash == hash)
         || submission.seam.is_some_and(|asset| asset.hash == hash)
         || submission.guide.is_some_and(|asset| asset.hash == hash)
+        || submission.background.is_some_and(|asset| asset.hash == hash)
+        || submission.foreground.is_some_and(|asset| asset.hash == hash)
 }

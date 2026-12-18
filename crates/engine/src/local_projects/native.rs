@@ -9,12 +9,19 @@ use photocraft_party::contracts::{EventId, ProjectId};
 use super::{LocalStatus, PendingSave, Session};
 use crate::{EngineError, Result};
 
+pub(super) struct OpenAssignedRequest {
+    pub(super) project: ProjectId,
+    pub(super) mode: photocraft_party::Mode,
+    pub(super) required_background: Option<photocraft_party::AssetRef>,
+    pub(super) background_png: Option<(photocraft_party::AssetRef, std::sync::Arc<Vec<u8>>)>,
+}
+
 pub(super) enum Request {
     Save { save: Box<SaveRequest>, dedup_existing: bool, exclude_projects: Vec<ProjectId> },
     SaveGuide { project: ProjectId, revision: u64, png: Vec<u8> },
     List,
     Open(ProjectId),
-    OpenAssigned { project: ProjectId, mode: photocraft_party::Mode },
+    OpenAssigned(Box<OpenAssignedRequest>),
     PrepareRoom(Box<crate::rooms::drafts::PrepareRequest>),
     PruneClosed(Vec<ProjectId>),
 }
@@ -108,8 +115,17 @@ impl Worker {
                                     .map(|draft| OpenedDraft { draft, guide: None, guide_warning: None })
                                     .map_err(|e| Failure::local(e.to_string())),
                             )),
-                            Request::OpenAssigned { project, mode } => {
-                                let opened = crate::rooms::drafts::open(store, *project, *mode).map_err(Failure::local).map(|draft| {
+                            Request::OpenAssigned(open) => {
+                                let OpenAssignedRequest { project, mode, required_background, background_png } = open.as_ref();
+                                let opened = crate::rooms::drafts::open_with_background(
+                                    store,
+                                    *project,
+                                    *mode,
+                                    *required_background,
+                                    background_png.as_ref().map(|(asset, bytes)| (*asset, bytes.as_slice())),
+                                )
+                                .map_err(Failure::local)
+                                .map(|draft| {
                                     let (guide, guide_warning) = if matches!(mode, photocraft_party::Mode::Animation { .. }) {
                                         match store.load_guide(*project) {
                                             Ok(bytes) => (bytes, None),
@@ -140,7 +156,7 @@ impl Worker {
                         Request::SaveGuide { project, revision, .. } => Response::GuideSaved(Err((project, revision, error))),
                         Request::List => Response::Listed(Err(error)),
                         Request::Open(_) => Response::Opened(Box::new(Err(Failure::global(error)))),
-                        Request::OpenAssigned { .. } => Response::Opened(Box::new(Err(Failure::global(error)))),
+                        Request::OpenAssigned(_) => Response::Opened(Box::new(Err(Failure::global(error)))),
                         Request::PrepareRoom(_) => Response::Prepared(Box::new(Err(error))),
                         Request::PruneClosed(_) => Response::Pruned(Vec::new()),
                     });
@@ -342,6 +358,7 @@ impl Session {
                 self.local_projects.writing = false;
                 match result {
                     Ok((ack, dedup_elapsed_ms)) => {
+                        self.local_projects.opened_projects.insert(ack.project);
                         self.gallery.thumbnails.remove(&(ack.project, true));
                         if let Some(pending) = self.local_projects.pending.take() {
                             let exact_new = ack.project == pending.request.project
@@ -391,6 +408,7 @@ impl Session {
                 match *result {
                     Ok(opened) => {
                         let project = opened.draft.info.project;
+                        self.local_projects.opened_projects.insert(project);
                         self.install_local_draft(opened.draft);
                         self.attach_loaded_animation_guide(project, opened.guide);
                         if let Some(warning) = opened.guide_warning {
@@ -409,6 +427,7 @@ impl Session {
             Response::Pruned(deleted) => {
                 self.local_projects.pruning = false;
                 if !deleted.is_empty() {
+                    self.local_projects.opened_projects.retain(|project| !deleted.contains(project));
                     self.local_projects.drafts.retain(|draft| !deleted.contains(&draft.project));
                     self.gallery.items.retain(|item| !(item.draft && deleted.contains(&item.id)));
                     for project in &deleted {

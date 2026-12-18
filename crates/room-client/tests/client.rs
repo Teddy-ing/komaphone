@@ -439,7 +439,7 @@ fn transfer_freeze_is_prepended_once_and_survives_client_restart() {
         player: profile.id,
         project: ProjectId::new(&"c".repeat(32)).unwrap(),
     };
-    view.assignment = Some(AssignmentView { assignment: assigned.clone(), submitted: false, reference: None });
+    view.assignment = Some(AssignmentView { assignment: assigned.clone(), submitted: false, reference: None, background: None });
     let checkpoint_asset = AssetRef { hash: AssetHash::new(&"d".repeat(64)).unwrap(), bytes: 4 };
     let image = AssetRef { hash: AssetHash::new(&"e".repeat(64)).unwrap(), bytes: 4 };
     let checkpoint = CheckpointRef { id: CheckpointId::new(&"f".repeat(32)).unwrap(), asset: checkpoint_asset };
@@ -464,6 +464,8 @@ fn transfer_freeze_is_prepended_once_and_survives_client_restart() {
         seam: None,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     };
     store.update_poll(view.clone()).unwrap();
     let pin = photocraft_room_client::FreezePin { room: view.id, epoch: view.epoch, assignment: assigned.id, project: assigned.project, revision: 2 };

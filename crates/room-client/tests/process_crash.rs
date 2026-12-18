@@ -53,7 +53,7 @@ fn process_child() {
         };
         view.phase = Phase::Transfer;
         view.epoch = 2;
-        view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None });
+        view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None, background: None });
         let pin = photocraft_room_client::FreezePin { room: view.id, epoch: view.epoch, assignment: assignment.id, project: assignment.project, revision: 1 };
         store.update_poll(view).unwrap();
         store.pin_freeze(pin.clone()).unwrap();

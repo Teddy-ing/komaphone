@@ -71,6 +71,7 @@ fn active_corpse_room(actor: &Participant, project: ProjectId, round: u8, phase:
                     source_height: None,
                 })
             },
+            background: None,
         }),
         reveal: vec![],
     }
@@ -310,6 +311,8 @@ fn build_prepared_submission(
         seam: Some(seam_asset),
         extent: Some(ImageExtent { width: WIDTH, height: target_height }),
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 

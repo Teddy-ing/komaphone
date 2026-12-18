@@ -258,6 +258,8 @@ fn run_party_game_and_archive(store: &mut Store) -> (RoomId, GameId) {
                 seam: None,
                 extent: Some(ImageExtent { width, height }),
                 guide: None,
+                background: None,
+                foreground: None,
             };
             do_action(store, actor, RoomAction::Submit { epoch: view.epoch, submission });
         }

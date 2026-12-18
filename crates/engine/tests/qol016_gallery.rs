@@ -401,6 +401,7 @@ fn new_gallery_commands_reject_invalid_params_and_active_party_drawings() {
             assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 0 }, player: p1.id, project: assign_proj },
             submitted: false,
             reference: None,
+            background: None,
         }),
         reveal: vec![],
     });

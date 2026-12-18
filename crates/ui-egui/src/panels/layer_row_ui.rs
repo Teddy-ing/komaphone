@@ -137,6 +137,13 @@ pub fn truncated(painter: &Painter, text: &str, font: FontId, color: egui::Color
     Some(layout(text, true))
 }
 
+/// Display toggles for [`indicators_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct IndicatorState {
+    pub fx_open: bool,
+    pub pinned_bg: bool,
+}
+
 /// Paint `l`'s right-hand indicators in `row` and handle the effects triangle. Returns the
 /// name's right limit, the indicator rects, and whether the triangle was clicked this frame (so
 /// the row doesn't also treat the click as a selection).
@@ -149,8 +156,22 @@ pub fn indicators(
     fx_open: bool,
     actions: &mut Vec<(String, Value)>,
 ) -> (f32, Vec<(Indicator, Rect)>, bool) {
+    indicators_with(ui, painter, row, name_left, l, IndicatorState { fx_open, pinned_bg: false }, actions)
+}
+
+/// Variant of [`indicators`] that displays the pinned Animation Background's editable lock toggle.
+pub fn indicators_with(
+    ui: &egui::Ui,
+    painter: &Painter,
+    row: Rect,
+    name_left: f32,
+    l: &Layer,
+    state: IndicatorState,
+    actions: &mut Vec<(String, Value)>,
+) -> (f32, Vec<(Indicator, Rect)>, bool) {
+    let IndicatorState { fx_open, pinned_bg } = state;
     let t = Tokens::get(ui.ctx());
-    let locked = l.locks.any();
+    let locked = if pinned_bg { l.locks.all || l.locks.pixels } else { l.locks.any() };
     let fx_font = theme::semibold(11.0);
     let blend_font = FontId::proportional(10.5);
     let has_fx = !l.effects.items.is_empty();
@@ -163,7 +184,7 @@ pub fn indicators(
     if unsupported.is_some() {
         items.push((Indicator::Unsupported, ICON_W));
     }
-    if locked {
+    if pinned_bg || locked {
         items.push((Indicator::Lock, ICON_W));
     }
     if has_fx || has_smart {
@@ -192,7 +213,16 @@ pub fn indicators(
                 let tip = crate::i18n::fmt(tl!("Not rendered: this adjustment ({key}) is kept as imported."), &[("key", key)]);
                 ui.interact(r, ui.scope_id().with(("row-unsupported", l.id.0)), Sense::hover()).on_hover_text(tip);
             }
-            Indicator::Lock => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "lock", 12.0, t.text_faint),
+            Indicator::Lock => {
+                let (icon, color) = if pinned_bg && !locked {
+                    ("lock-open", t.text_faint)
+                } else if pinned_bg {
+                    ("lock", t.text_dim)
+                } else {
+                    ("lock", t.text_faint)
+                };
+                icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), icon, 12.0, color);
+            }
             Indicator::Link => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "link-2", 12.0, t.text_faint),
             Indicator::Fx => {
                 if let Some(g) = fx_galley.clone() {

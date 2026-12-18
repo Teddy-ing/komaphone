@@ -1,5 +1,5 @@
 use super::layer_drag::{MaskDrag, fx_drop, layer_drag_and_drop, mask_drag_key, start_fx_drag, starts_mask_drag};
-use super::layers::simple_lock_toggle;
+use super::layers::{pinned_background_lock_toggle, simple_lock_toggle};
 use super::{
     Color32, CornerRadius, Layer, LayerContent, PhotocraftApp, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, Value, icons, json, pos2, theme, vec2, widgets,
 };
@@ -208,7 +208,9 @@ pub(super) fn layer_row(
     paint_target_brackets(app, &painter, &t, &rc);
     // Right-hand indicators first; the name gets what is left and ends in "…" (#144).
     let fx_open = app.session.active().is_none_or(|d| !d.fx_collapsed.contains(&l.id));
-    let (name_right, indicators, fx_toggled) = crate::layer_row_ui::indicators(ui, &painter, rect, x, l, fx_open, actions);
+    let pinned_bg = doc.is_background(l.id) && app.session.is_pinned_animation_background(l.id);
+    let (name_right, indicators, fx_toggled) =
+        crate::layer_row_ui::indicators_with(ui, &painter, rect, x, l, crate::layer_row_ui::IndicatorState { fx_open, pinned_bg }, actions);
     // Dragging the fx badge drags all the layer's effects, not the layer (Photoshop). Like the eye,
     // it takes the drag from the row; clicks still reach the row.
     if editable
@@ -218,20 +220,9 @@ pub(super) fn layer_row(
         start_fx_drag(ctx, l.id, None);
     }
     // Clicking the lock icon unlocks the layer, and makes the Background a normal one (Photoshop,
-    // #4723). It takes the click from the row, so the row isn't selected.
+    // #4723). On the pinned Animation Background it toggles local edit locking instead.
     if let Some(&(_, lock)) = indicators.iter().find(|(k, _)| *k == crate::layer_row_ui::Indicator::Lock) {
-        let lock_resp = ui.interact(lock, ui.scope_id().with(("row-lock", l.id.0)), Sense::click());
-        if lock_resp.clicked() {
-            if let Some(reason) = &room_refusal {
-                app.ui.status = reason.clone();
-                app.ui.status_error = true;
-            } else {
-                actions.push(simple_lock_toggle(doc.is_background(l.id), l, &json!({"layer": l.id.0})));
-            }
-        }
-        if let Some(reason) = &room_refusal {
-            lock_resp.on_hover_text(reason);
-        }
+        handle_row_lock_click(app, ui, &rc, lock, pinned_bg, room_refusal.as_deref(), actions);
     }
     let name_rect = paint_row_name(&painter, &t, &rc, x, name_right);
     crate::layer_row_ui::record(
@@ -488,6 +479,37 @@ fn select_row_on_click(app: &mut PhotocraftApp, ui: &egui::Ui, rc: &RowCtx<'_>, 
     }
 }
 
+/// Clicking the row lock icon toggles local edit locking for the pinned Animation Background,
+/// or unlocks / converts a regular (or non-Animation Background) layer.
+fn handle_row_lock_click(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    rc: &RowCtx<'_>,
+    lock: Rect,
+    pinned_bg: bool,
+    room_refusal: Option<&str>,
+    actions: &mut Vec<(String, Value)>,
+) {
+    let (l, doc) = (rc.l, rc.doc);
+    let lock_resp = ui.interact(lock, ui.scope_id().with(("row-lock", l.id.0)), Sense::click());
+    if lock_resp.clicked() {
+        if let Some(reason) = room_refusal {
+            app.ui.status = reason.to_owned();
+            app.ui.status_error = true;
+        } else if pinned_bg {
+            actions.push(pinned_background_lock_toggle(l));
+        } else {
+            actions.push(simple_lock_toggle(doc.is_background(l.id), l, &json!({"layer": l.id.0})));
+        }
+    }
+    if let Some(reason) = room_refusal {
+        lock_resp.on_hover_text(reason);
+    } else if pinned_bg {
+        let tip = if l.locks.all || l.locks.pixels { "Unlock Background layer for editing" } else { "Lock Background layer against edits" };
+        lock_resp.on_hover_text(tip);
+    }
+}
+
 /// Double-click: rename, un-background, open the thumbnail's settings or the row's Layer Style.
 fn handle_row_double_click(app: &mut PhotocraftApp, ctx: &egui::Context, rc: &RowCtx<'_>, name_rect: Option<Rect>, actions: &mut Vec<(String, Value)>) {
     let (l, doc, resp, masks, ts, thumb, rect) = (rc.l, rc.doc, rc.resp, rc.masks, rc.ts, rc.thumb, rc.rect);
@@ -500,7 +522,9 @@ fn handle_row_double_click(app: &mut PhotocraftApp, ctx: &egui::Context, rc: &Ro
         let pos = resp.interact_pointer_pos();
         let on = |r: Rect| pos.is_some_and(|p| r.expand(2.0).contains(p));
         if crate::doc_props_ui::is_background(doc, l) {
-            actions.push(("layer.new.layerFromBackground".into(), json!({})));
+            if !app.session.is_pinned_animation_background(l.id) {
+                actions.push(("layer.new.layerFromBackground".into(), json!({})));
+            }
         } else if name_rect.is_some_and(|n| on(Rect::from_x_y_ranges(n.x_range(), rect.y_range()))) {
             if let Some(done) = crate::layer_row_ui::start_rename(ctx, l.id.0, &l.name) {
                 // One rename at a time: starting this one commits any other (#314).

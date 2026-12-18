@@ -54,6 +54,8 @@ fn fixture() -> (ReplayArtifact, Submission) {
         seam: None,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     };
     (artifact, submission)
 }

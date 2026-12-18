@@ -296,6 +296,8 @@ fn minimal_submission_for_document(
         seam,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 
@@ -667,6 +669,8 @@ fn small_drawings_and_historical_full_history_bundles_remain_compatible() {
         seam: Some(seam_asset),
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     };
     assert_matches_live_k7_service_validation(&room, &hist_sub, &objects);
     room.apply(host.id, room.revision(), 1, Action::Submit { epoch: room.epoch(), submission: hist_sub }).unwrap();

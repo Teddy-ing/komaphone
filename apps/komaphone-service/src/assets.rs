@@ -7,14 +7,14 @@ use image::{ImageDecoder, ImageEncoder, ImageReader};
 use photocraft_party::protocol::{CHUNK_BYTES, RpcResponse};
 use photocraft_party::room::Room;
 use photocraft_party::{
-    ANIMATION_HEIGHT, ANIMATION_WIDTH, AssetHash, AssetRef, CORPSE_SEAM_HEIGHT, Error as DomainError, ImageExtent, MAX_ASSET_BYTES, MAX_ASSETS,
-    MAX_ASSIGNMENTS, MAX_GUIDE_BYTES, MAX_PROJECT_BYTES, Mode, ParticipantId, RoomId, Submission,
+    ANIMATION_HEIGHT, ANIMATION_WIDTH, AssetHash, AssetRef, CORPSE_SEAM_HEIGHT, Error as DomainError, ImageExtent, MAX_ANIMATION_LAYER_BYTES, MAX_ASSET_BYTES,
+    MAX_ASSETS, MAX_ASSIGNMENTS, MAX_GUIDE_BYTES, MAX_PROJECT_BYTES, Mode, ParticipantId, RoomId, Submission,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
-const MAX_ROOM_OBJECTS: u64 = (MAX_ASSIGNMENTS * (MAX_ASSETS + 1)) as u64;
+const MAX_ROOM_OBJECTS: u64 = (MAX_ASSIGNMENTS * (MAX_ASSETS + 3)) as u64;
 const MAX_STORE_OBJECTS: usize = 262_144;
 const MAX_GUIDE_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -140,7 +140,7 @@ pub(crate) fn verify_store(tx: &Transaction<'_>) -> Result<()> {
 /// removed. Frozen transfer manifests are deliberately excluded: they may still
 /// be waiting for upload and are not accepted submissions.
 pub(crate) fn verify_room_dependencies(tx: &Transaction<'_>, room: &Room) -> Result<()> {
-    for asset in room.submitted_assets().chain(room.active_guide_assets()) {
+    for asset in room.submitted_assets().chain(room.active_guide_assets()).chain(room.active_layer_assets()) {
         let (_, bytes) = object_id(tx, room.id(), asset.hash)?;
         if bytes != asset.bytes {
             return Err(Error::Storage);
@@ -240,43 +240,85 @@ pub(crate) fn validate_submission(tx: &Transaction<'_>, room: &Room, submission:
         }
     }
     if let Some(guide) = submission.guide {
-        validate_guide(tx, room.id(), submission.author, guide)?;
+        validate_animation_png(tx, room.id(), submission.author, guide, false, None, &GUIDE_PNG_SPEC)?;
+    }
+    let verified_image = (width == ANIMATION_WIDTH && height == ANIMATION_HEIGHT).then_some(submission.image.hash);
+    if let Some(background) = submission.background {
+        let inherited =
+            room.can_fetch(submission.author, background.hash) && room.inherited_background_for_assignment(submission.assignment) == Some(background);
+        validate_animation_png(tx, room.id(), submission.author, background, inherited, verified_image, &BACKGROUND_PNG_SPEC)?;
+    }
+    if let Some(foreground) = submission.foreground {
+        validate_animation_png(tx, room.id(), submission.author, foreground, false, verified_image, &FOREGROUND_PNG_SPEC)?;
     }
     Ok(())
 }
-fn validate_guide(tx: &Transaction<'_>, room: RoomId, author: ParticipantId, guide: AssetRef) -> Result<()> {
-    if guide.bytes == 0 || guide.bytes > MAX_GUIDE_BYTES {
-        return Err(DomainError::Limit("guide asset bytes").into());
+struct LayerPngSpec {
+    max_bytes: u64,
+    limit_err: &'static str,
+    dim_err: &'static str,
+    enc_err: &'static str,
+}
+const GUIDE_PNG_SPEC: LayerPngSpec = LayerPngSpec {
+    max_bytes: MAX_GUIDE_BYTES,
+    limit_err: "guide asset bytes",
+    dim_err: "guide dimensions or color type",
+    enc_err: "guide must use canonical metadata-free PNG encoding",
+};
+const BACKGROUND_PNG_SPEC: LayerPngSpec = LayerPngSpec {
+    max_bytes: MAX_ANIMATION_LAYER_BYTES,
+    limit_err: "background asset bytes",
+    dim_err: "background dimensions or color type",
+    enc_err: "background must use canonical metadata-free PNG encoding",
+};
+const FOREGROUND_PNG_SPEC: LayerPngSpec = LayerPngSpec {
+    max_bytes: MAX_ANIMATION_LAYER_BYTES,
+    limit_err: "foreground asset bytes",
+    dim_err: "foreground dimensions or color type",
+    enc_err: "foreground must use canonical metadata-free PNG encoding",
+};
+fn validate_animation_png(
+    tx: &Transaction<'_>,
+    room: RoomId,
+    author: ParticipantId,
+    asset: AssetRef,
+    allow_inherited: bool,
+    verified_image: Option<AssetHash>,
+    spec: &LayerPngSpec,
+) -> Result<()> {
+    if asset.bytes == 0 || asset.bytes > spec.max_bytes {
+        return Err(DomainError::Limit(spec.limit_err).into());
     }
-    let (_, length) = object_id(tx, room, guide.hash)?;
-    if length != guide.bytes {
+    let (_, length) = object_id(tx, room, asset.hash)?;
+    if length != asset.bytes {
         return Err(DomainError::Invalid("asset length").into());
     }
     let owns: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM objects WHERE room=?1 AND actor=?2 AND hash=?3 AND complete=1 AND total=?4)",
-        params![room.as_str(), author.as_str(), guide.hash.as_str(), sql_int(guide.bytes)?],
+        params![room.as_str(), author.as_str(), asset.hash.as_str(), sql_int(asset.bytes)?],
         |r| r.get(0),
     )?;
-    if !owns {
+    if !owns && !allow_inherited {
         return Err(DomainError::Unauthorized.into());
     }
-    let uploaded = load(tx, room, guide)?;
+    // `submission.image` was already verified to be canonical `1536×1024` RGBA8 PNG above.
+    if verified_image == Some(asset.hash) {
+        return Ok(());
+    }
+    let uploaded = load(tx, room, asset)?;
     let mut reader = ImageReader::with_format(Cursor::new(&uploaded), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(ANIMATION_WIDTH);
     limits.max_image_height = Some(ANIMATION_HEIGHT);
     limits.max_alloc = Some(MAX_GUIDE_DECODE_ALLOC_BYTES);
     reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(|_| DomainError::Invalid("guide must use canonical metadata-free PNG encoding"))?;
+    let decoder = reader.into_decoder().map_err(|_| DomainError::Invalid(spec.enc_err))?;
     if decoder.dimensions() != (ANIMATION_WIDTH, ANIMATION_HEIGHT) || decoder.color_type() != image::ColorType::Rgba8 {
-        return Err(DomainError::Invalid("guide dimensions or color type").into());
+        return Err(DomainError::Invalid(spec.dim_err).into());
     }
-    let decoded = image::DynamicImage::from_decoder(decoder)
-        .map_err(|_| DomainError::Invalid("guide must use canonical metadata-free PNG encoding"))?
-        .into_rgba8()
-        .into_raw();
+    let decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| DomainError::Invalid(spec.enc_err))?.into_rgba8().into_raw();
     if encode_png(ANIMATION_WIDTH, ANIMATION_HEIGHT, &decoded)? != uploaded {
-        return Err(DomainError::Invalid("guide must use canonical metadata-free PNG encoding").into());
+        return Err(DomainError::Invalid(spec.enc_err).into());
     }
     Ok(())
 }

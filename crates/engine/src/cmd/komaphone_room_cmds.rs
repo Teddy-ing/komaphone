@@ -65,11 +65,20 @@ fn assignment(session: &Session) -> std::result::Result<&RoomView, String> {
     Ok(room)
 }
 fn can_open(session: &Session) -> std::result::Result<(), String> {
-    if assignment(session)?.phase != Phase::Drawing {
+    let room = assignment(session)?;
+    if room.phase != Phase::Drawing {
         return Err("The timer has frozen this drawing".into());
     }
     if !session.local_projects.available() || session.local_projects.loading() {
         return Err("Wait for local drawing storage".into());
+    }
+    if matches!(room.mode, Mode::Animation { .. })
+        && let Some(assigned) = room.assignment.as_ref()
+        && let Some(bg) = assigned.background
+        && !session.local_project_exists(assigned.assignment.project)
+        && session.rooms.media.png(bg.hash).is_none()
+    {
+        return Err("Loading the inherited background…".into());
     }
     Ok(())
 }

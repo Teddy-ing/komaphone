@@ -137,7 +137,9 @@ fn labeled_opacity_slider(ui: &mut egui::Ui, label: &str, value: &mut f32) -> eg
 }
 
 /// Renders the previous frame beside the editable canvas when hosted in a side
-/// panel. Returns an explicit copy request for the engine command seam.
+/// panel. Returns an explicit copy request for the engine command seam. `can_copy`
+/// must reflect both command enablement and availability of the authorized copy source
+/// (the previous frame's `foreground` when present, else `image`).
 pub fn reference(
     ui: &mut egui::Ui,
     state: &mut AnimationUi,
@@ -157,15 +159,20 @@ pub fn reference(
         }
     };
     ui.strong("Previous frame");
-    let Some((_, note, guide_ref)) = reference else {
+    let Some(anim_ref) = reference else {
         crate::komaphone_workspace::forget_rects(ui.ctx(), ["komaphone.animation.guideOverlay", "komaphone.animation.guideOpacity"]);
         if matches!(room.assignment.as_ref().and_then(|a| a.reference.as_ref()), Some(Reference::Missing)) {
-            ui.label("The previous frame is missing. Continue with your own idea.");
+            if room.assignment.as_ref().and_then(|a| a.background).is_some() {
+                ui.label("The previous frame is missing. Continue drawing over the carried-forward background.");
+            } else {
+                ui.label("The previous frame is missing. Continue with your own idea.");
+            }
         } else {
             ui.label("First frame · start with a blank canvas.");
         }
         return false;
     };
+    let (note, guide_ref, has_foreground) = (anim_ref.note, anim_ref.guide, anim_ref.foreground.is_some());
     let show = ui.checkbox(&mut state.reference_visible, "Show previous frame");
     control_rect(ui, "komaphone.animation.reference", &show);
     if state.reference_visible {
@@ -177,13 +184,21 @@ pub fn reference(
     }
     let onion = ui.checkbox(&mut state.onion_skin, "Onion skin on canvas");
     control_rect(ui, "komaphone.animation.onion", &onion);
+    if has_foreground {
+        onion.clone().on_hover_text("Shows the previous frame's foreground over your canvas without duplicating the background.");
+    }
     if state.onion_skin {
         let response = labeled_opacity_slider(ui, "Onion skin opacity", &mut state.onion_opacity);
         control_rect(ui, "komaphone.animation.onionOpacity", &response);
     }
-    let copy = ui.add_enabled(can_copy && texture.is_some(), egui::Button::new("Copy previous frame"));
+    let copy = ui.add_enabled(can_copy, egui::Button::new("Copy previous frame"));
     control_rect(ui, "komaphone.animation.copyPrevious", &copy);
-    copy.clone().on_hover_text("Add an independent editable copy as a new layer. The accepted previous frame stays unchanged.");
+    let copy_tip = if has_foreground {
+        "Add an independent editable copy of the previous frame's foreground as a new layer. The persistent background and accepted previous frame stay unchanged."
+    } else {
+        "Add an independent editable copy as a new layer. The accepted previous frame stays unchanged."
+    };
+    copy.clone().on_hover_text(copy_tip);
     ui.separator();
     ui.strong("Guide from previous artist");
     if guide_ref.is_some() {

@@ -28,7 +28,8 @@ fn copy(session: &mut Session, params: &Value) -> Result<Value> {
     fields(params, &[], "game")?;
     let room = session.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("No room".into()))?;
     let actor = session.rooms.status.profile.as_ref().ok_or_else(|| EngineError::Other("No profile".into()))?.id;
-    let (asset, _, _) = crate::rooms::animation::previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
+    let reference = crate::rooms::animation::previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
+    let asset = reference.copy_source();
     let bytes = session.rooms.media.png(asset.hash).ok_or_else(|| EngineError::Other("The previous frame is still loading; retry when visible".into()))?;
     let layer = crate::rooms::animation::copy_previous_frame(session, &bytes)?;
     Ok(json!({"layer":layer.0}))

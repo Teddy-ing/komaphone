@@ -26,6 +26,14 @@ pub(super) fn simple_lock_toggle(background: bool, l: &Layer, targets: &Value) -
     ("layer.setProps".into(), p)
 }
 
+/// Local edit-lock toggle for the pinned Animation `Background` layer. Keeps `transparency` and
+/// `position` locks intact so the layer remains pinned and opaque rather than converting to a
+/// normal layer.
+pub(super) fn pinned_background_lock_toggle(l: &Layer) -> (String, Value) {
+    let locks = if l.locks.all || l.locks.pixels { json!({"all": false, "pixels": false}) } else { json!({"all": true}) };
+    ("layer.setProps".into(), json!({"layer": l.id.0, "locks": locks}))
+}
+
 /// The Layers panel's blend modes: Photoshop's, plus the layer's own Paint.NET mode when it has one
 /// (an imported `.pdn`), so the menu matches Photoshop's for every other layer.
 pub(crate) fn blend_options(groups: bool, current: BlendMode) -> Vec<(BlendMode, &'static str)> {
@@ -144,7 +152,12 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         // Photoshop greys blend mode, Opacity and Fill for the Background layer. (With the
         // Background among several selected, what Photoshop does awaits a check: #5856.)
         let bg = crate::doc_props_ui::is_background(&doc, l);
-        let bg_lock_tip = "Locked Background layer does not support this control. Unlock or convert Background to a normal layer first.";
+        let pinned_bg = bg && app.session.is_pinned_animation_background(l.id);
+        let bg_lock_tip = if pinned_bg {
+            "Animation Background stays pinned and opaque at the bottom of the stack."
+        } else {
+            "Locked Background layer does not support this control. Unlock or convert Background to a normal layer first."
+        };
         let top_disabled_tip = room_refusal.as_deref().or(bg.then_some(bg_lock_tip));
         // Pass Through is a group's mode: offered only when every target is a group.
         let all_groups = ids.iter().all(|id| doc.layer(*id).is_some_and(|x| x.is_group()));
@@ -214,19 +227,21 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         ("all", "lock", tl!("Lock all"), lk.all),
                     ] {
                         // Lock Image Pixels includes Lock Transparent Pixels, which waits for it (#4892).
-                        let enabled = editable && !bg && (key != "transparency" || !lk.pixels);
+                        let enabled = editable && if pinned_bg { matches!(key, "pixels" | "all") } else { !bg && (key != "transparency" || !lk.pixels) };
                         let mut resp = ui.add_enabled_ui(enabled, |ui| icons::button(ui, icon, 20.0, on, tip)).inner;
                         if !enabled {
                             let reason = room_refusal
                                 .as_deref()
-                                .or(bg.then_some(
-                                    "Background layer is locked. Click its row lock icon or double-click Background to convert it to a normal layer.",
-                                ))
+                                .or(bg.then_some(if pinned_bg {
+                                    "Animation Background stays pinned and opaque at the bottom of the stack."
+                                } else {
+                                    "Background layer is locked. Click its row lock icon or double-click Background to convert it to a normal layer."
+                                }))
                                 .unwrap_or("Included while Lock image pixels is active.");
                             resp = resp.on_disabled_hover_text(reason);
                         }
                         if resp.clicked() {
-                            let mut p = targets.clone();
+                            let mut p = if pinned_bg { json!({"layer": l.id.0}) } else { targets.clone() };
                             p["locks"] = json!({ key: !on });
                             actions.push(("layer.setProps".into(), p));
                         }
@@ -234,14 +249,22 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 });
             }
             if !t.pro {
-                let locked = l.locks.any();
-                let mut resp =
-                    ui.add_enabled_ui(editable, |ui| icons::button(ui, if locked { "lock" } else { "lock-open" }, 22.0, locked, tl!("Lock layer"))).inner;
+                let locked = if pinned_bg { l.locks.all || l.locks.pixels } else { l.locks.any() };
+                let lock_tip = if pinned_bg {
+                    if locked { "Unlock Background layer for editing" } else { "Lock Background layer against edits" }
+                } else {
+                    tl!("Lock layer")
+                };
+                let mut resp = ui.add_enabled_ui(editable, |ui| icons::button(ui, if locked { "lock" } else { "lock-open" }, 22.0, locked, lock_tip)).inner;
                 if let Some(reason) = &room_refusal {
                     resp = resp.on_disabled_hover_text(reason);
                 }
                 if resp.clicked() {
-                    actions.push(simple_lock_toggle(crate::doc_props_ui::is_background(&doc, l), l, &targets));
+                    if pinned_bg {
+                        actions.push(pinned_background_lock_toggle(l));
+                    } else {
+                        actions.push(simple_lock_toggle(bg, l, &targets));
+                    }
                 }
             }
             let fill_resp = ui.add_enabled_ui(!bg && editable, |ui| {
@@ -410,11 +433,15 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         };
         // A selected smart filter row is what Delete removes, as in Photoshop (#4751).
         let picked_filter = crate::smart_ui::selected(&ctx, &doc, active);
-        let can_delete = editable && (picked_filter.is_some() || delete != "layer.delete" || (doc.layers.len() > 1 && !selection.is_empty()));
+        let selection_has_pinned_bg = selection.iter().any(|id| app.session.is_pinned_animation_background(*id));
+        let includes_pinned_bg = picked_filter.is_none() && delete == "layer.delete" && selection_has_pinned_bg;
+        let can_delete =
+            editable && (picked_filter.is_some() || delete != "layer.delete" || (doc.layers.len() > 1 && !selection.is_empty() && !includes_pinned_bg));
         let mut trash = ui.add_enabled_ui(can_delete, |ui| icons::button(ui, icons::FOOTER_DELETE, icons::FOOTER_SIZE, false, tl!(label))).inner;
         if !can_delete {
             let reason = room_refusal
                 .as_deref()
+                .or_else(|| includes_pinned_bg.then_some("The pinned Animation Background layer cannot be deleted."))
                 .or_else(|| selection.is_empty().then_some("Select a layer first."))
                 .unwrap_or("A document must keep at least one layer.");
             trash = trash.on_disabled_hover_text(reason);
@@ -430,8 +457,12 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let params = if confirm { json!({"__trash": true}) } else { json!({}) };
             actions.push((delete.into(), params));
         }
+        let drag_includes_pinned_bg =
+            footer_drag.is_some_and(|(id, in_sel)| app.session.is_pinned_animation_background(LayerId(id)) || (in_sel && selection_has_pinned_bg));
         if editable {
-            actions.extend(footer_drop(ui, &trash, footer_drag, "layer.delete"));
+            if !drag_includes_pinned_bg {
+                actions.extend(footer_drop(ui, &trash, footer_drag, "layer.delete"));
+            }
             actions.extend(fx_trash_drop(ui, &trash, fx_footer_drag));
             if let Some(drag) = filter_footer_drag
                 && dropped_on(ui, &trash)
@@ -501,7 +532,7 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 actions.push((cmd.into(), json!({})));
             }
         }
-        if editable {
+        if editable && !drag_includes_pinned_bg {
             actions.extend(footer_drop(ui, &group, footer_drag, "layer.groupLayers"));
         } else {
             group.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_group, footer_label("layer.groupLayers")));

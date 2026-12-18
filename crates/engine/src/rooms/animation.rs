@@ -16,10 +16,27 @@ use std::io::Cursor;
 const WIDTH: u32 = 1536;
 const HEIGHT: u32 = 1024;
 
+/// Validated reference assets for the immediately preceding submitted Animation frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimationReference<'a> {
+    pub image: &'a AssetRef,
+    pub foreground: Option<&'a AssetRef>,
+    pub note: &'a str,
+    pub guide: Option<&'a AssetRef>,
+}
+
+impl<'a> AnimationReference<'a> {
+    /// Asset fed into `Copy previous frame` and onion-skin overlays (`#2A`): prefers
+    /// `foreground` so the persistent background is never double-baked onto a subject layer,
+    /// falling back to `image` for legacy games submitted without `foreground`.
+    pub fn copy_source(&self) -> &'a AssetRef {
+        self.foreground.unwrap_or(self.image)
+    }
+}
+
 /// Only the current assignee may use the immediately preceding frame supplied by
 /// the service projection. The first round and a skipped predecessor have no image.
-/// Returns `(image, note, optional_guide)`.
-pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Option<(&AssetRef, &str, Option<&AssetRef>)>> {
+pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Option<AnimationReference<'_>>> {
     if !matches!(room.mode, Mode::Animation { .. }) || !matches!(room.phase, Phase::Drawing | Phase::Transfer) {
         return Err(EngineError::Other("Previous frames are available during Animation rounds".into()));
     }
@@ -32,7 +49,7 @@ pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Optio
         return Err(EngineError::Other("This Animation assignment belongs to another participant".into()));
     }
     match &assignment.reference {
-        Some(Reference::Animation { image, note, guide }) if assignment.assignment.id.round > 0 => {
+        Some(Reference::Animation { image, note, guide, foreground }) if assignment.assignment.id.round > 0 => {
             image.validate().map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_party::validate_label(note, photocraft_party::MAX_NOTE_BYTES, true).map_err(|e| EngineError::Other(e.to_string()))?;
             if let Some(guide_ref) = guide {
@@ -41,7 +58,13 @@ pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Optio
                     return Err(EngineError::Other("The Animation guide reference exceeds its size limit".into()));
                 }
             }
-            Ok(Some((image, note, guide.as_ref())))
+            if let Some(fg_ref) = foreground {
+                fg_ref.validate().map_err(|e| EngineError::Other(e.to_string()))?;
+                if fg_ref.bytes > photocraft_party::MAX_ANIMATION_LAYER_BYTES {
+                    return Err(EngineError::Other("The Animation foreground reference exceeds its size limit".into()));
+                }
+            }
+            Ok(Some(AnimationReference { image, foreground: foreground.as_ref(), note, guide: guide.as_ref() }))
         }
         None | Some(Reference::Missing) => Ok(None),
         _ => Err(EngineError::Other("The Animation reference does not match this assignment".into())),
@@ -91,7 +114,8 @@ pub fn copy_previous_frame(session: &mut Session, png: &[u8]) -> Result<LayerId>
     can_copy_previous(session).map_err(EngineError::Other)?;
     let room = session.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("No room".into()))?;
     let actor = session.rooms.status.profile.as_ref().ok_or_else(|| EngineError::Other("No profile".into()))?.id;
-    let (asset, _, _) = previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
+    let reference = previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
+    let asset = reference.copy_source();
     asset.validate().map_err(|e| EngineError::Other(e.to_string()))?;
     if png.len() as u64 != asset.bytes || format!("{:x}", Sha256::digest(png)) != asset.hash.as_str() {
         return Err(EngineError::Other("Previous-frame bytes do not match the authorized image; refresh the room".into()));
@@ -145,16 +169,21 @@ pub fn copy_previous_frame(session: &mut Session, png: &[u8]) -> Result<LayerId>
     }
     layer.xmp = Some(source.into());
     copies.layers.push(layer);
+    let has_inherited_bg = room.assignment.as_ref().is_some_and(|a| a.background.is_some());
     let active = session.active().ok_or(EngineError::NoDocument)?;
-    // A fresh assignment's white baseline is a convenience, not artwork to bake
+    // A legacy single-layer white assignment baseline is a convenience, not artwork to bake
     // behind transparent copied pixels. Retain it hidden/undoable on the first copy.
-    // Any completed or pending edit makes all existing layers stay untouched.
-    let pristine_background =
-        if session.local_document_saved(active.doc.id) && session.local_projects.status(active.doc.id).local_revision == 1 && active.doc.layers.len() == 1 {
-            active.doc.layers.first().filter(|layer| active.doc.is_background(layer.id)).map(|layer| layer.id)
-        } else {
-            None
-        };
+    // New Animation rounds open with `[Background, Layer 1]` and an optional inherited
+    // background, so the persistent Background stays visible behind copied foreground pixels.
+    let pristine_background = if !has_inherited_bg
+        && session.local_document_saved(active.doc.id)
+        && session.local_projects.status(active.doc.id).local_revision == 1
+        && active.doc.layers.len() == 1
+    {
+        active.doc.layers.first().filter(|layer| active.doc.is_background(layer.id)).map(|layer| layer.id)
+    } else {
+        None
+    };
     crate::layer_copy_cmds::adapt_copies(session, &mut copies, &active.doc)?;
     let layer = copies.layers.pop().ok_or_else(|| EngineError::Other("The previous frame contains no editable pixels".into()))?;
     session.edit("Copy previous frame", move |document, active| {

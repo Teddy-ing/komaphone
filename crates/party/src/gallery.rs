@@ -346,6 +346,8 @@ impl GalleryBundle {
                             seam: None,
                             extent: *extent,
                             guide: None,
+                            background: None,
+                            foreground: None,
                         };
                         let replay = ReplayArtifact::decode(self.object(manifest)?, &submission)?;
                         self.validate_replay_objects(&replay)?;

@@ -130,6 +130,8 @@ impl Fixture {
             seam,
             extent: Some(photocraft_party::ImageExtent { width, height }),
             guide: None,
+            background: None,
+            foreground: None,
         }
     }
 }

@@ -165,6 +165,8 @@ async fn submission(client: &Client, room: RoomId, index: u16, mode: Mode) -> Su
         seam,
         extent: Some(photocraft_party::ImageExtent { width, height }),
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 
@@ -213,7 +215,7 @@ async fn full_two_and_three_player_games_keep_each_handoff_private_and_survive_r
                     let payload = serde_json::to_string(&view).unwrap();
                     if let Some(previous) = previous {
                         let permitted = match assignment.reference.as_ref().unwrap() {
-                            Reference::Animation { image, note, guide } => {
+                            Reference::Animation { image, note, guide, .. } => {
                                 assert!(matches!(mode, Mode::Animation { .. }));
                                 assert_eq!(*image, previous.image);
                                 assert_eq!(note, &previous.note);
@@ -405,6 +407,8 @@ async fn variable_height_corpse_http_two_and_three_players_with_disconnect_retry
                     seam: Some(seam_asset),
                     extent: Some(ImageExtent { width: 1024, height: h }),
                     guide: None,
+                    background: None,
+                    foreground: None,
                 };
                 submissions.push(sub);
             }

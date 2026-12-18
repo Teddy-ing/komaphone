@@ -183,6 +183,8 @@ impl Fixture {
             seam,
             extent,
             guide,
+            background: None,
+            foreground: None,
         }
     }
 }

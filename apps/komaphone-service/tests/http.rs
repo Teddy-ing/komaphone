@@ -165,6 +165,8 @@ async fn submission(client: &Client, room: RoomId, index: u16, mode: Mode) -> Su
         seam,
         extent: Some(photocraft_party::ImageExtent { width, height }),
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 

@@ -534,6 +534,7 @@ mod tests {
             assignment: assignment(0, 1, 2),
             submitted: false,
             reference: Some(Reference::Seam { image: asset(1), width: WIDTH, height: SEAM_HEIGHT, source_height: Some(768) }),
+            background: None,
         });
         assert_eq!(seam_reference(&room, actor(1)).unwrap(), SeamReference::Image { asset: asset(1), source_height: Some(768) });
         assert!(seam_reference(&room, actor(0)).is_err());
@@ -541,7 +542,7 @@ mod tests {
         assert!(seam_reference(&room, actor(1)).is_err());
         room.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: WIDTH, height: BAND_HEIGHT, source_height: None });
         assert!(seam_reference(&room, actor(1)).is_err());
-        room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(1), note: "Hidden".into(), guide: None });
+        room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(1), note: "Hidden".into(), guide: None, foreground: None });
         assert!(seam_reference(&room, actor(1)).is_err());
         room.assignment.as_mut().unwrap().reference = Some(Reference::Missing);
         assert_eq!(seam_reference(&room, actor(1)).unwrap(), SeamReference::Missing);

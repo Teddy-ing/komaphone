@@ -151,10 +151,16 @@ pub fn show(app: &crate::PhotocraftApp, ui: &mut egui::Ui, l: &Layer, on_set: bo
         items(app, ui, l, on_set, entries(l, on_set, has_selection), actions);
         ui.separator();
         let is_bg = app.session.active().is_some_and(|st| crate::doc_props_ui::is_background(&st.doc, l));
-        let rename_reason = app
-            .session
-            .room_edit_refusal("layer.renameLayer")
-            .or_else(|| is_bg.then(|| "Locked Background layer cannot be renamed in place. Unlock or convert Background to a normal layer first.".into()));
+        let pinned_bg = is_bg && app.session.is_pinned_animation_background(l.id);
+        let rename_reason = app.session.room_edit_refusal("layer.renameLayer").or_else(|| {
+            is_bg.then(|| {
+                if pinned_bg {
+                    "The pinned Animation Background layer cannot be renamed.".into()
+                } else {
+                    "Locked Background layer cannot be renamed in place. Unlock or convert Background to a normal layer first.".into()
+                }
+            })
+        });
         let can_rename = rename_reason.is_none();
         let mut rename_btn = ui.add_enabled(can_rename, egui::Button::new(tl!("Rename Layer…")));
         if let Some(reason) = rename_reason {

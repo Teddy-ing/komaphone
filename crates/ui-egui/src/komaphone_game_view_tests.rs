@@ -40,7 +40,12 @@ fn view(mode: Mode, phase: Phase) -> RoomView {
         waiting: vec![],
         paused: None,
         deadline_ms: None,
-        assignment: (!terminal).then(|| AssignmentView { assignment: assignment(1, 1), submitted: false, reference: Some(Reference::Missing) }),
+        assignment: (!terminal).then(|| AssignmentView {
+            assignment: assignment(1, 1),
+            submitted: false,
+            reference: Some(Reference::Missing),
+            background: None,
+        }),
         reveal: if terminal {
             (0..2)
                 .flat_map(|chain| {
@@ -214,7 +219,7 @@ fn delayed_note_ack_preserves_new_typing_and_assignment_change_discards_only_old
     assert_eq!(app.ui.rooms.note_ack, "Intermediate acknowledged text");
     let mut next = room;
     next.round = 2;
-    next.assignment = Some(AssignmentView { assignment: assignment(0, 2), submitted: false, reference: Some(Reference::Missing) });
+    next.assignment = Some(AssignmentView { assignment: assignment(0, 2), submitted: false, reference: Some(Reference::Missing), background: None });
     ctx.run_ui(Default::default(), |ui| note_editor(&mut app, ui, &next)).textures_delta.clear();
     assert_eq!(app.ui.rooms.note_assignment, Some(assignment(0, 2).id));
     assert!(app.ui.rooms.note.is_empty());

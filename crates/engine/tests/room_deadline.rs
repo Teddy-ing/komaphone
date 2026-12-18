@@ -71,6 +71,8 @@ fn frozen_baseline(room: &Room, author: ParticipantId) -> Submission {
         seam: Some(asset(3)),
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 

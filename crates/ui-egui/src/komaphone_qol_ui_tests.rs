@@ -616,6 +616,7 @@ fn qol011_workroom_button_returns_directly_from_gallery_canvases_worlds_party_an
             assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 1 }, player: alice.id, project: assign_proj },
             submitted: false,
             reference: Some(Reference::Missing),
+            background: None,
         }),
         reveal: vec![],
     });
@@ -918,6 +919,7 @@ fn qol004_party_corpse_editing_reports_segment_dimensions_excluding_seam_strip()
                 height: 24,
                 source_height: None,
             }),
+            background: None,
         }),
         reveal: vec![],
     });

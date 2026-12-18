@@ -63,6 +63,8 @@ pub struct LocalProjects {
     #[cfg(not(target_arch = "wasm32"))]
     in_flight_guide_saves: usize,
     #[cfg(not(target_arch = "wasm32"))]
+    opened_projects: HashSet<ProjectId>,
+    #[cfg(not(target_arch = "wasm32"))]
     worker: Option<native::Worker>,
 }
 
@@ -191,6 +193,12 @@ impl Session {
         None
     }
     pub fn room_edit_refusal(&self, command: &str) -> Option<String> {
+        self.room_edit_refusal_with(command, &serde_json::Value::Null)
+    }
+
+    /// Whether `command` with `params` is refused on the active document by active party-room rules
+    /// (frozen assignment, fixed-size artboard ban, or pinned Animation Background protection).
+    pub fn room_edit_refusal_with(&self, command: &str, params: &serde_json::Value) -> Option<String> {
         if matches!(
             command,
             "file.new"
@@ -212,10 +220,60 @@ impl Session {
         if self.room_canvas_policy().is_some() && matches!(command, "layer.new.artboard" | "layer.new.artboardFromLayers" | "layer.new.artboardFromGroup") {
             return Some("Artboards are unavailable in a fixed-size party assignment; use layers or groups within this frame or band.".into());
         }
+        if let Some(st) = self.active()
+            && let Some((bg_id, _)) = self.pinned_animation_background(&st.doc)
+            && let Some(reason) = pinned_background_command_refusal(st, bg_id, command, params)
+        {
+            return Some(reason.into());
+        }
         None
     }
+
+    /// Returns `(layer_id, name)` of the pinned persistent Animation Background layer when `doc`
+    /// is the active Animation assignment (and not swapped to the temporary Guide sidecar).
+    pub(crate) fn pinned_animation_background(&self, doc: &photocraft_doc::Document) -> Option<(photocraft_doc::LayerId, String)> {
+        if self.guide_swap_active {
+            return None;
+        }
+        let room = self.rooms.status.room.as_ref()?;
+        if !matches!(room.mode, photocraft_party::Mode::Animation { .. })
+            || !matches!(room.phase, photocraft_party::room::Phase::Drawing | photocraft_party::room::Phase::Transfer)
+        {
+            return None;
+        }
+        let assignment = room.assignment.as_ref()?;
+        if self.local_projects.status(doc.id).project != Some(assignment.assignment.project) {
+            return None;
+        }
+        doc.background().map(|layer| (layer.id, layer.name.clone()))
+    }
+
+    /// True when `layer` is the active document's pinned persistent Animation Background layer.
+    pub fn is_pinned_animation_background(&self, layer: photocraft_doc::LayerId) -> bool {
+        self.active().is_some_and(|st| self.pinned_animation_background(&st.doc).is_some_and(|(id, _)| id == layer))
+    }
+
+    /// True when `project` is already open in a document tab or known to exist in local storage.
+    pub(crate) fn local_project_exists(&self, project: ProjectId) -> bool {
+        if self.documents().iter().any(|d| self.local_projects.status(d.doc.id).project == Some(project))
+            || self.local_projects.drafts.iter().any(|d| d.project == project)
+        {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.local_projects.opened_projects.contains(&project) {
+            return true;
+        }
+        false
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn open_assigned_local_project(&mut self, project: ProjectId, mode: photocraft_party::Mode) -> Result<()> {
+    pub(crate) fn open_assigned_local_project(
+        &mut self,
+        project: ProjectId,
+        mode: photocraft_party::Mode,
+        required_background: Option<photocraft_party::AssetRef>,
+        background_png: Option<(photocraft_party::AssetRef, std::sync::Arc<Vec<u8>>)>,
+    ) -> Result<()> {
         if self.documents().iter().any(|d| self.local_projects.status(d.doc.id).project == Some(project)) {
             return self.open_local_project(project);
         }
@@ -223,7 +281,7 @@ impl Session {
             return Err(EngineError::Other("A local draft is already loading".into()));
         }
         self.check_new_local_replay_capacity()?;
-        self.local_request(native::Request::OpenAssigned { project, mode })?;
+        self.local_request(native::Request::OpenAssigned(Box::new(native::OpenAssignedRequest { project, mode, required_background, background_png })))?;
         self.local_projects.loading = true;
         Ok(())
     }
@@ -504,6 +562,73 @@ impl Session {
     }
 }
 
+fn targets_layer(st: &crate::DocState, params: &serde_json::Value, id: photocraft_doc::LayerId) -> bool {
+    if let Some(array) = params.get("layers").and_then(serde_json::Value::as_array) {
+        return array.iter().any(|v| v.as_u64() == Some(id.0));
+    }
+    if let Some(explicit) = params.get("layer").filter(|v| !v.is_null()) {
+        if let Some(num) = explicit.as_u64() {
+            return num == id.0;
+        }
+        if let Some(name) = explicit.as_str() {
+            return st.doc.layer(id).is_some_and(|l| l.name == name);
+        }
+    }
+    st.active_layer == Some(id) || st.selected_layers().contains(&id)
+}
+
+fn single_target_layer(st: &crate::DocState, params: &serde_json::Value) -> Option<photocraft_doc::LayerId> {
+    if let Some(explicit) = params.get("layer").filter(|v| !v.is_null()) {
+        if let Some(num) = explicit.as_u64() {
+            return Some(photocraft_doc::LayerId(num));
+        }
+        if let Some(name) = explicit.as_str() {
+            return st.doc.walk().into_iter().find(|(_, _, l)| l.name == name).map(|(_, _, l)| l.id);
+        }
+    }
+    st.active_layer
+}
+
+fn pinned_background_command_refusal(st: &crate::DocState, bg_id: photocraft_doc::LayerId, command: &str, params: &serde_json::Value) -> Option<&'static str> {
+    match command {
+        "layer.new.layerFromBackground" => Some("The pinned Animation Background layer cannot be converted to a normal layer."),
+        "layer.flattenImage" => Some("Flatten Image is unavailable in Animation rounds because the Background layer stays pinned and separate."),
+        "layer.mergeVisible" if st.doc.layer(bg_id).is_some_and(|l| l.visible) => {
+            Some("Merge Visible cannot merge into the pinned Animation Background layer; hide Background first or merge foreground layers instead.")
+        }
+        "layer.delete.hiddenLayers" if st.doc.layer(bg_id).is_some_and(|l| !l.visible) => Some("The pinned Animation Background layer cannot be deleted."),
+        "layer.delete" if targets_layer(st, params, bg_id) => Some("The pinned Animation Background layer cannot be deleted."),
+        "layer.groupLayers" | "layer.new.groupFromLayers" if targets_layer(st, params, bg_id) => {
+            Some("The pinned Animation Background layer cannot be placed inside a group.")
+        }
+        "layer.renameLayer" if targets_layer(st, params, bg_id) => Some("The pinned Animation Background layer cannot be renamed."),
+        "layer.arrange.bringForward" | "layer.arrange.bringToFront" | "layer.arrange.sendBackward" | "layer.arrange.sendToBack" | "layer.arrange.reverse"
+            if targets_layer(st, params, bg_id) =>
+        {
+            Some("The pinned Animation Background layer must stay at the bottom of the stack.")
+        }
+        "layer.mergeDown" | "layer.stampDown" => {
+            let target = single_target_layer(st, params)?;
+            let path = st.doc.path_of(target)?;
+            (path == [0] || path == [1]).then_some("Cannot merge a foreground layer into the pinned Animation Background layer.")
+        }
+        "layer.mergeLayers" => {
+            let sel = st.selected_layers();
+            if sel.len() >= 2 && sel.contains(&bg_id) {
+                return Some("Cannot merge into the pinned Animation Background layer.");
+            }
+            if let [only] = sel.as_slice()
+                && !st.doc.layer(*only).is_some_and(|l| l.is_group())
+                && st.doc.path_of(*only).is_some_and(|path| path == [0] || path == [1])
+            {
+                return Some("Cannot merge a foreground layer into the pinned Animation Background layer.");
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod room_layer_guard_tests {
     use serde_json::json;
@@ -549,6 +674,7 @@ mod room_layer_guard_tests {
                 assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 1 }, player: alice.id, project },
                 submitted,
                 reference: None,
+                background: None,
             }),
             reveal: vec![],
         });

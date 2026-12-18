@@ -62,6 +62,8 @@ fn submission(authority: &mut MemoryAuthority, actor: u64) -> Submission {
         seam: Some(seam),
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 fn submit_action(authority: &MemoryAuthority, submission: Submission) -> Action {

@@ -132,7 +132,10 @@ pub(super) fn submit(store: &mut Outbox, submission: Submission, assets: Vec<Vec
         return Err(Error::Invalid("This deadline already pinned a different acknowledged revision; submit the first pinned revision".into()));
     }
     let total = assets.iter().map(|bytes| bytes.len() as u64).fold(0u64, u64::saturating_add);
-    let max_objects = photocraft_party::MAX_ASSETS.saturating_add(usize::from(submission.guide.is_some()));
+    let max_objects = photocraft_party::MAX_ASSETS
+        .saturating_add(usize::from(submission.guide.is_some()))
+        .saturating_add(usize::from(submission.background.is_some()))
+        .saturating_add(usize::from(submission.foreground.is_some()));
     if total > MAX_PROJECT_BYTES || assets.len() > max_objects {
         return Err(Error::Invalid("Submission asset budget exceeded; the local draft is retained".into()));
     }

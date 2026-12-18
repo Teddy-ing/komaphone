@@ -156,6 +156,8 @@ fn artifact(bundle: &GalleryBundle, chain: u8, frame: u8) -> Result<Option<Repla
         seam: None,
         extent: *extent,
         guide: None,
+        background: None,
+        foreground: None,
     };
     let Some(manifest) = replay.manifest else {
         return Ok(None);

@@ -96,6 +96,7 @@ fn setup(bytes: &[u8]) -> (tempfile::TempDir, TcpListener, Outbox, AssetRef) {
         },
         submitted: false,
         reference: Some(Reference::Seam { image: asset, width: 1024, height: 24, source_height: None }),
+        background: None,
     });
     store.update_poll(view).unwrap();
     (root, listener, store, asset)

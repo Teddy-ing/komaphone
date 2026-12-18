@@ -916,6 +916,7 @@ mod tests {
                 assignment: Assignment { id: AssignmentId { game: GameId::new(&"2".repeat(32)).unwrap(), chain: 0, round }, player: p0.id, project },
                 submitted: false,
                 reference: None,
+                background: None,
             }),
             reveal: vec![],
         }
@@ -1034,6 +1035,7 @@ mod tests {
             note: String::new(),
             freeze: false,
             allow_guide: true,
+            inherited_background: None,
         };
         let prepared = prepare(&store, &req).unwrap();
         let guide_ref = prepared.submission.guide.expect("non-blank guide must be attached");
@@ -1097,6 +1099,7 @@ mod tests {
             note: String::new(),
             freeze: false,
             allow_guide: true,
+            inherited_background: None,
         };
         assert!(prepare(&store, &blank_req).unwrap().submission.guide.is_none());
 
@@ -1113,6 +1116,7 @@ mod tests {
             note: String::new(),
             freeze: false,
             allow_guide: true,
+            inherited_background: None,
         };
         assert!(prepare(&store, &corpse_req).unwrap().submission.guide.is_none());
     }
@@ -1223,6 +1227,7 @@ mod tests {
                 note: String::new(),
                 freeze: false,
                 allow_guide: true,
+                inherited_background: None,
             })
             .unwrap();
         wait_prepare_done(&mut session);
@@ -1243,6 +1248,7 @@ mod tests {
                 note: String::new(),
                 freeze: false,
                 allow_guide: false,
+                inherited_background: None,
             })
             .unwrap();
         wait_prepare_done(&mut session);
@@ -1261,6 +1267,7 @@ mod tests {
                 note: String::new(),
                 freeze: false,
                 allow_guide: true,
+                inherited_background: None,
             })
             .unwrap();
         wait_prepare_done(&mut session);

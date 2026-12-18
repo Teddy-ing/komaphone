@@ -14,6 +14,7 @@ pub const MAX_NAME_BYTES: usize = 96;
 pub const MAX_ASSETS: usize = 256;
 pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_GUIDE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_ANIMATION_LAYER_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_PROJECT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_KICKED_MEMBERS: usize = 256;
 pub const MAX_BLOCKED_INVITES_PER_MEMBER: usize = 128;
@@ -271,6 +272,17 @@ pub struct Submission {
     /// baked into canonical frames, replay packages, reveals, or gallery bundles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<AssetRef>,
+    /// Optional persistent Animation background layer (`1536 × 1024` canonical lossless RGBA8 PNG).
+    /// Stored outside `assets` (unless byte-identical to `image`) and scoped strictly to the
+    /// author's active round and the next unskipped assignee on the same chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<AssetRef>,
+    /// Optional Animation foreground-only composite (`1536 × 1024` canonical lossless RGBA8 PNG,
+    /// excluding the persistent background) for `Copy previous frame` and onion-skin overlays.
+    /// Stored outside `assets` (unless byte-identical to `image`) and scoped strictly to the
+    /// author's active round and the immediately following assignee on the same chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<AssetRef>,
 }
 impl Submission {
     pub fn resolved_extent(&self, mode: Mode) -> Result<ImageExtent> {
@@ -313,10 +325,37 @@ impl Submission {
                 || guide.hash == self.replay.baseline.asset.hash
                 || self.replay.manifest.is_some_and(|manifest| guide.hash == manifest.hash)
                 || self.seam.is_some_and(|seam| guide.hash == seam.hash)
+                || self.background.is_some_and(|bg| guide.hash == bg.hash)
+                || self.foreground.is_some_and(|fg| guide.hash == fg.hash)
                 || self.assets.iter().any(|asset| asset.hash == guide.hash)
             {
                 return Err(Error::Invalid("guide must be a separate asset outside submission assets"));
             }
+        }
+        for (layer_asset, limit_err) in [(self.background, "background asset bytes"), (self.foreground, "foreground asset bytes")] {
+            if let Some(asset) = layer_asset {
+                if asset.bytes == 0 || asset.bytes > MAX_ANIMATION_LAYER_BYTES {
+                    return Err(Error::Limit(limit_err));
+                }
+                if asset.hash == self.image.hash {
+                    if asset.bytes != self.image.bytes {
+                        return Err(Error::Invalid("animation layer asset length mismatch"));
+                    }
+                } else if asset.hash == self.checkpoint.asset.hash
+                    || asset.hash == self.replay.baseline.asset.hash
+                    || self.replay.manifest.is_some_and(|manifest| asset.hash == manifest.hash)
+                    || self.seam.is_some_and(|seam| asset.hash == seam.hash)
+                    || self.assets.iter().any(|existing| existing.hash == asset.hash)
+                {
+                    return Err(Error::Invalid("animation layer must be outside submission assets"));
+                }
+            }
+        }
+        if let (Some(bg), Some(fg)) = (self.background, self.foreground)
+            && bg.hash == fg.hash
+            && bg.bytes != fg.bytes
+        {
+            return Err(Error::Invalid("animation layer asset length mismatch"));
         }
         Ok(())
     }

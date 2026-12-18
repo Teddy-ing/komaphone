@@ -158,7 +158,7 @@ impl Session {
 
     /// The command's own precondition for a call with `params` (their target filled in).
     fn precondition(&self, spec: &commands::CommandSpec, params: &Value) -> std::result::Result<(), String> {
-        if let Some(reason) = self.room_edit_refusal(spec.id) {
+        if let Some(reason) = self.room_edit_refusal_with(spec.id, params) {
             return Err(reason);
         }
         if let Some(why) = color_channels::refusal(self, spec.id, params) {
@@ -282,6 +282,7 @@ impl Session {
         }
         self.check_local_replay_capacity()?;
         let canvas_policy = self.room_canvas_policy();
+        let pinned_animation_bg = if self.guide_swap_active { None } else { self.active().and_then(|st| self.pinned_animation_background(&st.doc)) };
         let corpse_height_resize_active = self.corpse_height_resize_active;
         let guide_swap_active = self.guide_swap_active;
         if record {
@@ -336,6 +337,24 @@ impl Session {
                 }
             }
             _ => {}
+        }
+        if let Some((bg_id, bg_name)) = pinned_animation_bg {
+            let intact = doc.layers.first().is_some_and(|layer| {
+                layer.id == bg_id
+                    && doc.is_background(bg_id)
+                    && layer.name == bg_name
+                    && layer.opacity == 1.0
+                    && layer.fill_opacity == 1.0
+                    && layer.blend == photocraft_color::BlendMode::Normal
+                    && layer.mask.is_none()
+                    && layer.vector_mask.is_none()
+                    && layer.effects.items.is_empty()
+            });
+            if !intact {
+                return Err(EngineError::Other(
+                    "The Animation Background layer stays pinned and opaque at the bottom of the stack and cannot be deleted or moved.".into(),
+                ));
+            }
         }
         if let Some(restrict) = restrict {
             channel_cmds::restrict_to_color(&before, &mut doc, restrict.layer, restrict.colors)?;

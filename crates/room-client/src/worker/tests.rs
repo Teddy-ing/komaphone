@@ -72,7 +72,7 @@ fn wrong_pinned_revision_never_queues_artifacts_or_a_submission() {
         player: profile.id,
         project: ProjectId::new(&"3".repeat(32)).unwrap(),
     };
-    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None });
+    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None, background: None });
     store.update_poll(view.clone()).unwrap();
     store.pin_freeze(FreezePin { room: view.id, epoch: view.epoch, assignment: assignment.id, project: assignment.project, revision: 1 }).unwrap();
     let image = AssetRef { hash: AssetHash::new(&"4".repeat(64)).unwrap(), bytes: 4 };
@@ -99,6 +99,8 @@ fn wrong_pinned_revision_never_queues_artifacts_or_a_submission() {
         seam: None,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     };
     for freeze in [true, false] {
         assert!(submit(&mut store, submission.clone(), vec![b"future artifact".to_vec()], submission.revision, freeze).is_err());
@@ -130,7 +132,7 @@ fn keyframed_submission_matches_pinned_local_revision_while_rejecting_mismatched
         player: profile.id,
         project: ProjectId::new(&"3".repeat(32)).unwrap(),
     };
-    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None });
+    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None, background: None });
     store.update_poll(view.clone()).unwrap();
     store.pin_freeze(FreezePin { room: view.id, epoch: view.epoch, assignment: assignment.id, project: assignment.project, revision: 120 }).unwrap();
     let image = AssetRef { hash: AssetHash::new(&"4".repeat(64)).unwrap(), bytes: 4 };
@@ -158,6 +160,8 @@ fn keyframed_submission_matches_pinned_local_revision_while_rejecting_mismatched
         seam: None,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     };
     for bad_local in [0, 35, 119, 121] {
         assert!(submit(&mut store, keyframed.clone(), Vec::new(), bad_local, true).is_err(), "accepted bad local_revision {bad_local}");
@@ -275,7 +279,7 @@ fn submit_allows_guide_asset_outside_submission_assets() {
         player: profile.id,
         project: ProjectId::new(&"3".repeat(32)).unwrap(),
     };
-    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None });
+    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None, background: None });
     store.update_poll(view).unwrap();
     let image = AssetRef { hash: AssetHash::new(&"4".repeat(64)).unwrap(), bytes: 4 };
     let checkpoint =
@@ -303,9 +307,97 @@ fn submit_allows_guide_asset_outside_submission_assets() {
         seam: None,
         extent: None,
         guide: Some(guide),
+        background: None,
+        foreground: None,
     };
     submit(&mut store, submission, vec![guide_bytes], 1, false).unwrap();
     assert_eq!(store.status().pending, 2, "1 guide Upload + 1 Submit Apply");
+}
+
+#[test]
+fn submit_allows_guide_background_foreground_plus_max_assets_and_omitted_inherited_bg() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Outbox::open(root.path().join("client.sqlite3"), Box::new(FixtureCredentials)).unwrap();
+    store.configure("http://127.0.0.1:43127", "Artist").unwrap();
+    let pair = store.next().unwrap().unwrap();
+    let profile = store.status().profile.unwrap();
+    store.acknowledge(&pair, &RpcResponse::Paired { participant: profile.clone() }).unwrap();
+    let room = Room::new(RoomId::new(&"1".repeat(32)).unwrap(), profile.clone(), Mode::Animation { rotations: 1 }, None).unwrap();
+    let mut view = room.view(profile.id).unwrap();
+    view.phase = Phase::Drawing;
+    view.epoch = 1;
+    let assignment = Assignment {
+        id: AssignmentId { game: GameId::new(&"2".repeat(32)).unwrap(), chain: 0, round: 0 },
+        player: profile.id,
+        project: ProjectId::new(&"3".repeat(32)).unwrap(),
+    };
+    view.assignment = Some(AssignmentView { assignment: assignment.clone(), submitted: false, reference: None, background: None });
+    store.update_poll(view).unwrap();
+    let make_ref =
+        |bytes: &[u8]| AssetRef { hash: AssetHash::new(&format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))).unwrap(), bytes: bytes.len() as u64 };
+    let mut assets_vec = Vec::new();
+    let mut payloads = Vec::new();
+    for i in 0..photocraft_party::MAX_ASSETS {
+        let data = (i as u32).to_le_bytes().to_vec();
+        assets_vec.push(make_ref(&data));
+        payloads.push(data);
+    }
+    let guide_bytes = vec![0xAA; 12];
+    let bg_bytes = vec![0xBB; 12];
+    let fg_bytes = vec![0xCC; 12];
+    let guide = make_ref(&guide_bytes);
+    let bg = make_ref(&bg_bytes);
+    let fg = make_ref(&fg_bytes);
+    payloads.extend([guide_bytes, bg_bytes, fg_bytes]);
+    let checkpoint = CheckpointRef { id: CheckpointId::new(&"5".repeat(32)).unwrap(), asset: assets_vec[1] };
+    let submission = Submission {
+        id: SubmissionId::new(&"7".repeat(32)).unwrap(),
+        assignment: assignment.id,
+        author: profile.id,
+        project: assignment.project,
+        revision: 1,
+        image: assets_vec[0],
+        checkpoint,
+        replay: ReplayRef {
+            id: ReplayId::new(&"8".repeat(32)).unwrap(),
+            manifest: None,
+            baseline: checkpoint,
+            end_event: None,
+            event_count: 0,
+            duration_ms: 0,
+        },
+        assets: assets_vec,
+        note: String::new(),
+        seam: None,
+        extent: None,
+        guide: Some(guide),
+        background: Some(bg),
+        foreground: Some(fg),
+    };
+    // Exceeding MAX_ASSETS + 3 is rejected.
+    let mut too_many = payloads.clone();
+    too_many.push(vec![0xDD; 4]);
+    assert!(submit(&mut store, submission.clone(), too_many, 1, false).is_err());
+    // Omitting an inherited background from `assets` payloads (only sending 1 foreground) succeeds.
+    submit(&mut store, submission.clone(), vec![vec![0xCC; 12]], 1, false).unwrap();
+    assert_eq!(store.status().pending, 2, "1 fg Upload + 1 Submit Apply (inherited bg omitted)");
+    // Reset outbox with its own paired profile and verify exact MAX_ASSETS + 3 succeeds.
+    let root2 = tempfile::tempdir().unwrap();
+    let mut store2 = Outbox::open(root2.path().join("client.sqlite3"), Box::new(FixtureCredentials)).unwrap();
+    store2.configure("http://127.0.0.1:43127", "Artist").unwrap();
+    let pair2 = store2.next().unwrap().unwrap();
+    let profile2 = store2.status().profile.unwrap();
+    store2.acknowledge(&pair2, &RpcResponse::Paired { participant: profile2.clone() }).unwrap();
+    let mut view2 =
+        Room::new(RoomId::new(&"1".repeat(32)).unwrap(), profile2.clone(), Mode::Animation { rotations: 1 }, None).unwrap().view(profile2.id).unwrap();
+    view2.phase = Phase::Drawing;
+    view2.epoch = 1;
+    view2.assignment =
+        Some(AssignmentView { assignment: Assignment { player: profile2.id, ..assignment }, submitted: false, reference: None, background: None });
+    store2.update_poll(view2).unwrap();
+    let submission2 = Submission { author: profile2.id, ..submission };
+    submit(&mut store2, submission2, payloads, 1, false).unwrap();
+    assert_eq!(store2.status().pending, photocraft_party::MAX_ASSETS + 4);
 }
 
 #[test]

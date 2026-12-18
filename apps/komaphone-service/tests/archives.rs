@@ -146,6 +146,8 @@ impl Fixture {
             seam: None,
             extent: None,
             guide: None,
+            background: None,
+            foreground: None,
         };
         self.action(1, Action::Submit { epoch: current.epoch, submission: submitted.clone() });
         submitted

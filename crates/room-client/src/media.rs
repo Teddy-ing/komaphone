@@ -29,22 +29,49 @@ pub fn images(view: &RoomView, actor: ParticipantId) -> Vec<AssetRef> {
         && let Some(assignment) =
             view.assignment.as_ref().filter(|a| a.assignment.player == actor && a.assignment.id.round == view.round && assignment_valid(&a.assignment))
     {
-        match (&view.mode, &assignment.reference, view.round) {
-            (Mode::Animation { .. }, Some(Reference::Animation { image, guide, .. }), 1..) => {
-                if valid_image(image) {
-                    images.push(*image);
-                }
-                if let Some(guide) = guide.filter(|g| g.bytes > 0 && g.bytes <= photocraft_party::MAX_GUIDE_BYTES && valid_image(g))
-                    && !images.contains(&guide)
+        match (&view.mode, view.round) {
+            (Mode::Animation { .. }, 1..) => {
+                // Prioritize the inherited background so the player's draft can seed its baseline
+                // immediately (even when the immediately preceding round was skipped), followed by
+                // foreground-only copy/onion-skin, full composite reference, and handoff guide.
+                let mut seen: BTreeMap<photocraft_party::AssetHash, u64> = BTreeMap::new();
+                let mut push_unique = |asset: AssetRef| -> bool {
+                    if seen.get(&asset.hash).is_some_and(|bytes| *bytes != asset.bytes) {
+                        return false;
+                    }
+                    if seen.insert(asset.hash, asset.bytes).is_none() {
+                        images.push(asset);
+                    }
+                    true
+                };
+                if let Some(bg) = assignment.background.filter(|b| b.bytes > 0 && b.bytes <= photocraft_party::MAX_ANIMATION_LAYER_BYTES && valid_image(b))
+                    && !push_unique(bg)
                 {
-                    images.push(guide);
+                    return Vec::new();
+                }
+                if let Some(Reference::Animation { image, guide, foreground, .. }) = &assignment.reference {
+                    if let Some(fg) = foreground.filter(|f| f.bytes > 0 && f.bytes <= photocraft_party::MAX_ANIMATION_LAYER_BYTES && valid_image(f))
+                        && !push_unique(fg)
+                    {
+                        return Vec::new();
+                    }
+                    if valid_image(image) && !push_unique(*image) {
+                        return Vec::new();
+                    }
+                    if let Some(guide) = guide.filter(|g| g.bytes > 0 && g.bytes <= photocraft_party::MAX_GUIDE_BYTES && valid_image(g))
+                        && !push_unique(guide)
+                    {
+                        return Vec::new();
+                    }
                 }
             }
-            (Mode::ExquisiteCorpse, Some(Reference::Seam { image, width: 1024, height: 24, source_height }), 1 | 2)
-                if source_height.is_none_or(|h| (photocraft_party::CORPSE_MIN_BAND_HEIGHT..=photocraft_party::CORPSE_MAX_BAND_HEIGHT).contains(&h))
-                    && valid_image(image) =>
-            {
-                images.push(*image);
+            (Mode::ExquisiteCorpse, 1 | 2) => {
+                if let Some(Reference::Seam { image, width: 1024, height: 24, source_height }) = &assignment.reference
+                    && source_height.is_none_or(|h| (photocraft_party::CORPSE_MIN_BAND_HEIGHT..=photocraft_party::CORPSE_MAX_BAND_HEIGHT).contains(&h))
+                    && valid_image(image)
+                {
+                    images.push(*image);
+                }
             }
             _ => {}
         }

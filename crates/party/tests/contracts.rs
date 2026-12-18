@@ -1,9 +1,9 @@
 //! Public boundary tests: untrusted JSON is bounded before semantic validation.
 use photocraft_party::{
-    AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, Error, EventEnvelope, EventId, GameId, ImageExtent, MAX_ANIMATION_ROUNDS,
-    MAX_ASSET_BYTES, MAX_ASSETS, MAX_ASSIGNMENTS, MAX_DEPENDENCIES, MAX_GUIDE_BYTES, MAX_IMAGE_SIDE, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_NOTE_BYTES,
-    MAX_PLAYERS, MAX_PROJECT_BYTES, MAX_REPLAY_EVENTS, MAX_REPLAY_MS, MAX_ROTATIONS, Mode, Participant, ParticipantId, ProjectId, ProjectRecord, ReplayId,
-    ReplayRef, ReplayStep, RequestId, RoomId, SCHEMA_VERSION, Submission, SubmissionId, decode_bounded, validate_assets,
+    AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, Error, EventEnvelope, EventId, GameId, ImageExtent, MAX_ANIMATION_LAYER_BYTES,
+    MAX_ANIMATION_ROUNDS, MAX_ASSET_BYTES, MAX_ASSETS, MAX_ASSIGNMENTS, MAX_DEPENDENCIES, MAX_GUIDE_BYTES, MAX_IMAGE_SIDE, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
+    MAX_NOTE_BYTES, MAX_PLAYERS, MAX_PROJECT_BYTES, MAX_REPLAY_EVENTS, MAX_REPLAY_MS, MAX_ROTATIONS, Mode, Participant, ParticipantId, ProjectId,
+    ProjectRecord, ReplayId, ReplayRef, ReplayStep, RequestId, RoomId, SCHEMA_VERSION, Submission, SubmissionId, decode_bounded, validate_assets,
 };
 use serde_json::{Value, json};
 
@@ -56,6 +56,8 @@ fn submission() -> Submission {
         seam: Some(asset(9, 4096)),
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 
@@ -493,4 +495,69 @@ fn project_ingress_validates_versions_dependencies_and_replay() {
     let mut unknown = serde_json::to_value(project()).unwrap();
     unknown["saved"] = json!(true);
     assert!(ProjectRecord::decode(&serde_json::to_vec(&unknown).unwrap()).is_err());
+}
+
+#[test]
+fn submission_animation_layer_bounds_aliasing_and_skip_serializing() {
+    let base = submission();
+    let base_wire = serde_json::to_string(&base).unwrap();
+    assert!(!base_wire.contains("\"background\"") && !base_wire.contains("\"foreground\""));
+    assert_eq!(serde_json::from_str::<Submission>(&base_wire).unwrap(), base);
+
+    let bg = asset(91, 4096);
+    let fg = asset(92, 4096);
+    let guide = asset(93, 2048);
+    let mut ok = base.clone();
+    ok.seam = None;
+    ok.assets.retain(|a| a.hash != asset(9, 4096).hash);
+    ok.background = Some(bg);
+    ok.foreground = Some(fg);
+    ok.guide = Some(guide);
+    ok.validate().unwrap();
+    let ok_wire = serde_json::to_string(&ok).unwrap();
+    assert!(ok_wire.contains("\"background\"") && ok_wire.contains("\"foreground\""));
+    assert_eq!(serde_json::from_str::<Submission>(&ok_wire).unwrap(), ok);
+
+    // Aliasing `image` (same bytes) or aliasing each other is allowed; mismatched bytes are rejected.
+    let mut alias_img = ok.clone();
+    alias_img.background = Some(alias_img.image);
+    alias_img.foreground = Some(alias_img.image);
+    alias_img.validate().unwrap();
+    alias_img.background = Some(AssetRef { bytes: alias_img.image.bytes + 1, ..alias_img.image });
+    assert!(alias_img.validate().is_err());
+
+    let mut alias_pair = ok.clone();
+    alias_pair.foreground = Some(bg);
+    alias_pair.validate().unwrap();
+    alias_pair.foreground = Some(AssetRef { bytes: bg.bytes + 1, ..bg });
+    assert!(alias_pair.validate().is_err());
+
+    // Bounds: 0 and > MAX_ANIMATION_LAYER_BYTES rejected; MAX_ANIMATION_LAYER_BYTES accepted.
+    for is_bg in [true, false] {
+        let mut s = ok.clone();
+        let slot = if is_bg { &mut s.background } else { &mut s.foreground };
+        *slot = Some(asset(94, MAX_ANIMATION_LAYER_BYTES));
+        s.validate().unwrap();
+        for bad in [0, MAX_ANIMATION_LAYER_BYTES + 1, u64::MAX] {
+            let slot = if is_bg { &mut s.background } else { &mut s.foreground };
+            *slot = Some(asset(94, bad));
+            assert!(s.validate().is_err());
+        }
+    }
+
+    // Cannot alias checkpoint, baseline, manifest, seam, guide, or non-image `assets` entries.
+    let mut with_extra = base.clone();
+    let manifest = asset(88, 512);
+    let extra = asset(89, 512);
+    with_extra.replay.manifest = Some(manifest);
+    with_extra.assets.extend([manifest, extra]);
+    with_extra.guide = Some(guide);
+    for forbidden in [with_extra.checkpoint.asset, with_extra.replay.baseline.asset, manifest, with_extra.seam.unwrap(), guide, extra] {
+        let mut s_bg = with_extra.clone();
+        s_bg.background = Some(forbidden);
+        assert!(s_bg.validate().is_err(), "background must reject aliasing {forbidden:?}");
+        let mut s_fg = with_extra.clone();
+        s_fg.foreground = Some(forbidden);
+        assert!(s_fg.validate().is_err(), "foreground must reject aliasing {forbidden:?}");
+    }
 }

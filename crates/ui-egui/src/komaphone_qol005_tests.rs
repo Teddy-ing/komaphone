@@ -129,6 +129,7 @@ fn new_corpse_party_session(submitted: bool) -> (Session, tempfile::TempDir) {
                 height: 24,
                 source_height: None,
             }),
+            background: None,
         }),
         reveal: vec![],
     });
@@ -775,4 +776,83 @@ fn capture_qol005_visual_evidence() {
         h.run_steps(15);
         h.render().unwrap().save(dir.join("07-workroom-layers-reordered-and-properties.png")).unwrap();
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pinned_animation_background_lock_toggle_double_click_and_delete_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("anim-pinned-bg.sqlite3");
+    let mut s = Session::new();
+    s.enable_local_projects(db, Default::default()).unwrap();
+    s.flush_local_projects(std::time::Duration::from_secs(5)).unwrap();
+    let alice = party_participant(1, "Alice");
+    let bob = party_participant(2, "Bob");
+    let room_id = RoomId::new(&"71".repeat(16)).unwrap();
+    let game_id = GameId::new(&"81".repeat(16)).unwrap();
+    let project = photocraft_engine::party::ProjectId::new(&"91".repeat(16)).unwrap();
+    s.rooms.status.profile = Some(alice.clone());
+    s.rooms.status.room = Some(RoomView {
+        id: room_id,
+        revision: 2,
+        epoch: 1,
+        phase: Phase::Drawing,
+        round: 0,
+        mode: Mode::Animation { rotations: 1 },
+        timer_ms: None,
+        moderator: alice.id,
+        members: vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
+        waiting: vec![],
+        paused: None,
+        deadline_ms: None,
+        assignment: Some(AssignmentView {
+            assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 0 }, player: alice.id, project },
+            submitted: false,
+            reference: None,
+            background: None,
+        }),
+        reveal: vec![],
+    });
+    s.open_room_draft().unwrap();
+    s.flush_local_projects(std::time::Duration::from_secs(10)).unwrap();
+    let bg = s.active().unwrap().doc.layers[0].id;
+    let l1 = s.active().unwrap().doc.layers[1].id;
+    assert_eq!(s.active().unwrap().active_layer, Some(l1));
+    assert!(s.is_pinned_animation_background(bg));
+
+    let mut h = komaphone_harness(s, vec2(1280.0, 720.0), 1.0);
+    // Click the Background row's lock indicator: must lock `locks.all` (NOT convert to Layer 0).
+    let bg_row = row_of(&h.ctx, bg);
+    let lock_rect = bg_row.indicators.iter().find_map(|(k, r)| (*k == crate::layer_row_ui::Indicator::Lock).then_some(*r)).expect("lock icon");
+    click_at(&mut h, lock_rect.center(), PointerButton::Primary, Modifiers::NONE);
+    {
+        let doc = &h.state().session.active().unwrap().doc;
+        assert!(doc.is_background(bg), "row lock click must keep Background pinned");
+        assert!(doc.layer(bg).unwrap().locks.all, "row lock click must engage local edit lock");
+    }
+    // Click again: unlocks `locks.all` while keeping Background pinned & opaque.
+    let lock_rect2 = row_of(&h.ctx, bg)
+        .indicators
+        .iter()
+        .find_map(|(k, r)| (*k == crate::layer_row_ui::Indicator::Lock).then_some(*r))
+        .expect("unlocked lock icon remains visible on pinned Background");
+    click_at(&mut h, lock_rect2.center(), PointerButton::Primary, Modifiers::NONE);
+    {
+        let doc = &h.state().session.active().unwrap().doc;
+        assert!(doc.is_background(bg));
+        assert!(!doc.layer(bg).unwrap().locks.all && !doc.layer(bg).unwrap().locks.pixels);
+    }
+    // Double-click Background row: must NOT convert to a normal layer.
+    let row_rect = row_of(&h.ctx, bg).row;
+    double_click_at(&mut h, pos2(row_rect.left() + 80.0, row_rect.center().y));
+    {
+        let doc = &h.state().session.active().unwrap().doc;
+        assert!(doc.is_background(bg), "double-click must not convert pinned Background");
+        assert_eq!(doc.layers.len(), 2);
+    }
+    // Select Background and verify footer Delete button is disabled.
+    h.state_mut().run("layer.select", json!({"layer": bg.0})).unwrap();
+    h.run_steps(4);
+    let trash = h.get_by_label("Delete layer");
+    assert!(trash.accesskit_node().is_disabled(), "footer Delete button must be disabled when pinned Background is selected");
 }

@@ -66,6 +66,8 @@ fn submission(room: &Room, actor: ParticipantId) -> Submission {
         seam,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 
@@ -143,7 +145,7 @@ fn projections_authorize_only_current_rendered_reference() {
         let reference = view.assignment.unwrap().reference.unwrap();
         match mode {
             Mode::Animation { .. } => {
-                assert_eq!(reference, Reference::Animation { image: previous.image, note: previous.note.clone(), guide: None });
+                assert_eq!(reference, Reference::Animation { image: previous.image, note: previous.note.clone(), guide: None, foreground: None });
                 assert!(room.can_fetch(members[1].id, previous.image.hash));
             }
             Mode::ExquisiteCorpse => {
@@ -632,4 +634,186 @@ fn player_cap_eight_and_corpse_three_distinct_authors() {
     }
     assert_eq!(anim.phase(), Phase::Reveal);
     assert_eq!(anim.view(members[0].id).unwrap().reveal.len(), 64);
+}
+
+fn submit_plain_except(room: &mut Room, members: &[Participant], skip: &[ParticipantId]) {
+    for member in members {
+        if !skip.contains(&member.id) {
+            let value = submission(room, member.id);
+            submit(room, member.id, value);
+        }
+    }
+}
+
+fn assert_none_can_fetch(room: &Room, members: &[Participant], hash: AssetHash) {
+    assert!(members.iter().all(|m| !room.can_fetch(m.id, hash)));
+}
+
+fn setup_chain0_bg0_after_skip() -> (Room, Vec<Participant>, AssetRef, AssetRef) {
+    let (mut room, members) = started(3, Mode::Animation { rotations: 2 }, Some(1000));
+    let bg0 = guide_asset(101);
+    let fg0 = guide_asset(102);
+    let mut r0_m0 = submission(&room, members[0].id);
+    r0_m0.background = Some(bg0);
+    r0_m0.foreground = Some(fg0);
+    submit(&mut room, members[0].id, r0_m0);
+    submit_plain_except(&mut room, &members, &[members[0].id]);
+    send(&mut room, members[0].id, 0, Action::Skip { participant: members[1].id, reason: "Away".into() });
+    submit_plain_except(&mut room, &members, &[members[1].id]);
+    (room, members, bg0, fg0)
+}
+
+#[test]
+fn animation_background_carry_forward_skip_and_privacy() {
+    let (mut room, members) = started(3, Mode::Animation { rotations: 2 }, Some(1000));
+    let waiter = participant(4);
+    send(&mut room, waiter.id, 0, Action::Join { participant: waiter.clone() });
+    let (bg0, fg0, r0_m0_guide) = (guide_asset(101), guide_asset(102), guide_asset(106));
+    assert!(room.active_layer_assets().is_empty());
+
+    // Round 0: m0 (chain 0) sets bg0 + fg0; m1/m2 stay blank.
+    assert_eq!(room.view(members[0].id).unwrap().assignment.unwrap().background, None);
+    let mut r0_m0 = submission(&room, members[0].id);
+    r0_m0.background = Some(bg0);
+    r0_m0.foreground = Some(fg0);
+    r0_m0.guide = Some(r0_m0_guide);
+    let (r0_m0_img, r0_m0_note) = (r0_m0.image, r0_m0.note.clone());
+    submit(&mut room, members[0].id, r0_m0);
+    assert!(room.can_fetch(members[0].id, bg0.hash) && room.can_fetch(members[0].id, fg0.hash));
+    assert_none_can_fetch(&room, &[members[1].clone(), members[2].clone(), waiter.clone()], bg0.hash);
+    assert_none_can_fetch(&room, &[members[1].clone(), members[2].clone(), waiter.clone()], fg0.hash);
+    assert_eq!(room.active_layer_assets(), vec![bg0, fg0]);
+    submit_plain_except(&mut room, &members, &[members[0].id]);
+
+    // Round 1: m1 gets chain 0 -> inherits bg0 and sees fg0; other chains get None.
+    let r1_m1 = room.view(members[1].id).unwrap().assignment.unwrap();
+    assert_eq!(r1_m1.background, Some(bg0));
+    assert_eq!(r1_m1.reference, Some(Reference::Animation { image: r0_m0_img, note: r0_m0_note, guide: Some(r0_m0_guide), foreground: Some(fg0) }));
+    assert_eq!(room.view(members[0].id).unwrap().assignment.unwrap().background, None);
+    assert_eq!(room.view(members[2].id).unwrap().assignment.unwrap().background, None);
+    assert!(room.can_fetch(members[1].id, bg0.hash) && room.can_fetch(members[1].id, fg0.hash));
+    assert_none_can_fetch(&room, &[members[0].clone(), members[2].clone(), waiter.clone()], bg0.hash);
+    assert!(!room.can_fetch(members[0].id, fg0.hash));
+
+    // Skip m1 on round 1 -> round 2 m2 sees Reference::Missing yet STILL carries forward bg0 only.
+    send(&mut room, members[0].id, 0, Action::Skip { participant: members[1].id, reason: "Away".into() });
+    submit_plain_except(&mut room, &members, &[members[1].id]);
+    let r2_m2 = room.view(members[2].id).unwrap().assignment.unwrap();
+    assert_eq!((r2_m2.reference, r2_m2.background), (Some(Reference::Missing), Some(bg0)));
+    assert!(room.can_fetch(members[2].id, bg0.hash));
+    for forbidden in [r0_m0_img.hash, fg0.hash, r0_m0_guide.hash] {
+        assert!(!room.can_fetch(members[2].id, forbidden));
+    }
+    assert!(room.active_layer_assets().contains(&bg0) && !room.active_layer_assets().contains(&fg0));
+    assert_none_can_fetch(&room, &[members[0].clone(), members[1].clone(), waiter], bg0.hash);
+
+    // Snapshot round-trip preserves inherited background across skipped round.
+    let restored = Room::from_snapshot(&room.snapshot_bytes().unwrap()).unwrap();
+    assert_eq!(restored.view(members[2].id).unwrap().assignment.unwrap().background, Some(bg0));
+}
+
+#[test]
+fn animation_background_forward_only_edit_clear_reveal_and_final_round() {
+    let (mut room, members, bg0, fg0) = setup_chain0_bg0_after_skip();
+    let (bg1, fg1, fg2) = (guide_asset(103), guide_asset(104), guide_asset(105));
+
+    // Round 2: m2 edits background to bg1 + fg1 (forward-only).
+    let mut s_r2_m2 = submission(&room, members[2].id);
+    s_r2_m2.background = Some(bg1);
+    s_r2_m2.foreground = Some(fg1);
+    submit(&mut room, members[2].id, s_r2_m2);
+    submit_plain_except(&mut room, &members, &[members[2].id]);
+
+    // Round 3: m0 inherits bg1 + fg1 (not bg0), while round 0 snapshot retains bg0.
+    let r3_m0 = room.view(members[0].id).unwrap().assignment.unwrap();
+    assert_eq!(r3_m0.background, Some(bg1));
+    assert!(matches!(r3_m0.reference, Some(Reference::Animation { foreground: Some(fg), .. }) if fg == fg1));
+    assert!(room.can_fetch(members[0].id, bg1.hash) && room.can_fetch(members[0].id, fg1.hash));
+    assert_none_can_fetch(&room, &members, bg0.hash);
+    assert!(!room.active_layer_assets().contains(&bg0));
+    let snap_val: serde_json::Value = serde_json::from_slice(&room.snapshot_bytes().unwrap()).unwrap();
+    let r0_entry =
+        snap_val["entries"].as_array().unwrap().iter().find(|e| e["value"]["assignment"]["chain"] == 0 && e["value"]["assignment"]["round"] == 0).unwrap();
+    assert_eq!(r0_entry["value"]["background"]["hash"], bg0.hash.as_str());
+
+    // Round 3: m0 clears background back to None -> round 4 m1 sees None and cannot fetch bg1.
+    let mut s_r3_m0 = submission(&room, members[0].id);
+    s_r3_m0.background = None;
+    s_r3_m0.foreground = Some(fg2);
+    submit(&mut room, members[0].id, s_r3_m0);
+    submit_plain_except(&mut room, &members, &[members[0].id]);
+    let r4_m1 = room.view(members[1].id).unwrap().assignment.unwrap();
+    assert_eq!(r4_m1.background, None);
+    assert!(matches!(r4_m1.reference, Some(Reference::Animation { foreground: Some(fg), .. }) if fg == fg2));
+    assert_none_can_fetch(&room, &members, bg1.hash);
+    assert!(room.can_fetch(members[1].id, fg2.hash));
+
+    // Finish rounds 4 & 5 -> Reveal & Archive drop all active layer assets and never leak them.
+    submit_plain_except(&mut room, &members, &[]);
+    submit_plain_except(&mut room, &members, &[]);
+    assert_eq!(room.phase(), Phase::Reveal);
+    assert!(room.active_layer_assets().is_empty());
+    let reveal_json = serde_json::to_string(&room.view(members[0].id).unwrap()).unwrap();
+    for secret in [bg0, fg0, bg1, fg1, fg2] {
+        assert!(!reveal_json.contains(secret.hash.as_str()));
+        assert_none_can_fetch(&room, &members, secret.hash);
+    }
+    send(&mut room, members[0].id, 0, Action::Archive);
+    assert!(room.active_layer_assets().is_empty());
+
+    // Final-round Animation submissions may still carry background/foreground (unlike guide).
+    let (mut short, sm) = started(2, Mode::Animation { rotations: 1 }, None);
+    submit_plain_except(&mut short, &sm, &[]);
+    let mut final_sub = submission(&short, sm[0].id);
+    final_sub.background = Some(bg0);
+    final_sub.foreground = Some(fg0);
+    submit(&mut short, sm[0].id, final_sub);
+}
+
+#[test]
+fn corpse_rejects_animation_background_and_foreground_everywhere_and_old_snapshot_compat() {
+    let (mut corpse, cm) = started(2, Mode::ExquisiteCorpse, Some(1000));
+    let epoch = corpse.epoch();
+    for is_bg in [true, false] {
+        let mut bad = submission(&corpse, cm[0].id);
+        if is_bg {
+            bad.background = Some(guide_asset(201));
+        } else {
+            bad.foreground = Some(guide_asset(202));
+        }
+        assert!(corpse.apply(cm[0].id, corpse.revision(), 0, Action::Submit { epoch, submission: bad }).is_err());
+    }
+    assert!(corpse.tick(1000).unwrap());
+    for is_bg in [true, false] {
+        let mut bad = submission(&corpse, cm[0].id);
+        if is_bg {
+            bad.background = Some(guide_asset(201));
+        } else {
+            bad.foreground = Some(guide_asset(202));
+        }
+        assert!(corpse.apply(cm[0].id, corpse.revision(), 1000, Action::FreezeReport { epoch, submission: bad }).is_err());
+    }
+    let clean = submission(&corpse, cm[0].id);
+    send(&mut corpse, cm[0].id, 1000, Action::FreezeReport { epoch, submission: clean.clone() });
+    let snap = corpse.snapshot_bytes().unwrap();
+    // Corrupt frozen entry in snapshot with background -> rejected.
+    let mut bad_snap: serde_json::Value = serde_json::from_slice(&snap).unwrap();
+    if let Some(obj) = bad_snap["frozen"].as_array_mut().and_then(|a| a.first_mut()) {
+        obj["background"] = serde_json::to_value(guide_asset(201)).unwrap();
+    }
+    assert!(Room::from_snapshot(&serde_json::to_vec(&bad_snap).unwrap()).is_err());
+
+    // Stored protocol compatibility: PROTOCOL_VERSION stays 4, decode_stored accepts 1..=4.
+    assert_eq!(photocraft_party::protocol::PROTOCOL_VERSION, 4);
+    let view_wire = serde_json::to_string(&corpse.view(cm[0].id).unwrap()).unwrap();
+    assert!(!view_wire.contains("\"background\"") && !view_wire.contains("\"foreground\""));
+    for ver in 1..=4u16 {
+        let mut req_val = serde_json::json!({
+            "protocol_version": ver,
+            "request_id": format!("{:032x}", 999),
+            "operation": { "kind": "poll", "room": corpse.id(), "after_revision": 0 }
+        });
+        assert!(photocraft_party::protocol::RpcRequest::decode_stored(&serde_json::to_vec(&req_val).unwrap()).is_ok());
+        req_val["protocol_version"] = serde_json::json!(ver);
+    }
 }

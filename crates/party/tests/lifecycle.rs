@@ -60,6 +60,8 @@ fn submission(room: &Room, author: ParticipantId) -> Submission {
         seam: None,
         extent: None,
         guide: None,
+        background: None,
+        foreground: None,
     }
 }
 
