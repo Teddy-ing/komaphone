@@ -246,9 +246,10 @@ fn layers_panel_eye_local_only_lock_hidden_refusal_rename_opacity_and_reorder() 
     app.run("komaphone.world.updateLayer", json!({"layer": 2, "opacity": 0.65})).unwrap();
     assert!((app.session.worlds.active.as_ref().unwrap().display.layers[2].opacity - 0.65).abs() < 1e-4);
 
-    // Reorder Layer 2 up one slot via Up button.
+    // Reorder Layer 2 up one slot via Up button (commits after post-release debounce).
     let order_before = app.session.worlds.active.as_ref().unwrap().display.layer_order;
     click_control(&mut app, &ctx, size, 1.2, "world.layer.2.up");
+    run_world_frame(&mut app, &ctx, size, 1.6, vec![]);
     let order_after = app.session.worlds.active.as_ref().unwrap().display.layer_order;
     assert_ne!(order_before, order_after);
     assert_eq!(order_after[3], 2);

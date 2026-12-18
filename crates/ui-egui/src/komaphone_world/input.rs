@@ -51,6 +51,7 @@ fn begin_world_draft(
     screen: [f64; 2],
     now: f64,
     pen: crate::stylus::PenSample,
+    shift_chain: bool,
 ) -> Result<Draft, String> {
     let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
     sync_world_tool(app);
@@ -106,7 +107,27 @@ fn begin_world_draft(
         erase: brush.erase,
         warning: None,
     };
+    let mut samples = Vec::new();
+    // `Shift`-click straight-line chaining (`SK-D07`): seed the stroke with the previous stroke's
+    // endpoint on the same canvas and layer when it lies within `MAX_STROKE_LOCAL` of the anchor.
+    if shift_chain
+        && matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser)
+        && let Some((prev_canvas, prev_layer, prev_world, prev_pressure)) = app.ui.world.last_stroke_end
+        && prev_canvas == current.camera.canvas
+        && prev_layer == layer
+        && let Ok(prev_local) = coordinates::local_at(&anchor, prev_world)
+        && prev_local.iter().all(|v| v.is_finite() && v.abs() <= scene::MAX_STROKE_LOCAL)
+    {
+        draft_stroke.points.push(prev_local);
+        let prev_pen = crate::stylus::PenSample { pressure: prev_pressure, ..pen };
+        samples.push(pen_sample(prev_pen, 0.0));
+    }
+    let before_len = draft_stroke.points.len();
     crate::komaphone_stroke_draft::append_draft(&mut draft_stroke, screen)?;
+    if draft_stroke.points.len() > before_len {
+        let t_ms = if samples.is_empty() { 0.0 } else { 1.0 };
+        samples.push(pen_sample(pen, t_ms));
+    }
     let smoothing_zoom = if current.camera.zoom.is_finite() && current.camera.zoom > 0.0 { current.camera.zoom as f32 } else { 1.0 };
     let stroke_brush = Box::new(photocraft_engine::world_brush::to_stroke_brush(&brush, smoothing_zoom, false).map_err(|e| e.to_string())?);
     let preview_brush = Box::new(photocraft_engine::world_brush::to_stroke_brush(&brush, smoothing_zoom, true).map_err(|e| e.to_string())?);
@@ -117,7 +138,7 @@ fn begin_world_draft(
         stroke: draft_stroke,
         brush: Some(stroke_brush),
         preview_brush: Some(preview_brush),
-        samples: vec![pen_sample(pen, 0.0)],
+        samples,
         start_time: now,
         last_screen: screen,
         last_tick_time: now,
@@ -658,6 +679,10 @@ fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point
     match app.session.world_commit_trusted_patch(draft.canvas, patch, blobs) {
         Ok(()) => {
             app.ui.world.message = None;
+            let end = draft.effective_end_screen();
+            if let Ok(world_pt) = coordinates::screen_to_point(&draft.viewport, end) {
+                app.ui.world.last_stroke_end = Some((draft.canvas, draft.layer, world_pt, 1.0));
+            }
             crate::komaphone_quick_wheel::record_recent_color(
                 &mut app.ui.komaphone.quick_wheel,
                 [draft.color.rgba[0], draft.color.rgba[1], draft.color.rgba[2]],
@@ -726,7 +751,8 @@ fn handle_canvas_press(
             }
         }
     } else if !reviewing && let Some(account) = app.session.worlds.account.clone() {
-        match begin_world_draft(app, account, &current, screen, now, pen) {
+        let shift_chain = modifiers.shift && button == egui::PointerButton::Primary;
+        match begin_world_draft(app, account, &current, screen, now, pen, shift_chain) {
             Ok(draft) => {
                 app.ui.world.draft = Some(Box::new(draft));
                 app.ui.world.message = None;
@@ -836,6 +862,16 @@ fn handle_secondary_press(app: &mut PhotocraftApp, ui: &egui::Ui, pos: egui::Pos
         sync_world_tool(app);
         crate::brush_picker::close(&mut app.ui);
         crate::komaphone_quick_wheel::open(app, ui.ctx(), [pos.x, pos.y], crate::komaphone_quick_wheel::QuickWheelTarget::World);
+    }
+}
+
+fn commit_pointer_camera(app: &mut PhotocraftApp, ctx: &egui::Context, view: &Viewport, camera: &Camera, now: f64) {
+    if *camera != view.camera {
+        app.ui.world.cursor_toast = None;
+        if run(app, "komaphone.world.camera", json!({"camera":camera,"persist":false})) {
+            app.ui.world.view_save_due = Some(now + 0.30);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1016,9 +1052,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
-    if camera != view.camera && run(app, "komaphone.world.camera", json!({"camera":camera,"persist":false})) {
-        app.ui.world.view_save_due = Some(now + 0.30);
-    }
+    commit_pointer_camera(app, ui.ctx(), view, &camera, now);
     presence(app, ui, rect, &Viewport { camera, ..view.clone() });
 }
 fn move_to(app: &mut PhotocraftApp, point: [f64; 2], now: f64, pen: crate::stylus::PenSample, camera: &mut Camera) -> bool {
@@ -1088,6 +1122,13 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
         payload["samples"] = json!(draft.samples);
     }
     draft.submitted = run(app, "komaphone.world.stroke", payload);
+    if draft.submitted
+        && let Some(&last_local) = draft.stroke.points.last()
+        && let Ok(world_pt) = coordinates::point(&draft.stroke.anchor, last_local)
+    {
+        let pressure = draft.samples.last().map_or(1.0, |s| s.pressure);
+        app.ui.world.last_stroke_end = Some((draft.stroke.viewport.camera.canvas, draft.layer, world_pt, pressure));
+    }
     if let Some(warning) = &draft.stroke.warning {
         app.ui.world.message = Some(warning.clone());
     }

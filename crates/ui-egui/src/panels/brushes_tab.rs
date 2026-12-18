@@ -100,8 +100,12 @@ pub struct ListLayout {
 /// The Brushes tab's list.
 pub const PANEL_LIST: ListLayout = ListLayout { id: "brush-presets", max_height: 400.0, cell: 52.0, indent: 20.0, cards: false };
 
+/// Room reserved below the Brushes tab's preset list for the shared footer preview-size slider,
+/// hairline divider, and preset-count/action row.
+const TAB_FOOTER_H: f32 = 64.0;
+
 fn responsive_list_layout(ui: &egui::Ui) -> ListLayout {
-    let height = ui.available_height().clamp(180.0, 640.0);
+    let height = (ui.available_height() - TAB_FOOTER_H).clamp(160.0, 640.0);
     ListLayout { max_height: height, ..PANEL_LIST }
 }
 
@@ -375,13 +379,26 @@ pub(crate) fn grid_cell_width(cell: f32, scale: f32) -> f32 {
     cell * if scale.is_finite() { scale.clamp(*PREVIEW_SCALE_RANGE.start(), *PREVIEW_SCALE_RANGE.end()) } else { 1.0 }
 }
 
-fn list_row(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[BrushPreset], indent: f32, scale: f32, acts: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn list_row(
+    ui: &mut egui::Ui,
+    p: &BrushPreset,
+    current: bool,
+    scroll_into_view: bool,
+    presets: &[BrushPreset],
+    indent: f32,
+    scale: f32,
+    acts: &mut Vec<Action>,
+) {
     let t = Tokens::get(ui.ctx());
     let k = list_row_height(scale) / 44.0;
     let (full, resp) = ui.allocate_exact_size(vec2(ui.available_width(), list_row_height(scale)), Sense::click_and_drag());
     // Rows inside nested folders are indented; the whole width stays the drop target.
     let r = egui::Rect::from_min_max(full.min + vec2(indent.min(full.width() / 2.0), 0.0), full.max);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &p.name));
+    if scroll_into_view {
+        resp.scroll_to_me(Some(egui::Align::Center));
+    }
     if !ui.is_rect_visible(r) {
         return;
     }
@@ -432,10 +449,14 @@ pub(crate) fn grid_columns(width: f32, cell: f32, indent: f32, gap: f32) -> (f32
     (if left.is_finite() { left } else { 0.0 }, cols)
 }
 
-fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, presets: &[BrushPreset], cell: f32, acts: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, scroll_into_view: bool, presets: &[BrushPreset], cell: f32, acts: &mut Vec<Action>) {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(cell, cell + 6.0), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &p.name));
+    if scroll_into_view {
+        resp.scroll_to_me(Some(egui::Align::Center));
+    }
     if !ui.is_rect_visible(r) {
         return;
     }
@@ -553,6 +574,7 @@ fn preset_card(
     ui: &mut egui::Ui,
     p: &BrushPreset,
     current: bool,
+    scroll_into_view: bool,
     presets: &[BrushPreset],
     show: (bool, bool, bool),
     width: f32,
@@ -584,6 +606,9 @@ fn preset_card(
     };
     let (full, resp) = ui.allocate_exact_size(vec2(width, pad_y * 2.0 + top_h + name_h), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &p.name));
+    if scroll_into_view {
+        resp.scroll_to_me(Some(egui::Align::Center));
+    }
     if !ui.is_rect_visible(full) {
         return;
     }
@@ -774,6 +799,8 @@ struct Draw<'a> {
     presets: &'a [BrushPreset],
     /// The selected preset's name (by identity, so look-alike duplicates stay distinct).
     current: Option<&'a str>,
+    /// One-shot scroll-to-center target for the current preset on open or preset switch.
+    scroll_target: Option<&'a str>,
     collapsed: &'a [String],
     grid: bool,
     layout: ListLayout,
@@ -823,7 +850,9 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                         ui.horizontal(|ui| {
                             ui.add_space(left);
                             for p in row {
-                                preset_card(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, d.show, cell, scale, acts);
+                                let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                                let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                                preset_card(ui, p, is_cur, scroll, d.presets, d.show, cell, scale, acts);
                             }
                         });
                     }
@@ -833,7 +862,9 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                         ui.horizontal(|ui| {
                             ui.add_space(indent);
                             for p in row {
-                                preset_card(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, d.show, card_w, scale, acts);
+                                let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                                let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                                preset_card(ui, p, is_cur, scroll, d.presets, d.show, card_w, scale, acts);
                             }
                         });
                     }
@@ -849,21 +880,18 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                     ui.horizontal(|ui| {
                         ui.add_space(left);
                         for p in row {
-                            grid_cell(
-                                ui,
-                                p,
-                                d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)),
-                                d.presets,
-                                grid_cell_width(d.layout.cell, d.scale),
-                                acts,
-                            );
+                            let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                            let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                            grid_cell(ui, p, is_cur, scroll, d.presets, grid_cell_width(d.layout.cell, d.scale), acts);
                         }
                     });
                 }
             });
         } else {
             for p in run.iter() {
-                list_row(ui, p, d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n)), d.presets, indent, d.scale, acts);
+                let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
+                list_row(ui, p, is_cur, scroll, d.presets, indent, d.scale, acts);
             }
         }
         run.clear();
@@ -935,6 +963,19 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
     let grid = st.view == BrushesView::Grid;
     let show = (st.show_name, st.show_stroke, st.show_tip);
     let collapsed = &st.collapsed;
+    let scroll_state_id = ui.scope_id().with(("brush-preset-list-scroll", layout.id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let cur_owned = current.map(str::to_string);
+    let scroll_target = ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<(Option<String>, u64)>(scroll_state_id);
+        let trigger = current.is_some()
+            && match prev {
+                None => true,
+                Some((prev_name, prev_pass)) => prev_name != cur_owned || pass.saturating_sub(prev_pass) > 1,
+            };
+        d.insert_temp(scroll_state_id, (cur_owned, pass));
+        trigger.then_some(current).flatten()
+    });
     egui::ScrollArea::vertical().id_salt(layout.id).max_height(layout.max_height).auto_shrink([false, true]).show(ui, |ui| {
         // A preset, group or folder dragged to the list's top or bottom edge (or past it) scrolls
         // the list, as the Layers panel's rows do, so it can be dropped on rows out of view (#5741).
@@ -960,7 +1001,7 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
             if !open {
                 continue;
             }
-            let d = Draw { label: &label, key: &key, presets, current, collapsed, grid, layout, show, scale: st.scale };
+            let d = Draw { label: &label, key: &key, presets, current, scroll_target, collapsed, grid, layout, show, scale: st.scale };
             draw_nodes(ui, &d, &folder_tree(&items), 0, &mut acts);
             ui.add_space(2.0);
         }
@@ -1063,20 +1104,6 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         });
     });
-    // The size of the previews in the list below (Photoshop's Brushes panel slider), apart from the
-    // Size of the current brush above.
-    ui.horizontal(|ui| {
-        icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "image", 14.0, t.text_faint);
-        ui.add_space(20.0);
-        let w = (inner_w - 112.0).clamp(90.0, inner_w - 40.0);
-        ui.allocate_ui_with_layout(vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let scale = &mut app.ui.brushes_panel.scale;
-            let resp = widgets::slider(ui, scale, PREVIEW_SCALE_RANGE, None).on_hover_text(tl!("Preview size"));
-            if resp.changed() {
-                *scale = (*scale * 100.0).round() / 100.0;
-            }
-        });
-    });
     ui.add_space(6.0);
     let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
     let (visible_count, acts) = {
@@ -1092,12 +1119,18 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         (count, acts)
     };
     apply(app, acts);
+    // Unified bottom-footer preview-size slider (matches `brush_picker::scale_slider` placement,
+    // icon and tooltip; keeps `PREVIEW_SCALE_RANGE` `0.5..=2.0` so list rows stay legible).
+    ui.add_space(4.0);
+    crate::brush_picker::preview_scale_slider(ui, &mut app.ui.brushes_panel.scale, PREVIEW_SCALE_RANGE, inner_w);
     ui.add_space(4.0);
     widgets::hairline(ui);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(crate::i18n::trn(crate::i18n::current(), visible_count as u64, "{n} preset", "{n} presets")).color(t.text_faint));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Leave room in the bottom-right corner for the floating window's resize grip.
+            ui.add_space(10.0);
             // The current preset by identity: editing the brush after picking must not deselect it.
             let current = app.session.tools.current_preset.clone().filter(|n| {
                 app.session

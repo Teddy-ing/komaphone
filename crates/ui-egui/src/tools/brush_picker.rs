@@ -49,6 +49,10 @@ const GRIP_ROOM: f32 = 20.0;
 /// The block the Size and Hardness controls share, flush with the picker's left edge and at most
 /// this wide: a picker dragged wider keeps the controls their size, the space past them empty.
 pub(crate) const HEAD_MAX_W: f32 = 350.0;
+/// Maximum brush size reachable via the picker's logarithmic slider (matches the Shared Canvas
+/// toolbar slider and [`photocraft_engine::brush_cmds::MAX_RESTORED_BRUSH_SIZE`]). The numeric
+/// field still allows typing up to [`MAX_BRUSH_SIZE`] for parity and advanced workflows.
+pub(crate) const SLIDER_MAX_BRUSH_SIZE: f32 = photocraft_engine::brush_cmds::MAX_RESTORED_BRUSH_SIZE;
 /// The footer scale slider's range: what the cards' size scale runs between, and what a
 /// remembered scale is clamped to (under the bottom the cards' padding and rows stop making
 /// sense).
@@ -109,11 +113,20 @@ pub fn list_state() -> BrushesPanelState {
     BrushesPanelState::default()
 }
 
-/// The picker's view remembered across restarts: the gear's three card parts and the footer
-/// scale (`Preferences::brush_picker`).
+/// The picker's view remembered across restarts: the gear's three card parts, the footer
+/// scale, and the floating Brush Settings window's remembered size (`Preferences::brush_picker`).
 fn view(app: &PhotocraftApp) -> Value {
     let st = &app.ui.brush_picker_list;
-    json!({"showName": st.show_name, "showStroke": st.show_stroke, "showTip": st.show_tip, "scale": st.scale})
+    let mut obj = serde_json::Map::new();
+    obj.insert("showName".into(), Value::Bool(st.show_name));
+    obj.insert("showStroke".into(), Value::Bool(st.show_stroke));
+    obj.insert("showTip".into(), Value::Bool(st.show_tip));
+    obj.insert("scale".into(), json!(st.scale));
+    if let Some(size) = app.ui.brush_settings_size {
+        let clamped = crate::brush_panel::clamp_window_size(size);
+        obj.insert("settingsSize".into(), json!([clamped.x, clamped.y]));
+    }
+    Value::Object(obj)
 }
 
 /// Remember the picker's view in the preferences once the user lets go of the pointer: the
@@ -152,6 +165,15 @@ pub fn restore(app: &mut PhotocraftApp) {
     }
     if ![st.show_name, st.show_stroke, st.show_tip].into_iter().any(|b| b) {
         (st.show_name, st.show_stroke, st.show_tip) = (true, true, true);
+    }
+    if let Some(arr) = saved.get("settingsSize").and_then(Value::as_array)
+        && arr.len() == 2
+        && let (Some(w), Some(h)) = (arr.first().and_then(Value::as_f64), arr.get(1).and_then(Value::as_f64))
+        && w.is_finite()
+        && h.is_finite()
+    {
+        let clamped = crate::brush_panel::clamp_window_size([w as f32, h as f32]);
+        app.ui.brush_settings_size = Some([clamped.x, clamped.y]);
     }
 }
 
@@ -249,20 +271,25 @@ pub fn body(
                 }
             });
         });
-        let mut lv = b.size.max(1.0).ln();
-        let size_slider = widgets::slider(ui, &mut lv, 0.0..=MAX_BRUSH_SIZE.ln(), None);
+        let mut lv = b.size.clamp(1.0, SLIDER_MAX_BRUSH_SIZE).ln();
+        let size_slider = widgets::slider(ui, &mut lv, 0.0..=SLIDER_MAX_BRUSH_SIZE.ln(), None);
         if size_slider.changed() {
-            b.size = lv.exp().round().clamp(1.0, MAX_BRUSH_SIZE);
+            b.size = lv.exp().round().clamp(1.0, SLIDER_MAX_BRUSH_SIZE);
         }
         dismiss_popup(&size_slider);
-        if b.tip == TipShape::Round {
+        let is_round = b.tip == TipShape::Round;
+        ui.add_enabled_ui(is_round, |ui| {
             let mut hard = b.hardness * 100.0;
             let hardness = widgets::slider_row(ui, "Hardness", &mut hard, 0.0..=100.0, "%", None);
             if hardness.changed() {
                 b.hardness = (hard / 100.0).clamp(0.0, 1.0);
             }
-            dismiss_popup(&hardness);
-        }
+            if !is_round {
+                let _ = hardness.on_disabled_hover_text(tl!("Hardness applies to round tips only"));
+            } else {
+                dismiss_popup(&hardness);
+            }
+        });
     });
     ui.add_space(6.0);
     widgets::hairline(ui);
@@ -299,6 +326,29 @@ pub fn body(
     picks
 }
 
+/// Shared footer preview-size slider used by both the Brush Preset picker and the Brushes tab so
+/// placement, `"image"` icon, `"Preview size"` tooltip and hundredths snapping stay consistent.
+pub(crate) fn preview_scale_slider(ui: &mut egui::Ui, scale: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let total_w = width.max(60.0);
+    let mut slider_resp = None;
+    ui.allocate_ui_with_layout(vec2(total_w, SLIDER_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let icon_rect = egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 1.0), vec2(16.0, 16.0));
+        let icon_resp = ui.allocate_rect(icon_rect, egui::Sense::hover()).on_hover_text(tl!("Preview size"));
+        icons::paint(ui, icon_rect, "image", 14.0, t.text_faint);
+        ui.add_space(4.0);
+        let sw = (ui.available_width()).max(36.0);
+        ui.allocate_ui_with_layout(vec2(sw, SLIDER_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let resp = widgets::slider(ui, scale, range, None).on_hover_text(tl!("Preview size"));
+            if resp.changed() {
+                *scale = (*scale * 100.0).round() / 100.0;
+            }
+            slider_resp = Some(resp.union(icon_resp));
+        });
+    });
+    slider_resp.unwrap_or_else(|| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()))
+}
+
 /// The footer's card-scale slider: how big the preset cards are drawn (1 the standard, 2 the
 /// largest), bare like the Size and Hardness sliders — a readout would be noise for a control
 /// that's set by feel. The value snaps to hundredths and runs over [`SCALE_RANGE`], from 0.15,
@@ -307,13 +357,8 @@ pub fn body(
 /// holds its size at every scale).
 fn scale_slider(ui: &mut egui::Ui, st: &mut BrushesPanelState) {
     let w = (ui.available_width() - GRIP_ROOM).max(60.0);
-    ui.allocate_ui_with_layout(vec2(w, SLIDER_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        let resp = widgets::slider(ui, &mut st.scale, SCALE_RANGE, None);
-        if resp.changed() {
-            st.scale = (st.scale * 100.0).round() / 100.0;
-        }
-        dismiss_popup(&resp);
-    });
+    let resp = preview_scale_slider(ui, &mut st.scale, SCALE_RANGE, w);
+    dismiss_popup(&resp);
 }
 
 /// Closes any open popup (the gear menu) as soon as `resp` is grabbed: a slider or grip drag never
@@ -444,5 +489,18 @@ mod copy_tests {
         crate::dialogs::confirm(&mut app, id).unwrap();
         assert!(app.session.tools.presets.iter().find(|p| p.name == "Chalk").unwrap().builtin);
         assert_eq!(app.session.tools.presets.iter().find(|p| p.name == "Chalk Copy").unwrap().brush.size, 65.0);
+    }
+
+    #[test]
+    fn brush_settings_size_persists_clamped_and_slider_max_is_500() {
+        assert_eq!(SLIDER_MAX_BRUSH_SIZE, 500.0);
+        let ctx = egui::Context::default();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.brush_settings_size = Some([2000.0, 100.0]);
+        persist(&mut app, &ctx);
+        let mut restored = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        restored.session.prefs.edit(|p| p.brush_picker = app.session.prefs().brush_picker.clone());
+        restore(&mut restored);
+        assert_eq!(restored.ui.brush_settings_size, Some([crate::brush_panel::MAX_SIZE[0], crate::brush_panel::MIN_SIZE[1]]));
     }
 }

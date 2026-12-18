@@ -5,7 +5,7 @@
 use super::{PhotocraftApp, Tokens, Value, button, json, panels, remember, run, scene};
 use crate::komaphone_workspace::forget_rects;
 use egui::{Align, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_primary_button, matte_primary_button_enabled, matte_secondary_button};
+use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_danger_button, matte_primary_button, matte_primary_button_enabled, matte_secondary_button};
 
 const MIN_CARD_WIDTH: f32 = 164.0;
 const GRID_GAP: f32 = 10.0;
@@ -32,6 +32,8 @@ const SHARE_UNIQUE_IDS: [&str; 6] = [
     "world.invitation.copyLink",
 ];
 
+const TRASH_CONFIRM_IDS: [&str; 2] = ["world.trashConfirm.confirm", "world.trashConfirm.cancel"];
+
 fn accept_reveal_id() -> egui::Id {
     egui::Id::unique("world-accept-code-reveal")
 }
@@ -56,6 +58,7 @@ fn grid_columns(width: f32) -> usize {
 pub(super) fn forget_modal_rects(ctx: &egui::Context) {
     forget_rects(ctx, GALLERY_UNIQUE_IDS);
     forget_rects(ctx, SHARE_UNIQUE_IDS);
+    forget_rects(ctx, TRASH_CONFIRM_IDS);
     forget_rects(
         ctx,
         [
@@ -80,12 +83,60 @@ pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if !app.ui.world.share_modal_open {
         forget_rects(ctx, SHARE_UNIQUE_IDS);
     }
+    if app.ui.world.pending_trash.is_none() {
+        forget_rects(ctx, TRASH_CONFIRM_IDS);
+    }
     if app.ui.world.canvas_gallery_open {
         canvas_gallery_modal(app, ctx);
-        return;
-    }
-    if app.ui.world.share_modal_open {
+    } else if app.ui.world.share_modal_open {
         share_modal(app, ctx);
+    }
+    if let Some(pending) = app.ui.world.pending_trash.clone() {
+        trash_confirm_modal(app, ctx, pending);
+    }
+}
+
+fn trash_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, pending: super::PendingTrashCanvas) {
+    let tokens = Tokens::get(ctx);
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal_resp = egui::Modal::new(egui::Id::unique("world-trash-confirm")).frame(modal_frame(&tokens)).backdrop_color(tokens.scrim).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 64.0).clamp(260.0, 400.0));
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.add(egui::Label::new(RichText::new("Move canvas to Trash?").font(crate::theme::semibold(15.0)).color(tokens.text)).selectable(false));
+        let body = format!(
+            "Move \"{}\" to Trash? Collaborators will lose access immediately. As owner, you can restore its artwork and previous member list from Trash later.",
+            pending.name
+        );
+        ui.add(egui::Label::new(RichText::new(body).color(tokens.text_dim)).wrap().selectable(false));
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let can_delete = !app.ui.world.has_stranded_draft() && app.session.is_enabled("komaphone.world.delete");
+                let confirm_btn = ui.add_enabled(can_delete, matte_danger_button(&tokens, "Move to Trash", can_delete).min_size(vec2(0.0, 26.0)));
+                remember(ui, "world.trashConfirm.confirm", &confirm_btn);
+                if confirm_btn.clicked() {
+                    confirm = true;
+                }
+                let cancel_btn = ui.add(matte_secondary_button(&tokens, "Cancel").min_size(vec2(0.0, 26.0)));
+                remember(ui, "world.trashConfirm.cancel", &cancel_btn);
+                if cancel_btn.clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    });
+    if modal_resp.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cancel = true;
+    }
+    if confirm && !app.ui.world.unfinished() {
+        app.ui.world.last_deleted_name = Some(pending.name);
+        app.ui.world.pending_trash = None;
+        app.ui.world.canvas_gallery_open = false;
+        run(app, "komaphone.world.delete", json!({ "canvas": pending.canvas, "expected_epoch": pending.expected_epoch }));
+    } else if cancel {
+        app.ui.world.pending_trash = None;
     }
 }
 
@@ -139,7 +190,7 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
             });
     });
 
-    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some();
+    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some() || app.ui.world.pending_trash.is_some();
     if !blocked && (modal_resp.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
         actions.close = true;
     }
@@ -203,6 +254,8 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tok
             remember(ui, "komaphone.world.create", &create);
             if create.clicked() {
                 app.ui.world.message = None;
+                super::clear_world_notice(app);
+                super::layers_panel::flush_pending_layer_edits_now(app);
                 match app.run("komaphone.world.create", json!({ "name": app.ui.world.name })) {
                     Ok(out) => {
                         app.ui.world.pending_create_canvas = out.get("canvas").and_then(Value::as_str).and_then(|s| scene::CanvasId::new(s).ok());
@@ -303,12 +356,12 @@ fn snapshot_cards(app: &PhotocraftApp, start: usize, end: usize) -> Vec<CardSnap
     let my_profile = app.session.worlds.account.as_ref().map(|a| a.profile);
     let active_info = app.session.worlds.active.as_ref().map(|a| (a.info.canvas, a.info.revision, a.pending));
     for item in slice {
-        let owner_label = if my_profile == Some(item.owner) { "You" } else { panels::display_name(app, item.owner) };
+        let owner_label = if my_profile == Some(item.owner) { "Owner: You".to_owned() } else { format!("Owner: {}", panels::display_name(app, item.owner)) };
         let active_match = active_info.filter(|(c, _, _)| *c == item.canvas);
         let sub_status = match active_match {
             Some((_, _, pending)) if pending > 0 => format!("{owner_label} · {pending} waiting to sync"),
             Some((_, active_rev, _)) if item.revision > active_rev => format!("{owner_label} · syncing ({active_rev} -> {})...", item.revision),
-            _ => format!("{owner_label} · rev {}", item.revision),
+            _ => format!("{owner_label} · synced (rev {})", item.revision),
         };
         let currently_open = active_match.is_some();
         let is_active = currently_open || app.ui.world.selected == Some(item.canvas);
@@ -375,15 +428,21 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, card_rect: Rect,
 fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let trash_count = app.session.worlds.trash.len();
     let heading = if trash_count > 0 { format!("Trash ({trash_count})") } else { "Trash".to_owned() };
+    let tokens = Tokens::get(ui.ctx());
     let active_owned = app.session.worlds.active.as_ref().and_then(|active| {
         let is_owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
-        is_owner.then_some((active.info.canvas, active.info.epoch))
+        is_owner.then_some((active.info.canvas, active.info.name.clone(), active.info.epoch))
     });
     let section = egui::CollapsingHeader::new(heading).id_salt("world-gallery-trash").default_open(false).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             button(app, ui, "Refresh Trash", "komaphone.world.trash", json!({}), idle);
-            if let Some((canvas, epoch)) = active_owned {
-                button(app, ui, "Move active canvas to Trash", "komaphone.world.delete", json!({ "canvas": canvas, "expected_epoch": epoch }), idle);
+            if let Some((canvas, name, epoch)) = active_owned {
+                let delete_enabled = idle && app.session.is_enabled("komaphone.world.delete");
+                let resp = ui.add_enabled(delete_enabled, matte_danger_button(&tokens, "Move active canvas to Trash", delete_enabled));
+                remember(ui, "komaphone.world.delete", &resp);
+                if resp.clicked() && !app.ui.world.unfinished() {
+                    app.ui.world.pending_trash = Some(super::PendingTrashCanvas { canvas, name, expected_epoch: epoch });
+                }
             }
         });
         ui.small("Only owners can restore deleted canvases. Restoration brings back their artwork and previous members.");
@@ -555,7 +614,7 @@ fn share_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         panels::members_section(app, ui, idle, owner);
     });
 
-    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some();
+    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some() || app.ui.world.pending_trash.is_some();
     if !blocked && (modal_resp.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
         close_modal = true;
     }

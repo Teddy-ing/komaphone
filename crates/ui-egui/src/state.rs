@@ -314,6 +314,10 @@ pub struct UiState {
     /// ([`crate::brush_picker::DEFAULT_SIZE`] before that).
     #[serde(default)]
     pub brush_picker_size: Option<[f32; 2]>,
+    /// The floating Brush Settings panel's content size once resized
+    /// ([`crate::brush_panel::DEFAULT_SIZE`] before that).
+    #[serde(default)]
+    pub brush_settings_size: Option<[f32; 2]>,
     /// Photoshop's HUD Color Picker (#6098), open while Shift+Alt+right-click is held on the
     /// canvas with a painting tool (`crate::color_hud`).
     #[serde(default)]
@@ -576,6 +580,7 @@ impl Default for UiState {
             brush_mode_menu_tool: None,
             brush_picker_list: crate::brush_picker::list_state(),
             brush_picker_size: None,
+            brush_settings_size: None,
             color_hud: None,
             layer_menu: None,
             canvas_tool_menu: None,

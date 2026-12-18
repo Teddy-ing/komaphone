@@ -104,6 +104,23 @@ fn cursor_crossing_clip_rect_border_falls_back_to_clipped_vector_painter() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn oversized_cursor_uses_solid_center_dot_crosshair() {
+    let ctx = egui::Context::default();
+    ctx.add_plugin(CursorLifecycle);
+    let clip = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
+    let out = frame(&ctx, |ui| {
+        let painter = ui.painter_at(clip);
+        let icon = circle(&painter, pos2(640.0, 360.0), 800.0, false);
+        ui.ctx().set_cursor_icon(icon);
+    });
+    let hotspot = out.platform_output.cursor_image.expect("oversized cursor emits tiny center crosshair");
+    let [hx, hy] = hotspot.hotspot;
+    assert!(alpha(&hotspot, hx, hy) > 200, "center pixel must be opaque (gap: 0) when ring exceeds viewport/MAX_SIDE");
+    assert!(hotspot.size[0] <= 24, "center crosshair stays tiny: {:?}", hotspot.size);
+}
+
+#[test]
 fn hostile_sizes_are_rejected_before_allocating() {
     for radius in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0, f32::MAX, 2048.0] {
         assert!(rasterize(&Shape::Circle { radius, centre: false }, 1.0).is_none());

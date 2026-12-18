@@ -363,14 +363,14 @@ fn oversized_stroke_banner_branches_on_lock_width_in_shared_canvas() {
 
     // Unlocked (`lock_width = false`): must advise reducing brush size or zooming in, never Unlock thickness / zoom out.
     app.ui.world.tools.lock_width = false;
-    let unlocked = begin_world_draft(&mut app, account.clone(), &view, [400.0, 300.0], 0.0, Default::default()).unwrap_err();
+    let unlocked = begin_world_draft(&mut app, account.clone(), &view, [400.0, 300.0], 0.0, Default::default(), false).unwrap_err();
     assert!(unlocked.contains("zoom in"), "unlocked banner must advise zooming in: {unlocked}");
     assert!(!unlocked.contains("Unlock thickness"), "unlocked banner must not mention Unlock thickness: {unlocked}");
     assert!(!unlocked.contains("zoom out"), "unlocked banner must not mention zoom out: {unlocked}");
 
     // Locked (`lock_width = true`): keeps Unlock thickness advice.
     app.ui.world.tools.lock_width = true;
-    let locked = begin_world_draft(&mut app, account, &view, [400.0, 300.0], 0.0, Default::default()).unwrap_err();
+    let locked = begin_world_draft(&mut app, account, &view, [400.0, 300.0], 0.0, Default::default(), false).unwrap_err();
     assert!(locked.contains("Unlock thickness"), "locked banner must retain Unlock thickness: {locked}");
 }
 

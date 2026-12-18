@@ -8,6 +8,7 @@
 
 use photocraft_doc::LayerContent;
 use photocraft_geom::Rect;
+use photocraft_paint::brush::Control;
 use photocraft_paint::mixer::{MixerSettings, MixerState};
 use photocraft_paint::replace::{Limits, ReplaceMode, ReplaceSettings, Sampling, apply_color_replacement, color_replacement_effect};
 use photocraft_paint::tile::PREVIEW_SIDE;
@@ -1166,7 +1167,11 @@ pub fn remember_brush(s: &mut Session) {
 /// bitmap. `None` while a sampled bitmap too big to embed is current (only before the store
 /// externalizes it; see [`ref_tip`]), so the previous remembered brush stands.
 fn remembered_brush(s: &Session) -> Option<Value> {
-    Some(json!({ "preset": s.tools.current_preset.clone(), "brush": remembered_settings(&s.tools.brush)? }))
+    Some(json!({
+        "preset": s.tools.current_preset.clone(),
+        "brush": remembered_settings(&s.tools.brush)?,
+        "rakeAngleMigrated": true,
+    }))
 }
 
 /// A brush as JSON for the preferences (the last brush, each painting tool's own brush): its
@@ -1179,34 +1184,87 @@ pub fn remembered_settings(b: &BrushSettings) -> Option<Value> {
     serde_json::to_value(&c).ok()
 }
 
+/// Maximum brush size restored from persisted preferences (matches the Shared Canvas toolbar and
+/// `brush_picker` slider so an accidentally huge saved brush such as a 2925 px Eraser cannot
+/// persist across restarts). Explicit numeric entry and `tools.setBrush` still allow up to
+/// [`photocraft_paint::MAX_BRUSH_SIZE`].
+pub const MAX_RESTORED_BRUSH_SIZE: f32 = 500.0;
+
+fn is_legacy_rake_tip(tip: &TipShape) -> bool {
+    let expected = photocraft_paint::procedural::rake_tip(64, 3, 7);
+    match tip {
+        TipShape::Sampled(g) => g.width == expected.width && g.height == expected.height && g.data == expected.data,
+        TipShape::Stored(r) => {
+            r.full.as_ref().is_some_and(|g| g.width == expected.width && g.height == expected.height && g.data == expected.data)
+                || (r.preview.width == expected.width && r.preview.height == expected.height && r.preview.data == expected.data)
+        }
+        TipShape::Round => false,
+    }
+}
+
+/// One-time migration for pre-v0.22.2 `"Rake"` presets saved with `angle: 0.0` (bristles dragged
+/// along the stroke instead of perpendicular to `Control::Direction`).
+fn migrate_legacy_rake(b: &mut BrushSettings, preset: Option<&str>) -> bool {
+    if b.angle == 0.0
+        && b.shape_dynamics.enabled
+        && b.shape_dynamics.angle.control == Control::Direction
+        && preset.is_none_or(|p| p.eq_ignore_ascii_case("Rake"))
+        && is_legacy_rake_tip(&b.tip)
+    {
+        b.angle = 90.0;
+        return true;
+    }
+    false
+}
+
 /// A brush remembered by [`remembered_settings`], read back at launch: `None` when the value is
 /// not a brush or fails the checks `tools.setBrush` makes (a size or scatter out of range). The
-/// options-bar values are clamped to the ranges their controls allow (size 1..max px; hardness,
-/// opacity, flow and smoothing 0..100 %), and stored tips load when the store is attached (else
-/// they paint with their previews until `Session::attach_preset_store`).
+/// options-bar values are clamped to the ranges their controls allow (size 1..[`MAX_RESTORED_BRUSH_SIZE`]
+/// px; hardness, opacity, flow and smoothing 0..100 %), and stored tips load when the store is
+/// attached (else they paint with their previews until `Session::attach_preset_store`).
 pub fn restored_settings(s: &Session, v: &Value) -> Option<BrushSettings> {
+    restored_settings_with_info(s, v, None, true).map(|(b, _)| b)
+}
+
+/// Like [`restored_settings`], also reporting whether the restored brush was adjusted by size
+/// clamping or the one-time legacy `"Rake"` angle migration so callers can persist the repair.
+pub fn restored_settings_with_info(s: &Session, v: &Value, preset: Option<&str>, allow_rake_migration: bool) -> Option<(BrushSettings, bool)> {
     if !v.is_object() {
         return None;
     }
     let mut b = merge_brush(&BrushSettings::default(), v, "brush.restore").ok()?;
     validate_brush(&b, "brush.restore").ok()?;
-    b.size = b.size.clamp(1.0, photocraft_paint::MAX_BRUSH_SIZE);
+    let clamped_size = b.size.clamp(1.0, MAX_RESTORED_BRUSH_SIZE);
+    let mut modified = (clamped_size - b.size).abs() > f32::EPSILON;
+    b.size = clamped_size;
     for f in [&mut b.hardness, &mut b.opacity, &mut b.flow, &mut b.smoothing.amount] {
         *f = if f.is_nan() { 1.0 } else { f.clamp(0.0, 1.0) };
     }
     let _ = s.load_brush_tips(&mut b);
-    Some(b)
+    if allow_rake_migration && migrate_legacy_rake(&mut b, preset) {
+        modified = true;
+    }
+    Some((b, modified))
 }
 
 /// Restore `Preferences::last_brush` into the session at launch (a missing or malformed value
 /// keeps the default brush). Stored tips load when the preset store attaches.
 pub fn restore_brush(s: &mut Session) {
     let v = s.prefs().last_brush.clone();
-    let Some(b) = v.get("brush").and_then(|b| restored_settings(s, b)) else { return };
+    let preset = v.get("preset").and_then(Value::as_str).map(str::to_string);
+    let already_migrated = v.get("rakeAngleMigrated").and_then(Value::as_bool).unwrap_or(false);
+    let Some((b, modified)) = v.get("brush").and_then(|b| restored_settings_with_info(s, b, preset.as_deref(), !already_migrated)) else {
+        return;
+    };
     s.tools.brush = b;
-    s.tools.current_preset = v.get("preset").and_then(Value::as_str).map(str::to_string);
-    // What was just restored is exactly what the preferences hold: nothing new to write.
-    s.tools.brush_saved_rev = s.tools.brush_rev;
+    s.tools.current_preset = preset;
+    if modified {
+        // Persist clamped/migrated settings on the next save so the old value does not return.
+        s.tools.brush_changed();
+    } else {
+        // What was just restored is exactly what the preferences hold: nothing new to write.
+        s.tools.brush_saved_rev = s.tools.brush_rev;
+    }
 }
 
 /// A tip for remembering: a loaded stored tip drops its full bitmap (it serialises as a reference

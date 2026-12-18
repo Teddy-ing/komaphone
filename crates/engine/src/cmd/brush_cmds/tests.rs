@@ -1517,3 +1517,37 @@ fn mixer_load_fills_the_reservoir_from_the_canvas_and_keeps_the_foreground() {
     assert_eq!(s.tools.foreground, foreground);
     assert_eq!(s.active().unwrap().revision, revision);
 }
+
+#[test]
+fn restored_brush_clamps_legacy_huge_size_and_migrates_rake_angle_once() {
+    use photocraft_paint::brush::{Control, Dynamic, ShapeDynamics};
+    let mut legacy_rake = BrushSettings {
+        size: 2925.0,
+        tip: TipShape::Sampled(photocraft_paint::procedural::rake_tip(64, 3, 7)),
+        angle: 0.0,
+        shape_dynamics: ShapeDynamics { enabled: true, angle: Dynamic::controlled(Control::Direction), ..Default::default() },
+        ..Default::default()
+    };
+    let legacy_json = remembered_settings(&legacy_rake).expect("64x64 rake tip embeds");
+    let mut s = Session::new();
+    s.prefs.edit(|p| p.last_brush = json!({ "preset": "Rake", "brush": legacy_json }));
+    restore_brush(&mut s);
+    assert_eq!(s.tools.brush.size, MAX_RESTORED_BRUSH_SIZE, "legacy 2925 px brush clamps to 500 px on restore");
+    assert_eq!(s.tools.brush.angle, 90.0, "pre-v0.22.2 Rake angle 0.0 migrates to 90.0 once");
+    assert_ne!(s.tools.brush_saved_rev, s.tools.brush_rev, "modified restore marks brush dirty so repair persists");
+
+    // Once saved with `rakeAngleMigrated: true`, an intentional manual `angle: 0.0` is preserved.
+    legacy_rake.size = 60.0;
+    legacy_rake.angle = 0.0;
+    s.tools.brush = legacy_rake;
+    s.tools.current_preset = Some("Rake".into());
+    s.tools.brush_changed();
+    remember_brush(&mut s);
+    assert_eq!(s.prefs().last_brush["rakeAngleMigrated"], json!(true));
+
+    let mut s2 = Session::new();
+    s2.prefs.edit(|p| p.last_brush = s.prefs().last_brush.clone());
+    restore_brush(&mut s2);
+    assert_eq!(s2.tools.brush.angle, 0.0, "manual 0.0 angle must not be overwritten after migration");
+    assert_eq!(s2.tools.brush_saved_rev, s2.tools.brush_rev);
+}

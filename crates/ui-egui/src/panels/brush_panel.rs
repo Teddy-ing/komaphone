@@ -54,7 +54,21 @@ fn checkbox_only(section: usize) -> bool {
 
 /// Panel width and the stroke strip's size.
 pub(crate) const WIDTH: f32 = 540.0;
-const STRIP: (u32, u32) = (488, 76);
+pub const MIN_SIZE: [f32; 2] = [440.0, 420.0];
+pub const DEFAULT_SIZE: [f32; 2] = [WIDTH, 500.0];
+pub const MAX_SIZE: [f32; 2] = [960.0, 860.0];
+const STRIP_H: u32 = 76;
+
+/// Clamp a remembered or dragged floating Brush Settings window size into [`MIN_SIZE`]..=[`MAX_SIZE`].
+/// Non-finite values fall back to [`DEFAULT_SIZE`].
+pub fn clamp_window_size(size: [f32; 2]) -> egui::Vec2 {
+    let min = vec2(MIN_SIZE[0], MIN_SIZE[1]);
+    let max = vec2(MAX_SIZE[0], MAX_SIZE[1]);
+    if !size[0].is_finite() || !size[1].is_finite() {
+        return vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]).clamp(min, max);
+    }
+    vec2(size[0], size[1]).clamp(min, max)
+}
 
 /// How the Brushes tab lists presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,7 +369,7 @@ fn section_list(app: &mut PhotocraftApp, ui: &mut egui::Ui, b: &mut BrushSetting
     });
 }
 
-fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, target_h: Option<f32>) {
     let t = Tokens::get(ui.ctx());
     let before = app.session.tools.brush.clone();
     let mut b = before.clone();
@@ -365,22 +379,33 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.brush_section = 0;
     }
     let section = app.ui.brush_section;
+    let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
+    let avail_w = ui.available_width().clamp(MIN_SIZE[0], MAX_SIZE[0]);
+    let right_w = (avail_w - 190.0).max(200.0);
+    let smudge_h = if hide_blenders {
+        0.0
+    } else if b.smudge.is_some() {
+        98.0
+    } else {
+        32.0
+    };
+    let strip_h = STRIP_H as f32 + 12.0;
+    let body_h = target_h.map_or(290.0, |h| (h - strip_h - smudge_h).clamp(260.0, 680.0));
     ui.horizontal_top(|ui| {
         section_list(app, ui, &mut b);
-        widgets::vline(ui, 300.0);
+        widgets::vline(ui, body_h + 10.0);
         ui.vertical(|ui| {
-            ui.set_width(WIDTH - 190.0);
+            ui.set_width(right_w);
             // No title above the options (#3477): the selected row in the list names them, as
             // in Photoshop, and the line is better spent on the options.
             let on = section_flag(&mut b, section).is_none_or(|f| *f);
-            egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(290.0).auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_width(WIDTH - 204.0);
+            egui::ScrollArea::vertical().id_salt(("brush-section", section)).max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width((right_w - 14.0).max(180.0));
                 // A section that's off shows its options greyed out (Photoshop). A tip picked in
                 // the grid copies the tip fields only — the dynamics sections stay (Photoshop).
                 // The picked preset is recorded by name (`brush.presets.setCurrent`, identity, so
                 // look-alike duplicates stay distinct), since the engine can't infer it from the
                 // brush afterwards.
-                let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
                 let filtered_presets: Vec<paint::BrushPreset>;
                 let visible_presets: &[paint::BrushPreset] = if hide_blenders {
                     filtered_presets = app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).cloned().collect();
@@ -394,7 +419,7 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             });
         });
     });
-    if !crate::komaphone_workspace::hides_blender_ui(app) {
+    if !hide_blenders {
         ui.add_space(4.0);
         widgets::hairline(ui);
         ui.add_space(3.0);
@@ -419,9 +444,13 @@ fn settings_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     widgets::hairline(ui);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(STRIP.0 as f32, STRIP.1 as f32), Sense::hover());
+        // Quantize the stroke-preview texture width to 8 pt steps so dragging the window edge does
+        // not re-rasterize the preview on every single pixel, and leave 8 pt right of the button
+        // stack so the bottom-right resize grip never overlaps the `check` icon button.
+        let strip_w = (((avail_w - 44.0).clamp(240.0, 900.0) / 8.0).round() * 8.0) as u32;
+        let (r, _) = ui.allocate_exact_size(vec2((avail_w - 44.0).max(240.0), STRIP_H as f32), Sense::hover());
         ui.painter().rect_filled(r, t.radius_sm, t.field);
-        let tex = brush_preview::stroke_texture(ui.ctx(), "settings-strip", &b, STRIP.0, STRIP.1, t.text);
+        let tex = brush_preview::stroke_texture(ui.ctx(), "settings-strip", &b, strip_w, STRIP_H, t.text);
         ui.painter().image(tex.id(), r, full_uv(), Color32::WHITE);
         ui.vertical(|ui| {
             let new = icons::button(ui, "square-plus", 24.0, false, tl!("Create new brush from these settings"));
@@ -599,12 +628,7 @@ pub fn copy_texture_to_other_tools(app: &mut PhotocraftApp) {
 /// The Brush Settings panel menu actions (hamburger menu).
 pub fn panel_menu(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if ui.button(tl!("New Brush Preset…")).clicked() {
-        let name = new_preset_name(&app.session.tools.presets);
-        run_or_status(app, "brush.presets.save", json!({ "name": name }));
-        if app.session.tools.presets.iter().any(|p| p.name == name) {
-            app.ui.brushes_panel.renaming = Some(Renaming { group: false, name: name.clone(), folder: Vec::new(), text: String::new() });
-            app.ui.brush_picker_list.renaming = Some(Renaming { group: false, name, folder: Vec::new(), text: String::new() });
-        }
+        crate::brush_preset_dialog::open(app, None);
         ui.close();
     }
     ui.separator();
@@ -641,15 +665,27 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: t.shadow })
         .inner_margin(egui::Margin::same(10));
     let canvas = app.last_canvas_rect;
+    let id = egui::Id::unique("brush-settings");
+    let size_id = id.with("content-size");
+    let custom_size = app.ui.brush_settings_size.or_else(|| ctx.data_mut(|d| d.get_persisted::<[f32; 2]>(size_id))).map(clamp_window_size);
+    let content = custom_size.unwrap_or_else(|| clamp_window_size(DEFAULT_SIZE));
     let mut open = true;
+    let mut dragged_size: Option<egui::Vec2> = None;
+    // Keep `egui::Window::resizable(false)` and paint a dedicated bottom-right resize grip
+    // (matching `brush_picker::resize_grip`) so edge hit-zones never steal section-checkbox drags
+    // and content height stays strictly stable unless the user drags the grip.
     egui::Window::new(tl!("Brush Settings"))
-        .id(egui::Id::unique("brush-settings"))
+        .id(id)
         .title_bar(false)
         .resizable(false)
         .frame(frame)
-        .default_pos(egui::pos2((canvas.right() - WIDTH - 30.0).max(canvas.left() + 8.0), canvas.top() + 8.0))
+        .default_pos(egui::pos2((canvas.right() - content.x - 30.0).max(canvas.left() + 8.0), canvas.top() + 8.0))
         .show(ctx, |ui| {
-            ui.set_width(WIDTH);
+            let top = ui.cursor().min.y;
+            ui.set_width(content.x);
+            if custom_size.is_some() {
+                ui.set_min_height(content.y);
+            }
             ui.horizontal(|ui| {
                 let mut tab = app.ui.brush_tab;
                 for (i, name) in [tl!("Brush Settings"), tl!("Brushes")].iter().enumerate() {
@@ -682,12 +718,45 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ui.add_space(6.0);
             widgets::hairline(ui);
             ui.add_space(6.0);
+            let header_h = ui.cursor().min.y - top;
+            let body_target_h = (content.y - header_h).max(200.0);
             if app.ui.brush_tab == 1 {
-                crate::brushes_tab::show(app, ui);
+                ui.allocate_ui_with_layout(vec2(content.x, body_target_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    crate::brushes_tab::show(app, ui);
+                });
             } else {
-                settings_tab(app, ui);
+                settings_tab(app, ui, custom_size.map(|s| (s.y - header_h).max(200.0)));
+            }
+            let outer = ui.min_rect().expand(10.0);
+            let actual_content = ui.min_rect().size();
+            let grip = egui::Rect::from_min_size(outer.right_bottom() - vec2(16.0, 16.0), vec2(16.0, 16.0));
+            let gresp = ui.interact(grip, id.with("resize-grip"), Sense::drag());
+            let corner = grip.right_bottom() - vec2(3.0, 3.0);
+            for i in 0..3 {
+                let o = i as f32 * 4.0;
+                ui.painter().line_segment([corner - vec2(o, 0.0), corner - vec2(0.0, o)], Stroke::new(1.0, t.text_faint));
+            }
+            if gresp.hovered() || gresp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+            }
+            let start_id = gresp.id.with("start");
+            if gresp.drag_started() {
+                ui.ctx().data_mut(|d| d.insert_temp(start_id, custom_size.unwrap_or(actual_content)));
+            }
+            if gresp.dragged() {
+                let start: egui::Vec2 = ui.ctx().data_mut(|d| d.get_temp(start_id)).unwrap_or(actual_content);
+                let next = start + gresp.total_drag_delta().unwrap_or_default();
+                let clamped = clamp_window_size([next.x, next.y]);
+                dragged_size = Some(clamped);
             }
         });
+    if let Some(clamped) = dragged_size {
+        app.ui.brush_settings_size = Some([clamped.x, clamped.y]);
+        ctx.data_mut(|d| d.insert_persisted(size_id, [clamped.x, clamped.y]));
+    } else if let Some(saved) = app.ui.brush_settings_size {
+        let norm = clamp_window_size(saved);
+        ctx.data_mut(|d| d.insert_persisted(size_id, [norm.x, norm.y]));
+    }
     if !open {
         app.ui.panels.brush_settings = false;
     }

@@ -467,7 +467,11 @@ fn qol004_bottom_left_dimensions_and_zoom_update_across_finite_party_and_deep_ca
     let deep_cam = coordinates::target(cid, coordinates::center(&coordinates::home(cid)).unwrap(), 6, 1.0).unwrap();
     world_app.session.worlds.active.as_mut().unwrap().viewer.camera = deep_cam;
     let texts_d6 = run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 1.6, vec![]);
-    assert!(texts_d6.iter().any(|t| t == "Zoom 1.0e12×"), "deep zoom retains exact scientific scale: {texts_d6:?}");
+    assert!(texts_d6.iter().any(|t| t == "Zoom 1T×"), "depth 6 formats as trillion suffix: {texts_d6:?}");
+    let deep_cam_d8 = coordinates::target(cid, coordinates::center(&coordinates::home(cid)).unwrap(), 8, 1.0).unwrap();
+    world_app.session.worlds.active.as_mut().unwrap().viewer.camera = deep_cam_d8;
+    let texts_d8 = run_world_frame(&mut world_app, &ctx, Vec2::new(1280.0, 720.0), 1.0, 1.7, vec![]);
+    assert!(texts_d8.iter().any(|t| t == "Zoom 1.0e16×"), "beyond 1000T retains exact scientific scale: {texts_d8:?}");
 
     // 6. Narrow layout (760x480) and High DPI (2.0x): bottom-left zoom/dimensions never overlap tools or canvas.
     for (win, ppp) in [(Vec2::new(760.0, 480.0), 1.0), (Vec2::new(1000.0, 640.0), 2.0)] {

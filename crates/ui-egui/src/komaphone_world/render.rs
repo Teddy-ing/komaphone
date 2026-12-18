@@ -708,53 +708,7 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
             painter.rect_stroke(Rect::from_min_max(position(min), position(max)), 0.0, egui::Stroke::new(2.0, tokens.accent), egui::StrokeKind::Middle);
         }
     }
-    for peer in &app.session.worlds.peers {
-        if peer.camera.canvas != view.camera.canvas || app.session.worlds.account.as_ref().is_some_and(|account| account.device == peer.device) {
-            continue;
-        }
-        if let Some(cursor) = peer.cursor
-            && let Ok([x, y]) = scene::coordinates::point_to_screen(view, cursor)
-        {
-            let position = rect.min + egui::vec2(x as f32, y as f32);
-            if rect.contains(position) {
-                painter.circle_stroke(position, 5.0, egui::Stroke::new(1.5, tokens.accent));
-                app.world_probe.obscured(Rect::from_center_size(position, egui::vec2(16.0, 16.0)));
-                if app.ui.world.show_peer_labels {
-                    let label = super::panels::display_name(app, peer.profile);
-                    let label = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), tokens.text);
-                    let pad = 4.0;
-                    let mut at = position + egui::vec2(8.0, -8.0 - label.size().y);
-                    let min_x = rect.left() + pad + 3.0;
-                    let max_x = (rect.right() - pad - 3.0 - label.size().x).max(min_x);
-                    let min_y = rect.top() + pad + 3.0;
-                    let max_y = (rect.bottom() - pad - 3.0 - label.size().y).max(min_y);
-                    at.x = at.x.clamp(min_x, max_x);
-                    at.y = at.y.clamp(min_y, max_y);
-                    let backing = Rect::from_min_size(at, label.size()).expand(3.0);
-                    app.world_probe.obscured(backing);
-                    painter.rect_filled(backing, 3.0, tokens.card);
-                    painter.rect_stroke(backing, 3.0, egui::Stroke::new(1.0, tokens.card_border), egui::StrokeKind::Inside);
-                    painter.galley(at, label, tokens.text);
-                }
-            }
-        }
-    }
-    for ind in super::offscreen_peer_indicators(app, ui.ctx(), rect, view) {
-        let radius = ind.pill_rect.height() * 0.5;
-        painter.rect_filled(ind.pill_rect, radius, tokens.card);
-        painter.rect_stroke(ind.pill_rect, radius, egui::Stroke::new(1.0, tokens.accent), egui::StrokeKind::Inside);
-        let dot_pos = egui::pos2(ind.pill_rect.left() + 9.0, ind.pill_rect.center().y);
-        painter.circle_filled(dot_pos, 3.5, tokens.accent);
-        let text_pos = egui::pos2(ind.pill_rect.left() + 16.0, ind.pill_rect.center().y);
-        painter.text(text_pos, egui::Align2::LEFT_CENTER, &ind.name, egui::FontId::proportional(11.5), tokens.text);
-        let arrow_center = egui::pos2(ind.pill_rect.right() - 10.0, ind.pill_rect.center().y);
-        let perp = egui::vec2(-ind.dir.y, ind.dir.x);
-        let tip = arrow_center + ind.dir * 4.5;
-        let base = arrow_center - ind.dir * 3.0;
-        painter.add(egui::Shape::convex_polygon(vec![tip, base + perp * 3.5, base - perp * 3.5], tokens.accent, egui::Stroke::NONE));
-        crate::komaphone_workspace::remember_rect(ui.ctx(), rect, &format!("world.peer.indicator.{}", ind.device.as_str()), ind.pill_rect);
-        app.world_probe.obscured(ind.pill_rect);
-    }
+    super::collaborators::paint_peer_overlays(app, ui, painter, rect, view);
     if let Some(([bx, by], [px, py])) = presentation.smoothing_string {
         let a = rect.min + egui::vec2(bx as f32, by as f32);
         let b = rect.min + egui::vec2(px as f32, py as f32);

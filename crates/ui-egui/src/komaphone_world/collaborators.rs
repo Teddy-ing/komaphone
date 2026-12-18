@@ -1,0 +1,358 @@
+//! Collaborator cursor overlays, off-screen directional edge indicators (`EW-26`),
+//! brief `"away"` grace-period pills (`SK-D11` `#14A`), and active-drawing layer dots (`#6A`).
+//!
+//! Kept isolated from `render.rs` so collaborator overlay styling and state never bloat or
+//! conflict with the tile/stroke renderer.
+use super::{Camera, CanvasId, PhotocraftApp, Rect, Tokens, Viewport, hud, panels, reviewing, scene};
+use crate::theme::contrast_ratio;
+use egui::{Color32, FontId, Vec2, vec2};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use egui::{Pos2, pos2};
+#[cfg(not(target_arch = "wasm32"))]
+use egui::{Shape, Stroke, StrokeKind};
+use photocraft_engine::scene::{OwnerId, shared::DeviceId};
+
+/// Grace period (seconds) a dimmed `"away"` pill stays visible after a live peer's cursor
+/// becomes `None` before hiding (`SK-D11` `#14A`).
+pub(super) const PEER_AWAY_GRACE_SECS: f64 = 4.0;
+const MAX_PEER_TRACK_ENTRIES: usize = 32;
+/// Inset (logical pt) used to treat a cursor touching the viewport edge as off-screen so
+/// the directional pill takes over cleanly before the cursor clips against chrome (`EW-26`).
+pub(super) const NEAR_EDGE_INSET: f32 = 8.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PeerAwayTrack {
+    pub device: DeviceId,
+    pub canvas: CanvasId,
+    pub last_cursor: Option<scene::Point>,
+    pub away_since: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OffscreenPeerIndicator {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) device: DeviceId,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) name: String,
+    pub(super) camera: Camera,
+    pub(super) pill_rect: Rect,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) dir: Vec2,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) away: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) color: Color32,
+}
+
+/// Inner rectangle inside which a peer cursor is considered comfortably on-screen.
+pub(super) fn inner_onscreen_rect(rect: Rect) -> Rect {
+    let ix = if rect.width() > NEAR_EDGE_INSET * 3.0 { NEAR_EDGE_INSET } else { 0.0 };
+    let iy = if rect.height() > NEAR_EDGE_INSET * 3.0 { NEAR_EDGE_INSET } else { 0.0 };
+    rect.shrink2(vec2(ix, iy))
+}
+
+/// Normalize a screen-space offset in `f64::hypot` so extreme deep-zoom coordinates never
+/// overflow `f32` or collapse to `NaN` (`EW-26`).
+pub(super) fn normalize_delta_f64(dx: f64, dy: f64) -> Option<Vec2> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 1.0 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    (ux.is_finite() && uy.is_finite()).then_some(vec2(ux as f32, uy as f32))
+}
+
+/// Whether the directional dart sits on the leading (left) edge of an off-screen pill (`EW-26`).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn pill_arrow_on_left(dir: Vec2) -> bool {
+    dir.x < 0.0
+}
+
+/// Two convex triangles forming a crisp concave dart/chevron pointing along unit vector `dir`.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn dart_triangles(center: Pos2, dir: Vec2) -> ([Pos2; 3], [Pos2; 3]) {
+    let perp = vec2(-dir.y, dir.x);
+    let tip = center + dir * 5.5;
+    let notch = center - dir * 1.5;
+    let left = center - dir * 4.5 + perp * 4.5;
+    let right = center - dir * 4.5 - perp * 4.5;
+    ([tip, left, notch], [tip, notch, right])
+}
+
+/// Update bounded per-peer away tracking from live `worlds.peers` presence (`#14A`).
+pub(super) fn sync_peer_away(app: &mut PhotocraftApp, active_canvas: Option<CanvasId>, now: f64) {
+    let Some(canvas) = active_canvas else {
+        app.ui.world.peer_away.clear();
+        return;
+    };
+    let my_device = app.session.worlds.account.as_ref().map(|a| a.device);
+    let live_peers = &app.session.worlds.peers;
+    app.ui.world.peer_away.retain(|entry| {
+        entry.canvas == canvas && my_device != Some(entry.device) && live_peers.iter().any(|p| p.device == entry.device && p.camera.canvas == canvas)
+    });
+    for peer in live_peers {
+        if peer.camera.canvas != canvas || my_device == Some(peer.device) {
+            continue;
+        }
+        if let Some(entry) = app.ui.world.peer_away.iter_mut().find(|e| e.device == peer.device) {
+            if peer.cursor.is_some() {
+                entry.last_cursor = peer.cursor;
+                entry.away_since = None;
+            } else if entry.away_since.is_none() {
+                entry.away_since = Some(now);
+            }
+        } else if app.ui.world.peer_away.len() < MAX_PEER_TRACK_ENTRIES {
+            app.ui.world.peer_away.push(PeerAwayTrack {
+                device: peer.device,
+                canvas,
+                last_cursor: peer.cursor,
+                away_since: peer.cursor.is_none().then_some(now),
+            });
+        }
+    }
+}
+
+fn short_peer_name(full_name: &str) -> String {
+    if full_name.chars().count() > 14 {
+        let prefix: String = full_name.chars().take(13).collect();
+        format!("{prefix}…")
+    } else {
+        full_name.to_owned()
+    }
+}
+
+/// Ensure a peer-activity dot maintains >= 3.0 UI contrast against its row background.
+pub(super) fn peer_dot_color(raw: Color32, bg: Color32, fallback: Color32) -> Color32 {
+    if contrast_ratio(raw, bg) >= 3.0 { raw } else { fallback }
+}
+
+fn peer_indicator_color(profile: OwnerId, tokens: &Tokens) -> Color32 {
+    peer_dot_color(hud::avatar_color(profile), tokens.card, tokens.accent)
+}
+
+/// Remote live peers currently actively drawing on `layer_id` (`peer.stroke.layer`, `#6A`).
+pub(super) fn active_drawing_peers_on_layer(app: &PhotocraftApp, layer_id: u8) -> Vec<(String, Color32)> {
+    let Some(canvas) = app.session.worlds.active.as_ref().map(|a| a.info.canvas) else {
+        return Vec::new();
+    };
+    let my_device = app.session.worlds.account.as_ref().map(|a| a.device);
+    let mut seen: Vec<OwnerId> = Vec::new();
+    let mut out: Vec<(String, Color32)> = Vec::new();
+    for peer in &app.session.worlds.peers {
+        if out.len() >= 4 {
+            break;
+        }
+        if peer.camera.canvas != canvas || my_device == Some(peer.device) {
+            continue;
+        }
+        if !peer.stroke.as_ref().is_some_and(|s| s.layer == layer_id) {
+            continue;
+        }
+        if seen.contains(&peer.profile) {
+            continue;
+        }
+        seen.push(peer.profile);
+        out.push((panels::display_name(app, peer.profile).to_owned(), hud::avatar_color(peer.profile)));
+    }
+    out
+}
+
+fn is_within_f64_rect(sx: f64, sy: f64, outer: Rect, inner: Rect) -> bool {
+    let min_x = f64::from(inner.left() - outer.left());
+    let max_x = f64::from(inner.right() - outer.left());
+    let min_y = f64::from(inner.top() - outer.top());
+    let max_y = f64::from(inner.bottom() - outer.top());
+    sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y
+}
+
+fn away_remaining_secs(app: &PhotocraftApp, device: DeviceId, now: f64) -> Option<f64> {
+    let entry = app.ui.world.peer_away.iter().find(|e| e.device == device)?;
+    let since = entry.away_since?;
+    let elapsed = (now - since).max(0.0);
+    (elapsed < PEER_AWAY_GRACE_SECS).then_some(PEER_AWAY_GRACE_SECS - elapsed)
+}
+
+pub(super) fn offscreen_peer_indicators(app: &PhotocraftApp, ctx: &egui::Context, rect: Rect, view: &Viewport) -> Vec<OffscreenPeerIndicator> {
+    if reviewing(app) || rect.width() < 48.0 || rect.height() < 48.0 {
+        return Vec::new();
+    }
+    let tokens = Tokens::get(ctx);
+    let now = app.ui.world.last_time.unwrap_or_else(|| ctx.input(|i| i.time));
+    let inner = inner_onscreen_rect(rect);
+    let half_w = f64::from(rect.width()) * 0.5;
+    let half_h = f64::from(rect.height()) * 0.5;
+    let mut out: Vec<OffscreenPeerIndicator> = Vec::new();
+    for peer in &app.session.worlds.peers {
+        if out.len() >= 8 {
+            break;
+        }
+        if peer.camera.canvas != view.camera.canvas || app.session.worlds.account.as_ref().is_some_and(|account| account.device == peer.device) {
+            continue;
+        }
+        let (world_pt, away) = if let Some(cursor) = peer.cursor {
+            (cursor, false)
+        } else {
+            // Only show a dimmed `"away"` indicator while within the brief grace period (`#14A`).
+            if away_remaining_secs(app, peer.device, now).is_none() {
+                continue;
+            }
+            let tracked = app.ui.world.peer_away.iter().find(|e| e.device == peer.device);
+            let Some(pt) = tracked.and_then(|e| e.last_cursor).or_else(|| scene::coordinates::center(&peer.camera).ok()) else {
+                continue;
+            };
+            (pt, true)
+        };
+        let Ok([sx, sy]) = scene::coordinates::point_to_screen(view, world_pt) else {
+            continue;
+        };
+        if !sx.is_finite() || !sy.is_finite() {
+            continue;
+        }
+        if is_within_f64_rect(sx, sy, rect, inner) {
+            continue;
+        }
+        let Some(dir) = normalize_delta_f64(sx - half_w, sy - half_h) else {
+            continue;
+        };
+        let base_name = short_peer_name(panels::display_name(app, peer.profile));
+        let label = if away { format!("{base_name} · away") } else { base_name };
+        let text_w = ctx.fonts_mut(|f| f.layout_no_wrap(label.clone(), FontId::proportional(11.5), tokens.text).size().x);
+        let pill_w = (text_w + 42.0).clamp(58.0, 188.0);
+        let pill_h = 22.0;
+        let half_x = (rect.width() * 0.5 - pill_w * 0.5 - 6.0).max(1.0);
+        let half_y = (rect.height() * 0.5 - pill_h * 0.5 - 6.0).max(1.0);
+        let tx = if dir.x.abs() > 1e-5 { half_x / dir.x.abs() } else { f32::INFINITY };
+        let ty = if dir.y.abs() > 1e-5 { half_y / dir.y.abs() } else { f32::INFINITY };
+        let t = tx.min(ty);
+        let min_cx = rect.left() + pill_w * 0.5 + 6.0;
+        let max_cx = (rect.right() - pill_w * 0.5 - 6.0).max(min_cx);
+        let min_cy = rect.top() + pill_h * 0.5 + 6.0;
+        let max_cy = (rect.bottom() - pill_h * 0.5 - 6.0).max(min_cy);
+        let mut center = rect.center() + dir * t;
+        center.x = center.x.clamp(min_cx, max_cx);
+        center.y = center.y.clamp(min_cy, max_cy);
+        let tangent = vec2(-dir.y, dir.x);
+        for _ in 0..8 {
+            let candidate = Rect::from_center_size(center, vec2(pill_w, pill_h));
+            if !out.iter().any(|existing| existing.pill_rect.expand(4.0).intersects(candidate)) {
+                break;
+            }
+            center += tangent * (pill_h + 6.0);
+            center.x = center.x.clamp(min_cx, max_cx);
+            center.y = center.y.clamp(min_cy, max_cy);
+        }
+        let pill_rect = Rect::from_center_size(center, vec2(pill_w, pill_h));
+        let color = if away { tokens.text_dim } else { peer_indicator_color(peer.profile, &tokens) };
+        out.push(OffscreenPeerIndicator { device: peer.device, name: label, camera: peer.camera.clone(), pill_rect, dir, away, color });
+    }
+    out
+}
+
+/// Paint on-screen collaborator cursors, dimmed in-viewport `"away"` pills, and off-screen
+/// concave-dart edge pills.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn paint_peer_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, view: &Viewport) {
+    let tokens = Tokens::get(ui.ctx());
+    let inner = inner_onscreen_rect(rect);
+    let now = app.ui.world.last_time.unwrap_or_else(|| ui.input(|i| i.time));
+    let mut min_away_remaining: Option<f64> = None;
+
+    for peer in &app.session.worlds.peers {
+        if peer.camera.canvas != view.camera.canvas || app.session.worlds.account.as_ref().is_some_and(|account| account.device == peer.device) {
+            continue;
+        }
+        if let Some(cursor) = peer.cursor {
+            if let Ok([x, y]) = scene::coordinates::point_to_screen(view, cursor)
+                && x.is_finite()
+                && y.is_finite()
+                && is_within_f64_rect(x, y, rect, inner)
+            {
+                let position = rect.min + vec2(x as f32, y as f32);
+                let color = peer_indicator_color(peer.profile, &tokens);
+                painter.circle_stroke(position, 5.0, Stroke::new(1.5, color));
+                app.world_probe.obscured(Rect::from_center_size(position, vec2(16.0, 16.0)));
+                if app.ui.world.show_peer_labels {
+                    let label = panels::display_name(app, peer.profile);
+                    let label = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), tokens.text);
+                    let pad = 4.0;
+                    let mut at = position + vec2(8.0, -8.0 - label.size().y);
+                    let min_x = rect.left() + pad + 3.0;
+                    let max_x = (rect.right() - pad - 3.0 - label.size().x).max(min_x);
+                    let min_y = rect.top() + pad + 3.0;
+                    let max_y = (rect.bottom() - pad - 3.0 - label.size().y).max(min_y);
+                    at.x = at.x.clamp(min_x, max_x);
+                    at.y = at.y.clamp(min_y, max_y);
+                    let backing = Rect::from_min_size(at, label.size()).expand(3.0);
+                    app.world_probe.obscured(backing);
+                    painter.rect_filled(backing, 3.0, tokens.card);
+                    painter.rect_stroke(backing, 3.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+                    painter.galley(at, label, tokens.text);
+                }
+            }
+        } else if !reviewing(app)
+            && let Some(rem) = away_remaining_secs(app, peer.device, now)
+        {
+            min_away_remaining = Some(min_away_remaining.map_or(rem, |prev| prev.min(rem)));
+            let tracked = app.ui.world.peer_away.iter().find(|e| e.device == peer.device);
+            if let Some(pt) = tracked.and_then(|e| e.last_cursor)
+                && let Ok([x, y]) = scene::coordinates::point_to_screen(view, pt)
+                && x.is_finite()
+                && y.is_finite()
+                && is_within_f64_rect(x, y, rect, inner)
+            {
+                let position = rect.min + vec2(x as f32, y as f32);
+                let text = format!("{} · away", short_peer_name(panels::display_name(app, peer.profile)));
+                let raw_w = painter.layout_no_wrap(text.clone(), FontId::proportional(11.0), tokens.text_dim).size().x;
+                let pill_w = (raw_w + 22.0).clamp(52.0, 180.0);
+                let pill_h = 20.0;
+                let min_cx = rect.left() + pill_w * 0.5 + 6.0;
+                let max_cx = (rect.right() - pill_w * 0.5 - 6.0).max(min_cx);
+                let min_cy = rect.top() + pill_h * 0.5 + 6.0;
+                let max_cy = (rect.bottom() - pill_h * 0.5 - 6.0).max(min_cy);
+                let center = pos2(position.x.clamp(min_cx, max_cx), (position.y - 12.0).clamp(min_cy, max_cy));
+                let pill_rect = Rect::from_center_size(center, vec2(pill_w, pill_h));
+                let radius = pill_h * 0.5;
+                let galley = crate::tab_strip::elided(ui, &text, FontId::proportional(11.0), tokens.text_dim, (pill_w - 22.0).max(16.0));
+                painter.rect_filled(pill_rect, radius, tokens.card.gamma_multiply(0.85));
+                painter.rect_stroke(pill_rect, radius, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+                painter.circle_filled(pos2(pill_rect.left() + 8.5, pill_rect.center().y), 2.8, tokens.text_dim.gamma_multiply(0.7));
+                painter.galley(pos2(pill_rect.left() + 15.0, pill_rect.center().y - galley.size().y * 0.5), galley, tokens.text_dim);
+                crate::komaphone_workspace::remember_rect(ui.ctx(), rect, &format!("world.peer.away.{}", peer.device.as_str()), pill_rect);
+                app.world_probe.obscured(pill_rect);
+            }
+        }
+    }
+
+    for ind in offscreen_peer_indicators(app, ui.ctx(), rect, view) {
+        let radius = ind.pill_rect.height() * 0.5;
+        let fill = if ind.away { tokens.card.gamma_multiply(0.85) } else { tokens.card };
+        let border = if ind.away { tokens.card_border } else { ind.color };
+        let text_color = if ind.away { tokens.text_dim } else { tokens.text };
+        painter.rect_filled(ind.pill_rect, radius, fill);
+        painter.rect_stroke(ind.pill_rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+
+        let cy = ind.pill_rect.center().y;
+        let arrow_left = pill_arrow_on_left(ind.dir);
+        let (arrow_center, dot_pos, text_pos) = if arrow_left {
+            (pos2(ind.pill_rect.left() + 10.5, cy), pos2(ind.pill_rect.left() + 21.5, cy), pos2(ind.pill_rect.left() + 28.5, cy))
+        } else {
+            (pos2(ind.pill_rect.right() - 10.5, cy), pos2(ind.pill_rect.left() + 9.0, cy), pos2(ind.pill_rect.left() + 16.0, cy))
+        };
+        let (tri_a, tri_b) = dart_triangles(arrow_center, ind.dir);
+        painter.add(Shape::convex_polygon(tri_a.to_vec(), ind.color, Stroke::NONE));
+        painter.add(Shape::convex_polygon(tri_b.to_vec(), ind.color, Stroke::NONE));
+        painter.circle_filled(dot_pos, if ind.away { 2.8 } else { 3.5 }, ind.color);
+        let galley = crate::tab_strip::elided(ui, &ind.name, FontId::proportional(11.5), text_color, (ind.pill_rect.width() - 40.0).max(16.0));
+        painter.galley(pos2(text_pos.x, cy - galley.size().y * 0.5), galley, text_color);
+        crate::komaphone_workspace::remember_rect(ui.ctx(), rect, &format!("world.peer.indicator.{}", ind.device.as_str()), ind.pill_rect);
+        app.world_probe.obscured(ind.pill_rect);
+    }
+
+    if let Some(rem) = min_away_remaining {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(rem.clamp(0.05, PEER_AWAY_GRACE_SECS)));
+    }
+}

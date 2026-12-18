@@ -356,11 +356,44 @@ fn extends_outside_clip(painter: &Painter, at: Pos2, shape: &Shape) -> bool {
     at.x - pad < clip.left() || at.x + pad > clip.right() || at.y - pad < clip.top() || at.y + pad > clip.bottom()
 }
 
+fn exceeds_bitmap_limit(shape: &Shape, scale: f32) -> bool {
+    if !matches!(shape, Shape::Circle { .. } | Shape::Outline { .. }) || !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let Some(r) = extent(shape) else {
+        return false;
+    };
+    let half = ((r + 1.5) * scale + 1.0).ceil();
+    !half.is_finite() || half > f32::from((MAX_SIDE - 1) / 2)
+}
+
+fn shape_has_centre(shape: &Shape) -> bool {
+    match shape {
+        Shape::Circle { centre, .. } | Shape::Outline { centre, .. } => *centre,
+        Shape::Crosshair { .. } | Shape::Hand { .. } | Shape::Zoom { .. } => true,
+    }
+}
+
+fn needs_oversized_centre_dot(painter: &Painter, at: Pos2, shape: &Shape, scale: f32) -> bool {
+    if !matches!(shape, Shape::Circle { .. } | Shape::Outline { .. }) {
+        return false;
+    }
+    if extends_outside_clip(painter, at, shape) || exceeds_bitmap_limit(shape, scale) {
+        return true;
+    }
+    let Some(r) = extent(shape) else {
+        return false;
+    };
+    let viewport = painter.ctx().content_rect();
+    r * 2.0 > viewport.width().min(viewport.height())
+}
+
 fn show(painter: &Painter, at: Pos2, shape: Shape) -> CursorIcon {
     let ctx = painter.ctx();
+    let scale = native_scale(ctx);
+    let oversized = needs_oversized_centre_dot(painter, at, &shape, scale);
     // Where cursor images can't be uploaded (immediate viewports, the web), paint the shape.
     if native(ctx) {
-        let scale = native_scale(ctx);
         if !extends_outside_clip(painter, at, &shape)
             && let Some(image) = cached_image(ctx, &shape, scale)
         {
@@ -369,14 +402,22 @@ fn show(painter: &Painter, at: Pos2, shape: Shape) -> CursorIcon {
         }
         // An enormous tip cannot fit an OS cursor, and an outline that crosses `painter.clip_rect()`
         // would bleed unclipped over surrounding panels as an OS HCURSOR. Preserve its full-size
-        // viewport-clipped outline, with a small OS crosshair at the hotspot for immediate feedback.
+        // viewport-clipped outline, with a tiny solid-center OS crosshair (`gap: 0`) at the hotspot
+        // so the user never loses track of the center when the ring falls outside the viewport.
         paint(painter, at, &shape);
-        if let Some(image) = cached_image(ctx, &Shape::Crosshair { length: 6.0, gap: 2.0 }, scale) {
+        let fallback = if oversized { Shape::Crosshair { length: 4.0, gap: 0.0 } } else { Shape::Crosshair { length: 6.0, gap: 2.0 } };
+        if let Some(image) = cached_image(ctx, &fallback, scale) {
             ctx.set_cursor_image(Some(image));
         }
         return CursorIcon::None;
     }
     paint(painter, at, &shape);
+    if oversized && !shape_has_centre(&shape) {
+        let [dark, light] = crate::theme::Tokens::cursor_outline();
+        for (width, color) in [(3.0, dark), (1.0, light)] {
+            paint_crosshair(painter, at, 3.0, 0.0, Stroke::new(width, color));
+        }
+    }
     CursorIcon::None
 }
 

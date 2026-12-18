@@ -464,6 +464,14 @@ fn format_si_zoom(scaled: f64, suffix: &str) -> String {
     format!("Zoom {trimmed}{suffix}×")
 }
 
+/// Format a non-negative finite number `< 10_000` with two decimals and thousands grouping
+/// (e.g. `1234.5` -> `"1,234.50"`, `9999.99` -> `"9,999.99"`).
+fn format_grouped_f64_2(cents: u64) -> String {
+    let whole = cents / 100;
+    let frac = cents % 100;
+    if whole >= 1_000 { format!("{},{:03}.{:02}", whole / 1_000, whole % 1_000, frac) } else { format!("{whole}.{frac:02}") }
+}
+
 /// Accurate scale readout for deep-zoom continuous canvases, retaining exact depth semantics
 /// (`100^depth * zoom`) without inventing finite full-world dimensions or misleading percentages.
 pub(crate) fn deep_canvas_scale_label(camera: &photocraft_engine::scene::Camera) -> String {
@@ -471,8 +479,9 @@ pub(crate) fn deep_canvas_scale_label(camera: &photocraft_engine::scene::Camera)
     if !scale.is_finite() || scale <= 0.0 {
         return "Scale unavailable".into();
     }
-    if scale < 100_000.0 {
-        format!("Zoom {scale:.2}×")
+    if scale < 10_000.0 {
+        let cents = (scale * 100.0).round() as u64;
+        if cents < 1_000_000 { format!("Zoom {}×", format_grouped_f64_2(cents)) } else { "Zoom 10k×".into() }
     } else if scale < 1_000_000.0 {
         let k = scale / 1_000.0;
         if (k * 10.0).round() < 10_000.0 { format_si_zoom(k, "k") } else { "Zoom 1M×".into() }
@@ -481,7 +490,10 @@ pub(crate) fn deep_canvas_scale_label(camera: &photocraft_engine::scene::Camera)
         if (m * 10.0).round() < 10_000.0 { format_si_zoom(m, "M") } else { "Zoom 1B×".into() }
     } else if scale < 1_000_000_000_000.0 {
         let b = scale / 1_000_000_000.0;
-        if (b * 10.0).round() < 10_000.0 { format_si_zoom(b, "B") } else { format!("Zoom {scale:.1e}×") }
+        if (b * 10.0).round() < 10_000.0 { format_si_zoom(b, "B") } else { "Zoom 1T×".into() }
+    } else if scale < 1_000_000_000_000_000.0 {
+        let t = scale / 1_000_000_000_000.0;
+        if (t * 10.0).round() < 10_000.0 { format_si_zoom(t, "T") } else { format!("Zoom {scale:.1e}×") }
     } else {
         format!("Zoom {scale:.1e}×")
     }
@@ -1067,16 +1079,24 @@ mod tests {
     }
 
     #[test]
-    fn deep_canvas_scale_label_formats_si_suffixes_k_m_b_before_scientific() {
+    fn deep_canvas_scale_label_formats_grouped_and_si_suffixes_k_m_b_t_before_scientific() {
         assert_eq!(deep_canvas_scale_label(&cam(0, 1.0)), "Zoom 1.00×");
-        assert_eq!(deep_canvas_scale_label(&cam(1, 999.99)), "Zoom 99999.00×");
+        assert_eq!(deep_canvas_scale_label(&cam(0, 999.99)), "Zoom 999.99×");
+        assert_eq!(deep_canvas_scale_label(&cam(1, 10.0)), "Zoom 1,000.00×");
+        assert_eq!(deep_canvas_scale_label(&cam(1, 12.345)), "Zoom 1,234.50×");
+        assert_eq!(deep_canvas_scale_label(&cam(1, 99.9999)), "Zoom 9,999.99×");
+        assert_eq!(deep_canvas_scale_label(&cam(2, 1.0)), "Zoom 10k×");
+        assert_eq!(deep_canvas_scale_label(&cam(1, 999.99)), "Zoom 100k×");
         assert_eq!(deep_canvas_scale_label(&cam(2, 10.0)), "Zoom 100k×");
         assert_eq!(deep_canvas_scale_label(&cam(2, 15.0)), "Zoom 150k×");
         assert_eq!(deep_canvas_scale_label(&cam(2, 15.24)), "Zoom 152.4k×");
         assert_eq!(deep_canvas_scale_label(&cam(3, 1.0)), "Zoom 1M×");
         assert_eq!(deep_canvas_scale_label(&cam(3, 1.5)), "Zoom 1.5M×");
+        assert_eq!(deep_canvas_scale_label(&cam(4, 1.0)), "Zoom 100M×");
         assert_eq!(deep_canvas_scale_label(&cam(4, 12.0)), "Zoom 1.2B×");
-        assert_eq!(deep_canvas_scale_label(&cam(6, 1.0)), "Zoom 1.0e12×");
+        assert_eq!(deep_canvas_scale_label(&cam(6, 1.0)), "Zoom 1T×");
+        assert_eq!(deep_canvas_scale_label(&cam(6, 12.5)), "Zoom 12.5T×");
+        assert_eq!(deep_canvas_scale_label(&cam(7, 10.0)), "Zoom 1.0e15×");
         assert_eq!(deep_canvas_scale_label(&cam(0, 0.0)), "Scale unavailable");
         assert_eq!(deep_canvas_scale_label(&cam(0, -1.0)), "Scale unavailable");
         assert_eq!(deep_canvas_scale_label(&cam(0, f64::NAN)), "Scale unavailable");

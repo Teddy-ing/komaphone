@@ -306,7 +306,7 @@ fn sync_pill_with_popover(app: &mut PhotocraftApp, ui: &mut Ui, sync: &SyncInfo,
             sync_popover_body(app, ui, sync, tokens);
         });
     if !shown {
-        forget_rects(ui.ctx(), ["world.sync.retry", "world.sync.copyRetained"]);
+        forget_rects(ui.ctx(), ["world.sync.retry", "world.sync.copyRetained", "world.notice.dismiss"]);
     }
 }
 
@@ -332,11 +332,34 @@ fn sync_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, sync: &SyncInfo, toke
     {
         ui.add(egui::Label::new(RichText::new(e).size(11.5).color(tokens.danger)).wrap().selectable(false));
     }
-    if let Some(notice) = app.session.worlds.active.as_ref().and_then(|a| a.notice.as_deref()).or(app.session.worlds.notice.as_deref()) {
-        ui.add(egui::Label::new(RichText::new(notice).size(11.0).color(tokens.text_dim)).wrap().selectable(false));
+    let active_notice = app.session.worlds.active.as_ref().and_then(|a| a.notice.clone());
+    let world_notice = app.session.worlds.notice.clone();
+    if let Some((notice, is_active)) = active_notice.map(|n| (n, true)).or_else(|| world_notice.map(|n| (n, false))) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let text_w = (ui.available_width() - 24.0).max(80.0);
+            ui.allocate_ui(vec2(text_w, 0.0), |ui| {
+                ui.set_width(text_w);
+                ui.add(egui::Label::new(RichText::new(&notice).size(11.0).color(tokens.text_dim)).wrap().selectable(false));
+            });
+            let x_resp = paint_icon_button(ui, vec2(18.0, 18.0), "x", 11.0, ButtonState { selected: false, enabled: true }, tokens);
+            let x_resp = attach_tooltip(x_resp, "Dismiss notice", true);
+            remember(ui, "world.notice.dismiss", &x_resp);
+            if x_resp.clicked() {
+                if is_active && let Some(active) = app.session.worlds.active.as_mut() {
+                    active.notice = None;
+                } else {
+                    super::clear_world_notice(app);
+                }
+            }
+        });
+    } else {
+        forget_rect(ui.ctx(), "world.notice.dismiss");
     }
 
     sync_popover_actions(app, ui, sync);
+    let version = format!("Komaphone v{}", env!("CARGO_PKG_VERSION"));
+    ui.add(egui::Label::new(RichText::new(version).size(10.0).color(tokens.accessible_meta_on(tokens.card))).selectable(false));
 }
 
 fn sync_popover_actions(app: &mut PhotocraftApp, ui: &mut Ui, sync: &SyncInfo) {
@@ -536,8 +559,9 @@ pub(super) fn left_tool_rail(app: &mut PhotocraftApp, ui: &mut Ui) {
     sync_world_tool(app);
     let tokens = Tokens::get(ui.ctx());
     let margin = Margin::symmetric(6, 8);
-    let idle = !app.ui.world.unfinished();
-    let visual_idle = !app.ui.world.has_stranded_draft();
+    let has_active = app.session.worlds.active.is_some();
+    let idle = has_active && !app.ui.world.unfinished();
+    let visual_idle = has_active && !app.ui.world.has_stranded_draft();
     let visual_editing = visual_idle && !reviewing(app);
     let wtool = app.ui.world.tool;
 
@@ -576,19 +600,19 @@ pub(super) fn left_tool_rail(app: &mut PhotocraftApp, ui: &mut Ui) {
                 ui.add_space(4.0);
                 widgets::hairline(ui);
                 ui.add_space(5.0);
-                rail_color_chips(app, ui, &tokens);
+                rail_color_chips(app, ui, has_active, &tokens);
 
                 ui.add_space(5.0);
                 widgets::hairline(ui);
                 ui.add_space(4.0);
                 rail_history_button(app, ui, ("undo-2", "komaphone.world.undo", "Undo mine (Ctrl+Z) - only undoes your edits"), visual_editing, &tokens);
-                rail_history_button(app, ui, ("redo-2", "komaphone.world.redo", "Redo mine (Ctrl+Y)"), visual_editing, &tokens);
+                rail_history_button(app, ui, ("redo-2", "komaphone.world.redo", "Redo mine (Ctrl+Y / Ctrl+Shift+Z)"), visual_editing, &tokens);
             });
         },
     );
 }
 
-fn rail_color_chips(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
+fn rail_color_chips(app: &mut PhotocraftApp, ui: &mut Ui, enabled: bool, tokens: &Tokens) {
     let chip = 18.0_f32;
     let step = 10.0_f32;
     let group = chip + step;
@@ -599,46 +623,55 @@ fn rail_color_chips(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     let bg_rect = fg_rect.translate(vec2(step, step));
 
     // Interact background first so foreground wins clicks on the overlapping corner.
-    let bg_resp = ui.interact(bg_rect, ui.scope_id().with("world-bg-chip"), Sense::click());
-    let fg_resp = ui.interact(fg_rect, ui.scope_id().with("world-fg-chip"), Sense::click());
-    let swap_resp = ui.interact(swap_rect, ui.scope_id().with("world-swap-chip"), Sense::click());
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let bg_resp = ui.interact(bg_rect, ui.scope_id().with("world-bg-chip"), sense);
+    let fg_resp = ui.interact(fg_rect, ui.scope_id().with("world-fg-chip"), sense);
+    let swap_resp = ui.interact(swap_rect, ui.scope_id().with("world-swap-chip"), sense);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let radius = CornerRadius::same(2);
         let paint_chip = |r: Rect, color: Color32| {
-            p.rect_filled(r, radius, color);
-            p.rect_stroke(r, radius, Stroke::new(1.0, tokens.text.gamma_multiply(0.9)), StrokeKind::Inside);
+            let fill = if enabled { color } else { color.gamma_multiply(0.5) };
+            p.rect_filled(r, radius, fill);
+            p.rect_stroke(r, radius, Stroke::new(1.0, tokens.text.gamma_multiply(if enabled { 0.9 } else { 0.4 })), StrokeKind::Inside);
             p.rect_stroke(r, radius, Stroke::new(1.0, tokens.field_border), StrokeKind::Outside);
         };
         paint_chip(bg_rect, rgba_to_color32(app.session.tools.background));
         p.rect_filled(fg_rect.expand(1.5), CornerRadius::same(CHIP_RADIUS), tokens.chrome);
         paint_chip(fg_rect, rgba_to_color32(app.session.tools.foreground));
-        if swap_resp.hovered() {
+        if enabled && swap_resp.hovered() {
             p.rect_filled(swap_rect.expand(2.0), CornerRadius::same(CHIP_RADIUS), tokens.hover);
         }
-        crate::swap_arrow::paint(p, swap_rect.min, if swap_resp.hovered() { tokens.text } else { tokens.icon });
+        let swap_tint = if !enabled {
+            tokens.text_faint
+        } else if swap_resp.hovered() {
+            tokens.text
+        } else {
+            tokens.icon
+        };
+        crate::swap_arrow::paint(p, swap_rect.min, swap_tint);
     }
 
-    fg_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Foreground Color")));
-    bg_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Background Color")));
-    swap_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Swap foreground and background colors"));
-    let fg_resp = attach_tooltip(fg_resp, "Foreground color", true);
-    let bg_resp = attach_tooltip(bg_resp, "Background color", true);
-    let swap_resp = attach_tooltip(swap_resp, "Swap foreground and background colors (X)", true);
+    fg_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tl!("Foreground Color")));
+    bg_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tl!("Background Color")));
+    swap_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Swap foreground and background colors"));
+    let fg_resp = attach_tooltip(fg_resp, "Foreground color", enabled);
+    let bg_resp = attach_tooltip(bg_resp, "Background color", enabled);
+    let swap_resp = attach_tooltip(swap_resp, "Swap foreground and background colors (X)", enabled);
     remember(ui, "world.color", &fg_resp);
     remember(ui, "world.color.bg", &bg_resp);
     remember(ui, "world.color.swap", &swap_resp);
 
-    if fg_resp.clicked() {
+    if enabled && fg_resp.clicked() {
         app.ui.world.message = None;
         app.ui.color_panel.background = false;
         let _ = crate::color_picker_ui::open(app, "foreground");
-    } else if bg_resp.clicked() {
+    } else if enabled && bg_resp.clicked() {
         app.ui.world.message = None;
         app.ui.color_panel.background = true;
         let _ = crate::color_picker_ui::open(app, "background");
-    } else if swap_resp.clicked() {
+    } else if enabled && swap_resp.clicked() {
         app.ui.world.message = None;
         let _ = app.run("tools.swapColors", json!({}));
         app.ui.world.tools.color = app.session.tools.foreground;
@@ -706,7 +739,7 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
         forget_line_controls(ctx);
         return;
     }
-    let visual_editing = !app.ui.world.has_stranded_draft() && !reviewing(app);
+    let visual_editing = app.session.worlds.active.is_some() && !app.ui.world.has_stranded_draft() && !reviewing(app);
     let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
     let canvas_w = canvas_rect.width();
     let tight = canvas_w < 860.0;
@@ -792,14 +825,17 @@ fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32
     percent_field(ui, &mut brush.flow, "world.flow", "Brush flow", visual_editing);
 
     let show_hard = active_tool != Tool::Pencil && matches!(brush.tip, TipShape::Round);
+    let hard_enabled = show_hard && visual_editing;
     ui.allocate_ui_with_layout(vec2(76.0, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_size(vec2(76.0, CONTROL_HEIGHT));
         ui.spacing_mut().item_spacing.x = 4.0;
-        if show_hard {
-            ui.add(egui::Label::new(RichText::new("Hard").size(11.5).color(tokens.text_dim)).selectable(false));
-            percent_field(ui, &mut brush.hardness, "world.hardness", "Brush hardness", visual_editing);
-        } else {
-            forget_rect(ui.ctx(), "world.hardness");
+        let label_color = if show_hard { tokens.text_dim } else { tokens.text_faint };
+        let lbl = ui.add(egui::Label::new(RichText::new("Hard").size(11.5).color(label_color)).selectable(false));
+        let resp = percent_field(ui, &mut brush.hardness, "world.hardness", "Brush hardness", hard_enabled);
+        if !show_hard {
+            let tip = if active_tool == Tool::Pencil { "Hardness does not apply to Pencil" } else { "Hardness applies to round tips only" };
+            let _ = lbl.on_hover_text(tip);
+            let _ = resp.on_disabled_hover_text(tip);
         }
     });
     widgets::vline(ui, 18.0);
@@ -1099,17 +1135,18 @@ fn size_control_with(
     let spec = SliderSpec { label, min: 1.0, max: SLIDER_MAX_BRUSH_SIZE, curve: Some(3.0), reset: Some(reset), wheel_step: Some(1.0), enabled: visual_editing };
     let slider_resp = paint_horizontal_slider(ui, ui.scope_id().with(id_salt), slider_w, &mut slider_val, spec, tokens);
     if slider_resp.changed() {
-        *size = slider_val;
+        *size = slider_val.round();
     }
-    let value_resp =
-        ui.add_enabled_ui(visual_editing, |ui| widgets::compact_value_field(ui, size, 1.0..=MAX_BRUSH_SIZE, "", 46.0, 22.0).accessible_name(value_name)).inner;
+    let value_resp = ui
+        .add_enabled_ui(visual_editing, |ui| widgets::compact_value_field_prec(ui, size, 1.0..=MAX_BRUSH_SIZE, "", 46.0, 22.0, 0).accessible_name(value_name))
+        .inner;
     ui.add(egui::Label::new(RichText::new("px").size(11.0).color(tokens.text_dim)).selectable(false));
     let changed = slider_resp.changed() || value_resp.changed();
     remember(ui, "world.width", &slider_resp.union(value_resp));
     changed
 }
 
-fn percent_field(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, visual_editing: bool) {
+fn percent_field(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, visual_editing: bool) -> egui::Response {
     // Keep fractional percent intact while scrubbing (`compact_value_field` uses `speed = 0.5`),
     // otherwise 1 px/frame drags round right back to the previous integer every frame.
     let mut pct = value.clamp(0.0, 1.0) * 100.0;
@@ -1118,6 +1155,7 @@ fn percent_field(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, vis
         *value = (pct / 100.0).clamp(0.0, 1.0);
     }
     remember(ui, control_id, &resp);
+    resp
 }
 
 fn lock_width_label(locked: bool, compact: bool) -> &'static str {
@@ -1216,9 +1254,17 @@ fn spatial_hud_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect, s
             }
             widgets::vline(ui, 18.0);
 
-            let zoom_resp = ui
-                .add(egui::Label::new(RichText::new(&snap.scale_label).size(11.5).color(tokens.text)).sense(Sense::hover()).selectable(false))
-                .on_hover_text(format!("{UNBOUNDED_CANVAS_LABEL} - deep-zoom canvas without fixed pixel dimensions"));
+            let zoom_font = theme::mono(11.0);
+            let template_w = ui.painter().layout_no_wrap("Zoom 9,999.99×".to_owned(), zoom_font.clone(), tokens.text).size().x;
+            let galley = ui.painter().layout_no_wrap(snap.scale_label.clone(), zoom_font, tokens.text);
+            let slot_w = template_w.max(galley.size().x).ceil();
+            let (zoom_rect, zoom_resp) = ui.allocate_exact_size(vec2(slot_w, CONTROL_HEIGHT), Sense::hover());
+            if ui.is_rect_visible(zoom_rect) {
+                let text_pos = pos2(zoom_rect.right() - galley.size().x, zoom_rect.center().y - galley.size().y * 0.5);
+                ui.painter().galley(text_pos, galley, tokens.text);
+            }
+            zoom_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &snap.scale_label));
+            let zoom_resp = zoom_resp.on_hover_text(format!("{UNBOUNDED_CANVAS_LABEL} - deep-zoom canvas without fixed pixel dimensions"));
             remember(ui, "world.zoom", &zoom_resp);
             remember(ui, "world.dimensions", &zoom_resp);
         });
@@ -1286,11 +1332,20 @@ fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnaps
     widgets::hairline(ui);
     let mut select_layer: Option<u8> = None;
     let mut toggle_hidden: Option<(u8, bool)> = None;
-    for &layer_id in snap.layer_order.iter().rev() {
+    let display_order = app
+        .session
+        .worlds
+        .active
+        .as_ref()
+        .map(|a| a.info.canvas)
+        .and_then(|c| app.ui.world.pending_layer_order.filter(|(pc, _, _)| *pc == c).map(|(_, o, _)| o.to_vec()))
+        .unwrap_or_else(|| snap.layer_order.clone());
+    for &layer_id in display_order.iter().rev() {
         let Some(entry) = snap.layers.get(usize::from(layer_id)) else { continue };
         let flags =
             LayerRowFlags { layer_id, active: layer_id == snap.active_layer, hidden: is_layer_hidden(snap.hidden_mask, layer_id), enabled: visual_idle };
-        let out = paint_hud_layer_row(ui, entry, flags, tokens);
+        let drawing_peers = super::collaborators::active_drawing_peers_on_layer(app, layer_id);
+        let out = paint_hud_layer_row(ui, entry, flags, &drawing_peers, tokens);
         if out.select.is_some() {
             select_layer = out.select;
         }
@@ -1345,7 +1400,7 @@ struct LayerRowOutput {
     toggle_hidden: Option<(u8, bool)>,
 }
 
-fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, tokens: &Tokens) -> LayerRowOutput {
+fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, drawing_peers: &[(String, Color32)], tokens: &Tokens) -> LayerRowOutput {
     let mut out = LayerRowOutput::default();
     let width = ui.available_width().max(160.0);
     let (row_rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
@@ -1378,7 +1433,8 @@ fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, to
         icons::paint(ui, eye_rect, if flags.hidden { "eye-off" } else { "eye" }, 12.5, eye_tint);
 
         let lock_w = if entry.locked { 16.0 } else { 0.0 };
-        let text_w = (body_rect.width() - lock_w - 4.0).max(16.0);
+        let dots_w = if drawing_peers.is_empty() { 0.0 } else { (drawing_peers.len() as f32) * 8.0 + 4.0 };
+        let text_w = (body_rect.width() - lock_w - dots_w - 4.0).max(16.0);
         let text_color = if let Some((fg, meta, _)) = active_colors {
             if flags.hidden { meta } else { fg }
         } else if flags.hidden {
@@ -1389,6 +1445,15 @@ fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, to
         let font = if flags.active { theme::semibold(11.5) } else { FontId::proportional(11.5) };
         let galley = crate::tab_strip::elided(ui, &entry.name, font, text_color, text_w);
         ui.painter().galley(pos2(body_rect.left(), row_rect.center().y - galley.size().y * 0.5), galley, text_color);
+        if !drawing_peers.is_empty() {
+            let row_bg = if flags.active { theme::composite_over(tokens.accent_soft, tokens.card) } else { tokens.card };
+            let mut dot_x = body_rect.right() - lock_w - 6.0;
+            for (_, color) in drawing_peers.iter().rev() {
+                let dot = super::collaborators::peer_dot_color(*color, row_bg, text_color);
+                ui.painter().circle_filled(pos2(dot_x, row_rect.center().y), 3.0, dot);
+                dot_x -= 8.0;
+            }
+        }
         if entry.locked {
             let lock_tint = active_colors.map_or(tokens.warning, |(_, _, lock_active)| lock_active);
             let lock_rect = Rect::from_min_size(pos2(body_rect.right() - 16.0, row_rect.center().y - 6.0), vec2(12.0, 12.0));
@@ -1725,20 +1790,28 @@ fn reopen_dock_handle(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect)
     mark_obscured(app, resp.response.rect);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    LocalMessage,
+    WorldNotice,
+    Error,
+}
+
 fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_y: f32) {
     let status_text = full_status_text(app);
-    let candidate = match (app.ui.world.message.as_deref(), app.session.worlds.error.as_deref()) {
-        (Some(msg), _) if !msg.is_empty() && msg != status_text.as_str() => Some((msg.to_owned(), true)),
-        (_, Some(err)) if !err.is_empty() && err != status_text.as_str() => Some((err.to_owned(), false)),
+    let candidate = match (app.ui.world.message.as_deref(), app.session.worlds.error.as_deref(), app.session.worlds.notice.as_deref()) {
+        (Some(msg), _, _) if !msg.is_empty() && msg != status_text.as_str() => Some((msg.to_owned(), ToastKind::LocalMessage)),
+        (_, Some(err), _) if !err.is_empty() && err != status_text.as_str() => Some((err.to_owned(), ToastKind::Error)),
+        (_, _, Some(notice)) if !notice.is_empty() && notice != status_text.as_str() => Some((notice.to_owned(), ToastKind::WorldNotice)),
         _ => None,
     };
     let dismissed_key = Id::unique(TOAST_DISMISSED_ID);
-    let Some((text, is_local_notice)) = candidate else {
+    let Some((text, kind)) = candidate else {
         ctx.data_mut(|d| d.remove::<String>(dismissed_key));
         forget_rects(ctx, ["world.toast", "world.toast.dismiss"]);
         return;
     };
-    if !is_local_notice {
+    if kind == ToastKind::Error {
         let dismissed = ctx.data(|d| d.get_temp::<String>(dismissed_key));
         if dismissed.as_deref() == Some(text.as_str()) {
             forget_rects(ctx, ["world.toast", "world.toast.dismiss"]);
@@ -1747,8 +1820,12 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
     }
 
     let tokens = Tokens::get(ctx);
-    let accent = if is_local_notice { tokens.warning } else { tokens.danger };
-    let icon_name = if is_local_notice { "info" } else { "triangle-alert" };
+    let accent = match kind {
+        ToastKind::LocalMessage => tokens.warning,
+        ToastKind::WorldNotice => tokens.accent,
+        ToastKind::Error => tokens.danger,
+    };
+    let icon_name = if kind == ToastKind::Error { "triangle-alert" } else { "info" };
     let max_w = (bounds.width() - 48.0).clamp(180.0, 560.0);
     let text_max_w = (max_w - 60.0).max(80.0);
     let frame =
@@ -1777,6 +1854,9 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
                     let x_resp = paint_icon_button(ui, vec2(18.0, 18.0), "x", 11.0, ButtonState { selected: false, enabled: true }, &tokens);
                     let x_resp = attach_tooltip(x_resp, "Dismiss", true);
                     remember(ui, "world.toast.dismiss", &x_resp);
+                    if kind == ToastKind::WorldNotice && !Popup::is_id_open(ui.ctx(), Id::unique(SYNC_POPUP_ID)) {
+                        remember(ui, "world.notice.dismiss", &x_resp);
+                    }
                     if x_resp.clicked() {
                         dismiss = true;
                     }
@@ -1786,10 +1866,12 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
         });
     mark_obscured(app, resp.response.rect);
     if dismiss {
-        if is_local_notice {
-            app.ui.world.message = None;
-        } else {
-            ctx.data_mut(|d| d.insert_temp::<String>(dismissed_key, text));
+        match kind {
+            ToastKind::LocalMessage => app.ui.world.message = None,
+            ToastKind::WorldNotice => super::clear_world_notice(app),
+            ToastKind::Error => {
+                ctx.data_mut(|d| d.insert_temp::<String>(dismissed_key, text));
+            }
         }
     }
 }
@@ -1835,6 +1917,10 @@ fn disconnected_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
         if sign_in_resp.clicked() {
             open_sign_in_gate(app, Some(PostSignInTarget::SharedCanvases), None);
         }
+        ui.add(
+            egui::Label::new(RichText::new(format!("Komaphone v{}", env!("CARGO_PKG_VERSION"))).size(10.5).color(tokens.accessible_meta_on(tokens.card)))
+                .selectable(false),
+        );
     });
 }
 
@@ -1897,6 +1983,10 @@ fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
         if submit_create && visual_enabled {
             create_canvas(app);
         }
+        ui.add(
+            egui::Label::new(RichText::new(format!("Komaphone v{}", env!("CARGO_PKG_VERSION"))).size(10.5).color(tokens.accessible_meta_on(tokens.card)))
+                .selectable(false),
+        );
     });
 }
 
@@ -1929,6 +2019,8 @@ fn create_canvas(app: &mut PhotocraftApp) {
         return;
     }
     app.ui.world.message = None;
+    super::clear_world_notice(app);
+    super::layers_panel::flush_pending_layer_edits_now(app);
     match app.run("komaphone.world.create", json!({"name": app.ui.world.name})) {
         Ok(out) => {
             app.ui.world.pending_create_canvas = out.get("canvas").and_then(Value::as_str).and_then(|s| CanvasId::new(s).ok());
@@ -1958,6 +2050,7 @@ pub(super) fn forget_hud_controls(ctx: &Context) {
             "world.sync.copyRetained",
             "world.toast",
             "world.toast.dismiss",
+            "world.notice.dismiss",
             "world.disconnected.signIn",
             "world.empty.gallery",
             "world.name",
@@ -2076,7 +2169,7 @@ fn collect_remote_peers(app: &PhotocraftApp) -> Vec<PeerEntry> {
     out
 }
 
-fn avatar_color(profile: scene::OwnerId) -> Color32 {
+pub(super) fn avatar_color(profile: scene::OwnerId) -> Color32 {
     let mut hash: u32 = 2_166_136_261;
     for byte in profile.as_str().bytes() {
         hash ^= u32::from(byte);
@@ -2090,13 +2183,17 @@ fn is_layer_hidden(mask: u8, layer_id: u8) -> bool {
     1u8.checked_shl(u32::from(layer_id)).is_some_and(|bit| (mask & bit) != 0)
 }
 
-fn full_status_text(app: &PhotocraftApp) -> String {
+pub(super) fn full_status_text(app: &PhotocraftApp) -> String {
     if app.ui.world.has_stranded_draft() {
         "Current stroke has not been saved".into()
     } else if app.ui.world.blender_active {
         "Blending · stroke in progress".into()
     } else if app.ui.world.is_drawing_draft() {
-        "Drawing · stroke in progress".into()
+        if app.ui.world.is_erasing_draft() || app.ui.world.tool == WorldTool::Eraser {
+            "Erasing · stroke in progress".into()
+        } else {
+            "Drawing · stroke in progress".into()
+        }
     } else if app.ui.world.is_submitted_draft() {
         "Saving locally...".into()
     } else if app.session.worlds.error.is_none()

@@ -1708,10 +1708,15 @@ fn brush_settings_hamburger_menu_actions() {
     assert!(h.query_all_by_label("Close").count() > 0);
     assert!(h.query_all_by_label("Close Tab Group").count() > 0);
 
-    // 2. New Brush Preset… saves a preset
+    // 2. New Brush Preset… routes through the New Brush Preset dialog instead of saving directly
     let count0 = h.state().session.tools.presets.len();
     h.get_by_label("New Brush Preset…").click();
     h.run_steps(2);
+    assert_eq!(h.state().session.tools.presets.len(), count0, "dialog must confirm before saving a preset");
+    assert_eq!(h.state().ui.dialogs.len(), 1, "New Brush Preset dialog should open");
+    assert_eq!(h.state().ui.dialogs[0].fields["toolSettings"], json!(false));
+    let dialog_id = h.state().ui.dialogs[0].id;
+    crate::dialogs::confirm(h.state_mut(), dialog_id).unwrap();
     assert_eq!(h.state().session.tools.presets.len(), count0 + 1);
     assert_eq!(last_journal(h.state()).unwrap().0, "brush.presets.save");
 
@@ -1957,4 +1962,13 @@ fn brush_settings_hides_dead_brushes_row_in_komaphone_workspace() {
     h.run_steps(2);
     let total_world = count_brushes_text(&h.output().shapes);
     assert_eq!(total_world, 1, "Shared Canvases keeps top pill tab and hides dead docked Brushes row");
+}
+
+#[test]
+fn clamp_window_size_bounds_and_handles_non_finite() {
+    assert_eq!(clamp_window_size([10.0, 10.0]), vec2(MIN_SIZE[0], MIN_SIZE[1]));
+    assert_eq!(clamp_window_size([5000.0, 5000.0]), vec2(MAX_SIZE[0], MAX_SIZE[1]));
+    assert_eq!(clamp_window_size([640.0, 520.0]), vec2(640.0, 520.0));
+    assert_eq!(clamp_window_size([f32::NAN, 500.0]), vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]));
+    assert_eq!(clamp_window_size([600.0, f32::INFINITY]), vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]));
 }

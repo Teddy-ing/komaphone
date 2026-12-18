@@ -161,6 +161,21 @@ pub(super) fn matte_secondary_button<'a>(tokens: &Tokens, label: &'a str) -> egu
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
 }
 
+/// WCAG AA danger button colors (`(fill, border, foreground)`) derived from `theme::Tokens` across
+/// all dark and light themes (`SK-D17`).
+pub(super) fn danger_button_colors(tokens: &Tokens, enabled: bool) -> (Color32, Color32, Color32) {
+    if !enabled {
+        return (tokens.field, tokens.field_border, tokens.text_dim);
+    }
+    let (fill, border, fg, _) = crate::komaphone_rooms::kick_confirm_colors(tokens);
+    (fill, border, fg)
+}
+
+pub(super) fn matte_danger_button<'a>(tokens: &Tokens, label: &'a str, enabled: bool) -> egui::Button<'a> {
+    let (fill, border, fg) = danger_button_colors(tokens, enabled);
+    egui::Button::new(RichText::new(label).color(fg).strong()).fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(CONTROL_RADIUS))
+}
+
 pub(super) fn paint_segment(ui: &egui::Ui, rect: Rect, resp: &Response, label: &str, selected: bool, enabled: bool, tokens: &Tokens) {
     let (fill, text_color) = if selected {
         if enabled { (tokens.primary_bg, tokens.primary_text) } else { (tokens.hover, tokens.text_dim) }
@@ -249,10 +264,14 @@ pub(super) fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     super::layers_panel::forget_rects(ui.ctx());
                     komaphone_dock::forget_controls(ui.ctx());
                     komaphone_dock::forget_preset_rects(ui.ctx(), &app.session.tools.presets);
-                    egui::ScrollArea::vertical().id_salt(("world-right-dock-scroll", "world")).auto_shrink([false, false]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        world_tab(app, ui, idle, &tokens);
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt(("world-right-dock-scroll", "world"))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            world_tab(app, ui, idle, &tokens);
+                        });
                 }
             }
         });
@@ -329,11 +348,12 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
         ui.add_space(4.0);
     }
 
-    let Some((meta, bookmarks, is_reviewing)) = app.session.worlds.active.as_ref().map(|active| {
+    let Some((meta, active_name, bookmarks, is_reviewing)) = app.session.worlds.active.as_ref().map(|active| {
         let owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
         let is_reviewing = active.viewer.review.as_ref().is_some_and(|r| r.interval.is_some());
         (
             CanvasMeta { canvas: active.info.canvas, owner, epoch: active.info.epoch, imported: active.canonical.import_origin.is_some(), idle },
+            active.info.name.clone(),
             active.viewer.bookmarks.clone(),
             is_reviewing,
         )
@@ -357,6 +377,7 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
             .default_open(false)
             .show(ui, |ui| recovery_section(app, ui, idle));
         remember(ui, "world.section.recovery", &recovery.header_response);
+        world_tab_footer(ui, tokens);
         return;
     };
 
@@ -386,12 +407,20 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
     let canvas_sec = egui::CollapsingHeader::new("Canvas options")
         .id_salt("world-section-canvas")
         .default_open(false)
-        .show(ui, |ui| canvas_options_section(app, ui, meta, tokens));
+        .show(ui, |ui| canvas_options_section(app, ui, meta, &active_name, tokens));
     remember(ui, "world.section.canvas", &canvas_sec.header_response);
     if canvas_sec.body_returned.is_none() {
         forget_rects(ui.ctx(), GENERAL_WORLD_SECTION_IDS);
         forget_rects(ui.ctx(), ["world.dock.openShare", "world.rename", "komaphone.world.rename", "komaphone.world.delete"]);
     }
+    world_tab_footer(ui, tokens);
+}
+
+fn world_tab_footer(ui: &mut egui::Ui, tokens: &Tokens) {
+    ui.add_space(12.0);
+    let version = format!("Komaphone v{}", env!("CARGO_PKG_VERSION"));
+    ui.add(egui::Label::new(RichText::new(version).size(10.5).color(tokens.accessible_meta_on(tokens.chrome))).selectable(false));
+    ui.add_space(16.0);
 }
 
 fn place_gallery_artwork_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, has_active: bool, tokens: &Tokens) {
@@ -478,17 +507,22 @@ fn bookmarks_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, boo
     }
 }
 
-fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: CanvasMeta, tokens: &Tokens) {
+fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: CanvasMeta, canvas_name: &str, tokens: &Tokens) {
     if meta.imported {
         ui.small("Restored from an archive. Historical credits are recorded from that file.");
     }
+    let btn_w = ui.available_width().max(120.0);
     let label = ui.add(egui::Label::new("Canvas name").selectable(false));
-    let rename_input = ui.add(egui::TextEdit::singleline(&mut app.ui.world.rename).desired_width(ui.available_width().max(120.0))).labelled_by(label.id);
+    let rename_input = ui.add(egui::TextEdit::singleline(&mut app.ui.world.rename).desired_width(btn_w)).labelled_by(label.id);
     remember(ui, "world.rename", &rename_input);
-    button(app, ui, "Rename", "komaphone.world.rename", json!({"canvas":meta.canvas,"name":app.ui.world.rename}), meta.idle && meta.owner);
+    let rename_enabled = meta.idle && meta.owner && app.session.is_enabled("komaphone.world.rename");
+    let rename_btn = ui.add_enabled(rename_enabled, matte_secondary_button(tokens, "Rename").min_size(vec2(btn_w, 24.0)));
+    remember(ui, "komaphone.world.rename", &rename_btn);
+    if rename_btn.clicked() && !app.ui.world.unfinished() {
+        run(app, "komaphone.world.rename", json!({"canvas":meta.canvas,"name":app.ui.world.rename}));
+    }
 
     ui.add_space(4.0);
-    let btn_w = ui.available_width().max(120.0);
     let gallery_btn = ui.add(matte_secondary_button(tokens, "Canvas Gallery...").min_size(vec2(btn_w, 24.0)));
     remember(ui, "world.dock.openGallery", &gallery_btn);
     if gallery_btn.clicked() {
@@ -500,9 +534,15 @@ fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: Canv
         app.ui.world.share_modal_open = true;
     }
     if meta.owner {
+        ui.add_space(2.0);
         // `komaphone.world.delete` refuses while requests/edits are pending;
         // keeping the button visually enabled avoids blinking on every stroke ACK.
-        button(app, ui, "Move canvas to Trash", "komaphone.world.delete", json!({"canvas":meta.canvas,"expected_epoch":meta.epoch}), meta.idle);
+        let delete_enabled = meta.idle && app.session.is_enabled("komaphone.world.delete");
+        let delete_btn = ui.add_enabled(delete_enabled, matte_danger_button(tokens, "Move canvas to Trash", delete_enabled).min_size(vec2(btn_w, 24.0)));
+        remember(ui, "komaphone.world.delete", &delete_btn);
+        if delete_btn.clicked() && !app.ui.world.unfinished() {
+            app.ui.world.pending_trash = Some(super::PendingTrashCanvas { canvas: meta.canvas, name: canvas_name.to_owned(), expected_epoch: meta.epoch });
+        }
     }
 
     ui.add_space(4.0);

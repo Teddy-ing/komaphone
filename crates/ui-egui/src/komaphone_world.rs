@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub(super) use serde_json::{Value, json};
 use std::collections::VecDeque;
 
+#[cfg(test)]
+mod batch8b_tests;
+mod collaborators;
 mod hud;
 mod input;
 mod layers_panel;
@@ -54,6 +57,14 @@ pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
         app.ui.world.blender_active = false;
         app.ui.world.canvas_gallery_open = false;
         app.ui.world.share_modal_open = false;
+        app.ui.world.pending_trash = None;
+        app.ui.world.last_active_name = None;
+        app.ui.world.last_deleted_name = None;
+        app.ui.world.notice_seen = None;
+        app.ui.world.peer_away.clear();
+        app.ui.world.pending_layer_opacity = None;
+        app.ui.world.pending_layer_order = None;
+        app.ui.world.last_stroke_end = None;
         #[cfg(not(target_arch = "wasm32"))]
         app.world_render.clear_live_blender();
         if !app.ui.world.unfinished() {
@@ -263,6 +274,30 @@ pub struct WorldUi {
     pub(crate) cursor_toast: Option<(String, egui::Pos2, web_time::Instant)>,
     #[serde(skip)]
     pub(crate) history_backfill_key: Option<(u64, CanvasId, u64)>,
+    #[serde(skip)]
+    pub(crate) pending_trash: Option<PendingTrashCanvas>,
+    #[serde(skip)]
+    pub(crate) last_active_name: Option<String>,
+    #[serde(skip)]
+    pub(crate) last_deleted_name: Option<String>,
+    #[serde(skip)]
+    pub(crate) notice_seen: Option<(String, f64)>,
+    #[serde(skip)]
+    pub(crate) peer_away: Vec<collaborators::PeerAwayTrack>,
+    #[serde(skip)]
+    pub(crate) pending_layer_opacity: Option<(CanvasId, u8, f32, f64)>,
+    #[serde(skip)]
+    pub(crate) pending_layer_order: Option<(CanvasId, [u8; scene::shared::LAYER_COUNT], f64)>,
+    #[serde(skip)]
+    pub(crate) last_stroke_end: Option<(CanvasId, u8, scene::Point, f32)>,
+}
+
+/// Pending confirmation payload before moving a shared canvas to Trash (`SK-D17`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingTrashCanvas {
+    pub canvas: CanvasId,
+    pub name: String,
+    pub expected_epoch: u64,
 }
 
 impl std::fmt::Debug for WorldUi {
@@ -340,6 +375,14 @@ impl Default for WorldUi {
             retained_visual_drafts: Vec::new(),
             cursor_toast: None,
             history_backfill_key: None,
+            pending_trash: None,
+            last_active_name: None,
+            last_deleted_name: None,
+            notice_seen: None,
+            peer_away: Vec::new(),
+            pending_layer_opacity: None,
+            pending_layer_order: None,
+            last_stroke_end: None,
         }
     }
 }
@@ -404,6 +447,9 @@ impl WorldUi {
     pub(super) fn is_drawing_draft(&self) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.drawing)
     }
+    pub(super) fn is_erasing_draft(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.drawing && draft.stroke.erase)
+    }
     pub(super) fn is_submitted_draft(&self) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.submitted)
     }
@@ -416,6 +462,10 @@ impl WorldUi {
         self.layer_opacity_drag = None;
         self.retained_visual_drafts.clear();
         self.cursor_toast = None;
+        self.pending_trash = None;
+        self.pending_layer_opacity = None;
+        self.pending_layer_order = None;
+        self.last_stroke_end = None;
         if let Some(draft) = self.draft.as_mut() {
             draft.drawing = false;
             self.message = Some("An unfinished stroke is retained. Return to its original account and canvas to save it.".into());
@@ -501,13 +551,61 @@ pub(crate) fn set_right_dock_visible(app: &mut PhotocraftApp, visible: bool) {
     app.ui.world.sidebar_collapsed = !visible;
 }
 
+pub(super) const WORLD_NOTICE_TTL_SECS: f64 = 12.0;
+
+pub(super) fn clear_world_notice(app: &mut PhotocraftApp) {
+    app.session.worlds.notice = None;
+    app.ui.world.notice_seen = None;
+}
+
+fn sync_world_notice(app: &mut PhotocraftApp, ctx: &egui::Context, now: f64) {
+    const GENERIC_TRASH_PREFIX: &str = "Canvas moved to Trash.";
+    if let Some(current) = app.session.worlds.notice.as_deref()
+        && let Some(rest) = current.strip_prefix(GENERIC_TRASH_PREFIX)
+        && let Some(name) = app.ui.world.last_deleted_name.take().or_else(|| app.ui.world.last_active_name.clone())
+        && !name.trim().is_empty()
+    {
+        let trimmed = name.trim();
+        let enriched = format!("\"{trimmed}\" moved to Trash.{rest}");
+        app.session.worlds.notice = Some(enriched);
+    }
+    let Some(text) = app.session.worlds.notice.clone().filter(|s| !s.is_empty()) else {
+        app.ui.world.notice_seen = None;
+        return;
+    };
+    match app.ui.world.notice_seen.as_ref() {
+        Some((prev, since)) if prev == &text => {
+            let elapsed = (now - *since).max(0.0);
+            if elapsed >= WORLD_NOTICE_TTL_SECS {
+                clear_world_notice(app);
+            } else {
+                let wait = (WORLD_NOTICE_TTL_SECS - elapsed).clamp(0.05, WORLD_NOTICE_TTL_SECS);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
+        }
+        _ => {
+            app.ui.world.notice_seen = Some((text, now));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(WORLD_NOTICE_TTL_SECS));
+        }
+    }
+}
+
 pub(super) fn run(app: &mut PhotocraftApp, id: &str, params: Value) -> bool {
+    if matches!(id, "komaphone.world.open" | "komaphone.world.create") {
+        layers_panel::flush_pending_layer_edits_now(app);
+    }
     match app.run(id, params) {
         Ok(_) => {
             app.ui.world.message = None;
+            if matches!(id, "komaphone.world.create" | "komaphone.world.open") {
+                clear_world_notice(app);
+            }
             true
         }
         Err(error) => {
+            if id == "komaphone.world.delete" {
+                app.ui.world.last_deleted_name = None;
+            }
             app.ui.world.message = Some(error);
             false
         }
@@ -629,83 +727,7 @@ pub(super) fn sync_line_lock_width(app: &mut PhotocraftApp, idle: bool, lock_wid
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct OffscreenPeerIndicator {
-    pub(super) device: scene::shared::DeviceId,
-    pub(super) name: String,
-    pub(super) camera: Camera,
-    pub(super) pill_rect: Rect,
-    pub(super) dir: egui::Vec2,
-}
-
-pub(super) fn offscreen_peer_indicators(app: &PhotocraftApp, ctx: &egui::Context, rect: Rect, view: &Viewport) -> Vec<OffscreenPeerIndicator> {
-    if reviewing(app) || rect.width() < 48.0 || rect.height() < 48.0 {
-        return Vec::new();
-    }
-    let mut out: Vec<OffscreenPeerIndicator> = Vec::new();
-    for peer in &app.session.worlds.peers {
-        if out.len() >= 8 {
-            break;
-        }
-        if peer.camera.canvas != view.camera.canvas || app.session.worlds.account.as_ref().is_some_and(|account| account.device == peer.device) {
-            continue;
-        }
-        let Some(world_pt) = peer.cursor.or_else(|| scene::coordinates::center(&peer.camera).ok()) else {
-            continue;
-        };
-        let Ok([sx, sy]) = scene::coordinates::point_to_screen(view, world_pt) else {
-            continue;
-        };
-        if !sx.is_finite() || !sy.is_finite() {
-            continue;
-        }
-        let screen_pos = rect.min + egui::vec2(sx as f32, sy as f32);
-        if rect.contains(screen_pos) {
-            continue;
-        }
-        let delta = screen_pos - rect.center();
-        let len = delta.length();
-        if !len.is_finite() || len < 1.0 {
-            continue;
-        }
-        let dir = delta / len;
-        let full_name = panels::display_name(app, peer.profile);
-        let short_name: String = if full_name.chars().count() > 14 {
-            let prefix: String = full_name.chars().take(13).collect();
-            format!("{prefix}…")
-        } else {
-            full_name.to_owned()
-        };
-        let text_w = ctx.fonts_mut(|f| f.layout_no_wrap(short_name.clone(), egui::FontId::proportional(11.5), egui::Color32::WHITE).size().x);
-        let pill_w = (text_w + 30.0).clamp(48.0, 148.0);
-        let pill_h = 22.0;
-        let half_x = (rect.width() * 0.5 - pill_w * 0.5 - 6.0).max(1.0);
-        let half_y = (rect.height() * 0.5 - pill_h * 0.5 - 6.0).max(1.0);
-        let tx = if dir.x.abs() > 1e-5 { half_x / dir.x.abs() } else { f32::INFINITY };
-        let ty = if dir.y.abs() > 1e-5 { half_y / dir.y.abs() } else { f32::INFINITY };
-        let t = tx.min(ty);
-        let min_cx = rect.left() + pill_w * 0.5 + 6.0;
-        let max_cx = (rect.right() - pill_w * 0.5 - 6.0).max(min_cx);
-        let min_cy = rect.top() + pill_h * 0.5 + 6.0;
-        let max_cy = (rect.bottom() - pill_h * 0.5 - 6.0).max(min_cy);
-        let mut center = rect.center() + dir * t;
-        center.x = center.x.clamp(min_cx, max_cx);
-        center.y = center.y.clamp(min_cy, max_cy);
-        let tangent = egui::vec2(-dir.y, dir.x);
-        for _ in 0..8 {
-            let candidate = Rect::from_center_size(center, egui::vec2(pill_w, pill_h));
-            if !out.iter().any(|existing| existing.pill_rect.expand(4.0).intersects(candidate)) {
-                break;
-            }
-            center += tangent * (pill_h + 6.0);
-            center.x = center.x.clamp(min_cx, max_cx);
-            center.y = center.y.clamp(min_cy, max_cy);
-        }
-        let pill_rect = Rect::from_center_size(center, egui::vec2(pill_w, pill_h));
-        out.push(OffscreenPeerIndicator { device: peer.device, name: short_name, camera: peer.camera.clone(), pill_rect, dir });
-    }
-    out
-}
+use collaborators::offscreen_peer_indicators;
 
 pub(super) fn fly_to_peer_camera(app: &mut PhotocraftApp, camera: &Camera) -> bool {
     let Some(active) = app.session.worlds.active.as_ref() else {
@@ -734,9 +756,12 @@ pub(crate) fn forget_controls(ctx: &egui::Context) {
 
 /// Clears transient modal/draft flags and tracked hit-rects when Shared Canvases are closed.
 pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    layers_panel::flush_pending_layer_edits_now(app);
     app.ui.world.canvas_gallery_open = false;
     app.ui.world.share_modal_open = false;
+    app.ui.world.pending_trash = None;
     app.ui.world.line_draft = None;
+    app.ui.world.last_stroke_end = None;
     forget_controls(ctx);
     crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
 }
@@ -889,6 +914,18 @@ fn sync_review_history_backfill(app: &mut PhotocraftApp, ui: &egui::Ui) {
     }
 }
 
+fn sync_notices_peers_and_layers(app: &mut PhotocraftApp, ctx: &egui::Context, selected: Option<CanvasId>, now: f64) {
+    if let Some(active) = app.session.worlds.active.as_ref() {
+        app.ui.world.last_active_name = Some(active.info.name.clone());
+    }
+    if app.ui.world.pending_trash.as_ref().is_some_and(|pending| selected != Some(pending.canvas)) {
+        app.ui.world.pending_trash = None;
+    }
+    sync_world_notice(app, ctx, now);
+    collaborators::sync_peer_away(app, selected, now);
+    layers_panel::flush_due_layer_edits(app, ctx, now);
+}
+
 fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     sync_pending_state(app);
     if !app.ui.world.unfinished() && app.ui.world.tool == WorldTool::Blender {
@@ -915,6 +952,11 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.world_render.clear_live_blender();
         app.ui.world.renaming_layer = None;
         app.ui.world.layer_opacity_drag = None;
+        app.ui.world.pending_trash = None;
+        app.ui.world.pending_layer_opacity = None;
+        app.ui.world.pending_layer_order = None;
+        app.ui.world.last_stroke_end = None;
+        app.ui.world.peer_away.clear();
         if let Some(draft) = app.ui.world.draft.as_mut() {
             draft.drawing = false;
         }
@@ -924,6 +966,8 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.ui.world.highlights = Default::default();
         app.ui.world.history_backfill_key = None;
         if selected.is_some() {
+            app.ui.world.last_deleted_name = None;
+            clear_world_notice(app);
             run(app, "komaphone.world.members", json!({}));
             run(app, "komaphone.world.people", json!({}));
         }
@@ -982,6 +1026,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     });
     let now = ui.input(|input| input.time);
     let delta = app.ui.world.last_time.replace(now).map_or(0.0, |last| (now - last).clamp(0.0, 0.25));
+    sync_notices_peers_and_layers(app, ui.ctx(), selected, now);
     let ms = (delta * 1000.0) as u64;
     let mut arrived = false;
     if app.session.worlds.tour_playback.is_some() {
@@ -1106,6 +1151,7 @@ pub(super) fn active_world_tool(app: &PhotocraftApp) -> crate::Tool {
 }
 
 pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
+    let prev_tool = app.ui.world.tool;
     if app.ui.world.tool == WorldTool::Blender {
         app.ui.world.tool = WorldTool::Brush;
     }
@@ -1169,6 +1215,9 @@ pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
             app.ui.world.tools.pan = true;
         }
     }
+    if app.ui.world.tool != prev_tool {
+        app.ui.world.cursor_toast = None;
+    }
     app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE));
     app.ui.world.tools.color = app.session.tools.foreground;
 }
@@ -1189,6 +1238,9 @@ fn select_world_tool(app: &mut PhotocraftApp, tool: crate::Tool) {
 
 pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
     let tool = if tool == WorldTool::Blender { WorldTool::Brush } else { tool };
+    if app.ui.world.tool != tool {
+        app.ui.world.cursor_toast = None;
+    }
     app.ui.world.brush_resize = None;
     app.ui.world.line_draft = None;
     app.ui.world.tool = tool;
@@ -1332,6 +1384,7 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
         line::paint_preview(app, ui, &preview_painter, rect);
     } else {
         line::clear_preview_cache(ui.ctx());
+        paint_shift_chain_preview(app, ui, rect, &response, &viewport);
     }
     if let Some(resize) = app.ui.world.brush_resize {
         paint_world_brush_resize_hud(app, ui, rect, resize);
@@ -1432,6 +1485,51 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
     }
     rect
 }
+fn paint_shift_chain_preview(app: &PhotocraftApp, ui: &egui::Ui, rect: Rect, response: &egui::Response, view: &Viewport) {
+    if !matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser)
+        || app.ui.world.tools.pan
+        || app.ui.world.unfinished()
+        || app.ui.world.pan.is_some()
+        || app.ui.world.brush_resize.is_some()
+        || reviewing(app)
+    {
+        return;
+    }
+    let (shift, space, alt, hover) = ui.input(|i| (i.modifiers.shift, i.key_down(egui::Key::Space), i.modifiers.alt, i.pointer.hover_pos()));
+    let Some(to) = hover.filter(|p| shift && !space && !alt && rect.contains(*p) && ui.ctx().layer_id_at(*p) == Some(response.layer_id)) else {
+        return;
+    };
+    let Some(active_layer) = app.session.worlds.active.as_ref().map(|a| a.viewer.active_layer) else {
+        return;
+    };
+    let Some((canvas, layer, world_pt, _)) = app.ui.world.last_stroke_end else {
+        return;
+    };
+    if canvas != view.camera.canvas || layer != active_layer {
+        return;
+    }
+    let Ok([sx, sy]) = scene::coordinates::point_to_screen(view, world_pt) else {
+        return;
+    };
+    if !sx.is_finite() || !sy.is_finite() {
+        return;
+    }
+    let dx = f64::from(to.x - rect.left()) - sx;
+    let dy = f64::from(to.y - rect.top()) - sy;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 2.0 {
+        return;
+    }
+    // Preserve exact line angle at deep zoom by clamping length along the normalized vector
+    // rather than clamping `sx`/`sy` independently.
+    let clamped_len = len.min(4096.0);
+    let from = to - egui::vec2(((dx / len) * clamped_len) as f32, ((dy / len) * clamped_len) as f32);
+    let painter = ui.painter_at(rect);
+    let [dark, light] = Tokens::cursor_outline();
+    painter.line_segment([from, to], egui::Stroke::new(3.0, dark));
+    painter.line_segment([from, to], egui::Stroke::new(1.0, light));
+}
+
 pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.egui_wants_keyboard_input() {
         return;

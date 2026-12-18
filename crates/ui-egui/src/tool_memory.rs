@@ -13,13 +13,16 @@
 //! Reset Tool and Reset All Tools change both, so the next save forgets what they reset.
 
 use photocraft_engine::BrushSettings;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::PhotocraftApp;
 use crate::state::{Tool, ToolOptions};
 
-/// The tool whose brush the session brush is, and the other painting tools' brushes.
-pub(crate) type ToolBrushes = (Tool, Vec<(Tool, BrushSettings)>);
+/// The tool whose brush the session brush is, the other painting tools' brushes, and their active
+/// preset names (so `Preset: <name>` survives restarts for non-owner tools as well).
+pub(crate) type ToolBrushes = (Tool, Vec<(Tool, BrushSettings)>, Vec<(Tool, Option<String>)>);
+
+const MAX_PRESET_NAME_BYTES: usize = 256;
 
 /// Explicit choices override temporary pen and held-key tools, even when selecting the same tool.
 pub(crate) fn select(app: &mut PhotocraftApp, tool: Tool) {
@@ -83,8 +86,8 @@ pub fn persist(app: &mut PhotocraftApp, ctx: &egui::Context) {
 /// tip bitmaps are shared, so equal brushes compare by pointer). A brush that can't be remembered
 /// yet (a sampled tip too big to embed, before the preset store takes it) keeps what was saved.
 fn persist_brushes(app: &mut PhotocraftApp) {
-    let (owner, brushes) = (saved_owner(app), &app.ui.tool_brushes);
-    if app.prefs_rt.tool_brushes.as_ref().is_some_and(|(o, b)| *o == owner && b == brushes) {
+    let (owner, brushes, presets) = (saved_owner(app), &app.ui.tool_brushes, &app.ui.tool_presets);
+    if app.prefs_rt.tool_brushes.as_ref().is_some_and(|(o, b, p)| *o == owner && b == brushes && p == presets) {
         return;
     }
     let old = app.session.prefs().tool_brushes.get("brushes").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -99,12 +102,34 @@ fn persist_brushes(app: &mut PhotocraftApp) {
             saved.insert(key, v);
         }
     }
+    let mut saved_presets = Map::new();
+    for (tool, preset) in presets {
+        // The owner's preset is remembered inside `last_brush["preset"]`.
+        if *tool == owner || !crate::paint_mouse::has_brush_picker(*tool) {
+            continue;
+        }
+        let Some(name) = preset.as_deref().map(str::trim).filter(|n| !n.is_empty() && n.len() <= MAX_PRESET_NAME_BYTES) else {
+            continue;
+        };
+        if let Ok(Value::String(key)) = serde_json::to_value(tool) {
+            saved_presets.insert(key, Value::String(name.to_string()));
+        }
+    }
     // Nothing to remember while the Brush owns the session brush and no other tool has its own.
     let now = match serde_json::to_value(owner) {
-        Ok(o) if !saved.is_empty() || owner != Tool::Brush => json!({"owner": o, "brushes": saved}),
+        Ok(o) if !saved.is_empty() || !saved_presets.is_empty() || owner != Tool::Brush => {
+            let mut obj = Map::new();
+            obj.insert("owner".into(), o);
+            obj.insert("brushes".into(), Value::Object(saved));
+            if !saved_presets.is_empty() {
+                obj.insert("presets".into(), Value::Object(saved_presets));
+            }
+            obj.insert("rakeAngleMigrated".into(), Value::Bool(true));
+            Value::Object(obj)
+        }
         _ => Value::Null,
     };
-    app.prefs_rt.tool_brushes = Some((owner, brushes.clone()));
+    app.prefs_rt.tool_brushes = Some((owner, brushes.clone(), presets.clone()));
     if app.session.prefs().tool_brushes != now {
         app.session.prefs.edit(|p| p.tool_brushes = now);
     }
@@ -138,19 +163,42 @@ fn restore_brushes(app: &mut PhotocraftApp) {
         }
     }
     let owner = app.ui.brush_tool;
+    let already_migrated = saved.get("rakeAngleMigrated").and_then(Value::as_bool).unwrap_or(false);
+    let mut presets: Vec<(Tool, Option<String>)> = Vec::new();
+    for (k, v) in saved.get("presets").and_then(Value::as_object).into_iter().flatten() {
+        let Some(t) = tool(Value::String(k.clone())).filter(|t| *t != owner) else {
+            log::warn!("Preferences: ignoring the remembered brush preset of `{k}`");
+            continue;
+        };
+        let Some(name) = v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.len() <= MAX_PRESET_NAME_BYTES) else {
+            log::warn!("Preferences: ignoring the malformed brush preset of `{k}`");
+            continue;
+        };
+        if !presets.iter().any(|(existing, _)| *existing == t) {
+            presets.push((t, Some(name.to_string())));
+        }
+    }
     let mut brushes: Vec<(Tool, BrushSettings)> = Vec::new();
+    let mut any_modified = false;
     for (k, v) in saved.get("brushes").and_then(Value::as_object).into_iter().flatten() {
         let Some(t) = tool(Value::String(k.clone())).filter(|t| *t != owner) else {
             log::warn!("Preferences: ignoring the remembered brush of `{k}`");
             continue;
         };
-        match photocraft_engine::brush_cmds::restored_settings(&app.session, v) {
-            Some(b) => brushes.push((t, b)),
+        let preset_name = presets.iter().find(|(pt, _)| *pt == t).and_then(|(_, p)| p.as_deref());
+        match photocraft_engine::brush_cmds::restored_settings_with_info(&app.session, v, preset_name, !already_migrated) {
+            Some((b, modified)) => {
+                any_modified |= modified;
+                brushes.push((t, b));
+            }
             None => log::warn!("Preferences: ignoring the remembered brush of `{k}`: it doesn't read back"),
         }
     }
     app.ui.tool_brushes = brushes;
-    app.prefs_rt.tool_brushes = Some((owner, app.ui.tool_brushes.clone()));
+    app.ui.tool_presets = presets;
+    // If any brush was clamped (e.g. legacy 2925 px Eraser) or migrated (legacy Rake angle),
+    // leave the cache empty so the next persist flushes the repaired preferences back to disk.
+    app.prefs_rt.tool_brushes = if any_modified { None } else { Some((owner, app.ui.tool_brushes.clone(), app.ui.tool_presets.clone())) };
 }
 
 /// Flush the final choice on normal exit, even if no further frame ran after the tool changed.
@@ -326,5 +374,68 @@ mod tests {
         assert_eq!(app.ui.tool, original_tool, "an invalid selected tool leaves the current tool intact");
         assert_eq!(app.ui.tool_options.tolerance, 42.5, "valid fields still restore");
         assert_eq!(app.ui.tool_options.contiguous, default_contiguous, "a malformed field falls back to its default");
+    }
+
+    #[test]
+    fn tool_presets_persist_and_ignore_malformed_entries() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.brush_tool = Tool::Brush;
+        app.ui.tool_presets =
+            vec![(Tool::Brush, Some("Owner Preset".into())), (Tool::Eraser, Some("Soft Round".into())), (Tool::Pencil, Some("Mechanical Pencil".into()))];
+        persist(&mut app, &egui::Context::default());
+        let saved = app.session.prefs().tool_brushes.clone();
+        assert_eq!(saved["presets"]["Eraser"], Value::from("Soft Round"));
+        assert_eq!(saved["presets"]["Pencil"], Value::from("Mechanical Pencil"));
+        assert!(saved["presets"].get("Brush").is_none(), "owner preset is stored in last_brush, not toolBrushes.presets");
+        assert_eq!(saved["rakeAngleMigrated"], Value::from(true));
+
+        let mut restored = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let mut hostile = saved;
+        hostile["presets"]["Bogus"] = Value::from("Nope");
+        hostile["presets"]["Move"] = Value::from("Nope");
+        hostile["presets"]["Smudge"] = Value::from("   ");
+        hostile["presets"]["Blur"] = Value::from("x".repeat(300));
+        hostile["presets"]["Sharpen"] = Value::from(42);
+        restored.session.prefs.edit(|p| p.tool_brushes = hostile);
+        restore(&mut restored);
+        assert!(restored.ui.tool_presets.contains(&(Tool::Eraser, Some("Soft Round".into()))));
+        assert!(restored.ui.tool_presets.contains(&(Tool::Pencil, Some("Mechanical Pencil".into()))));
+        assert_eq!(restored.ui.tool_presets.len(), 2, "invalid/empty/overlong/owner presets are ignored: {:?}", restored.ui.tool_presets);
+    }
+
+    #[test]
+    fn restore_brushes_clamps_huge_eraser_and_migrates_rake_once() {
+        use photocraft_engine::paint::{
+            TipShape,
+            brush::{Control, Dynamic, ShapeDynamics},
+        };
+        let huge_eraser = BrushSettings { size: 2925.0, ..Default::default() };
+        let legacy_rake = BrushSettings {
+            size: 60.0,
+            tip: TipShape::Sampled(photocraft_engine::paint::procedural::rake_tip(64, 3, 7)),
+            angle: 0.0,
+            shape_dynamics: ShapeDynamics { enabled: true, angle: Dynamic::controlled(Control::Direction), ..Default::default() },
+            ..Default::default()
+        };
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.edit(|p| {
+            p.tool_brushes = serde_json::json!({
+                "owner": "Brush",
+                "brushes": {
+                    "Eraser": photocraft_engine::brush_cmds::remembered_settings(&huge_eraser).unwrap(),
+                    "Pencil": photocraft_engine::brush_cmds::remembered_settings(&legacy_rake).unwrap(),
+                },
+                "presets": { "Pencil": "Rake" }
+            });
+        });
+        restore(&mut app);
+        let eraser = app.ui.tool_brushes.iter().find(|(t, _)| *t == Tool::Eraser).map(|(_, b)| b.clone()).unwrap();
+        let pencil = app.ui.tool_brushes.iter().find(|(t, _)| *t == Tool::Pencil).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(eraser.size, 500.0, "2925 px Eraser clamps to 500 px on launch");
+        assert_eq!(pencil.angle, 90.0, "legacy Rake tool brush migrates angle 0.0 -> 90.0");
+        assert!(app.prefs_rt.tool_brushes.is_none(), "modified restore forces next persist to write repaired prefs");
+        persist(&mut app, &egui::Context::default());
+        assert_eq!(app.session.prefs().tool_brushes["brushes"]["Eraser"]["size"], serde_json::json!(500.0));
+        assert_eq!(app.session.prefs().tool_brushes["rakeAngleMigrated"], serde_json::json!(true));
     }
 }

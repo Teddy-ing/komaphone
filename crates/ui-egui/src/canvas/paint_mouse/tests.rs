@@ -380,19 +380,26 @@ fn picker_click_picks_a_preset_and_double_click_closes_it() {
     assert_eq!((h.state().session.tools.brush.size, h.state().ui.brush_picker), (60.0, None));
 }
 
-/// A sampled tip has no hardness: the picker shows only its size (Photoshop).
+/// A sampled tip has no hardness: the picker keeps the Hardness row in place but disables it so
+/// switching tips never causes popover layout jumps (SK-D15).
 #[test]
-fn picker_shows_hardness_only_for_round_tips() {
-    use egui_kittest::kittest::Queryable;
+fn picker_disables_hardness_for_non_round_tips() {
+    use egui_kittest::kittest::{NodeT, Queryable};
     let mut h = harness(None);
     let c = h.state().last_canvas_rect.center();
     h.state_mut().ui.brush_picker = Some([c.x, c.y]);
     h.run_steps(2);
-    assert!(h.query_all_by_label("Hardness").next().is_some());
+    let round_nodes: Vec<_> = h.query_all_by_label("Hardness").collect();
+    assert!(!round_nodes.is_empty());
+    let round_rect = round_nodes[0].rect();
+    assert!(round_nodes.iter().any(|n| !n.accesskit_node().is_disabled()));
     let sampled = h.state().session.tools.presets.iter().find(|p| p.brush.tip != photocraft_engine::paint::TipShape::Round).map(|p| p.name.clone());
     h.state_mut().run("tools.setBrush", json!({ "preset": sampled.expect("a sampled preset") })).unwrap();
     h.run_steps(2);
-    assert!(h.query_all_by_label("Hardness").next().is_none());
+    let sampled_nodes: Vec<_> = h.query_all_by_label("Hardness").collect();
+    assert!(!sampled_nodes.is_empty(), "Hardness row stays visible to avoid layout jump");
+    assert!((sampled_nodes[0].rect().height() - round_rect.height()).abs() < 1.0);
+    assert!(sampled_nodes.iter().all(|n| n.accesskit_node().is_disabled()), "Hardness is disabled for sampled tips");
     assert!(h.state().ui.brush_picker.is_some());
 }
 

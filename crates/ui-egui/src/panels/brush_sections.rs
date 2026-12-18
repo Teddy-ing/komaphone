@@ -261,6 +261,19 @@ pub fn thumb_scale(size: f32) -> f32 {
 fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Option<usize>) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let mut clicked = None;
+    let scroll_state_id = ui.scope_id().with(("tip-grid-scroll-target", id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let highlight_name = highlight.and_then(|i| presets.get(i)).map(|p| p.name.clone());
+    let should_scroll = ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<(Option<String>, u64)>(scroll_state_id);
+        let trigger = highlight_name.is_some()
+            && match prev {
+                None => true,
+                Some((prev_name, prev_pass)) => prev_name != highlight_name || pass.saturating_sub(prev_pass) > 1,
+            };
+        d.insert_temp(scroll_state_id, (highlight_name, pass));
+        trigger
+    });
     let frame = egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.radius_sm as u8).inner_margin(egui::Margin::same(3));
     frame.show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(104.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -268,6 +281,9 @@ fn tip_grid(ui: &mut egui::Ui, id: &str, presets: &[BrushPreset], highlight: Opt
                 ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
                 for (i, p) in presets.iter().enumerate() {
                     let (cell, resp) = ui.allocate_exact_size(vec2(44.0, 50.0), Sense::click());
+                    if should_scroll && highlight == Some(i) {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                    }
                     if !ui.is_rect_visible(cell) {
                         continue;
                     }

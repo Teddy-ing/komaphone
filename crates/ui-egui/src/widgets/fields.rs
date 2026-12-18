@@ -48,6 +48,20 @@ pub fn compact_value_field(ui: &mut Ui, value: &mut f32, range: std::ops::RangeI
     value_field_box(ui, value, range, suffix, vec2(width, height), 0.0, FieldOpts::default(), None).0
 }
 
+/// Like [`compact_value_field`], formatting with an explicit maximum decimal precision (e.g. `0`
+/// for whole-pixel brush size fields so trailing `.0` and fractional slider intermediates never show).
+pub(crate) fn compact_value_field_prec(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+    width: f32,
+    height: f32,
+    decimals: u32,
+) -> Response {
+    value_field_box(ui, value, range, suffix, vec2(width, height), 0.0, FieldOpts { decimals: Some(decimals), ..Default::default() }, None).0
+}
+
 /// A compact field whose mouse scrub wraps at the native fullscreen viewport's horizontal edges,
 /// and whose typed number applies on Enter or click-away, never on Esc, Tab or Alt: the zoom
 /// fields (see `zoom_field`).
