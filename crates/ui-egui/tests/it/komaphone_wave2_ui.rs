@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Event, OutputCommand, PointerButton, Pos2, Rect, Shape, TextureId, Vec2, vec2};
+use egui::{Event, PointerButton, Pos2, Rect, Shape, TextureId, Vec2, vec2};
 use photocraft_engine::Session;
 use photocraft_engine::gallery::GalleryItem;
 use photocraft_engine::party::gallery::GalleryManifest;
 use photocraft_engine::party::room::{Assignment, AssignmentView, MemberView, PauseReason, Phase, Reference, RevealedEntry, RoomView};
 use photocraft_engine::party::{
     AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, GameId, ImageExtent, Mode, Participant, ParticipantId, ProjectId, ReplayId,
-    ReplayRef, RoomId,
+    ReplayRef, RequestId, RoomId,
 };
 use photocraft_engine::rooms::RevealPosition;
 use photocraft_engine::rooms::corpse::{BAND_HEIGHT, SEAM_HEIGHT, WIDTH as CORPSE_WIDTH};
@@ -575,10 +575,14 @@ fn full_window_party_lobby_at_1280_and_1600() {
             "komaphone.room.create",
             "rooms.join.link",
             "rooms.join.linkSubmit",
-            "komaphone.room.join",
         ];
         for id in required {
             require_rect(&harness.ctx, size, id);
+        }
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.room.join").is_none());
+        let create_join_texts = collect_shape_texts(&harness.output().shapes);
+        for removed in ["Or enter Room ID and invitation manually", "Room ID", "Private invitation", "Join room"] {
+            assert!(!create_join_texts.iter().any(|t| t == removed), "manual join entry `{removed}` must be removed: {create_join_texts:?}");
         }
         assert_eq!(komaphone_workspace::control_rect(&harness.ctx, "rooms.workroom"), komaphone_workspace::control_rect(&harness.ctx, "workspace.return"));
 
@@ -590,7 +594,7 @@ fn full_window_party_lobby_at_1280_and_1600() {
         assert_no_pairwise_overlap(
             &harness.ctx,
             size,
-            &["rooms.mode.animation", "rooms.mode.corpse", "komaphone.room.create", "rooms.join.link", "rooms.join.linkSubmit", "komaphone.room.join"],
+            &["rooms.mode.animation", "rooms.mode.corpse", "komaphone.room.create", "rooms.join.link", "rooms.join.linkSubmit"],
         );
 
         // Mode card switching.
@@ -614,34 +618,33 @@ fn assert_in_room_lobby_and_exit(harness: &mut Wave2Harness, size: Vec2, maya: P
         None,
     );
     let room_id = room.id.as_str().to_owned();
+    harness.state_mut().session.rooms.status.invitation_id = Some(RequestId::new(&"9".repeat(32)).expect("invite id"));
     harness.state_mut().session.rooms.status.room = Some(room);
     harness.run_steps(4);
 
-    let in_room_ids = ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "rooms.copyId", "komaphone.room.leave"];
+    let in_room_ids = ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "komaphone.room.revoke", "komaphone.room.leave"];
     for id in in_room_ids {
         require_rect(&harness.ctx, size, id);
     }
     assert_no_pairwise_overlap(&harness.ctx, size, &in_room_ids);
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.join.link").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.join.linkSubmit").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.copyId").is_none(), "rooms.copyId must be removed");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.invite.copySecret").is_none(), "rooms.invite.copySecret must be removed");
     // `Rooms.invitation` is intentionally private (HIC-09); without a created invitation in memory,
     // `rooms.invite.copyLink` stays absent while `format_room_invite_uri` round-trips below.
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.invite.copyLink").is_none());
 
     let texts = collect_shape_texts(&harness.output().shapes);
-    for expected in ["Maya", "Alex", "Host", "Ready", "Not ready", "2/3"] {
+    for expected in ["Maya", "Alex", "Host", "Ready", "Not ready", "2/3", "Create private invitation", "Revoke invitation"] {
         assert!(texts.iter().any(|t| t == expected), "missing `{expected}` in lobby: {texts:?}");
     }
+    for removed in ["Copy invitation", "Copy room ID"] {
+        assert!(!texts.iter().any(|t| t == removed), "removed lobby button `{removed}` still present: {texts:?}");
+    }
+    assert!(texts.iter().any(|t| t.contains("Invite links expire after one hour")), "missing simplified expiry caption: {texts:?}");
     assert!(texts.iter().any(|t| t.contains("Open slot")), "missing open slot row: {texts:?}");
     assert!(!texts.iter().any(|t| t.to_ascii_lowercase().contains("submitted")), "must never fabricate peer submitted badges in lobby: {texts:?}");
-
-    // Clicking `rooms.copyId` emits clipboard CopyText with the room ID.
-    let copy_id_pos = require_rect(&harness.ctx, size, "rooms.copyId").center();
-    press(harness, copy_id_pos, true);
-    press(harness, copy_id_pos, false);
-    let copied = harness.output().platform_output.commands.iter().any(|cmd| matches!(cmd, OutputCommand::CopyText(s) if s == &room_id));
-    assert!(copied, "clicking rooms.copyId must emit CopyText({room_id})");
-    harness.run_steps(2);
 
     // `rooms.invite.copyLink` URI formatting & parsing round-trip (default and custom endpoint).
     let secret = "c".repeat(64);
@@ -657,12 +660,15 @@ fn assert_in_room_lobby_and_exit(harness: &mut Wave2Harness, size: Vec2, maya: P
     let parsed_custom = file_open::parse_komaphone_room_uri(&uri_custom).expect("parse custom room uri");
     assert_eq!(parsed_custom.endpoint.as_deref(), Some("http://127.0.0.1:43127"));
 
-    // `rooms.home` exits the lobby and forgets lobby controls.
+    // `rooms.home` exits the lobby, forgets lobby controls, and renders Home Hub in the in-room state.
     click_control(harness, size, "rooms.home");
     assert!(!komaphone_rooms::is_lobby_active(harness.state()));
     assert!(komaphone_workspace::is_home_active(harness.state()));
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.copyId").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.room.revoke").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.workroom").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "home.quickJoin.input").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "home.party.open").is_some());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "home.party.leave").is_some());
 
     // `rooms.workroom` exits the lobby back to an open solo drawing.
     harness.state_mut().run("komaphone.project.new", json!({})).expect("new solo doc");
@@ -1373,6 +1379,7 @@ fn wave2_visual_screenshots_when_dir_requested() {
             None,
         );
         set_signed_in_profile(app, maya, true);
+        app.session.rooms.status.invitation_id = Some(RequestId::new(&"9".repeat(32)).expect("invite id"));
         app.session.rooms.status.room = Some(room);
         app.ui.rooms.open = true;
         app.ui.komaphone.home_open = false;

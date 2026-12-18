@@ -44,7 +44,6 @@ const HOME_VISIBLE_IDS: &[&str] = &[
     "home.quickJoin.input",
     "home.quickJoin.submit",
     "home.room",
-    "home.party.join",
     "home.worlds",
     "home.new",
     "home.recent.openGallery",
@@ -416,9 +415,13 @@ fn toolbar_free_home_hub_at_1280_and_1600() {
         let qj_sub = komaphone_workspace::control_rect(&harness.ctx, "home.quickJoin.submit").unwrap();
         assert!(!qj_in.intersects(qj_sub), "quickJoin input/submit overlap: {qj_in:?} vs {qj_sub:?}");
 
-        let party_create = komaphone_workspace::control_rect(&harness.ctx, "home.room").unwrap();
-        let party_join = komaphone_workspace::control_rect(&harness.ctx, "home.party.join").unwrap();
-        assert!(!party_create.intersects(party_join), "party create/join overlap: {party_create:?} vs {party_join:?}");
+        let party_start = komaphone_workspace::control_rect(&harness.ctx, "home.room").unwrap();
+        assert_eq!(komaphone_workspace::control_rect(&harness.ctx, "home.party.start"), Some(party_start), "home.party.start must alias home.room");
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "home.party.create").is_none(), "home.party.create must be removed");
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "home.party.join").is_none(), "home.party.join must be removed");
+        assert!(harness.query_by_label("Start").is_some(), "Party Game card must show single Start button when not in a room");
+        assert!(harness.query_by_label("Create Room").is_none(), "Create Room must be removed");
+        assert!(harness.query_by_label("Join Code").is_none(), "Join Code must be removed");
 
         assert!(komaphone_workspace::control_rect(&harness.ctx, "home.canvases").is_none(), "home.canvases must be removed");
         let import = komaphone_workspace::control_rect(&harness.ctx, "file.placeEmbedded").unwrap();
@@ -654,7 +657,7 @@ fn advanced_escape_hatch_roundtrip_and_hic09_secret_redaction() {
     assert!(komaphone_workspace::is_home_active(harness.state()));
     assert!(komaphone_workspace::control_rect(&harness.ctx, "home.new").is_some());
 
-    // HIC-09: populate all 4 secret-bearing UI inputs/fields with distinct canaries.
+    // HIC-09: populate all secret-bearing UI inputs/fields with distinct canaries.
     let c_quick_join = "CANARY-QUICKJOIN-1111";
     let c_admission = "CANARY-ADMISSION-2222";
     let c_invitation = "CANARY-INVITATION-3333";
@@ -663,13 +666,13 @@ fn advanced_escape_hatch_roundtrip_and_hic09_secret_redaction() {
     let app = harness.state_mut();
     app.ui.komaphone.quick_join.set(format!("komaphone://join/{c_quick_join}"));
     app.ui.rooms.admission = c_admission.into();
-    app.ui.rooms.invitation = c_invitation.into();
+    app.ui.rooms.join_link = format!("komaphone://room/{}?invite={c_invitation}", "a".repeat(32));
     app.open_komaphone_uri(&format!("komaphone://join/{c_deep_link}?endpoint=https://komaphone.tedsoftware.org")).expect("queue canary deep link");
 
     let dbg = format!("{:?}", app.ui);
     let json_text = serde_json::to_string(&app.ui).expect("serialize UiState");
     for (name, canary) in
-        [("quick_join", c_quick_join), ("rooms.admission", c_admission), ("rooms.invitation", c_invitation), ("pending_deep_link", c_deep_link)]
+        [("quick_join", c_quick_join), ("rooms.admission", c_admission), ("rooms.join_link", c_invitation), ("pending_deep_link", c_deep_link)]
     {
         assert!(!dbg.contains(canary), "HIC-09: `{name}` canary leaked into UiState Debug");
         assert!(!json_text.contains(canary), "HIC-09: `{name}` canary leaked into UiState serde JSON");
@@ -715,6 +718,61 @@ fn wave1_visual_screenshots_when_dir_requested() {
         render_wave1_screenshot(&out_dir, &format!("deeplink-signin-gate-{tag}.png"), size, true, |app| {
             app.ui.komaphone.home_gallery_requested = true;
             app.open_komaphone_uri("komaphone://join/ABCD-EFGH?endpoint=https://komaphone.tedsoftware.org").expect("open deep link");
+        });
+    }
+
+    // 7 & 8: Home Hub while in a party room (Lobby and Archived) — quick-join hidden, Open Party + roster + Leave room.
+    for (filename, phase, members) in [
+        (
+            "home-in-room-lobby-1280x720.png",
+            "lobby",
+            json!([
+                {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": true},
+                {"participant": {"id": "33333333333333333333333333333333", "device": "44444444444444444444444444444444", "display_name": "Alex"}, "connected": true, "ready": true},
+                {"participant": {"id": "55555555555555555555555555555555", "device": "66666666666666666666666666666666", "display_name": "Sam"}, "connected": true, "ready": false}
+            ]),
+        ),
+        (
+            "home-in-room-archived-1280x720.png",
+            "archived",
+            json!([
+                {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": true},
+                {"participant": {"id": "33333333333333333333333333333333", "device": "44444444444444444444444444444444", "display_name": "Alex"}, "connected": true, "ready": true}
+            ]),
+        ),
+    ] {
+        render_wave1_screenshot(&out_dir, filename, vec2(1280.0, 720.0), true, move |app| {
+            app.session.execute("komaphone.room.disconnect", json!({})).expect("pause room worker");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.session.rooms.busy() || app.session.rooms.status.paired {
+                app.session.poll_rooms();
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for room worker disconnect");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            app.session.poll_rooms();
+            set_signed_in_room_status(app, "Maya");
+            app.session.worlds.account = Some(test_world_account());
+            app.ui.rooms.view_reveal = false;
+            app.session.rooms.status.room = Some(
+                serde_json::from_value(json!({
+                    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "revision": 4,
+                    "epoch": 1,
+                    "phase": phase,
+                    "round": 0,
+                    "mode": {"kind": "animation", "rotations": 2},
+                    "timer_ms": null,
+                    "moderator": "11111111111111111111111111111111",
+                    "members": members,
+                    "waiting": [],
+                    "paused": null,
+                    "deadline_ms": null,
+                    "assignment": null,
+                    "reveal": []
+                }))
+                .expect("valid room"),
+            );
+            populate_recent_artwork(app);
         });
     }
 }

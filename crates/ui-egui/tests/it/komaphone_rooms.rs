@@ -69,9 +69,12 @@ fn room_is_mouse_accessible_and_invitation_is_not_in_state_or_debug() {
     assert!(app.ui.rooms.open, "Solo Drawing header opens Party Game when signed in");
 
     // 4. Invitation secret must never leak into serialized state or Debug output (HIC-09).
-    app.ui.rooms.invitation = "abcdef0123456789".repeat(4);
+    let secret = "abcdef0123456789".repeat(4);
+    app.ui.rooms.join_link = format!("komaphone://room/{}?invite={secret}", "a".repeat(32));
+    app.ui.rooms.pending_room_invite =
+        Some(photocraft_ui_egui::file_open::DeepLinkRoom { room_id: "a".repeat(32), invitation: secret.clone(), endpoint: None });
     let state = serde_json::to_string(&app.ui).unwrap();
     let debug = format!("{:?}", app.ui);
-    assert!(!state.contains(&app.ui.rooms.invitation));
-    assert!(!debug.contains(&app.ui.rooms.invitation));
+    assert!(!state.contains(&secret));
+    assert!(!debug.contains(&secret));
 }

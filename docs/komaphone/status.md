@@ -4,6 +4,31 @@
 
 Mandatory Codex review/handoff stops removed at owner request. Antigravity now verifies, documents and advances through ready authorized items; use Complete (worker-verified), preserving historical Codex dispositions. Pending-review items require evidence reconciliation, not automatic acceptance. Updated orchestration-workflow, AGENTS, agent-prompts and adjustment instructions with overriding continuous-work policy. Existing test, external release and authorization requirements remain. Documentation-only change; no implementation state promoted or runtime checks claimed. Scoped whitespace verification completed.
 
+## Post-v0.23.1 Feedback — Batch 3 (Home Hub & Party Lobby Streamlining) — Complete (worker-verified) — 2026-12-17
+
+Implemented and verified **Batch 3** of the post-`v0.23.1` owner walkthrough feedback atop `58c3cf91b` (**strictly client-only** — zero `apps/komaphone-service`, `crates/party`, `crates/engine`, wire protocol, SQLite schema, `scripts/komaphone`, `assets/`, `ATTRIBUTION.md`, or GCP changes; compatible with live GCP `v0.22.1`, SQLite schema `8`, world wire `7`, party wire `3`).
+
+- **Files (`9` modified before this entry, `+745/-223`, plus this entry in `docs/komaphone/status.md` and gitignored `log/devlog.md` & `plan/post-v0.23.1-feedback-batches.md`):**
+  - `crates/ui-egui`: `src/{control/inspect.rs, file_open.rs, file_open/tests.rs, komaphone_home.rs, komaphone_rooms.rs}`, `tests/it/{komaphone_rooms.rs, komaphone_wave1_ui.rs, komaphone_wave2_ui.rs, komaphone_wave5_ui.rs}`.
+- **Summary of Changes:**
+  1. **Hide Home quick-join bar when in a room:** Hidden whenever `rooms.status.room.is_some()` (all phases including `Phase::Archived`); `hero_heading` stays for visual balance. Hiding forgets `home.quickJoin.input`/`home.quickJoin.submit` rects, drops `home-quick-join-focused-prev`, and clears `quick_join_error`.
+  2. **Home Party Game card:** Not in a room renders a single primary `Start` button (`home.room` + `home.party.start`, replacing `home.party.create`/`home.party.join`). In a room renders a phase badge chip, self-first 2-line truncated status (`In room · You, Alex, Sam` or `Archived room · …`, `+N more` past `3` inline names with full hover tooltip, mode/paused/archived hint line, aligned via `set_min_size(vec2(width, 32.0))`), a single primary `Open Party` button (`home.room` + `home.party.open`), and a subtle `Leave room` action (`home.party.leave`, dispatching `komaphone.room.leave`, `accessible_meta_on` contrast).
+  3. **Join a friend card (link-only):** Removed manual `Room ID`, `Private invitation`, divider/caption, and `Join room` button plus stale `RoomUi.room_id`/`RoomUi.invitation` fields (and their `4`/`5`-line writes/assertions in `file_open.rs`/`file_open/tests.rs`; `#[serde(default)]` ignores legacy JSON keys; `HIC-09` `Debug`/serde redaction kept on `admission`, `join_link`, `pending_room_invite`). Kept `Invite link` + primary `Join by link` (submitting `pending_room_invite` when `join_link` is empty without rendering its secret). Underlying `komaphone.room.join` engine command remains intact.
+  4. **Lobby invitation actions:** Removed `Copy invitation` and `Copy room ID` (`rooms.invite.copySecret`/`rooms.copyId`), kept `Create private invitation`, `Copy invite link`, and **`Revoke invitation`** (staged until Kick ships in Batch 6; registered `komaphone.room.revoke` in `LOBBY_CONTROL_IDS` and `control/inspect.rs`), simplified caption to `"Invite links expire after one hour. Share privately."`, and hid the empty `Private invitation` section for non-moderators.
+- **Checks (worker-verified + independent diff audit, downstream check & visual inspection):**
+  - `rustfmt --edition 2024 --check` on all `9` edited files (worktree) and `cargo fmt --all -- --check` (main repo): exit `0`; `git diff --check` / `git diff --cached --check`: exit `0`.
+  - `cargo test -p photocraft-ui-egui --lib -- komaphone file_open`: **324 passed; 0 failed; 7 ignored** (`272` `komaphone` + `52` `file_open`).
+  - `cargo test -p photocraft-ui-egui --test it -- komaphone --skip komaphone_latency`: **40 passed; 0 failed**.
+  - `cargo clippy -p photocraft-ui-egui --lib --test it --no-deps -- -D warnings`: exit `0`.
+  - `cargo check -p photocraft --all-targets`: exit `0` (verified after removing `pub RoomUi.room_id`/`invitation`).
+  - `cargo xtask layers` (`37` crates), `cargo xtask komaphone-guard` (`6/6`), `cargo xtask wasm` (`29` crates + `photocraft-codecs --features heif`), `cargo xtask parity` (`660 / 660 live (100.0%)`, no content diff), `cargo xtask scorecard --check`: all exit `0`.
+  - **Visual Verification:** Captured and inspected `6` offscreen `wgpu` `1280×720` PNGs outside the repo (`home-signed-out`, `home-signed-in`, `home-in-room-lobby`, `home-in-room-archived`, `lobby-create-join`, `lobby-in-room`) — aligned 3-card row, quick-join hidden in Lobby/Archived, link-only Join card, tidy Lobby invitation controls.
+- **Limitations / Non-blocking notes:**
+  - `Revoke invitation` remains intentionally until Batch 6 Kick lands.
+  - Pre-existing pattern: `komaphone.room.invite` is not explicitly forgotten in non-moderator/`!room` branches of `players_invite_card`/`lobby_body` (only in `forget_lobby_controls`).
+  - In the long shared-worktree path, `cargo fmt --all` hit Windows `os error 206` (command line length); formatted with `rustfmt --edition 2024` and verified via `cargo fmt --all -- --check` after cherry-picking to the shorter main repo path.
+- **Next action:** Land **Batch 5** (running in parallel in Stage 2), delete `target/agent-batch5`, then proceed to Stage 3 (**Batch 4**).
+
 ## Post-v0.23.1 Feedback — Batch 2 (Shell Cleanup & Quick UI Wins) — Complete (worker-verified) — 2026-12-17
 
 Implemented and verified **Batch 2** of the post-`v0.23.1` owner walkthrough feedback atop `076e8d15d` (**strictly client-only** — zero `apps/komaphone-service`, `crates/party`, `crates/engine`, `crates/paint`, wire protocol, SQLite schema, `scripts/komaphone`, `assets/`, `ATTRIBUTION.md`, or GCP changes; compatible with live GCP `v0.22.1`, SQLite schema `8`, world wire `7`, party wire `3`).

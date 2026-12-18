@@ -22,8 +22,7 @@ const LOBBY_CONTROL_IDS: &[&str] = &[
     "rooms.join.link",
     "rooms.join.linkSubmit",
     "rooms.invite.copyLink",
-    "rooms.invite.copySecret",
-    "rooms.copyId",
+    "komaphone.room.revoke",
     "rooms.mode.animation",
     "rooms.mode.corpse",
 ];
@@ -41,9 +40,6 @@ pub struct RoomUi {
     pub open: bool,
     pub endpoint: String,
     pub display_name: String,
-    pub room_id: String,
-    #[serde(skip)]
-    pub invitation: String,
     #[serde(skip)]
     pub admission: String,
     pub advanced_connection: bool,
@@ -95,7 +91,6 @@ impl std::fmt::Debug for RoomUi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RoomUi")
             .field("open", &self.open)
-            .field("invitation", &"<redacted>")
             .field("admission", &"<redacted>")
             .field("join_link", &"<redacted>")
             .field("pending_room_invite", &self.pending_room_invite)
@@ -109,8 +104,6 @@ impl Default for RoomUi {
             open: false,
             endpoint: DEFAULT_ENDPOINT.into(),
             display_name: String::new(),
-            room_id: String::new(),
-            invitation: String::new(),
             admission: String::new(),
             advanced_connection: false,
             corpse: false,
@@ -528,20 +521,12 @@ fn lobby_body(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tokens: &Tok
         set_join_link_error(ui.ctx(), None);
         room_view(app, ui, &room, content_w, tokens);
     } else if status.paired {
-        forget_rects(ui.ctx(), ["rooms.invite.copyLink", "rooms.invite.copySecret", "rooms.copyId"]);
+        forget_rects(ui.ctx(), ["rooms.invite.copyLink", "komaphone.room.revoke"]);
         create_join(app, ui, content_w, tokens);
     } else {
         forget_rects(
             ui.ctx(),
-            [
-                "rooms.join.link",
-                "rooms.join.linkSubmit",
-                "rooms.invite.copyLink",
-                "rooms.invite.copySecret",
-                "rooms.copyId",
-                "rooms.mode.animation",
-                "rooms.mode.corpse",
-            ],
+            ["rooms.join.link", "rooms.join.linkSubmit", "rooms.invite.copyLink", "komaphone.room.revoke", "rooms.mode.animation", "rooms.mode.corpse"],
         );
     }
 }
@@ -856,9 +841,10 @@ fn paint_corpse_mode_preview(painter: &egui::Painter, rect: Rect, tokens: &Token
 
 fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: f32, tokens: &Tokens) {
     matte_card(ui, width, min_height, tokens.card_border, tokens, |ui, inner_w| {
+        let meta = tokens.accessible_meta_on(tokens.card);
         ui.label(RichText::new("Join a friend").strong().size(15.5).color(tokens.text));
         ui.add_space(3.0);
-        ui.label(RichText::new("Paste a private room invite link or enter the details manually.").size(12.0).color(tokens.text_dim));
+        ui.label(RichText::new("Paste a private room invite link.").size(12.0).color(meta));
         ui.add_space(12.0);
 
         if let Some(invite) = app.ui.rooms.pending_room_invite.clone() {
@@ -882,7 +868,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
                             let text_w = ui.available_width().max(40.0);
                             ui.allocate_ui_with_layout(vec2(text_w, 1.0), Layout::top_down(Align::Min), |ui| {
                                 ui.add(
-                                    egui::Label::new(RichText::new("Invite link loaded — review and click Join room.").size(12.0).color(tokens.text)).wrap(),
+                                    egui::Label::new(RichText::new("Invite link loaded — review and click Join by link.").size(12.0).color(tokens.text)).wrap(),
                                 );
                                 if let Some(ep) = invite.endpoint.as_deref().filter(|ep| *ep != DEFAULT_ENDPOINT)
                                     && let Some(clean) = sanitize_endpoint_display(ep)
@@ -893,7 +879,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
                                     } else {
                                         format!("Service: {clean}")
                                     };
-                                    ui.add(egui::Label::new(RichText::new(note).size(11.0).color(tokens.text_dim)).wrap());
+                                    ui.add(egui::Label::new(RichText::new(note).size(11.0).color(tokens.accessible_meta_on(tokens.field))).wrap());
                                 }
                             });
                         });
@@ -901,7 +887,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
                 });
             if clear_invite {
                 app.ui.rooms.pending_room_invite = None;
-                app.ui.rooms.invitation.clear();
+                set_join_link_error(ui.ctx(), None);
             }
             ui.add_space(12.0);
         }
@@ -912,6 +898,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
         let btn_w = 104.0;
         let gap = 8.0;
         let input_w = (inner_w - btn_w - gap).max(120.0);
+        let hint = if app.ui.rooms.pending_room_invite.is_some() { "Loaded invite ready (or paste another)" } else { "Paste komaphone://room/... link" };
         let mut submit_link = false;
 
         ui.horizontal(|ui| {
@@ -919,9 +906,7 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
             let link_resp = ui
                 .add_sized(
                     [input_w, 28.0],
-                    egui::TextEdit::singleline(&mut app.ui.rooms.join_link)
-                        .hint_text("Paste komaphone://room/... link")
-                        .char_limit(crate::file_open::MAX_DEEP_LINK_BYTES),
+                    egui::TextEdit::singleline(&mut app.ui.rooms.join_link).hint_text(hint).char_limit(crate::file_open::MAX_DEEP_LINK_BYTES),
                 )
                 .labelled_by(link_label.id);
             remember(ui, "rooms.join.link", &link_resp);
@@ -931,8 +916,8 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
             if join_enabled && link_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submit_link = true;
             }
-            let link_tone = if app.ui.rooms.pending_room_invite.is_none() { ButtonTone::Primary } else { ButtonTone::Secondary };
-            let btn = ui.add_enabled(join_enabled, styled_button_widget_enabled("Join by link", link_tone, join_enabled, tokens).min_size(vec2(btn_w, 28.0)));
+            let btn = ui
+                .add_enabled(join_enabled, styled_button_widget_enabled("Join by link", ButtonTone::Primary, join_enabled, tokens).min_size(vec2(btn_w, 28.0)));
             remember(ui, "rooms.join.linkSubmit", &btn);
             if btn.clicked() {
                 submit_link = true;
@@ -942,14 +927,10 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
         if submit_link {
             let raw = std::mem::take(&mut app.ui.rooms.join_link);
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                set_join_link_error(ui.ctx(), Some("Paste a komaphone://room/... link to join.".into()));
-            } else {
+            if !trimmed.is_empty() {
                 match crate::file_open::parse_komaphone_room_uri(trimmed) {
                     Ok(parsed) => {
                         set_join_link_error(ui.ctx(), None);
-                        app.ui.rooms.room_id = parsed.room_id.clone();
-                        app.ui.rooms.invitation.clear();
                         app.ui.rooms.pending_room_invite = None;
                         let secret = parsed.invitation;
                         if let Err(error) = app.run("komaphone.room.join", json!({"room": parsed.room_id, "invitation": secret})) {
@@ -964,6 +945,17 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
                         set_join_link_error(ui.ctx(), Some(safe));
                     }
                 }
+            } else if let Some(pending) = app.ui.rooms.pending_room_invite.take() {
+                set_join_link_error(ui.ctx(), None);
+                let secret = pending.invitation;
+                if let Err(error) = app.run("komaphone.room.join", json!({"room": pending.room_id, "invitation": secret})) {
+                    let safe = sanitize_secret_error(error, &[&secret], "Could not join that room. Check the invite link and try again.");
+                    app.ui.status = safe.clone();
+                    app.ui.status_error = true;
+                    set_join_link_error(ui.ctx(), Some(safe));
+                }
+            } else {
+                set_join_link_error(ui.ctx(), Some("Paste a komaphone://room/... link to join.".into()));
             }
         }
 
@@ -973,40 +965,6 @@ fn join_room_card(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, min_height: 
                 status_dot(ui, tokens.danger);
                 ui.add(egui::Label::new(RichText::new(err).size(12.0).color(tokens.text)).wrap());
             });
-        }
-
-        ui.add_space(14.0);
-        let sep_y = ui.cursor().top();
-        ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + inner_w, sep_y, Stroke::new(1.0, tokens.separator));
-        ui.add_space(12.0);
-
-        ui.label(RichText::new("Or enter Room ID and invitation manually").size(12.0).color(tokens.text_dim));
-        ui.add_space(8.0);
-
-        let label_w = ui.painter().layout_no_wrap("Private invitation".into(), egui::TextStyle::Body.resolve(ui.style()), tokens.text).size().x.ceil();
-        let field_w = (inner_w - label_w - 12.0).max(120.0);
-        egui::Grid::new("room-join").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            let label = ui.label("Room ID");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.room_id).char_limit(32).desired_width(field_w)).labelled_by(label.id);
-            ui.end_row();
-            let label = ui.label("Private invitation");
-            ui.add(egui::TextEdit::singleline(&mut app.ui.rooms.invitation).password(true).char_limit(64).desired_width(field_w)).labelled_by(label.id);
-            ui.end_row();
-        });
-
-        ui.add_space(14.0);
-        let manual_tone = if app.ui.rooms.pending_room_invite.is_some() { ButtonTone::Primary } else { ButtonTone::Secondary };
-        let response = ui.add_enabled(join_enabled, styled_button_widget_enabled("Join room", manual_tone, join_enabled, tokens));
-        remember(ui, "komaphone.room.join", &response);
-        if response.clicked() {
-            let invitation = std::mem::take(&mut app.ui.rooms.invitation);
-            app.ui.rooms.pending_room_invite = None;
-            set_join_link_error(ui.ctx(), None);
-            if let Err(error) = app.run("komaphone.room.join", json!({"room": app.ui.rooms.room_id, "invitation": invitation})) {
-                let safe = sanitize_secret_error(error, &[&invitation], "Could not join that room. Check the Room ID and invitation.");
-                app.ui.status = safe;
-                app.ui.status_error = true;
-            }
         }
     });
 }
@@ -1288,12 +1246,16 @@ fn players_invite_card(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, wi
             ui.label(RichText::new(format!("{} · waiting for next game", member.participant.display_name)).size(12.0).color(tokens.text_dim));
         }
 
-        ui.add_space(10.0);
-        let sep_y = ui.cursor().top();
-        ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + inner_w, sep_y, Stroke::new(1.0, tokens.separator));
-        ui.add_space(12.0);
+        if moderator {
+            ui.add_space(10.0);
+            let sep_y = ui.cursor().top();
+            ui.painter().hline(ui.cursor().left()..=ui.cursor().left() + inner_w, sep_y, Stroke::new(1.0, tokens.separator));
+            ui.add_space(12.0);
 
-        invitation_controls(app, ui, room, moderator, tokens);
+            invitation_controls(app, ui, room, tokens);
+        } else {
+            forget_rects(ui.ctx(), ["rooms.invite.copyLink", "komaphone.room.revoke"]);
+        }
 
         ui.add_space(14.0);
         let footer_sep_y = ui.cursor().top();
@@ -1347,53 +1309,44 @@ fn member_row(ui: &mut Ui, inner_w: f32, member: &MemberView, phase: Phase, is_s
         });
 }
 
-fn invitation_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, moderator: bool, tokens: &Tokens) {
+fn invitation_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, tokens: &Tokens) {
+    let active_secret = app.session.rooms.invitation().filter(|inv| inv.room == room.id).map(|inv| inv.secret.clone());
+    invitation_controls_with_secret(app, ui, room, active_secret.as_deref(), tokens);
+}
+
+fn invitation_controls_with_secret(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, active_secret: Option<&str>, tokens: &Tokens) {
     let now = ui.input(|i| i.time);
     ui.label(RichText::new("Private invitation").strong().size(13.5).color(tokens.text));
     ui.add_space(8.0);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if moderator {
-            cmd_button(
-                app,
-                ui,
-                "Create private invitation",
-                "komaphone.room.invite",
-                json!({"expires_in_ms": 3_600_000, "uses": 2}),
-                ButtonTone::Secondary,
-                tokens,
-            );
-            if let Some(invitation) = app.session.rooms.invitation().filter(|inv| inv.room == room.id) {
-                let copy_link = primary_button(ui, "Copy invite link", tokens);
-                remember(ui, "rooms.invite.copyLink", &copy_link);
-                if copy_link.clicked() {
-                    let uri = format_room_invite_uri(room.id.as_str(), &invitation.secret, app.session.rooms.status.endpoint.as_deref());
-                    ui.ctx().copy_text(uri);
-                    set_copy_feedback(ui.ctx(), "Invite link copied", now);
-                }
-                let copy_secret = secondary_button(ui, "Copy invitation", tokens);
-                remember(ui, "rooms.invite.copySecret", &copy_secret);
-                if copy_secret.clicked() {
-                    ui.ctx().copy_text(invitation.secret.clone());
-                    set_copy_feedback(ui.ctx(), "Invitation copied", now);
-                }
-            } else {
-                forget_rects(ui.ctx(), ["rooms.invite.copyLink", "rooms.invite.copySecret"]);
+        cmd_button(
+            app,
+            ui,
+            "Create private invitation",
+            "komaphone.room.invite",
+            json!({"expires_in_ms": 3_600_000, "uses": 2}),
+            ButtonTone::Secondary,
+            tokens,
+        );
+        if let Some(secret) = active_secret {
+            let copy_link = primary_button(ui, "Copy invite link", tokens);
+            remember(ui, "rooms.invite.copyLink", &copy_link);
+            if copy_link.clicked() {
+                let uri = format_room_invite_uri(room.id.as_str(), secret, app.session.rooms.status.endpoint.as_deref());
+                ui.ctx().copy_text(uri);
+                set_copy_feedback(ui.ctx(), "Invite link copied", now);
             }
         } else {
-            forget_rects(ui.ctx(), ["rooms.invite.copyLink", "rooms.invite.copySecret"]);
+            forget_rect(ui.ctx(), "rooms.invite.copyLink");
         }
 
-        let copy_id = secondary_button(ui, "Copy room ID", tokens);
-        remember(ui, "rooms.copyId", &copy_id);
-        if copy_id.clicked() {
-            ui.ctx().copy_text(room.id.as_str().into());
-            set_copy_feedback(ui.ctx(), "Room ID copied", now);
-        }
-
-        if moderator && let Some(id) = app.session.rooms.status.invitation_id {
+        // Keep Revoke invitation until Kick lands in Batch 6 so hosts can block an unwanted link.
+        if let Some(id) = app.session.rooms.status.invitation_id {
             cmd_button(app, ui, "Revoke invitation", "komaphone.room.revoke", json!({"invitation_id": id}), ButtonTone::Secondary, tokens);
+        } else {
+            forget_rect(ui.ctx(), "komaphone.room.revoke");
         }
     });
 
@@ -1401,19 +1354,14 @@ fn invitation_controls(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, mo
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             status_dot(ui, semantic_emerald(tokens));
-            ui.label(RichText::new(feedback).size(11.5).color(tokens.text_dim));
+            ui.label(RichText::new(feedback).size(11.5).color(tokens.accessible_meta_on(tokens.card)));
         });
     }
 
-    if moderator {
-        ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("Invitations expire after one hour. Share the link, or the room ID and invitation, privately.").size(11.5).color(tokens.text_dim),
-            )
-            .wrap(),
-        );
-    }
+    ui.add_space(6.0);
+    ui.add(
+        egui::Label::new(RichText::new("Invite links expire after one hour. Share privately.").size(11.5).color(tokens.accessible_meta_on(tokens.card))).wrap(),
+    );
 }
 
 #[cfg(test)]
@@ -1424,15 +1372,19 @@ mod account_tests {
 
     #[test]
     fn account_capabilities_are_excluded_from_settings_and_debug() {
-        let state = RoomUi { admission: "private-admission".into(), invitation: "private-room-invite".into(), ..RoomUi::default() };
+        let state = RoomUi { admission: "private-admission".into(), join_link: "komaphone://room/a?invite=private-room-invite".into(), ..RoomUi::default() };
         let saved = serde_json::to_string(&state).unwrap();
         let debug = format!("{state:?}");
-        for secret in [&state.admission, &state.invitation] {
+        for secret in [&state.admission, "private-room-invite"] {
             assert!(!saved.contains(secret));
             assert!(!debug.contains(secret));
         }
         let restored: RoomUi = serde_json::from_str(&saved).unwrap();
-        assert!(restored.admission.is_empty() && restored.invitation.is_empty());
+        assert!(restored.admission.is_empty() && restored.join_link.is_empty());
+
+        // Legacy saved UI JSON containing removed manual-entry keys still deserializes cleanly.
+        let legacy: RoomUi = serde_json::from_str(r#"{"open":true,"room_id":"old-room","invitation":"old-secret"}"#).unwrap();
+        assert!(legacy.open);
     }
 
     #[test]
@@ -1587,9 +1539,10 @@ mod account_tests {
         assert!(!h.get_by_label("Claim host role").accesskit_node().is_disabled());
         assert!(!h.get_by_label("Leave room").accesskit_node().is_disabled());
         assert!(h.query_by_label("Create room").is_none());
+        assert!(h.query_by_label("Join by link").is_none());
         assert!(h.query_by_label("Join room").is_none());
 
-        // 2. Post-leave state (and cold-reopen signed-in no-room state) shows Create room and Join room without Connection paused.
+        // 2. Post-leave state (and cold-reopen signed-in no-room state) shows Create room and Join by link without manual fields or Connection paused.
         h.state_mut().session.rooms.status.room = None;
         h.state_mut().session.rooms.status.connected = false;
         h.run_steps(3);
@@ -1597,7 +1550,11 @@ mod account_tests {
         assert!(h.query_by_label("Service unavailable · reconnecting").is_none());
         assert!(h.query_by_label("Signed in · ready").is_some());
         assert!(!h.get_by_label("Create room").accesskit_node().is_disabled());
-        assert!(!h.get_by_label("Join room").accesskit_node().is_disabled());
+        assert!(!h.get_by_label("Join by link").accesskit_node().is_disabled());
+        assert!(h.query_by_label("Join room").is_none());
+        assert!(h.query_by_label("Room ID").is_none());
+        assert!(h.query_by_label("Private invitation").is_none());
+        assert!(h.query_by_label("Or enter Room ID and invitation manually").is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1719,11 +1676,11 @@ mod account_tests {
                 "komaphone.room.create",
                 "rooms.join.link",
                 "rooms.join.linkSubmit",
-                "komaphone.room.join",
             ] {
                 let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing `{id}` at {size:?}"));
                 assert!(viewport.contains_rect(rect), "control `{id}` clipped at {size:?}: {rect:?}");
             }
+            assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.room.join").is_none());
             let pill = crate::komaphone_workspace::control_rect(&ctx, "account.pill").unwrap();
             assert!(pill.right() <= size.x - 138.0, "account pill overlaps caption buttons at {size:?}: {pill:?}");
 
@@ -1750,11 +1707,27 @@ mod account_tests {
                 });
                 out.textures_delta.clear();
             }
-            for id in ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "rooms.copyId", "komaphone.room.leave"] {
+            for id in ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "komaphone.room.leave"] {
                 let rect = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing in-room `{id}` at {size:?}"));
                 assert!(viewport.contains_rect(rect), "in-room `{id}` clipped at {size:?}: {rect:?}");
             }
+            assert!(crate::komaphone_workspace::control_rect(&ctx, "rooms.copyId").is_none());
+            assert!(crate::komaphone_workspace::control_rect(&ctx, "rooms.invite.copySecret").is_none());
+            assert!(crate::komaphone_workspace::control_rect(&ctx, "komaphone.room.revoke").is_none());
             assert!(crate::komaphone_workspace::control_rect(&ctx, "rooms.join.link").is_none());
+
+            // Active invitation_id surfaces Revoke invitation without clipping.
+            app.session.rooms.status.invitation_id = Some(photocraft_engine::party::RequestId::new(&"9".repeat(32)).unwrap());
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    top_bar(&mut app, ui);
+                    let t = Tokens::get(ui.ctx());
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| show(&mut app, ui));
+                });
+                out.textures_delta.clear();
+            }
+            let revoke = crate::komaphone_workspace::control_rect(&ctx, "komaphone.room.revoke").expect("revoke shown when invitation_id set");
+            assert!(viewport.contains_rect(revoke), "revoke clipped at {size:?}: {revoke:?}");
 
             forget_lobby_controls(&ctx);
             for id in LOBBY_CONTROL_IDS {
@@ -1824,7 +1797,11 @@ mod account_tests {
         let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut PhotocraftApp| window(app, ui.ctx()), app);
         h.run_steps(3);
 
-        assert!(h.query_by_label("Invite link loaded — review and click Join room.").is_some());
+        assert!(h.query_by_label("Invite link loaded — review and click Join by link.").is_some());
+        assert!(h.query_by_label("Room ID").is_none());
+        assert!(h.query_by_label("Private invitation").is_none());
+        assert!(h.query_by_label("Join room").is_none());
+        assert!(h.query_by_label("Or enter Room ID and invitation manually").is_none());
         assert!(h.query_by_label(secret).is_none());
 
         h.get_by_label("Join by link").click();
@@ -1924,5 +1901,129 @@ mod account_tests {
         h.run_steps(2);
         assert!(!h.state().ui.rooms.open, "Return to waiting screen must close the room view");
         assert!(!h.state().ui.komaphone.home_open, "Return to waiting screen must exit Home to the active round");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn join_by_link_uses_pending_room_invite_when_input_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.enable_rooms(directory.path().join("rooms.sqlite3"), Default::default()).unwrap();
+        app.ui.komaphone.enabled = true;
+        app.ui.rooms.open = true;
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": true, "pending": 0,
+            "endpoint": DEFAULT_ENDPOINT,
+            "profile": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}
+        }))
+        .unwrap();
+        let secret = "e".repeat(64);
+        app.ui.rooms.pending_room_invite =
+            Some(crate::file_open::DeepLinkRoom { room_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), invitation: secret.clone(), endpoint: None });
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut PhotocraftApp| window(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label(&secret).is_none(), "pending invite secret must never be rendered");
+        assert!(h.query_by_label("Join by link").is_some());
+        h.get_by_label("Join by link").click();
+        h.run_steps(2);
+        assert!(h.state().ui.rooms.pending_room_invite.is_none());
+        assert!(h.state().session.rooms.busy(), "clicking Join by link with pending invite dispatches komaphone.room.join");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn invitation_actions_keep_create_copy_link_and_revoke_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.enable_rooms(directory.path().join("rooms.sqlite3"), Default::default()).unwrap();
+        let room_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let secret = "f".repeat(64);
+        let invite_id = "99999999999999999999999999999999";
+        let room: RoomView = serde_json::from_value(json!({
+            "id": room_id,
+            "revision": 1, "epoch": 1, "phase": "lobby", "round": 0,
+            "mode": {"kind": "animation", "rotations": 2},
+            "timer_ms": null,
+            "moderator": "11111111111111111111111111111111",
+            "members": [
+                {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": false}
+            ],
+            "waiting": [], "paused": null, "deadline_ms": null, "assignment": null, "reveal": []
+        }))
+        .unwrap();
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": true, "pending": 0,
+            "endpoint": DEFAULT_ENDPOINT,
+            "invitation_id": invite_id,
+            "profile": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"},
+            "room": room
+        }))
+        .unwrap();
+
+        let room_clone = room.clone();
+        let secret_clone = secret.clone();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(640.0, 320.0)).build_ui_state(
+            move |ui, app: &mut PhotocraftApp| {
+                let tokens = Tokens::get(ui.ctx());
+                invitation_controls_with_secret(app, ui, &room_clone, Some(&secret_clone), &tokens);
+            },
+            app,
+        );
+        h.run_steps(3);
+        assert!(h.query_by_label("Create private invitation").is_some());
+        assert!(h.query_by_label("Copy invite link").is_some());
+        assert!(h.query_by_label("Revoke invitation").is_some());
+        assert!(h.query_by_label("Copy invitation").is_none(), "Copy invitation must be removed");
+        assert!(h.query_by_label("Copy room ID").is_none(), "Copy room ID must be removed");
+        assert!(h.query_by_label("Invite links expire after one hour. Share privately.").is_some());
+        assert!(h.query_by_label("Invitations expire after one hour. Share the link, or the room ID and invitation, privately.").is_none());
+
+        // Clicking Copy invite link copies the formatted URI and shows confirmation.
+        let expected_uri = format_room_invite_uri(room_id, &secret, Some(DEFAULT_ENDPOINT));
+        h.get_by_label("Copy invite link").click();
+        h.step();
+        let copied = h.output().platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == &expected_uri));
+        assert!(copied, "Copy invite link must copy formatted URI");
+        h.run_steps(1);
+        assert!(h.query_by_label("Invite link copied").is_some());
+
+        // Clicking Revoke invitation dispatches komaphone.room.revoke.
+        h.get_by_label("Revoke invitation").click();
+        h.run_steps(2);
+        assert!(h.state().session.rooms.busy(), "Revoke invitation must dispatch komaphone.room.revoke");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn non_moderator_lobby_omits_empty_invitation_section() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.rooms.open = true;
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true, "signed_in": true, "paired": true, "polling": true, "connected": true, "pending": 0,
+            "endpoint": DEFAULT_ENDPOINT,
+            "profile": {"id": "33333333333333333333333333333333", "device": "44444444444444444444444444444444", "display_name": "Alex"},
+            "room": {
+                "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "revision": 1, "epoch": 1, "phase": "lobby", "round": 0,
+                "mode": {"kind": "animation", "rotations": 2},
+                "timer_ms": null,
+                "moderator": "11111111111111111111111111111111",
+                "members": [
+                    {"participant": {"id": "11111111111111111111111111111111", "device": "22222222222222222222222222222222", "display_name": "Maya"}, "connected": true, "ready": false},
+                    {"participant": {"id": "33333333333333333333333333333333", "device": "44444444444444444444444444444444", "display_name": "Alex"}, "connected": true, "ready": false}
+                ],
+                "waiting": [], "paused": null, "deadline_ms": null, "assignment": null, "reveal": []
+            }
+        }))
+        .unwrap();
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(|ui, app: &mut PhotocraftApp| window(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Private invitation").is_none());
+        assert!(h.query_by_label("Copy room ID").is_none());
+        assert!(h.query_by_label("Copy invitation").is_none());
+        assert!(h.query_by_label("Leave room").is_some());
     }
 }

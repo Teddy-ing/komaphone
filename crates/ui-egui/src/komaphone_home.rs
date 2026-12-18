@@ -7,7 +7,8 @@
 
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use photocraft_engine::gallery::GalleryItem;
-use photocraft_engine::party::ProjectId;
+use photocraft_engine::party::room::{Phase, RoomView};
+use photocraft_engine::party::{Mode, ParticipantId, ProjectId};
 use serde_json::json;
 
 use crate::komaphone_account::{PostSignInTarget, is_signed_in_or_paired, open_sign_in_gate, semantic_emerald};
@@ -19,6 +20,7 @@ const FOOTER_HEIGHT: f32 = 36.0;
 const CARD_RADIUS: u8 = 4;
 const CHIP_RADIUS: u8 = 3;
 const MAX_QUICK_JOIN_CODE_BYTES: usize = 400;
+const MAX_INLINE_ROSTER_NAMES: usize = 3;
 
 const DRAWING_CONTROL_IDS: &[&str] = &[
     "workspace.home",
@@ -46,8 +48,9 @@ const HOME_CONTROL_IDS: &[&str] = &[
     "home.quickJoin.input",
     "home.quickJoin.submit",
     "home.room",
-    "home.party.create",
-    "home.party.join",
+    "home.party.start",
+    "home.party.open",
+    "home.party.leave",
     "home.worlds",
     "home.new",
     "home.resume",
@@ -58,6 +61,15 @@ const HOME_CONTROL_IDS: &[&str] = &[
     "home.recent.3",
     "home.updates",
 ];
+
+fn quick_join_focus_key() -> egui::Id {
+    egui::Id::unique("home-quick-join-focused-prev")
+}
+
+fn forget_quick_join_controls(ctx: &egui::Context) {
+    forget_rects(ctx, ["home.quickJoin.input", "home.quickJoin.submit"]);
+    ctx.data_mut(|d| d.remove::<bool>(quick_join_focus_key()));
+}
 
 /// Clear any stale hit-rects from hidden drawing-studio controls while Home Hub is active.
 pub(crate) fn forget_drawing_controls(ctx: &egui::Context) {
@@ -70,6 +82,7 @@ pub(crate) fn forget_drawing_controls(ctx: &egui::Context) {
 /// Clear any stale hit-rects from Home Hub controls when switching into drawing/gallery views.
 pub(crate) fn forget_home_controls(ctx: &egui::Context) {
     forget_rects(ctx, HOME_CONTROL_IDS.iter().copied());
+    ctx.data_mut(|d| d.remove::<bool>(quick_join_focus_key()));
 }
 
 /// Dedicated 48 px Home Hub top bar: matte vector emblem + `"Komaphone"` + single `"Gallery"`
@@ -178,7 +191,14 @@ fn body(app: &mut PhotocraftApp, ui: &mut Ui, viewport_h: f32, tokens: &Tokens) 
             ui.spacing_mut().item_spacing.y = 0.0;
 
             signed_out_banner(app, ui, content_w, tokens);
-            hero_quick_join(app, ui, content_w, tall, tokens);
+            hero_heading(ui, content_w, tall, tokens);
+            if app.session.rooms.status.room.is_none() {
+                ui.add_space(if tall { 10.0 } else { 8.0 });
+                hero_quick_join(app, ui, content_w, tokens);
+            } else {
+                forget_quick_join_controls(ui.ctx());
+                app.ui.komaphone.quick_join_error = None;
+            }
             ui.add_space(if tall { 20.0 } else { 14.0 });
             hero_cards(app, ui, content_w, tall, tokens);
             ui.add_space(if tall { 22.0 } else { 14.0 });
@@ -226,11 +246,14 @@ fn signed_out_banner(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, tokens: &
     ui.add_space(14.0);
 }
 
-fn hero_quick_join(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, tokens: &Tokens) {
+fn hero_heading(ui: &mut Ui, content_w: f32, tall: bool, tokens: &Tokens) {
     ui.allocate_ui_with_layout(vec2(content_w, 1.0), Layout::top_down(Align::Center), |ui| {
         ui.label(RichText::new("What will you draw today?").strong().size(if tall { 23.0 } else { 21.0 }).color(tokens.text));
-        ui.add_space(if tall { 10.0 } else { 8.0 });
+    });
+}
 
+fn hero_quick_join(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tokens: &Tokens) {
+    ui.allocate_ui_with_layout(vec2(content_w, 1.0), Layout::top_down(Align::Center), |ui| {
         let bar_w = content_w.min(540.0);
         let join_w = 72.0;
         let gap = 8.0;
@@ -239,17 +262,19 @@ fn hero_quick_join(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: b
 
         ui.allocate_ui_with_layout(vec2(bar_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let input_resp = ui.add_sized(
-                [input_w, 28.0],
-                egui::TextEdit::singleline(app.ui.komaphone.quick_join.as_mut_string())
-                    .hint_text("Paste invite code or komaphone:// link...")
-                    .margin(Margin::symmetric(8, 5)),
-            );
+            let input_resp = ui
+                .add_sized(
+                    [input_w, 28.0],
+                    egui::TextEdit::singleline(app.ui.komaphone.quick_join.as_mut_string())
+                        .hint_text("Paste invite code or komaphone:// link...")
+                        .margin(Margin::symmetric(8, 5)),
+                )
+                .on_hover_text("Paste an invite code or komaphone:// link to join");
             remember(ui, "home.quickJoin.input", &input_resp);
             if input_resp.changed() {
                 app.ui.komaphone.quick_join_error = None;
             }
-            let focus_key = egui::Id::unique("home-quick-join-focused-prev");
+            let focus_key = quick_join_focus_key();
             let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
             if was_focused && input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submitted = true;
@@ -320,6 +345,8 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
     let signed_in = is_signed_in_or_paired(app);
     let worlds_connected = app.session.worlds.connected();
     let has_open_docs = !app.session.documents().is_empty();
+    let active_room = app.session.rooms.status.room.clone();
+    let actor = app.session.rooms.status.profile.as_ref().map(|p| p.id);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -329,32 +356,35 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
             let (preview_rect, _) = ui.allocate_exact_size(vec2(inner_w, preview_h), Sense::hover());
             paint_party_preview(ui.painter(), preview_rect, tokens);
             ui.add_space(9.0);
-            card_heading(ui, "Party Game", "2–3 Players", tokens);
-            ui.add_space(4.0);
-            card_subtitle(ui, inner_w, "Animation & Exquisite Corpse with friends.", tokens);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let create = primary_button(ui, "Create Room", tokens);
-                remember(ui, "home.room", &create);
-                remember(ui, "home.party.create", &create);
-                if create.clicked() {
-                    if signed_in {
-                        app.ui.rooms.open = true;
-                    } else {
-                        open_sign_in_gate(app, Some(PostSignInTarget::PartyGame { join_code: false }), None);
+            if let Some(room) = active_room.as_ref() {
+                let (badge_label, badge_dot) = party_phase_badge(room, tokens);
+                card_heading(ui, "Party Game", badge_label, badge_dot, tokens);
+                ui.add_space(4.0);
+                let (roster_line, roster_tooltip) = party_roster_summary(room, actor);
+                let detail_line = party_detail_summary(room, actor);
+                party_status_subtitle(ui, inner_w, &roster_line, &roster_tooltip, &detail_line, room.phase == Phase::Archived, tokens);
+                ui.add_space(10.0);
+                forget_rect(ui.ctx(), "home.party.start");
+                party_in_room_actions(app, ui, inner_w, room.phase == Phase::Archived, tokens);
+            } else {
+                card_heading(ui, "Party Game", "2–3 Players", None, tokens);
+                ui.add_space(4.0);
+                card_subtitle(ui, inner_w, "Animation & Exquisite Corpse with friends.", tokens);
+                ui.add_space(10.0);
+                forget_rects(ui.ctx(), ["home.party.open", "home.party.leave"]);
+                ui.horizontal(|ui| {
+                    let start = primary_button(ui, "Start", tokens).on_hover_text("Create or join a private party game");
+                    remember(ui, "home.room", &start);
+                    remember(ui, "home.party.start", &start);
+                    if start.clicked() {
+                        if signed_in {
+                            app.ui.rooms.open = true;
+                        } else {
+                            open_sign_in_gate(app, Some(PostSignInTarget::PartyGame { join_code: false }), None);
+                        }
                     }
-                }
-                let join = secondary_button(ui, "Join Code", tokens);
-                remember(ui, "home.party.join", &join);
-                if join.clicked() {
-                    if signed_in {
-                        app.ui.rooms.open = true;
-                    } else {
-                        open_sign_in_gate(app, Some(PostSignInTarget::PartyGame { join_code: true }), None);
-                    }
-                }
-            });
+                });
+            }
         });
 
         // Card 2 — Shared Canvases
@@ -362,7 +392,7 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
             let (preview_rect, _) = ui.allocate_exact_size(vec2(inner_w, preview_h), Sense::hover());
             paint_shared_preview(ui.painter(), preview_rect, tokens);
             ui.add_space(9.0);
-            card_heading(ui, "Shared Canvases", "Co-op · Infinite Zoom", tokens);
+            card_heading(ui, "Shared Canvases", "Co-op · Infinite Zoom", None, tokens);
             ui.add_space(4.0);
             card_subtitle(ui, inner_w, "Endless deep-zoom worlds with friends.", tokens);
             ui.add_space(10.0);
@@ -385,7 +415,7 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
             let (preview_rect, _) = ui.allocate_exact_size(vec2(inner_w, preview_h), Sense::hover());
             paint_solo_preview(ui.painter(), preview_rect, tokens);
             ui.add_space(9.0);
-            card_heading(ui, "Solo Drawing", "Offline Ready", tokens);
+            card_heading(ui, "Solo Drawing", "Offline Ready", None, tokens);
             ui.add_space(4.0);
             card_subtitle(ui, inner_w, "Instant local studio, works offline anytime.", tokens);
             ui.add_space(10.0);
@@ -435,7 +465,8 @@ fn hero_card_shell(ui: &mut Ui, card_w: f32, tokens: &Tokens, content: impl FnOn
         });
 }
 
-fn card_heading(ui: &mut Ui, title: &str, badge: &str, tokens: &Tokens) {
+fn card_heading(ui: &mut Ui, title: &str, badge: &str, dot: Option<Color32>, tokens: &Tokens) {
+    let badge_text = if dot.is_some() { tokens.accessible_meta_on(tokens.field) } else { tokens.text_dim };
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).strong().size(15.0).color(tokens.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -445,16 +476,144 @@ fn card_heading(ui: &mut Ui, title: &str, badge: &str, tokens: &Tokens) {
                 .corner_radius(CornerRadius::same(CHIP_RADIUS))
                 .inner_margin(Margin::symmetric(6, 2))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(badge).size(10.5).color(tokens.text_dim));
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if let Some(color) = dot {
+                            let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 2.8, color);
+                        }
+                        ui.label(RichText::new(badge).size(10.5).color(badge_text));
+                    });
                 });
         });
     });
 }
 
 fn card_subtitle(ui: &mut Ui, width: f32, text: &str, tokens: &Tokens) {
-    ui.allocate_ui_with_layout(vec2(width, 30.0), Layout::top_down(Align::Min), |ui| {
+    ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_size(vec2(width, 32.0));
         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(tokens.text_dim)).wrap());
     });
+}
+
+fn party_phase_badge(room: &RoomView, tokens: &Tokens) -> (&'static str, Option<Color32>) {
+    match room.phase {
+        Phase::Lobby => ("Lobby", Some(semantic_emerald(tokens))),
+        Phase::Drawing => ("Drawing", Some(if room.paused.is_some() { tokens.warning } else { semantic_emerald(tokens) })),
+        Phase::Transfer => ("Finishing", Some(tokens.warning)),
+        Phase::Reveal => ("Finished", Some(tokens.accent)),
+        Phase::Archived => ("Archived", None),
+    }
+}
+
+fn party_roster_summary(room: &RoomView, actor: Option<ParticipantId>) -> (String, String) {
+    let mut names: Vec<&str> = Vec::with_capacity(room.members.len().saturating_add(room.waiting.len()));
+    let mut has_self = false;
+    for member in room.members.iter().chain(room.waiting.iter()) {
+        if actor == Some(member.participant.id) {
+            has_self = true;
+        } else {
+            let name = member.participant.display_name.trim();
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+    }
+    if has_self {
+        names.insert(0, "You");
+    }
+    let prefix = if room.phase == Phase::Archived { "Archived room" } else { "In room" };
+    if names.is_empty() {
+        return (prefix.to_owned(), prefix.to_owned());
+    }
+    let full = format!("{prefix} · {}", names.join(", "));
+    if let Some(overflow) = names.len().checked_sub(MAX_INLINE_ROSTER_NAMES).filter(|&n| n > 0) {
+        let visible = names.get(..MAX_INLINE_ROSTER_NAMES).unwrap_or(&names).join(", ");
+        (format!("{prefix} · {visible}, +{overflow} more"), full)
+    } else {
+        (full.clone(), full)
+    }
+}
+
+fn party_detail_summary(room: &RoomView, actor: Option<ParticipantId>) -> String {
+    if room.phase == Phase::Archived {
+        return "Leave room to start or join another.".into();
+    }
+    if actor.is_some() && room.waiting.iter().any(|m| Some(m.participant.id) == actor) {
+        return "Waiting for the next game.".into();
+    }
+    let mode = match room.mode {
+        Mode::Animation { rotations } => format!("Animation · {rotations} {}", if rotations == 1 { "rotation" } else { "rotations" }),
+        Mode::ExquisiteCorpse => "Exquisite Corpse".into(),
+    };
+    if room.paused.is_some() { format!("{mode} · Paused") } else { mode }
+}
+
+fn party_status_subtitle(ui: &mut Ui, width: f32, roster: &str, tooltip: &str, detail: &str, archived: bool, tokens: &Tokens) {
+    let meta = tokens.accessible_meta_on(tokens.card);
+    let roster_color = if archived { meta } else { tokens.text };
+    ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_min_size(vec2(width, 32.0));
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add(egui::Label::new(RichText::new(roster).size(12.0).color(roster_color)).truncate()).on_hover_text(tooltip);
+        ui.add(egui::Label::new(RichText::new(detail).size(11.0).color(meta)).truncate());
+    });
+}
+
+fn party_leave_button(app: &mut PhotocraftApp, ui: &mut Ui, archived: bool, tokens: &Tokens) {
+    let leave_enabled = app.session.is_enabled("komaphone.room.leave");
+    let leave_color = if leave_enabled { tokens.accessible_meta_on(tokens.card) } else { tokens.text_dim };
+    let tip = if archived { "Leave this archived room" } else { "Leave the current party room" };
+    let disabled_tip = if app.session.rooms.busy() { "Wait for pending room work to finish" } else { "Leave room is currently unavailable" };
+    let mut leave = ui
+        .add_enabled(
+            leave_enabled,
+            egui::Button::new(RichText::new("Leave room").size(12.0).color(leave_color))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(CHIP_RADIUS))
+                .min_size(vec2(0.0, 28.0)),
+        )
+        .on_hover_text(tip)
+        .on_disabled_hover_text(disabled_tip);
+    if leave_enabled {
+        leave = leave.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    remember(ui, "home.party.leave", &leave);
+    if leave.clicked()
+        && let Err(error) = app.run("komaphone.room.leave", json!({}))
+    {
+        app.ui.status = error;
+        app.ui.status_error = true;
+    }
+}
+
+fn party_in_room_actions(app: &mut PhotocraftApp, ui: &mut Ui, inner_w: f32, archived: bool, tokens: &Tokens) {
+    let draw_open = |app: &mut PhotocraftApp, ui: &mut Ui| {
+        let open = primary_button(ui, "Open Party", tokens).on_hover_text("Return to your current party room");
+        remember(ui, "home.room", &open);
+        remember(ui, "home.party.open", &open);
+        if open.clicked() {
+            app.ui.rooms.open = true;
+        }
+    };
+    if inner_w >= 210.0 {
+        ui.horizontal(|ui| {
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            draw_open(app, ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                party_leave_button(app, ui, archived, tokens);
+            });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            draw_open(app, ui);
+            party_leave_button(app, ui, archived, tokens);
+        });
+    }
 }
 
 fn recent_artwork_strip(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, tokens: &Tokens) {
@@ -1121,8 +1280,7 @@ mod tests {
                 "home.quickJoin.input",
                 "home.quickJoin.submit",
                 "home.room",
-                "home.party.create",
-                "home.party.join",
+                "home.party.start",
                 "home.worlds",
                 "home.new",
                 "home.recent.openGallery",
@@ -1152,6 +1310,10 @@ mod tests {
                 "workspace.workroom",
                 "workspace.room",
                 "home.canvases",
+                "home.party.create",
+                "home.party.join",
+                "home.party.open",
+                "home.party.leave",
                 "workspace.canvases",
                 "workspace.worlds",
                 "workspace.saveToGallery",
@@ -1234,17 +1396,13 @@ mod tests {
         let size = vec2(1280.0, 720.0);
         PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
 
-        // Signed out: clicking Party Game Create Room opens inline sign-in gate with join_code = false.
-        click_control(&mut app, &ctx, size, "home.party.create");
+        // Signed out: clicking Party Game Start opens inline sign-in gate.
+        click_control(&mut app, &ctx, size, "home.party.start");
         assert!(app.ui.account.modal_open);
         assert_eq!(app.ui.account.post_sign_in, Some(PostSignInTarget::PartyGame { join_code: false }));
         assert!(!app.ui.rooms.open);
-
-        // Signed out: clicking Join Code opens inline sign-in gate with join_code = true.
-        app.ui.account.modal_open = false;
-        click_control(&mut app, &ctx, size, "home.party.join");
-        assert!(app.ui.account.modal_open);
-        assert_eq!(app.ui.account.post_sign_in, Some(PostSignInTarget::PartyGame { join_code: true }));
+        assert!(control_rect(&ctx, "home.party.create").is_none());
+        assert!(control_rect(&ctx, "home.party.join").is_none());
 
         // Signed out: clicking Shared Canvases opens inline sign-in gate with SharedCanvases.
         app.ui.account.modal_open = false;
@@ -1429,5 +1587,203 @@ mod tests {
         assert!(open_home(&mut app));
         assert!(app.ui.komaphone.home_open);
         assert!(app.ui.komaphone.quick_join_error.is_none());
+    }
+
+    fn sample_room(phase: &str, members: &[(&str, &str)], waiting: &[(&str, &str)]) -> RoomView {
+        let to_member = |(id, name): &(&str, &str)| {
+            json!({
+                "participant": {
+                    "id": id.repeat(32),
+                    "device": id.repeat(32),
+                    "display_name": name
+                },
+                "connected": true,
+                "ready": true
+            })
+        };
+        serde_json::from_value(json!({
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "revision": 3,
+            "epoch": 1,
+            "phase": phase,
+            "round": 0,
+            "mode": {"kind": "animation", "rotations": 2},
+            "timer_ms": null,
+            "moderator": "11111111111111111111111111111111",
+            "members": members.iter().map(to_member).collect::<Vec<_>>(),
+            "waiting": waiting.iter().map(to_member).collect::<Vec<_>>(),
+            "paused": null,
+            "deadline_ms": null,
+            "assignment": null,
+            "reveal": []
+        }))
+        .unwrap()
+    }
+
+    fn configure_signed_in(app: &mut PhotocraftApp, name: &str) {
+        app.session.rooms.status = serde_json::from_value(json!({
+            "hosted": true,
+            "signed_in": true,
+            "paired": true,
+            "polling": true,
+            "connected": true,
+            "pending": 0,
+            "endpoint": "https://komaphone.tedsoftware.org",
+            "profile": {
+                "id": "11111111111111111111111111111111",
+                "device": "22222222222222222222222222222222",
+                "display_name": name
+            }
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn party_roster_summary_formats_self_first_archived_and_overflow() {
+        let self_id = Some(ParticipantId::new(&"1".repeat(32)).unwrap());
+
+        let solo = sample_room("lobby", &[("1", "Maya")], &[]);
+        assert_eq!(party_roster_summary(&solo, self_id), ("In room · You".into(), "In room · You".into()));
+
+        let trio = sample_room("lobby", &[("2", "Alex"), ("1", "Maya"), ("3", "Sam")], &[]);
+        assert_eq!(party_roster_summary(&trio, self_id), ("In room · You, Alex, Sam".into(), "In room · You, Alex, Sam".into()));
+
+        let archived = sample_room("archived", &[("1", "Maya"), ("2", "Alex")], &[]);
+        assert_eq!(party_roster_summary(&archived, self_id), ("Archived room · You, Alex".into(), "Archived room · You, Alex".into()));
+
+        let crowded = sample_room("lobby", &[("2", "Alex"), ("1", "Maya"), ("3", "Sam")], &[("4", "Pat"), ("5", "Riley")]);
+        assert_eq!(party_roster_summary(&crowded, self_id), ("In room · You, Alex, Sam, +2 more".into(), "In room · You, Alex, Sam, Pat, Riley".into()));
+
+        let no_actor = sample_room("drawing", &[("2", "Alex"), ("3", " ")], &[]);
+        assert_eq!(party_roster_summary(&no_actor, None), ("In room · Alex".into(), "In room · Alex".into()));
+
+        let empty = sample_room("archived", &[], &[]);
+        assert_eq!(party_roster_summary(&empty, self_id), ("Archived room".into(), "Archived room".into()));
+    }
+
+    #[test]
+    fn home_hides_quick_join_and_forgets_rects_when_in_room_including_archived() {
+        let mut app = PhotocraftApp::new(Session::new(), Default::default());
+        app.ui.komaphone.enabled = true;
+        configure_signed_in(&mut app, "Maya");
+        let ctx = egui::Context::default();
+        let size = vec2(1280.0, 720.0);
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+
+        // Initially not in a room: quick-join + Start visible; Open Party / Leave room absent.
+        run_home_frame(&mut app, &ctx, size, vec![]);
+        assert!(control_rect(&ctx, "home.quickJoin.input").is_some());
+        assert!(control_rect(&ctx, "home.quickJoin.submit").is_some());
+        assert!(control_rect(&ctx, "home.party.start").is_some());
+        assert!(control_rect(&ctx, "home.party.open").is_none());
+        assert!(control_rect(&ctx, "home.party.leave").is_none());
+
+        // Enter room across every phase (including archived): quick-join hidden & rects cleared.
+        for phase in ["lobby", "drawing", "transfer", "reveal", "archived"] {
+            app.ui.rooms.view_reveal = false;
+            app.ui.komaphone.quick_join_error = Some("stale".into());
+            ctx.data_mut(|d| d.insert_temp(quick_join_focus_key(), true));
+            app.session.rooms.status.room = Some(sample_room(phase, &[("1", "Maya"), ("2", "Alex")], &[]));
+            run_home_frame(&mut app, &ctx, size, vec![]);
+
+            assert!(control_rect(&ctx, "home.quickJoin.input").is_none(), "quickJoin.input must hide in {phase}");
+            assert!(control_rect(&ctx, "home.quickJoin.submit").is_none(), "quickJoin.submit must hide in {phase}");
+            assert!(ctx.data(|d| d.get_temp::<bool>(quick_join_focus_key())).is_none(), "quickJoin focus cache cleared in {phase}");
+            assert!(app.ui.komaphone.quick_join_error.is_none(), "quickJoin error cleared in {phase}");
+            assert!(control_rect(&ctx, "home.party.start").is_none(), "home.party.start must hide in {phase}");
+            assert!(control_rect(&ctx, "home.party.open").is_some(), "home.party.open must show in {phase}");
+            assert_eq!(control_rect(&ctx, "home.room"), control_rect(&ctx, "home.party.open"));
+            assert!(control_rect(&ctx, "home.party.leave").is_some(), "home.party.leave must show in {phase}");
+        }
+
+        // Clicking Open Party opens the Party lobby.
+        click_control(&mut app, &ctx, size, "home.party.open");
+        assert!(app.ui.rooms.open);
+
+        // Return Home and leave room -> quick-join and Start return.
+        assert!(open_home(&mut app));
+        app.session.rooms.status.room = None;
+        run_home_frame(&mut app, &ctx, size, vec![]);
+        assert!(control_rect(&ctx, "home.quickJoin.input").is_some());
+        assert!(control_rect(&ctx, "home.quickJoin.submit").is_some());
+        assert!(control_rect(&ctx, "home.party.start").is_some());
+        assert!(control_rect(&ctx, "home.party.open").is_none());
+        assert!(control_rect(&ctx, "home.party.leave").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn home_party_leave_dispatches_leave_command_for_lobby_and_archived() {
+        for phase in ["lobby", "archived"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = PhotocraftApp::new(Session::new(), Default::default());
+            app.session.enable_rooms(dir.path().join("rooms.sqlite3"), Default::default()).unwrap();
+            app.ui.komaphone.enabled = true;
+            app.ui.rooms.view_reveal = false;
+            configure_signed_in(&mut app, "Maya");
+            app.session.rooms.status.room = Some(sample_room(phase, &[("1", "Maya"), ("2", "Alex")], &[]));
+
+            let ctx = egui::Context::default();
+            let size = vec2(1280.0, 720.0);
+            PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+            assert!(!app.session.rooms.busy());
+            assert!(app.session.is_enabled("komaphone.room.leave"), "leave must be enabled in {phase}");
+            click_control(&mut app, &ctx, size, "home.party.leave");
+            assert!(app.session.rooms.busy(), "clicking Home Leave room must dispatch komaphone.room.leave in {phase}");
+        }
+    }
+
+    #[test]
+    fn home_in_room_long_names_align_cards_and_fit_all_themes() {
+        let long_room =
+            sample_room("lobby", &[("1", "Maya"), ("2", "AlexandriaTheExtraordinarilyLongDisplayName"), ("3", "BartholomewVonSketchingworth")], &[]);
+        for size in [vec2(1280.0, 720.0), vec2(1600.0, 900.0)] {
+            let mut app = PhotocraftApp::new(Session::new(), Default::default());
+            app.ui.komaphone.enabled = true;
+            app.custom_titlebar = true;
+            configure_signed_in(&mut app, "Maya");
+            app.session.rooms.status.room = Some(long_room.clone());
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+            run_home_frame(&mut app, &ctx, size, vec![]);
+            run_home_frame(&mut app, &ctx, size, vec![]);
+
+            let vp = Rect::from_min_size(Pos2::ZERO, size);
+            let open = control_rect(&ctx, "home.party.open").unwrap();
+            let leave = control_rect(&ctx, "home.party.leave").unwrap();
+            let worlds = control_rect(&ctx, "home.worlds").unwrap();
+            assert!(vp.contains_rect(open) && vp.contains_rect(leave));
+            assert!(open.right() + 8.0 <= leave.left(), "Open Party and Leave room must not overlap at {size:?}: {open:?} vs {leave:?}");
+            assert!((open.top() - worlds.top()).abs() <= 2.0, "long roster must not push Party button row down: {open:?} vs {worlds:?}");
+        }
+        for kind in ThemeKind::ALL {
+            let mut app = PhotocraftApp::new(Session::new(), Default::default());
+            app.ui.komaphone.enabled = true;
+            app.ui.theme = kind;
+            configure_signed_in(&mut app, "Maya");
+            app.session.rooms.status.room = Some(long_room.clone());
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, kind);
+            run_home_frame(&mut app, &ctx, vec2(1280.0, 720.0), vec![]);
+            assert!(control_rect(&ctx, "home.party.open").is_some(), "theme {kind:?} missing Open Party");
+            assert!(control_rect(&ctx, "home.party.leave").is_some(), "theme {kind:?} missing Leave room");
+        }
+    }
+
+    #[test]
+    fn home_in_room_renders_without_missing_glyphs_under_default_egui_fonts() {
+        let mut app = PhotocraftApp::new(Session::new(), Default::default());
+        app.ui.komaphone.enabled = true;
+        configure_signed_in(&mut app, "Maya");
+        app.session.rooms.status.room = Some(sample_room("lobby", &[("1", "Maya"), ("2", "Alex")], &[]));
+        let ctx = egui::Context::default();
+        let size = vec2(1280.0, 720.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() }, |ui| {
+            crate::komaphone_home::top_bar(&mut app, ui);
+            egui::CentralPanel::default().show(ui, |ui| crate::komaphone_home::show(&mut app, ui));
+        });
+        out.textures_delta.clear();
+        assert!(control_rect(&ctx, "home.party.open").is_some());
+        assert!(control_rect(&ctx, "home.party.leave").is_some());
     }
 }

@@ -1290,8 +1290,6 @@ fn open_komaphone_uri_room_routes_signed_out_and_signed_in_without_leaking_secre
     let notice = app.ui.account.gate_notice.as_deref().unwrap_or("");
     assert_eq!(notice, "Sign in with Google to join this private Party Game room.");
     assert!(!notice.contains(secret));
-    assert_eq!(app.ui.rooms.room_id, room_id);
-    assert_eq!(app.ui.rooms.invitation, secret);
     let pending = app.ui.rooms.pending_room_invite.as_ref().unwrap();
     assert_eq!(pending.room_id, room_id);
     assert_eq!(pending.invitation, secret);
@@ -1319,9 +1317,7 @@ fn open_komaphone_uri_room_routes_signed_out_and_signed_in_without_leaking_secre
     assert!(!signed_in.ui.world.open);
     assert!(!signed_in.ui.canvas.open);
     assert!(!signed_in.ui.account.modal_open);
-    assert_eq!(signed_in.ui.rooms.room_id, room_id);
-    assert_eq!(signed_in.ui.rooms.invitation, secret);
-    assert!(signed_in.ui.rooms.pending_room_invite.is_some());
+    assert_eq!(signed_in.ui.rooms.pending_room_invite.as_ref().map(|p| (p.room_id.as_str(), p.invitation.as_str())), Some((room_id, secret)));
     assert!(!format!("{:?}", signed_in.ui).contains(secret));
     assert!(!signed_in.ui.status.contains(secret));
 
@@ -1329,7 +1325,7 @@ fn open_komaphone_uri_room_routes_signed_out_and_signed_in_without_leaking_secre
     let (mut upper, _) = app_with(Vec::new());
     upper.open_komaphone_uri(&format!("KOMAPHONE://ROOM/{room_id}/{secret}")).unwrap();
     assert!(upper.ui.account.modal_open);
-    assert_eq!(upper.ui.rooms.invitation, secret);
+    assert_eq!(upper.ui.rooms.pending_room_invite.as_ref().map(|p| p.invitation.as_str()), Some(secret));
 
     let err = upper.open_komaphone_uri(&format!("komaphone://room/bad-id?invite={secret}")).unwrap_err();
     assert!(!err.contains(secret));

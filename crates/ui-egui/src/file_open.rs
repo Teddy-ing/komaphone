@@ -492,8 +492,6 @@ impl PhotocraftApp {
                 if self.ui.canvas.open && self.session.canvases.flight.is_some() {
                     let _ = self.run("komaphone.canvas.flight", serde_json::json!({"state":"cancel"}));
                 }
-                self.ui.rooms.room_id = room.room_id.clone();
-                self.ui.rooms.invitation = room.invitation.clone();
                 self.ui.rooms.pending_room_invite = Some(room);
                 self.ui.rooms.join_link.clear();
                 self.ui.komaphone.enabled = true;
@@ -505,8 +503,6 @@ impl PhotocraftApp {
                 self.ui.rooms.view_reveal = false;
                 self.ui.rooms.open = true;
             } else {
-                self.ui.rooms.room_id = room.room_id.clone();
-                self.ui.rooms.invitation = room.invitation.clone();
                 self.ui.rooms.pending_room_invite = Some(room);
                 self.ui.rooms.join_link.clear();
                 self.ui.komaphone.enabled = true;

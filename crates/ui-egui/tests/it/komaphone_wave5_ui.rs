@@ -81,7 +81,6 @@ const HOME_SIGNED_IN_IDS: &[&str] = &[
     "home.quickJoin.input",
     "home.quickJoin.submit",
     "home.room",
-    "home.party.join",
     "home.worlds",
     "home.new",
     "home.recent.openGallery",
@@ -1037,7 +1036,12 @@ fn check_home_hub(harness: &Wave5Harness, size: Vec2, label: &str) -> BTreeMap<S
     assert_caption_clearance(&harness.ctx, size, "account.pill", label);
     assert_left_to_right(&harness.ctx, size, &["home.gallery", "account.pill"], 4.0);
     assert_left_to_right(&harness.ctx, size, &["home.quickJoin.input", "home.quickJoin.submit"], 4.0);
-    assert_left_to_right(&harness.ctx, size, &["home.room", "home.party.join"], 4.0);
+    assert_eq!(
+        komaphone_workspace::control_rect(&harness.ctx, "home.room"),
+        komaphone_workspace::control_rect(&harness.ctx, "home.party.start"),
+        "{label}: home.party.start must alias home.room"
+    );
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "home.party.join").is_none(), "{label}: home.party.join must be removed");
     assert_left_to_right(&harness.ctx, size, &["home.recent.0", "home.recent.1", "home.recent.2", "home.recent.3"], 8.0);
     assert_left_to_right(&harness.ctx, size, &["file.placeEmbedded", "workspace.advanced"], 4.0);
     assert!(komaphone_workspace::control_rect(&harness.ctx, "home.canvases").is_none(), "{label}: home.canvases must be removed");
@@ -1069,9 +1073,10 @@ fn check_party_lobby(theme: ThemeKind) {
     assert_no_pairwise_overlap(
         &harness.ctx,
         LOGICAL_SIZE,
-        &["rooms.mode.animation", "rooms.mode.corpse", "komaphone.room.create", "rooms.join.link", "rooms.join.linkSubmit", "komaphone.room.join"],
+        &["rooms.mode.animation", "rooms.mode.corpse", "komaphone.room.create", "rooms.join.link", "rooms.join.linkSubmit"],
         &[],
     );
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.room.join").is_none(), "{label}: komaphone.room.join must be removed");
     assert!(harness.query_by_label("Create room").is_some() || harness.query_by_role(Role::Button).is_some(), "{label}: missing AccessKit button");
 
     // In-room 2-player lobby.
@@ -1096,9 +1101,10 @@ fn check_party_lobby(theme: ThemeKind) {
     assert_no_pairwise_overlap(
         &harness.ctx,
         LOGICAL_SIZE,
-        &["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "rooms.copyId", "komaphone.room.leave"],
+        &["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "komaphone.room.leave"],
         &[],
     );
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.copyId").is_none(), "{label}: rooms.copyId must be removed");
     assert!(harness.query_by_role_and_label(Role::Button, "Ready").is_some(), "{label}: missing Ready button AccessKit node");
 }
 
