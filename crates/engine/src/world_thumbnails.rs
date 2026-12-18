@@ -85,7 +85,7 @@ impl Session {
     pub fn thumbnail_observe(&mut self, info: &CanvasSummary, canonical: Arc<WorldState>) {
         #[cfg(not(target_arch = "wasm32"))]
         if info.canvas == canonical.canvas && info.revision == canonical.revision {
-            self.worlds.thumbnails.inner.observe(info);
+            self.worlds.thumbnails.inner.observe(info, Some(canonical));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (info, canonical);

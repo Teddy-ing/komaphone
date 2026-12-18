@@ -84,8 +84,22 @@ fn cpu_tile_insertion_enforces_validated_seq_monotonicity() {
     mgr.set_scope(ScopeKey::new(1, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
     let tile = TileKey::new(77, 0, 0).unwrap();
 
-    let newer = CachedCpuTile { rgba8: Arc::new(vec![11u8; TILE_RGBA_BYTES]), validated_seq: 5, pending_assets: 0, device_layers: 1, rendered_objects: 1 };
-    let older = CachedCpuTile { rgba8: Arc::new(vec![22u8; TILE_RGBA_BYTES]), validated_seq: 3, pending_assets: 0, device_layers: 1, rendered_objects: 1 };
+    let newer = CachedCpuTile {
+        rgba8: Arc::new(vec![11u8; TILE_RGBA_BYTES]),
+        validated_seq: 5,
+        layers_vis_gen: 1,
+        pending_assets: 0,
+        device_layers: 1,
+        rendered_objects: 1,
+    };
+    let older = CachedCpuTile {
+        rgba8: Arc::new(vec![22u8; TILE_RGBA_BYTES]),
+        validated_seq: 3,
+        layers_vis_gen: 1,
+        pending_assets: 0,
+        device_layers: 1,
+        rendered_objects: 1,
+    };
     mgr.insert_cpu_tile(tile, newer);
     mgr.insert_cpu_tile(tile, older);
     let got = mgr.get_any_cpu_tile(tile).unwrap();
@@ -365,8 +379,14 @@ fn partial_lod_minus_one_child_never_beats_complete_coarse_ancestor() {
     for px in child_buf.as_chunks_mut::<4>().0 {
         *px = [80, 90, 100, 255];
     }
-    mgr.insert_cpu_tile(parent, CachedCpuTile { rgba8: Arc::new(dark_parent), validated_seq: 5, pending_assets: 0, device_layers: 0, rendered_objects: 1 });
-    mgr.insert_cpu_tile(first_child, CachedCpuTile { rgba8: Arc::new(child_buf), validated_seq: 9, pending_assets: 0, device_layers: 0, rendered_objects: 1 });
+    mgr.insert_cpu_tile(
+        parent,
+        CachedCpuTile { rgba8: Arc::new(dark_parent), validated_seq: 5, layers_vis_gen: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 },
+    );
+    mgr.insert_cpu_tile(
+        first_child,
+        CachedCpuTile { rgba8: Arc::new(child_buf), validated_seq: 9, layers_vis_gen: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 },
+    );
 
     let synth = mgr.synthesize_fallback_rgba8(target).expect("must synthesize from full coarse ancestor");
     // Every single pixel (including the 3/4 outside first_child) must be non-white!
@@ -390,7 +410,10 @@ fn synthesize_fallback_populates_apron_and_uses_bilinear_filtering() {
             coarse_buf[off..off + 4].copy_from_slice(&[v, v, v, 255]);
         }
     }
-    mgr.insert_cpu_tile(coarse, CachedCpuTile { rgba8: Arc::new(coarse_buf), validated_seq: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 });
+    mgr.insert_cpu_tile(
+        coarse,
+        CachedCpuTile { rgba8: Arc::new(coarse_buf), validated_seq: 1, layers_vis_gen: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 },
+    );
 
     let synth = mgr.synthesize_fallback_rgba8(fine).expect("synthesized fine fallback");
 
@@ -502,7 +525,7 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion() {
     assert!(!pool.should_accept_completed(&done1, 1, 2, &dl), "layers_vis_gen mismatch must reject");
 
     // 2. Schedule follow-up at S_cur (seq3) and verify monotonic progression completes cleanly.
-    pool.schedule_followup_static_tile(tile, 1, 1, seq3, 0, Arc::clone(&idx3));
+    pool.schedule_followup_static_tile(tile, done1.priority, 1, 1, seq3, 0, Arc::clone(&idx3));
     let mut got_seq3 = None;
     let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline3 {
@@ -697,4 +720,164 @@ fn tl07_and_spp03_manager_protects_overview_lru_and_bumps_layers_vis_gen() {
     let vis_gen_before = mgr.layers_vis_gen();
     mgr.set_hidden_layers(1u8 << 0);
     assert!(mgr.layers_vis_gen() > vis_gen_before);
+}
+
+#[test]
+fn set_hidden_layers_preserves_untouched_tiles_and_keeps_stale_affected_unretagged() {
+    let mut world = WorldState::new(cid(), owner(0), "VisSkip".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [40.0, 40.0]], [1.0, 0.0, 0.0, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://visskip.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    let touched = TileKey::new(94, 0, 0).unwrap();
+    let untouched = TileKey::new(94, 10, 10).unwrap();
+    mgr.render_static_tile_blocking(touched, 0, &mut |_| Ok(None)).unwrap();
+    mgr.render_static_tile_blocking(untouched, 0, &mut |_| Ok(None)).unwrap();
+    let old_gen = mgr.layers_vis_gen();
+
+    mgr.set_hidden_layers(1u8 << 0);
+    let new_gen = mgr.layers_vis_gen();
+    assert!(new_gen > old_gen);
+
+    // Untouched tile stays valid immediately without re-render.
+    let got_untouched = mgr.get_valid_cpu_tile(untouched).expect("tile without objects on toggled layer must stay valid");
+    assert_eq!(got_untouched.layers_vis_gen, new_gen);
+
+    // Touched tile is NOT valid, yet remains in `cpu_cache` with its OLD `layers_vis_gen` (never re-tagged).
+    assert!(mgr.get_valid_cpu_tile(touched).is_none(), "tile with stroke on toggled layer must be invalidated");
+    let stale_touched = mgr.get_any_cpu_tile(touched).expect("affected tile should remain in cpu_cache as stale placeholder");
+    assert_eq!(stale_touched.layers_vis_gen, old_gen, "stale affected tile must NOT be re-tagged to new layers_vis_gen");
+}
+
+#[test]
+fn insert_cpu_tile_retains_live_handoff_until_tile_valid_at_current_seq() {
+    let world = WorldState::new(cid(), owner(0), "HandoffRetain".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://handoff.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let sid = StrokeId::new(&hex(900)).unwrap();
+    let seq0 = mgr.edit_seq();
+    mgr.record_live_handoff(tile, sid, seq0, Arc::new(vec![77u8; TILE_RGBA_BYTES]));
+    assert!(mgr.live_handoff.contains_key(&tile));
+
+    // Advance two dirty edits on `tile` so `seq1` is strictly greater than `seq0` yet NOT valid at `seq2`.
+    let seq1 = mgr.dirty_log.push_rect(tile.logical_rect());
+    let seq2 = mgr.dirty_log.push_rect(tile.logical_rect());
+    let lvg = mgr.layers_vis_gen();
+    mgr.insert_cpu_tile(
+        tile,
+        CachedCpuTile {
+            rgba8: Arc::new(vec![10u8; TILE_RGBA_BYTES]),
+            validated_seq: seq1,
+            layers_vis_gen: lvg,
+            pending_assets: 0,
+            device_layers: 1,
+            rendered_objects: 1,
+        },
+    );
+    assert!(mgr.live_handoff.contains_key(&tile), "stale CPU completion seq1 < seq2 must NOT evict live_handoff");
+
+    mgr.insert_cpu_tile(
+        tile,
+        CachedCpuTile {
+            rgba8: Arc::new(vec![20u8; TILE_RGBA_BYTES]),
+            validated_seq: seq2,
+            layers_vis_gen: lvg,
+            pending_assets: 0,
+            device_layers: 1,
+            rendered_objects: 1,
+        },
+    );
+    assert!(!mgr.live_handoff.contains_key(&tile), "valid CPU completion at seq2 must retire live_handoff");
+}
+
+#[test]
+fn cold_erase_over_lower_layer_marks_tile_provisional_and_blocks_handoff() {
+    let mut world = WorldState::new(cid(), owner(0), "ColdEraseMgr".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [60.0, 60.0]], [0.9, 0.1, 0.1, 1.0]));
+    let mut top = make_brush_stroke(2, 0, 0, vec![[10.0, 10.0], [60.0, 60.0]], [0.1, 0.1, 0.9, 1.0]);
+    top.layer = 1;
+    append_stroke(&mut world, 0, top);
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://colderase.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let base = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+    let mut erase = make_brush_stroke(3, 0, 0, vec![[20.0, 20.0], [50.0, 50.0]], [1.0, 1.0, 1.0, 1.0]);
+    erase.layer = 1;
+    erase.erase = true;
+    let preview = SharedStroke { stroke: erase.clone(), device: dev(0), provenance: None, visible: true, created_revision: 50, changed_revision: 50 };
+    let res = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], erase.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None)).unwrap();
+    assert!(res[0].1.used_cold_split_fallback);
+    assert_eq!(res[0].1.rgba8, *base.rgba8);
+    assert!(mgr.is_live_tile_provisional(tile), "cold erase over lower layer must guard provisional_live_tiles");
+    mgr.record_live_handoff(tile, erase.id, mgr.edit_seq(), Arc::new(res[0].1.rgba8.clone()));
+    assert!(!mgr.live_handoff.contains_key(&tile), "cold erase provisional tile must not record into live_handoff");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn followup_static_tile_requires_active_tile_and_demotes_cold_coarse() {
+    assert!(pool::JobPriority::ColdCoarse(0) < pool::JobPriority::VisibleTarget(0));
+    assert!(pool::JobPriority::VisibleTarget(0) < pool::JobPriority::DeferredCoarse(0));
+    assert!(pool::JobPriority::DeferredCoarse(0) < pool::JobPriority::Prefetch(0));
+
+    let world = WorldState::new(cid(), owner(0), "Followup".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://followup.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    let offscreen = TileKey::new(94, 50, 50).unwrap();
+    let seq = mgr.dirty_log.push_rect(offscreen.logical_rect());
+    mgr.pool.sync_dirty_log(&mgr.dirty_log, Some(&[offscreen.logical_rect()]));
+    mgr.pool.set_active_tiles(BTreeSet::new());
+    mgr.pool.schedule_followup_static_tile(offscreen, pool::JobPriority::Prefetch(3), mgr.scope_gen(), 1, seq, 0, idx);
+    assert_eq!(mgr.stats().pending_jobs, 0, "followup for off-screen inactive tile must not enqueue");
+}
+
+#[test]
+fn overview_tiles_pin_lod97_root_and_neighbor_ring_without_delta_overflow() {
+    let world = WorldState::new(cid(), owner(0), "OverviewPin".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://overview.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    let view94 = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let ov94 = mgr.compute_overview_tiles(&view94, 94);
+    assert!(ov94.len() <= OVERVIEW_PIN_CAP_DESKTOP);
+    assert!(ov94.iter().all(|t| t.lod <= MAX_TILE_LOD));
+    for ty in -1_i128..=0 {
+        for tx in -1_i128..=0 {
+            assert!(ov94.contains(&TileKey { lod: MAX_TILE_LOD, tx, ty }), "root LOD 97 quadrant ({tx},{ty}) must be pinned");
+        }
+    }
+    let lod97_count = ov94.iter().filter(|t| t.lod == MAX_TILE_LOD).count();
+    assert!(lod97_count > 4, "LOD 97 compact neighbor ring should extend beyond the 4 root quadrants (got {lod97_count})");
+
+    let view95 = Viewport { camera: photocraft_scene::coordinates::target(cid(), Default::default(), 0, 0.5).unwrap(), width: 256, height: 256 };
+    let ov95 = mgr.compute_overview_tiles(&view95, 95);
+    assert!(ov95.len() <= OVERVIEW_PIN_CAP_DESKTOP);
+    assert!(ov95.iter().all(|t| t.lod <= MAX_TILE_LOD));
+    assert!(ov95.iter().any(|t| t.lod == 96), "target_lod=95 delta fallback must include LOD 96 without overflowing 97");
+}
+
+#[test]
+fn failed_decode_hashes_quarantine_is_bounded_and_cleared_on_purge_scope() {
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    let h0 = AssetHash::new(&format!("{:064x}", 1)).unwrap();
+    mgr.record_decode_failure(h0, "test", "corrupt");
+    assert!(mgr.is_decode_failed(&h0));
+    for i in 2..=(MAX_FAILED_DECODE_HASHES + 9) {
+        let h = AssetHash::new(&format!("{i:064x}")).unwrap();
+        mgr.record_decode_failure(h, "test", "corrupt");
+    }
+    assert_eq!(mgr.failed_decode_hashes.len(), MAX_FAILED_DECODE_HASHES);
+    assert!(!mgr.is_decode_failed(&h0), "oldest quarantined hash must evict once cap is exceeded");
+    let newest = AssetHash::new(&format!("{:064x}", MAX_FAILED_DECODE_HASHES + 9)).unwrap();
+    assert!(mgr.is_decode_failed(&newest));
+    mgr.purge_scope();
+    assert!(mgr.failed_decode_hashes.is_empty(), "purge_scope must clear failed_decode_hashes quarantine");
 }

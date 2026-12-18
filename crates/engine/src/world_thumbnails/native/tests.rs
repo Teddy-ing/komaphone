@@ -174,6 +174,7 @@ fn removed_canvas_and_changed_generation_reject_late_results() {
     lock(&shared).completed.push_back(Completed {
         key: first.clone(),
         generation: 0,
+        has_visible_ink: false,
         result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![0; (WIDTH * HEIGHT * 4) as usize], revision: 0 }),
     });
     state.reset();
@@ -198,6 +199,7 @@ fn decoded_preview_memory_evicts_oldest_and_disk_inventory_is_bounded() {
         lock(&state.worker.as_ref().unwrap().shared).completed.push_back(Completed {
             key,
             generation: 0,
+            has_visible_ink: false,
             result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![0; (WIDTH * HEIGHT * 4) as usize], revision: 0 }),
         });
         state.poll();
@@ -255,7 +257,7 @@ fn older_blank_derived_cache_regenerates_visible_deep_art_without_changing_origi
     lock(&shared).allowed.insert(key.info.canvas, key.clone());
     let original = Arc::new(scene);
     let job = Job { key: key.clone(), generation: 0, access, source: Some(Arc::clone(&original)) };
-    let regenerated = prepare(root.path(), &shared, &job, None).unwrap();
+    let (regenerated, _) = prepare(root.path(), &shared, &job, None, None).unwrap();
     assert!(regenerated.rgba.chunks_exact(4).any(|pixel| pixel[0] > 200 && pixel[1] < 100 && pixel[2] < 100));
     assert_eq!(read_cache(&path, &key).unwrap().unwrap().rgba, regenerated.rgba);
     assert_eq!(original.canonical_hash().unwrap(), before);
@@ -280,7 +282,7 @@ fn completed_mailbox_backpressure_preserves_the_next_preview_and_reset_keeps_onl
         state.catalog.insert(last.info.canvas, last.clone());
         state.pending.insert(last.info.canvas, last.clone());
         if number <= JOBS {
-            lock(&shared).completed.push_back(Completed { key: last.clone(), generation, result: Ok(image()) });
+            lock(&shared).completed.push_back(Completed { key: last.clone(), generation, has_visible_ink: false, result: Ok(image()) });
         }
     }
     state.reconcile();
@@ -329,6 +331,7 @@ fn forward_revision_retains_prior_thumbnail_while_revocation_epoch_and_rollback_
     lock(&shared).completed.push_back(Completed {
         key: base.clone(),
         generation,
+        has_visible_ink: true,
         result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: rev1_rgba.clone(), revision: 1 }),
     });
     state.poll();
@@ -338,7 +341,7 @@ fn forward_revision_retains_prior_thumbnail_while_revocation_epoch_and_rollback_
     // 1. Forward revision update via `observe`: prior thumbnail stays visible while rev 2 is queued.
     let mut rev2_info = base.info.clone();
     rev2_info.revision = 2;
-    state.observe(&rev2_info);
+    state.observe(&rev2_info, None);
     let shown = state.get(canvas, None).unwrap().expect("forward revision must retain prior thumbnail without Loading flash");
     assert_eq!(shown.revision, 1);
     assert_eq!(shown.rgba, rev1_rgba);
@@ -351,11 +354,15 @@ fn forward_revision_retains_prior_thumbnail_while_revocation_epoch_and_rollback_
     let shown = state.get(canvas, None).unwrap().expect("catalog forward revision must retain prior thumbnail");
     assert_eq!(shown.revision, 1);
 
-    // 3. Revision rollback MUST purge immediately (never keep newer thumbnail for rolled-back/reset state).
+    // 3. Revision rollback MUST purge immediately (never keep newer thumbnail for rolled-back/reset state);
+    //    `revision == 0` then synthesizes a fresh instant blank white thumbnail.
     let mut rollback_info = base.info.clone();
     rollback_info.revision = 0;
     state.catalog(std::slice::from_ref(&rollback_info));
-    assert!(state.get(canvas, None).unwrap().is_none(), "revision rollback must purge cached thumbnail");
+    assert!(!state.memory.contains_key(&canvas), "revision rollback must purge cached thumbnail");
+    let blank = state.get(canvas, None).unwrap().expect("revision 0 synthesizes instant blank thumbnail");
+    assert_eq!(blank.revision, 0);
+    assert!(is_blank_thumbnail(&blank));
 
     // Re-seed rev 2 thumbnail, then verify epoch change purges immediately.
     state.catalog(std::slice::from_ref(&rev2_info));
@@ -364,6 +371,7 @@ fn forward_revision_retains_prior_thumbnail_while_revocation_epoch_and_rollback_
     lock(&shared).completed.push_back(Completed {
         key: rev2_key,
         generation,
+        has_visible_ink: true,
         result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: rev1_rgba.clone(), revision: 2 }),
     });
     state.poll();
@@ -380,6 +388,7 @@ fn forward_revision_retains_prior_thumbnail_while_revocation_epoch_and_rollback_
     lock(&shared).completed.push_back(Completed {
         key: epoch2_key,
         generation,
+        has_visible_ink: true,
         result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: rev1_rgba, revision: 3 }),
     });
     state.poll();

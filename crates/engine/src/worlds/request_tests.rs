@@ -248,7 +248,13 @@ fn retained_peer_previews_bridge_commit_drop_until_durable_stroke_or_ttl() {
         active.canonical = updated.clone();
         active.display = updated;
     }
+    // Commit in display/canonical alone MUST NOT evict s1 until the rendered scene installs it.
     session.worlds.prune_retained_peer_previews();
+    assert!(session.worlds.retained_peer_previews.contains_key(&(canvas, peer_dev, s1)));
+    assert!(session.worlds.retained_peer_previews.contains_key(&(canvas, peer_dev, s2)));
+
+    // Once the rendered scene contains s1, prune_rendered_peer_previews evicts s1 while s2 stays.
+    session.worlds.prune_rendered_peer_previews(|c, id| c == canvas && id == s1);
     assert!(!session.worlds.retained_peer_previews.contains_key(&(canvas, peer_dev, s1)));
     assert!(session.worlds.retained_peer_previews.contains_key(&(canvas, peer_dev, s2)));
 
@@ -555,12 +561,18 @@ fn poll_worlds_resets_expired_peers_received_and_avoids_blackout_deadlock() {
         expires_at_ms: 5000,
     };
     session.worlds.peers = vec![peer.clone()];
-    session.worlds.peers_received = Some(web_time::Instant::now() - std::time::Duration::from_secs(5));
+    // Within the 6 s peer TTL (matching server `PEER_TTL_MS = 6_000`), peers must remain cached.
+    session.worlds.peers_received = Some(web_time::Instant::now() - std::time::Duration::from_secs(4));
+    session.poll_worlds();
+    assert_eq!(session.worlds.peers.len(), 1);
+    assert!(session.worlds.peers_received.is_some());
+
+    session.worlds.peers_received = Some(web_time::Instant::now() - std::time::Duration::from_secs(7));
 
     // Expiry runs once, clears peers AND resets peers_received = None so subsequent frames don't keep evicting!
     session.poll_worlds();
     assert!(session.worlds.peers.is_empty());
-    assert!(session.worlds.peers_received.is_none(), "poll_worlds must reset peers_received = None after >2s expiry");
+    assert!(session.worlds.peers_received.is_none(), "poll_worlds must reset peers_received = None after >6s expiry");
 
     // Sending local presence after expiry must NOT be evicted on the next poll_worlds() frame.
     let seq = session

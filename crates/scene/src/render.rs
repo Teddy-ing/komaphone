@@ -1,6 +1,9 @@
 //! Viewport-bounded retained-stroke projection. No scene-wide scan or UI types.
 pub use crate::coordinates::scale_ratio;
-use crate::coordinates::{cells_between, center, local_unit, point, point_to_screen, validate_view};
+use crate::coordinates::{
+    cells_between, center, center_overview, local_unit, point, point_to_screen, point_to_screen_overview, scale_ratio_overview, validate_view,
+    validate_view_overview,
+};
 use crate::{Double, Error, MAX_SPATIAL_CELLS, Point, ProjectedStroke, RegionKey, Result, Stroke, Viewport, Wide};
 
 pub fn spatial_cells(stroke: &Stroke, max_cells: usize) -> Result<Vec<RegionKey>> {
@@ -87,12 +90,25 @@ fn screen32(point: [f64; 2]) -> [f32; 2] {
 /// Project one logical stroke. Tiny derivatives preserve identity and operation order.
 /// Huge ancestor capsules become clipped fills rather than unstable enormous GPU paths.
 pub fn project(stroke: &Stroke, view: &Viewport) -> Result<Option<ProjectedStroke>> {
+    project_inner(stroke, view, false)
+}
+
+/// Thumbnail/overview-only stroke projection permitting depth-0 zoom below `MIN_ROOT_ZOOM`.
+pub fn project_overview(stroke: &Stroke, view: &Viewport) -> Result<Option<ProjectedStroke>> {
+    project_inner(stroke, view, true)
+}
+
+fn project_inner(stroke: &Stroke, view: &Viewport, allow_overview: bool) -> Result<Option<ProjectedStroke>> {
     stroke.validate()?;
-    validate_view(view)?;
+    if allow_overview {
+        validate_view_overview(view)?;
+    } else {
+        validate_view(view)?;
+    }
     if stroke.canvas != view.camera.canvas {
         return Err(Error::Canvas);
     }
-    let ratio = scale_ratio(stroke.anchor.depth, &view.camera)?;
+    let ratio = if allow_overview { scale_ratio_overview(stroke.anchor.depth, &view.camera)? } else { scale_ratio(stroke.anchor.depth, &view.camera)? };
     let width = stroke.width * ratio;
     let mut output = ProjectedStroke {
         id: stroke.id,
@@ -109,13 +125,13 @@ pub fn project(stroke: &Stroke, view: &Viewport) -> Result<Option<ProjectedStrok
         let mut fill_points = 0usize;
         if let Some(&first) = points.first() {
             if points.len() == 1 {
-                if let Some(poly) = capsule_polygon(first, first, radius, view)? {
+                if let Some(poly) = capsule_polygon(first, first, radius, view, allow_overview)? {
                     output.fills.push(poly);
                 }
             } else {
                 for pair in points.windows(2) {
                     if let [a, b] = pair
-                        && let Some(poly) = capsule_polygon(*a, *b, radius, view)?
+                        && let Some(poly) = capsule_polygon(*a, *b, radius, view, allow_overview)?
                     {
                         // A single capsule covers the entire view: no remaining piece
                         // can add coverage to this same logical stroke.
@@ -136,7 +152,8 @@ pub fn project(stroke: &Stroke, view: &Viewport) -> Result<Option<ProjectedStrok
         let radius = width * 0.5 + 2.0;
         let bounds = [-radius, -radius, f64::from(view.width) + radius, f64::from(view.height) + radius];
         let worlds: Vec<_> = stroke.points.iter().map(|p| point(&stroke.anchor, *p)).collect::<Result<_>>()?;
-        let points: Vec<_> = worlds.iter().map(|p| point_to_screen(view, *p)).collect::<Result<_>>()?;
+        let points: Vec<_> =
+            worlds.iter().map(|p| if allow_overview { point_to_screen_overview(view, *p) } else { point_to_screen(view, *p) }).collect::<Result<_>>()?;
         if let Some(&first) = points.first() {
             if points.len() == 1 {
                 if first[0] >= bounds[0] && first[0] <= bounds[2] && first[1] >= bounds[1] && first[1] <= bounds[3] {
@@ -151,7 +168,7 @@ pub fn project(stroke: &Stroke, view: &Viewport) -> Result<Option<ProjectedStrok
                     let clipped = if a.iter().chain(b).any(|v| v.abs() > 10_000_000.0) {
                         let first = worlds.get(index).ok_or(Error::Invalid("projection point"))?;
                         let second = worlds.get(index + 1).ok_or(Error::Invalid("projection point"))?;
-                        clip_segment_precise(*first, *second, view, bounds)?
+                        clip_segment_precise(*first, *second, view, bounds, allow_overview)?
                     } else {
                         clip_segment(*a, *b, bounds)
                     };
@@ -188,8 +205,8 @@ fn full_view(poly: &[[f32; 2]], view: &Viewport) -> bool {
         && poly.contains(&[0.0, view.height as f32])
 }
 
-fn clip_segment_precise(a: Point, b: Point, view: &Viewport, bounds: [f64; 4]) -> Result<Option<([f64; 2], [f64; 2])>> {
-    let c = center(&view.camera)?;
+fn clip_segment_precise(a: Point, b: Point, view: &Viewport, bounds: [f64; 4], allow_overview: bool) -> Result<Option<([f64; 2], [f64; 2])>> {
+    let c = if allow_overview { center_overview(&view.camera)? } else { center(&view.camera)? };
     let factor = Double::scalar(view.camera.zoom / local_unit(view.camera.region.depth)? as f64);
     let screen = |p: Point| {
         [
@@ -285,8 +302,8 @@ fn clip_halfplane(poly: &[[f64; 2]], normal: [f64; 2], offset: f64) -> Vec<[f64;
     result
 }
 
-fn capsule_polygon(a: Point, b: Point, radius: Double, view: &Viewport) -> Result<Option<Vec<[f32; 2]>>> {
-    let c = center(&view.camera)?;
+fn capsule_polygon(a: Point, b: Point, radius: Double, view: &Viewport, allow_overview: bool) -> Result<Option<Vec<[f32; 2]>>> {
+    let c = if allow_overview { center_overview(&view.camera)? } else { center(&view.camera)? };
     let relative = |p: Point| [Double::integer(p.x.0 - c.x.0), Double::integer(p.y.0 - c.y.0)];
     let capsule = Capsule {
         a: relative(a),

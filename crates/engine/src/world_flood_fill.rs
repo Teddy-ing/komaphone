@@ -37,9 +37,22 @@ pub struct FloodFillOptions {
     pub sample_all_layers: bool,
 }
 
+impl FloodFillOptions {
+    /// Default expansion radius (`1 px` when sampling all layers so fills tuck under separate-layer
+    /// lineart; `0 px` on same-layer fills to avoid eroding co-located ink lines).
+    pub const fn default_expand(sample_all_layers: bool) -> u8 {
+        if sample_all_layers { 1 } else { 0 }
+    }
+
+    /// Construct default options tuned for `sample_all_layers`.
+    pub const fn for_sample_mode(sample_all_layers: bool) -> Self {
+        Self { tolerance: 32, anti_alias: true, expand: Self::default_expand(sample_all_layers), sample_all_layers }
+    }
+}
+
 impl Default for FloodFillOptions {
     fn default() -> Self {
-        Self { tolerance: 32, anti_alias: true, expand: 1, sample_all_layers: true }
+        Self::for_sample_mode(true)
     }
 }
 
@@ -244,7 +257,7 @@ fn build_coverage_mask(
             let gy = work_y0 as usize + wy;
             let dist = f32::from(rgba_distance(seed, pixel_at(rgba, gy * full_w + gx)));
             let geom_cov = (n4 * 2 + (n8 - n4)) as f32 / 12.0;
-            let color_factor = 1.0 - ((dist - tol_f).max(0.0) / rem_f).clamp(0.0, 1.0) * 0.5;
+            let color_factor = 1.0 - ((dist - tol_f).max(0.0) / rem_f).clamp(0.0, 1.0);
             let cov = (geom_cov * color_factor * 255.0).round().clamp(0.0, 254.0) as u8;
             if let Some(slot) = work_mask.get_mut(idx) {
                 *slot = cov;
@@ -597,5 +610,42 @@ mod tests {
             ],
             "expand=2 must follow Euclidean r*r=4 disk"
         );
+    }
+
+    #[test]
+    fn flood_fill_color_factor_floor_zero_and_same_layer_default_expand_zero() {
+        assert_eq!(FloodFillOptions::default_expand(false), 0, "same-layer fill must default expand to 0 px");
+        assert_eq!(FloodFillOptions::default_expand(true), 1, "all-layers fill keeps default expand 1 px");
+        assert_eq!(FloodFillOptions::for_sample_mode(false).expand, 0);
+
+        // White interior surrounded by pure-black (dist=255) 1-px border: with expand=0 and anti_alias=true,
+        // `color_factor` floor 0.0 must assign 0 coverage on pure-black ink pixels while still giving partial
+        // coverage on a mid-gray (dist=127) border pixel.
+        let w = 9u32;
+        let h = 9u32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let px = if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                    [0, 0, 0, 255]
+                } else if x == 2 || y == 2 || x == 6 || y == 6 {
+                    if x == 2 && y == 4 { [128, 128, 128, 255] } else { [0, 0, 0, 255] }
+                } else {
+                    [255, 255, 255, 255]
+                };
+                buf[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let out = flood_fill_rgba8(&buf, w, h, 4, 4, FloodFillOptions { tolerance: 10, anti_alias: true, expand: 0, sample_all_layers: false }).unwrap();
+        let FloodFillOutcome::Filled { bbox, mask_gray8, width, .. } = out else {
+            panic!("expected closed fill");
+        };
+        let mask_at = |x: u32, y: u32| -> u8 {
+            if x < bbox[0] || x >= bbox[2] || y < bbox[1] || y >= bbox[3] { 0 } else { mask_gray8[((y - bbox[1]) * width + (x - bbox[0])) as usize] }
+        };
+        assert_eq!(mask_at(6, 4), 0, "pure-black ink border must not receive partial AA halo (color_factor floor 0.0)");
+        let gray_cov = mask_at(2, 4);
+        assert!(gray_cov > 0 && gray_cov < 255, "mid-gray antialiased border should retain partial coverage, got {gray_cov}");
     }
 }

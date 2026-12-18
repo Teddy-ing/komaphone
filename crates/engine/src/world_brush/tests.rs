@@ -669,3 +669,84 @@ fn dense_sampled_tip_rake_ancestor_stroke_matches_oracle_within_tolerance() {
         assert!(diff <= 1.0 / 255.0, "LOD {lod}: LiveTileBrush diverged from tile raster by {diff}");
     }
 }
+
+#[test]
+fn soft_round_core_zero_updates_min_cov_on_full_tile() {
+    use super::rasterize::Accumulator;
+    let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+    let author = OwnerId::new(&"2".repeat(32)).unwrap();
+    let b = BrushSettings { size: 300.0, hardness: 0.0, opacity: 1.0, flow: 1.0, spacing: 0.05, ..Default::default() };
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let stroke = Stroke {
+        id: StrokeId::new(&"3".repeat(32)).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[32.0, 32.0], [33.0, 32.0]],
+        width: 300.0,
+        color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+        erase: false,
+        brush: Some(Box::new(sb.clone())),
+        samples: None,
+        layer: 0,
+    };
+    let view = Viewport { camera: coordinates::home(canvas), width: 128, height: 128 };
+    let xf = BrushTransform::new(&stroke, &sb, &view, 1.0).unwrap();
+    let assets = prepare_assets(&sb).unwrap();
+    let settings = to_paint_settings(&stroke, &sb).unwrap();
+    let mut generator = DabGenerator::new(&settings, 1.0);
+    let mut dabs = Vec::new();
+    let mut duals = Vec::new();
+    let pts = stroke_points_in_brush_space(&stroke, &sb);
+    generator.push(&pts, &mut dabs, &mut duals);
+    generator.finish(&mut dabs, &mut duals);
+    let mut accum = Accumulator::new(&stroke, &sb, assets, xf);
+    let mut work = 0u64;
+    for d in &dabs {
+        accum.accumulate_dab(d, false, &mut work, MAX_BRUSH_WORK_SAMPLES, None).unwrap();
+    }
+    let tile = accum.tiles.get(&(0, 0)).expect("tile (0,0) must be populated");
+    assert!(tile.min_cov > 0.0, "core == 0.0 soft round full-tile dab must advance tile.min_cov, got {}", tile.min_cov);
+}
+
+#[test]
+fn live_tile_brush_prepare_tiles_skips_untouched_tiles() {
+    let canvas = CanvasId::new(&"4".repeat(32)).unwrap();
+    let author = OwnerId::new(&"5".repeat(32)).unwrap();
+    let b = BrushSettings { size: 40.0, hardness: 1.0, spacing: 0.25, ..Default::default() };
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let stroke = Stroke {
+        id: StrokeId::new(&"6".repeat(32)).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[30.0, 30.0], [40.0, 30.0]],
+        width: 40.0,
+        color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+        erase: false,
+        brush: Some(Box::new(sb)),
+        samples: None,
+        layer: 0,
+    };
+    let lod = 94u8;
+    let near = photocraft_scene::spatial::TileKey::new(lod, 0, 0).unwrap();
+    let far1 = photocraft_scene::spatial::TileKey::new(lod, 5, 0).unwrap();
+    let far2 = photocraft_scene::spatial::TileKey::new(lod, 0, 5).unwrap();
+    let mut live = LiveTileBrush::new(&stroke, lod).unwrap();
+    live.prepare_tiles(&[near, far1, far2]).unwrap();
+    assert_eq!(live.last_prepared_tile_count(), 1, "only touched tile should be prepared");
+    assert_eq!(live.tile_state_count(), 1, "untouched tiles must not allocate LiveTileAccum");
+
+    // Re-preparing with no new dabs does zero work.
+    live.prepare_tiles(&[near, far1, far2]).unwrap();
+    assert_eq!(live.last_prepared_tile_count(), 0);
+
+    // Extending stroke still only touches `near`, skipping `far1` and `far2`.
+    live.sync_points(&[[30.0, 30.0], [40.0, 30.0], [50.0, 30.0]], None).unwrap();
+    live.prepare_tiles(&[near, far1, far2]).unwrap();
+    assert_eq!(live.last_prepared_tile_count(), 1);
+    assert!(live.get_prepared_tile(near).is_some());
+    assert!(live.get_prepared_tile(far1).is_none());
+}

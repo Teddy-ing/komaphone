@@ -26,6 +26,7 @@ pub fn normalize_endpoint(input: &str) -> Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
+#[derive(Clone)]
 pub struct Transport {
     client: reqwest::blocking::Client,
     auth: Vec<(std::sync::Arc<crate::worker::fence::AuthFence>, u64, bool)>,

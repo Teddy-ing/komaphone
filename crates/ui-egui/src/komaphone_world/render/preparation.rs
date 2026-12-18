@@ -398,7 +398,7 @@ pub(super) fn compute_diverged_dirty_rects(old: &WorldState, new: &WorldState) -
 /// Verify that `old` (at revision `rev`, with `old_pending` optimistic ops) and `new` share the
 /// exact same history through `rev` so incremental apply or zero-dirty ACK reuse cannot mask a
 /// reordered, conflicted, or checkpoint-rebased history.
-fn same_history_prefix(old: &WorldState, new: &WorldState, rev: u64, old_pending: usize) -> bool {
+pub(super) fn same_history_prefix(old: &WorldState, new: &WorldState, rev: u64, old_pending: usize) -> bool {
     if old.canvas != new.canvas || old.owner != new.owner || old.base_revision() != new.base_revision() || old.revision != rev || new.revision < rev {
         return false;
     }

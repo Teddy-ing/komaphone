@@ -16,6 +16,11 @@ impl WorldAccess {
     pub fn thumbnail_reader(&self, trusted_certificate: Option<&[u8]>) -> Result<ThumbnailReader> {
         Ok(ThumbnailReader { access: self.copy_for_worker(), transport: self.transport(trusted_certificate)? })
     }
+    /// Reuse a caller-owned `Transport` (sharing its underlying HTTP connection pool) while
+    /// attaching this `WorldAccess`'s auth fence and ticket.
+    pub fn thumbnail_reader_with_transport(&self, transport: &Transport) -> ThumbnailReader {
+        ThumbnailReader { access: self.copy_for_worker(), transport: self.attach_auth(transport) }
+    }
 }
 impl ThumbnailReader {
     fn call(&self, action: Action, current: &mut dyn FnMut() -> bool) -> Result<Response> {

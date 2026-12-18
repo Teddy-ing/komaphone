@@ -1,6 +1,7 @@
 use super::convert::{blend_mode_to_paint, to_generator_settings};
 use super::rasterize::{
-    AccumTile, Accumulator, BrushTile, BrushTransform, PreparedAssets, RasterizedBrushStroke, accumulate_dab_on_tile, finalize_single_tile, prepare_assets,
+    AccumTile, Accumulator, BrushTile, BrushTransform, PreparedAssets, RasterizedBrushStroke, accumulate_dab_on_tile, dab_reach_brush_params,
+    finalize_single_tile, prepare_assets,
 };
 use super::{MAX_BRUSH_WORK_SAMPLES, MAX_STROKE_DABS, WORLD_BRUSH_TILE, err};
 use crate::Result;
@@ -361,6 +362,28 @@ impl LiveTileAccum {
     }
 }
 
+fn union_aabb(acc: Option<[f64; 4]>, next: [f64; 4]) -> Option<[f64; 4]> {
+    match acc {
+        Some(a) => Some([a[0].min(next[0]), a[1].min(next[1]), a[2].max(next[2]), a[3].max(next[3])]),
+        None => Some(next),
+    }
+}
+
+fn aabbs_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
+    if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+        return true;
+    }
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+fn dab_aabb(brush: &StrokeBrush, assets: &PreparedAssets, d: &Dab, dual: bool, phys_per_brush: f32, brush_per_phys: f64) -> Option<[f64; 4]> {
+    if !d.center.x.is_finite() || !d.center.y.is_finite() || !d.radius.is_finite() || d.radius <= 0.0 {
+        return None;
+    }
+    let reach = dab_reach_brush_params(brush, assets, d, dual, phys_per_brush, brush_per_phys) + 2.0 * brush_per_phys + 2.0;
+    Some([d.center.x - reach, d.center.y - reach, d.center.x + reach, d.center.y + reach])
+}
+
 /// Incremental world-space LOD tile live brush renderer (`260×260` physical tiles).
 /// Runs `DabGenerator` once per pointer sample and incrementally updates only the
 /// `1–4` world tiles touched by the newest dabs (plus smoothing tail when enabled).
@@ -372,10 +395,18 @@ pub struct LiveTileBrush {
     assets: Arc<PreparedAssets>,
     generator: DabGenerator,
     committed_dabs: Vec<(Dab, bool)>,
+    committed_bounds: Vec<Option<[f64; 4]>>,
+    all_committed_aabb: Option<[f64; 4]>,
+    last_batch_start: usize,
+    last_batch_aabb: Option<[f64; 4]>,
     tail_dabs: Vec<(Dab, bool)>,
+    tail_aabb: Option<[f64; 4]>,
     tail_rev: u64,
+    lod_scale_cache: Option<(f32, f64)>,
     tile_states: BTreeMap<photocraft_scene::spatial::TileKey, LiveTileAccum>,
     fed_points: usize,
+    #[cfg(test)]
+    last_prepared_tile_count: usize,
 }
 
 impl LiveTileBrush {
@@ -394,10 +425,18 @@ impl LiveTileBrush {
             assets,
             generator,
             committed_dabs: Vec::new(),
+            committed_bounds: Vec::new(),
+            all_committed_aabb: None,
+            last_batch_start: 0,
+            last_batch_aabb: None,
             tail_dabs: Vec::new(),
+            tail_aabb: None,
             tail_rev: 0,
+            lod_scale_cache: None,
             tile_states: BTreeMap::new(),
             fed_points: 0,
+            #[cfg(test)]
+            last_prepared_tile_count: 0,
         };
         live.sync_points(&stroke.points, stroke.samples.as_deref())?;
         Ok(live)
@@ -417,6 +456,11 @@ impl LiveTileBrush {
         if self.lod != lod {
             self.lod = lod;
             self.tile_states.clear();
+            self.lod_scale_cache = None;
+            self.committed_bounds.clear();
+            self.all_committed_aabb = None;
+            self.last_batch_aabb = None;
+            self.tail_aabb = None;
         }
     }
 
@@ -454,6 +498,9 @@ impl LiveTileBrush {
         let mut dabs = Vec::new();
         let mut duals = Vec::new();
         self.generator.push(&new_pts, &mut dabs, &mut duals);
+        let batch_start = self.committed_dabs.len();
+        self.last_batch_start = batch_start;
+        self.last_batch_aabb = None;
         for d in dabs {
             if self.committed_dabs.len() >= MAX_STROKE_DABS {
                 break;
@@ -466,6 +513,16 @@ impl LiveTileBrush {
             }
             self.committed_dabs.push((d, true));
         }
+        if let (Some((ppb, bpp)), Some(brush)) = (self.lod_scale_cache, self.stroke.brush.as_deref()) {
+            for (d, dual) in self.committed_dabs.get(batch_start..).unwrap_or_default() {
+                let b = dab_aabb(brush, &self.assets, d, *dual, ppb, bpp);
+                if let Some(bb) = b {
+                    self.all_committed_aabb = union_aabb(self.all_committed_aabb, bb);
+                    self.last_batch_aabb = union_aabb(self.last_batch_aabb, bb);
+                }
+                self.committed_bounds.push(b);
+            }
+        }
         // Precompute any pending smoothing tail ONCE per pointer update instead of per tile.
         let mut tail_gen = self.generator.clone();
         let mut tail_dabs = Vec::new();
@@ -473,11 +530,19 @@ impl LiveTileBrush {
         tail_gen.finish(&mut tail_dabs, &mut tail_duals);
         let had_any_tail = !self.tail_dabs.is_empty() || !tail_dabs.is_empty() || !tail_duals.is_empty();
         self.tail_dabs.clear();
+        self.tail_aabb = None;
         for d in tail_dabs {
             self.tail_dabs.push((d, false));
         }
         for d in tail_duals {
             self.tail_dabs.push((d, true));
+        }
+        if let (Some((ppb, bpp)), Some(brush)) = (self.lod_scale_cache, self.stroke.brush.as_deref()) {
+            for (d, dual) in &self.tail_dabs {
+                if let Some(bb) = dab_aabb(brush, &self.assets, d, *dual, ppb, bpp) {
+                    self.tail_aabb = union_aabb(self.tail_aabb, bb);
+                }
+            }
         }
         if had_any_tail {
             self.tail_rev = self.tail_rev.saturating_add(1);
@@ -485,24 +550,108 @@ impl LiveTileBrush {
         Ok(())
     }
 
-    /// Incrementally update a batch of world tiles (in parallel across cores on native when
-    /// `tiles.len() >= 2`), eliminating per-tile serial bottlenecks for large zoomed brushes.
-    pub fn prepare_tiles(&mut self, tiles: &[photocraft_scene::spatial::TileKey]) -> Result<()> {
+    fn ensure_bounds_for_scale(&mut self, ppb: f32, bpp: f64) {
         let Some(brush) = self.stroke.brush.as_deref() else {
+            return;
+        };
+        if self.lod_scale_cache == Some((ppb, bpp)) && self.committed_bounds.len() == self.committed_dabs.len() {
+            return;
+        }
+        self.lod_scale_cache = Some((ppb, bpp));
+        self.committed_bounds.clear();
+        self.committed_bounds.reserve(self.committed_dabs.len());
+        self.all_committed_aabb = None;
+        self.last_batch_aabb = None;
+        for (idx, (d, dual)) in self.committed_dabs.iter().enumerate() {
+            let b = dab_aabb(brush, &self.assets, d, *dual, ppb, bpp);
+            if let Some(bb) = b {
+                self.all_committed_aabb = union_aabb(self.all_committed_aabb, bb);
+                if idx >= self.last_batch_start {
+                    self.last_batch_aabb = union_aabb(self.last_batch_aabb, bb);
+                }
+            }
+            self.committed_bounds.push(b);
+        }
+        self.tail_aabb = None;
+        for (d, dual) in &self.tail_dabs {
+            if let Some(bb) = dab_aabb(brush, &self.assets, d, *dual, ppb, bpp) {
+                self.tail_aabb = union_aabb(self.tail_aabb, bb);
+            }
+        }
+    }
+
+    fn committed_range_intersects(&self, start: usize, tile_aabb: [f64; 4]) -> bool {
+        if start >= self.committed_dabs.len() {
+            return false;
+        }
+        if start == self.last_batch_start {
+            return self.last_batch_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b));
+        }
+        if !self.all_committed_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b)) {
+            return false;
+        }
+        if self.committed_bounds.len() != self.committed_dabs.len() {
+            return true;
+        }
+        self.committed_bounds.get(start..).unwrap_or_default().iter().flatten().any(|&b| aabbs_intersect(tile_aabb, b))
+    }
+
+    /// Incrementally update a batch of world tiles (in parallel across cores on native when
+    /// `tiles.len() >= 2`), filtering out tiles untouched by new committed or tail dabs.
+    pub fn prepare_tiles(&mut self, tiles: &[photocraft_scene::spatial::TileKey]) -> Result<()> {
+        let Some(brush) = self.stroke.brush.clone() else {
             return Ok(());
         };
+        if self.lod_scale_cache.is_none()
+            && let Some(sample_tile) = tiles.iter().copied().find(|t| t.lod == self.lod)
+            && let Some(xf) = BrushTransform::for_world_tile(&self.stroke, &brush, sample_tile)?
+        {
+            self.ensure_bounds_for_scale(xf.phys_per_brush, xf.brush_per_phys_x.max(xf.brush_per_phys_y));
+        }
+        let committed_len = self.committed_dabs.len();
+        let tail_rev = self.tail_rev;
+        let all_committed_aabb = self.all_committed_aabb;
+        let tail_aabb = self.tail_aabb;
         let mut target_keys = Vec::with_capacity(tiles.len());
         for &tile in tiles {
             if tile.lod != self.lod {
                 continue;
             }
-            if !self.tile_states.contains_key(&tile) {
-                let Some(xf) = BrushTransform::for_world_tile(&self.stroke, brush, tile)? else {
+            if let Some(st) = self.tile_states.get(&tile) {
+                let dabs_behind = st.applied_dabs < committed_len;
+                let tail_behind = st.applied_tail_rev != tail_rev;
+                if !dabs_behind && !tail_behind {
+                    continue;
+                }
+                let tile_aabb = st.accum.ctx.xf.brush_bounds();
+                let new_dabs_hit = dabs_behind && self.committed_range_intersects(st.applied_dabs, tile_aabb);
+                let tail_hit = tail_behind && (st.had_tail || tail_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b)));
+                if !new_dabs_hit && !tail_hit {
+                    if let Some(st_mut) = self.tile_states.get_mut(&tile) {
+                        st_mut.applied_dabs = committed_len;
+                        st_mut.applied_tail_rev = tail_rev;
+                    }
+                    continue;
+                }
+                target_keys.push(tile);
+            } else {
+                let Some(xf) = BrushTransform::for_world_tile(&self.stroke, &brush, tile)? else {
                     continue;
                 };
-                self.tile_states.insert(tile, LiveTileAccum::new(&self.stroke, brush, Arc::clone(&self.assets), xf));
+                if self.lod_scale_cache.is_some() {
+                    let tile_aabb = xf.brush_bounds();
+                    let any_hit = all_committed_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b)) || tail_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b));
+                    if !any_hit {
+                        continue;
+                    }
+                }
+                self.tile_states.insert(tile, LiveTileAccum::new(&self.stroke, &brush, Arc::clone(&self.assets), xf));
+                target_keys.push(tile);
             }
-            target_keys.push(tile);
+        }
+        #[cfg(test)]
+        {
+            self.last_prepared_tile_count = target_keys.len();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if target_keys.len() >= 2 {
@@ -546,6 +695,16 @@ impl LiveTileBrush {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_prepared_tile_count(&self) -> usize {
+        self.last_prepared_tile_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn tile_state_count(&self) -> usize {
+        self.tile_states.len()
     }
 
     /// Read-only lookup of a tile already updated by `prepare_tiles`.

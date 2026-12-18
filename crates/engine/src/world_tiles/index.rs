@@ -952,6 +952,48 @@ impl WorldSceneIndex {
         self.query_rect_at_pitch(tile.physical_rect(), pixel_ticks(tile.lod))
     }
 
+    /// Return `true` if `tile.physical_rect()` contains any visible direct object or sub-pixel
+    /// summary on any layer whose bit is set in `layer_mask`.
+    pub fn tile_intersects_layer_mask(&self, tile: TileKey, layer_mask: u8) -> bool {
+        if layer_mask == 0 {
+            return false;
+        }
+        let query = self.query_tile(tile);
+        for obj in query.direct {
+            if let Some(e) = self.entries.get(&obj)
+                && e.visible
+                && usize::from(e.layer) < LAYER_COUNT
+                && (layer_mask & (1u8 << e.layer)) != 0
+            {
+                return true;
+            }
+        }
+        for (_, epoch) in query.summaries {
+            if usize::from(epoch.layer) < LAYER_COUNT && (layer_mask & (1u8 << epoch.layer)) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect world rects of all visible indexed objects on layers in `layer_mask`, returning
+    /// `None` if more than `cap` objects match so callers can fall back cleanly without unbounded work.
+    pub fn layer_mask_dirty_rects(&self, layer_mask: u8, cap: usize) -> Option<Vec<WorldRect>> {
+        if layer_mask == 0 {
+            return Some(Vec::new());
+        }
+        let mut rects = Vec::new();
+        for entry in self.entries.values() {
+            if entry.visible && usize::from(entry.layer) < LAYER_COUNT && (layer_mask & (1u8 << entry.layer)) != 0 {
+                if rects.len() >= cap {
+                    return None;
+                }
+                rects.push(entry.rect);
+            }
+        }
+        Some(rects)
+    }
+
     /// Query all direct objects AND bounded sub-pixel per-layer micro-summaries intersecting `rect`
     /// at pixel pitch `pixel_pitch_ticks` (used by both world tiles and lifted-ceiling CPU exports).
     pub fn query_rect_at_pitch(&self, rect: WorldRect, pixel_pitch_ticks: i128) -> TileQuery {

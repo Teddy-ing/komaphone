@@ -21,7 +21,7 @@ pub use convert::{blend_mode_from_paint, blend_mode_to_paint, to_paint_settings,
 pub use live::{LiveTileBrush, LiveWorldBrush};
 pub use rasterize::{
     BrushTile, RasterizedBrushStroke, composite_brush_onto_layer, composite_brush_onto_rgba8_tile, pack_world_tile_rgba8, rasterize_world_stroke,
-    rasterize_world_stroke_in_tile, stroke_points_in_brush_space,
+    rasterize_world_stroke_in_tile, rasterize_world_stroke_overview, stroke_points_in_brush_space,
 };
 
 /// Edge of one viewport brush tile in physical pixels. `64 * 4 = 256` bytes per row,

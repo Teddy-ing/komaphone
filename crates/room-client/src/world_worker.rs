@@ -88,13 +88,15 @@ impl WorldAccess {
         }
         Ok(())
     }
-    fn transport(&self, certificate: Option<&[u8]>) -> Result<Transport> {
-        let transport = Transport::new(certificate)?;
-        Ok(match &self.auth {
+    pub(super) fn attach_auth(&self, transport: &Transport) -> Transport {
+        match &self.auth {
             Some((fence, ticket, true)) => transport.with_auth_fence_current(Arc::clone(fence), *ticket),
             Some((fence, ticket, false)) => transport.with_auth_fence(Arc::clone(fence), *ticket),
-            None => transport,
-        })
+            None => transport.clone(),
+        }
+    }
+    fn transport(&self, certificate: Option<&[u8]>) -> Result<Transport> {
+        Ok(self.attach_auth(&Transport::new(certificate)?))
     }
     pub fn verify_identity(&self, trusted_certificate: Option<&[u8]>) -> Result<VerifiedWorldIdentity> {
         let response = self.transport(trusted_certificate)?.call_world(
@@ -684,8 +686,7 @@ impl Coordinator {
             return Err(other("Wait for the selected canvas history to finish loading"));
         }
         let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
-        let effective = if pending.is_empty() { None } else { replica.with_pending(lease.scope().profile, pending).ok() };
-        if patch::target_layer_if_locked(effective.as_ref().unwrap_or(world), action).is_some() {
+        if patch::target_layer_if_locked_with_pending(world, pending, action).is_some() {
             return Err(Error::Rejected { code: "layer_locked".into(), message: "That layer is locked; unlock it or choose another layer to continue".into() });
         }
         let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {

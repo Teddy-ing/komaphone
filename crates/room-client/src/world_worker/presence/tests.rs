@@ -365,3 +365,41 @@ fn ws_presence_enforces_cadence_and_broadcasts_sequence_zero() {
         .collect();
     assert_eq!(seqs, vec![0], "WS CanvasPresence broadcasts must emit sequence 0");
 }
+
+#[test]
+fn ws_presence_emits_dropped_and_sends_idle_heartbeat_without_stale_preview() {
+    let (_root, mut state, canvas) = fixture();
+    let now = Instant::now();
+    let (senders, _receivers) = channels();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.ws = Some(super::super::WsSlot::TestSubscribed { canvas, epoch: 1, sent: std::sync::Arc::clone(&sent) });
+
+    // Send a WS presence with non-zero sequence and active preview stroke.
+    state.presence_enqueue(77, sample(canvas, 12.0));
+    state.schedule_presence(&senders, now).unwrap();
+    assert!(state.outbound.iter().any(|e| matches!(e, Event::PresenceDropped { sequence: 77 })), "WS send path must release non-zero presence sequence");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Before HEARTBEAT_INTERVAL elapses, idle poll sends nothing.
+    state.schedule_presence(&senders, now + HEARTBEAT_INTERVAL - Duration::from_millis(10)).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Once HEARTBEAT_INTERVAL elapses while idle, emit autonomous heartbeat with empty preview & no stroke.
+    state.schedule_presence(&senders, now + HEARTBEAT_INTERVAL).unwrap();
+    let frames = sent.lock().unwrap().clone();
+    assert_eq!(frames.len(), 2, "idle WS presence heartbeat must fire after HEARTBEAT_INTERVAL");
+    match &frames[1] {
+        wire::WsClientFrame::Presence { canvas: c, epoch, preview, stroke, .. } => {
+            assert_eq!(*c, canvas);
+            assert_eq!(*epoch, 1);
+            assert!(preview.is_empty(), "idle heartbeat must not resend stale stroke preview");
+            assert!(stroke.is_none(), "idle heartbeat must not resend stale stroke style");
+        }
+        other => panic!("expected Presence heartbeat frame, got {other:?}"),
+    }
+
+    // Invalidating presence clears cached state so no heartbeat fires afterwards.
+    state.invalidate_presence().unwrap();
+    state.schedule_presence(&senders, now + HEARTBEAT_INTERVAL * 3).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}

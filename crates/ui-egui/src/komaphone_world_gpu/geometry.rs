@@ -34,6 +34,7 @@ pub(super) struct SlotMeta {
     pub kind: SlotKind,
     pub dynamic_sig: u64,
     pub provisional: bool,
+    pub erase_provisional: bool,
     pub pinned_overview: bool,
 }
 
@@ -95,6 +96,12 @@ impl TileAtlas {
     pub fn set_provisional(&mut self, layer: u32, provisional: bool) {
         if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
             meta.provisional = provisional;
+        }
+    }
+
+    pub fn set_erase_provisional(&mut self, layer: u32, erase_provisional: bool) {
+        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
+            meta.erase_provisional = erase_provisional;
         }
     }
 
@@ -183,6 +190,7 @@ impl TileAtlas {
             kind,
             dynamic_sig: 0,
             provisional: false,
+            erase_provisional: false,
             pinned_overview: false,
         };
         if let Some(&existing) = self.lookup.get(&(tile, dynamic)) {

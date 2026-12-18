@@ -170,16 +170,99 @@ impl PatchTransferLane {
 
 pub(super) use photocraft_scene::sha256_hex;
 
-/// Returns `Some(layer)` if `action` targets an object on a layer that is currently locked in `world`.
-pub(super) fn target_layer_if_locked(world: &WorldState, action: &Edit) -> Option<u8> {
-    let layer = match action {
-        Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => stroke.layer,
-        Edit::PlaceMedia { media } => media.layer,
-        Edit::AddPatch { patch } => patch.layer,
-        Edit::SetStrokeVisible { stroke, .. } => world.strokes.get(stroke)?.stroke.layer,
-        Edit::SetMediaVisible { media, .. } => world.media.get(media)?.media.layer,
-        Edit::SetPatchVisible { patch, .. } => world.patches.get(patch)?.patch.layer,
+/// Returns `Some(layer)` if `action` targets an object on a layer that is locked after applying
+/// `pending` operations on top of `world`, without cloning `WorldState`.
+pub(super) fn target_layer_if_locked_with_pending(world: &WorldState, pending: &[photocraft_scene::shared::WorldOp], action: &Edit) -> Option<u8> {
+    let mut locked: [bool; photocraft_scene::LAYER_COUNT] = std::array::from_fn(|i| world.layers.get(i).is_some_and(|info| info.locked));
+    let mut target_layer = match action {
+        Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => Some(stroke.layer),
+        Edit::PlaceMedia { media } => Some(media.layer),
+        Edit::AddPatch { patch } => Some(patch.layer),
+        Edit::SetStrokeVisible { stroke, .. } => world.strokes.get(stroke).map(|s| s.stroke.layer),
+        Edit::SetMediaVisible { media, .. } => world.media.get(media).map(|m| m.media.layer),
+        Edit::SetPatchVisible { patch, .. } => world.patches.get(patch).map(|p| p.patch.layer),
         Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } | Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => return None,
     };
-    world.layers.get(usize::from(layer)).filter(|info| info.locked).map(|_| layer)
+    for op in pending {
+        match &op.action {
+            Edit::UpdateLayer { layer, locked: is_locked, .. } => {
+                if let Some(slot) = locked.get_mut(usize::from(*layer)) {
+                    *slot = *is_locked;
+                }
+            }
+            Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
+                if let Edit::SetStrokeVisible { stroke: target, .. } = action
+                    && *target == stroke.id
+                {
+                    target_layer = Some(stroke.layer);
+                }
+            }
+            Edit::PlaceMedia { media } => {
+                if let Edit::SetMediaVisible { media: target, .. } = action
+                    && *target == media.id
+                {
+                    target_layer = Some(media.layer);
+                }
+            }
+            Edit::AddPatch { patch } => {
+                if let Edit::SetPatchVisible { patch: target, .. } = action
+                    && *target == patch.id
+                {
+                    target_layer = Some(patch.layer);
+                }
+            }
+            _ => {}
+        }
+    }
+    let layer = target_layer?;
+    locked.get(usize::from(layer)).copied().filter(|&is_locked| is_locked).map(|_| layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photocraft_scene::{
+        OwnerId, RegionKey, Srgba, Stroke, StrokeId,
+        shared::{DeviceId, OpId, WorldOp},
+    };
+
+    #[test]
+    fn target_layer_if_locked_with_pending_tracks_lock_toggles_and_pending_objects() {
+        let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+        let author = OwnerId::new(&"2".repeat(32)).unwrap();
+        let device = DeviceId::new(&"3".repeat(32)).unwrap();
+        let world = WorldState::new(canvas, author, "LockTest".into()).unwrap();
+        let sid = StrokeId::new(&"4".repeat(32)).unwrap();
+        let stroke = Stroke {
+            id: sid,
+            canvas,
+            owner: author,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[0.0, 0.0]],
+            width: 4.0,
+            color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            layer: 2,
+        };
+        let mk = |seq: u64, action: Edit| WorldOp {
+            id: OpId::new(&format!("{seq:032x}")).unwrap(),
+            canvas,
+            author,
+            device,
+            sequence: seq,
+            authority_epoch: 1,
+            action,
+        };
+        let add_op = mk(1, Edit::AddStroke { stroke: stroke.clone() });
+        let lock_op = mk(2, Edit::UpdateLayer { layer: 2, name: "L3".into(), opacity: 1.0, locked: true, expected_revision: 0 });
+        let unlock_op = mk(3, Edit::UpdateLayer { layer: 2, name: "L3".into(), opacity: 1.0, locked: false, expected_revision: 1 });
+        let hide_action = Edit::SetStrokeVisible { stroke: sid, visible: false };
+
+        assert_eq!(target_layer_if_locked_with_pending(&world, std::slice::from_ref(&add_op), &hide_action), None);
+        assert_eq!(target_layer_if_locked_with_pending(&world, &[add_op.clone(), lock_op.clone()], &hide_action), Some(2));
+        assert_eq!(target_layer_if_locked_with_pending(&world, &[add_op, lock_op, unlock_op], &hide_action), None);
+    }
 }

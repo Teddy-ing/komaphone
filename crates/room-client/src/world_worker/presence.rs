@@ -9,6 +9,7 @@ mod tests;
 pub(super) const SLOTS: usize = 3;
 // At most 1,154 requests/minute, including negotiation/reads. No catch-up bursts.
 const CADENCE: Duration = Duration::from_millis(52);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(750);
 const COMPLETED_LIMIT: usize = 128;
 struct Stream {
     id: OpId,
@@ -43,6 +44,8 @@ pub(super) struct Lane {
     completed: VecDeque<StrokeId>,
     ws_cached_peers: Option<(CanvasId, u64, Vec<wire::Peer>)>,
     ws_peers_seq: Option<u64>,
+    last_ws_presence: Option<(CanvasId, u64, photocraft_scene::Camera, Option<photocraft_scene::Point>)>,
+    last_ws_sent: Option<Instant>,
 }
 impl Coordinator {
     pub(super) fn presence_active(&self) -> bool {
@@ -61,6 +64,8 @@ impl Coordinator {
         self.presence.success_dispatch = 0;
         self.presence.completed.clear();
         self.presence.ws_cached_peers = None;
+        self.presence.last_ws_presence = None;
+        self.presence.last_ws_sent = None;
         if let Some(seq) = self.presence.ws_peers_seq.take() {
             self.outbound.push_back(Event::PresenceDropped { sequence: seq });
         }
@@ -69,6 +74,7 @@ impl Coordinator {
     }
     pub(super) fn ws_presence_disconnected(&mut self) {
         self.presence.ws_cached_peers = None;
+        self.presence.last_ws_sent = None;
         if let Some(seq) = self.presence.ws_peers_seq.take()
             && let Some(canvas) = self.selected
         {
@@ -137,14 +143,21 @@ impl Coordinator {
         let Some(replica) = self.replicas.get(&canvas) else { return Ok(()) };
         let epoch = replica.info().epoch;
         if self.ws.as_ref().is_some_and(|ws| ws.is_canvas_subscribed(canvas, epoch)) {
+            let mut sent_presence = false;
             while let Some((sequence, original)) = self.presence.pending.pop_front() {
                 match original {
                     Action::Presence { canvas: c, epoch: sampled_epoch, camera, preview, cursor, stroke } if c == canvas && sampled_epoch == epoch => {
                         if let Some(ws) = &self.ws {
+                            self.presence.last_ws_presence = Some((canvas, epoch, camera.clone(), cursor));
                             ws.send_presence(wire::WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke });
                             self.presence.next_send = Some(now + CADENCE);
+                            self.presence.last_ws_sent = Some(now);
                             self.presence.retry_after = None;
                             self.presence.failures = 0;
+                            sent_presence = true;
+                        }
+                        if sequence != 0 {
+                            self.outbound.push_back(Event::PresenceDropped { sequence });
                         }
                     }
                     Action::Peers { canvas: c } if c == canvas => {
@@ -168,6 +181,17 @@ impl Coordinator {
                         self.outbound.push_back(Event::PresenceDropped { sequence });
                     }
                 }
+            }
+            if !sent_presence
+                && self.presence.last_ws_sent.is_none_or(|t| now.saturating_duration_since(t) >= HEARTBEAT_INTERVAL)
+                && let Some((lc, le, camera, cursor)) = self.presence.last_ws_presence.as_ref().filter(|(lc, le, _, _)| *lc == canvas && *le == epoch).cloned()
+                && let Some(ws) = &self.ws
+            {
+                ws.send_presence(wire::WsClientFrame::Presence { canvas: lc, epoch: le, camera, preview: Vec::new(), cursor, stroke: None });
+                self.presence.next_send = Some(now + CADENCE);
+                self.presence.last_ws_sent = Some(now);
+                self.presence.retry_after = None;
+                self.presence.failures = 0;
             }
             return Ok(());
         }

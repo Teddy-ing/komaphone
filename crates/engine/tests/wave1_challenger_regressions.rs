@@ -797,9 +797,12 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(saw_none_before_durable || durable_arrived);
-    // Once durable S1 arrived, retained_peer_previews MUST have evicted S1 (StrokeId deduplication)!
-    assert!(!peer_b_session.worlds.retained_peer_previews.contains_key(&(canvas, dev_a, s1)));
+    // EW-07: durable `Event::State` alone does NOT drop `retained_peer_previews` (avoiding blink while
+    // the tile renderer prepares the new scene); pruning happens once the rendered scene contains S1.
     assert!(peer_b_session.worlds.active.as_ref().unwrap().display.strokes.contains_key(&s1));
+    assert!(peer_b_session.worlds.retained_peer_previews.contains_key(&(canvas, dev_a, s1)));
+    peer_b_session.worlds.prune_rendered_peer_previews(|c, id| c == canvas && id == s1);
+    assert!(!peer_b_session.worlds.retained_peer_previews.contains_key(&(canvas, dev_a, s1)));
 
     stop.store(true, Ordering::Release);
     drop(worker_a);

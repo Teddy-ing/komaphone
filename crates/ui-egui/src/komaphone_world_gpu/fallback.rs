@@ -99,7 +99,7 @@ impl WorldGpu {
                             .atlas
                             .peek_slot(fkey, true)
                             .is_some_and(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen && !m.provisional)
-                        || mgr.get_any_cpu_tile(fkey).is_some()
+                        || mgr.get_any_cpu_tile(fkey).is_some_and(|c| c.layers_vis_gen == layers_vis_gen)
                     {
                         any_resident = true;
                         break;
@@ -126,7 +126,7 @@ impl WorldGpu {
                 let stat_valid = stat.is_some_and(|(_, m)| mgr.is_tile_valid_at(fkey, m.validated_seq));
                 let dyn_valid = dynm.is_some_and(|(_, m)| mgr.is_tile_valid_at(fkey, m.validated_seq));
                 let gpu_stale = best_resident_meta(stat, dynm);
-                let cpu_any = mgr.get_any_cpu_tile(fkey);
+                let cpu_any = mgr.get_any_cpu_tile(fkey).filter(|c| c.layers_vis_gen == layers_vis_gen);
                 if stat_valid || dyn_valid {
                     resolved_count += 1;
                     min_seq = min_seq.min(cur_seq);
@@ -160,8 +160,8 @@ impl WorldGpu {
             }
             let full = resolved_count == quads.len();
             let valid_full = full && all_valid;
-            let rank = (valid_full, full, all_valid, min_seq, std::cmp::Reverse(f_lod));
-            let better = best_backdrop.as_ref().is_none_or(|b| rank > (b.valid_full, b.full, b.all_valid, b.min_seq, std::cmp::Reverse(b.lod)));
+            let rank = (valid_full, full, all_valid, std::cmp::Reverse(f_lod), min_seq);
+            let better = best_backdrop.as_ref().is_none_or(|b| rank > (b.valid_full, b.full, b.all_valid, std::cmp::Reverse(b.lod), b.min_seq));
             if better {
                 best_backdrop = Some(BackdropCandidate { valid_full, full, all_valid, min_seq, lod: f_lod, quads });
                 if valid_full {
@@ -181,7 +181,7 @@ impl WorldGpu {
                 let stat = self.atlas.peek_slot(fkey, false).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
                 let dynm = self.atlas.peek_slot(fkey, true).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen && !m.provisional);
                 let gpu_stale = best_resident_meta(stat, dynm);
-                let cpu_any = mgr.get_any_cpu_tile(fkey);
+                let cpu_any = mgr.get_any_cpu_tile(fkey).filter(|c| c.layers_vis_gen == layers_vis_gen);
                 if let Some((_, m)) = stat
                     && mgr.is_tile_valid_at(fkey, m.validated_seq)
                     && let Some((layer, _)) = self.atlas.get_slot(fkey, false, frame)
@@ -196,7 +196,7 @@ impl WorldGpu {
                     min_seq = min_seq.min(cur_seq);
                 } else if *static_uploads_used < self.budget.max_uploads_per_frame
                     && let Some(cpu) = mgr.get_valid_cpu_tile(fkey)
-                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::CoarseFallback, cpu.validated_seq, scope_gen, layers_vis_gen, frame)
+                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::CoarseFallback, cpu.validated_seq, scope_gen, cpu.layers_vis_gen, frame)
                 {
                     self.atlas.set_pending_assets(layer, cpu.pending_assets, assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
@@ -212,7 +212,7 @@ impl WorldGpu {
                     min_seq = min_seq.min(meta.validated_seq);
                 } else if *static_uploads_used < self.budget.max_uploads_per_frame
                     && let Some(cpu) = cpu_any
-                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::CoarseFallback, cpu.validated_seq, scope_gen, layers_vis_gen, frame)
+                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::CoarseFallback, cpu.validated_seq, scope_gen, cpu.layers_vis_gen, frame)
                 {
                     self.atlas.set_pending_assets(layer, cpu.pending_assets, assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
@@ -286,7 +286,7 @@ impl WorldGpu {
                     child_quads.push((rect, uv, layer));
                 } else if *static_uploads_used < self.budget.max_uploads_per_frame
                     && let Some(cpu) = mgr.get_valid_cpu_tile(fkey)
-                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::Static, cpu.validated_seq, scope_gen, layers_vis_gen, frame)
+                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::Static, cpu.validated_seq, scope_gen, cpu.layers_vis_gen, frame)
                 {
                     self.atlas.set_pending_assets(layer, cpu.pending_assets, assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
@@ -299,9 +299,9 @@ impl WorldGpu {
                     child_quads.push((rect, uv, layer));
                     all_valid = false;
                 } else if *static_uploads_used < self.budget.max_uploads_per_frame
-                    && let Some(cpu) = mgr.get_any_cpu_tile(fkey)
+                    && let Some(cpu) = mgr.get_any_cpu_tile(fkey).filter(|c| c.layers_vis_gen == layers_vis_gen)
                     && (backdrop_empty || (!backdrop_all_valid && cpu.validated_seq > backdrop_min_seq))
-                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::Static, cpu.validated_seq, scope_gen, layers_vis_gen, frame)
+                    && let Some(layer) = self.atlas.allocate(fkey, false, SlotKind::Static, cpu.validated_seq, scope_gen, cpu.layers_vis_gen, frame)
                 {
                     self.atlas.set_pending_assets(layer, cpu.pending_assets, assets_gen);
                     uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
@@ -348,7 +348,7 @@ fn tile_fallback_seq(mgr: &WorldTileManager, atlas: &TileAtlas, fkey: TileKey, s
     let stat = atlas.peek_slot(fkey, false).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen);
     let dynm = atlas.peek_slot(fkey, true).filter(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == layers_vis_gen && !m.provisional);
     let gpu = best_resident_meta(stat, dynm).map(|(_, m)| (mgr.is_tile_valid_at(fkey, m.validated_seq), m.validated_seq));
-    let cpu = mgr.get_any_cpu_tile(fkey).map(|c| (mgr.is_tile_valid_at(fkey, c.validated_seq), c.validated_seq));
+    let cpu = mgr.get_any_cpu_tile(fkey).filter(|c| c.layers_vis_gen == layers_vis_gen).map(|c| (mgr.is_tile_valid_at(fkey, c.validated_seq), c.validated_seq));
     match (gpu, cpu) {
         (Some(g), Some(c)) => {
             if c.0 && !g.0 {
@@ -368,54 +368,38 @@ fn tile_fallback_seq(mgr: &WorldTileManager, atlas: &TileAtlas, fkey: TileKey, s
 }
 
 pub(super) fn has_fresher_fallback(mgr: &WorldTileManager, atlas: &TileAtlas, target: TileKey, scope_gen: u64, layers_vis_gen: u64, stale_seq: u64) -> bool {
-    for step in [1u8, 2u8] {
-        let Some(child_lod) = target.lod.checked_sub(step) else {
-            continue;
-        };
-        let quads = fallback_quads(target, child_lod, 16);
+    let check_lod = |fallback_lod: u8, max_quads: usize| -> bool {
+        let quads = fallback_quads(target, fallback_lod, max_quads);
         if quads.is_empty() {
-            continue;
+            return false;
         }
         let mut any_strictly_fresher = false;
-        let mut all_covered = true;
         for &(fkey, _, _) in &quads {
             match tile_fallback_seq(mgr, atlas, fkey, scope_gen, layers_vis_gen) {
-                Some((valid, seq)) if valid || seq > stale_seq => {
+                Some((true, seq)) => {
                     if seq > stale_seq {
                         any_strictly_fresher = true;
                     }
                 }
-                _ => {
-                    all_covered = false;
-                    break;
-                }
+                _ => return false,
             }
         }
-        if all_covered && any_strictly_fresher {
+        any_strictly_fresher
+    };
+    for step in 1u8..=4u8 {
+        let Some(child_lod) = target.lod.checked_sub(step) else {
+            break;
+        };
+        if check_lod(child_lod, 256) {
             return true;
         }
     }
-    if let Some(parent_lod) = target.lod.checked_add(1).filter(|&l| l <= MAX_TILE_LOD) {
-        let quads = fallback_quads(target, parent_lod, 4);
-        if !quads.is_empty() {
-            let mut any_strictly_fresher = false;
-            let mut all_covered = true;
-            for &(fkey, _, _) in &quads {
-                match tile_fallback_seq(mgr, atlas, fkey, scope_gen, layers_vis_gen) {
-                    Some((valid, seq)) if valid || seq > stale_seq => {
-                        if seq > stale_seq {
-                            any_strictly_fresher = true;
-                        }
-                    }
-                    _ => {
-                        all_covered = false;
-                        break;
-                    }
-                }
-            }
-            if all_covered && any_strictly_fresher {
-                return true;
-            }
+    for step in 1u8..=4u8 {
+        let Some(parent_lod) = target.lod.checked_add(step).filter(|&l| l <= MAX_TILE_LOD) else {
+            break;
+        };
+        if check_lod(parent_lod, 4) {
+            return true;
         }
     }
     false

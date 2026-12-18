@@ -432,6 +432,9 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
                 for (hash, _, role) in patch.typed_assets() {
                     if let Some(bytes) = app.session.world_cached_patch_blob(canvas, hash) {
                         app.world_render.register_patch_asset_png(hash, patch.pixel_w, patch.pixel_h, role, &bytes);
+                        if role == scene::shared::PatchAssetRole::Gray8 {
+                            app.world_render.record_live_fill_overlay(canvas, &patch, &bytes);
+                        }
                     }
                 }
             }

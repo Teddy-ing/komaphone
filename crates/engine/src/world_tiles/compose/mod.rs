@@ -261,8 +261,18 @@ fn determine_focus_layer(params: &TileComposeParams<'_>, plan: &TilePlan) -> Opt
 
 fn compose_world_tile_inner(
     params: &TileComposeParams<'_>,
+    split_cache: Option<SplitCacheRef<'_>>,
+    prefer_cached_anim: bool,
+    resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
+) -> Result<TileComposeResult> {
+    compose_world_tile_with_focus(params, split_cache, prefer_cached_anim, None, resolve_media)
+}
+
+fn compose_world_tile_with_focus(
+    params: &TileComposeParams<'_>,
     mut split_cache: Option<SplitCacheRef<'_>>,
     prefer_cached_anim: bool,
+    focus_override: Option<u8>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
 ) -> Result<TileComposeResult> {
     if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -316,7 +326,7 @@ fn compose_world_tile_inner(
         }
         output
     } else if let Some(cache) = split_cache.as_mut() {
-        let focus = determine_focus_layer(params, &plan);
+        let focus = focus_override.or_else(|| determine_focus_layer(params, &plan));
         let out = compose_layers_with_split_cache(
             params,
             &plan,

@@ -139,11 +139,7 @@ impl WorldGpu {
             last_world_rev: 0,
             last_visible_objects: 0,
             last_total_objects: 0,
-            undo_barrier_target_seq: None,
-            undo_barrier_started_at: None,
-            #[cfg(test)]
-            undo_hold_elapsed_override: None,
-            held_undo_frames: 0,
+            stationary_vis_view: None,
             live_blend_handoff: BTreeMap::new(),
             pinned_overview_tiles: BTreeSet::new(),
             frame_counter: 0,
@@ -170,7 +166,6 @@ impl WorldGpu {
             self.targets = Some(Targets { size, output: OutputSurface { _texture: texture, view }, id });
             self.last_presented_view = None;
             self.held_review_frames = 0;
-            self.held_undo_frames = 0;
         }
         self.targets.as_ref().map(|t| t.id).ok_or_else(|| "Missing GPU world output surface".into())
     }

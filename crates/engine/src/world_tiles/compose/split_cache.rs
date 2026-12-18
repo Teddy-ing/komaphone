@@ -40,14 +40,6 @@ impl DynamicSplitCache {
         self.max_bytes
     }
 
-    pub(super) fn contains_key(&self, key: &SplitBandKey) -> bool {
-        self.entries.contains_key(key)
-    }
-
-    pub(super) fn has_latest_anim(&self, scope_gen: u64, tile: TileKey, static_sig: [u8; 32]) -> bool {
-        self.latest_anim.get(&(scope_gen, tile, static_sig)).is_some_and(|k| self.entries.contains_key(k))
-    }
-
     pub(super) fn get(&mut self, key: &SplitBandKey) -> Option<Arc<Vec<[f32; 4]>>> {
         let hit = self.entries.get(key).cloned()?;
         if let Some(pos) = self.order.iter().position(|k| k == key) {
@@ -132,7 +124,13 @@ impl SplitCacheRef<'_> {
         }
     }
 }
-pub(super) fn is_layer_prefix_warm(params: &TileComposeParams<'_>, layer_id: u8, lp: &LayerPlan, cache: &DynamicSplitCache) -> bool {
+fn probe_layer_prefix(
+    params: &TileComposeParams<'_>,
+    layer_id: u8,
+    lp: &LayerPlan,
+    cache: &mut DynamicSplitCache,
+    mut pin: Option<&mut DynamicSplitCache>,
+) -> bool {
     let accepted_end = lp.items.partition_point(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));
     let accepted_items = lp.items.get(..accepted_end).unwrap_or_default();
     if accepted_items.is_empty() {
@@ -144,19 +142,57 @@ pub(super) fn is_layer_prefix_warm(params: &TileComposeParams<'_>, layer_id: u8,
             tile: params.tile,
             band_hash: hash_layer_accepted_anim(params.index, layer_id, accepted_items, params.elapsed_ms),
         };
+        if let Some(buf) = cache.get(&exact_key) {
+            if let Some(dst) = pin.as_mut() {
+                dst.insert(exact_key, buf);
+            }
+            return true;
+        }
         let static_sig = hash_layer_accepted_static_sig(params.index, layer_id, accepted_items);
-        return cache.contains_key(&exact_key) || cache.has_latest_anim(params.scope_gen, params.tile, static_sig);
+        if let Some(buf) = cache.get_latest_anim(params.scope_gen, params.tile, static_sig) {
+            if let Some(dst) = pin.as_mut() {
+                let anim_key = cache.latest_anim.get(&(params.scope_gen, params.tile, static_sig)).cloned().unwrap_or(exact_key);
+                dst.insert_anim_accepted(static_sig, anim_key, buf);
+            }
+            return true;
+        }
+        return false;
     }
     let key0 = SplitBandKey { scope_gen: params.scope_gen, tile: params.tile, band_hash: hash_layer_static_run(params.index, layer_id, 0, accepted_items) };
-    cache.contains_key(&key0)
+    if let Some(buf) = cache.get(&key0) {
+        if let Some(dst) = pin.as_mut() {
+            dst.insert(key0, buf);
+        }
+        true
+    } else {
+        false
+    }
 }
 
-pub(super) fn is_band_group_warm(params: &TileComposeParams<'_>, plan: &TilePlan, band_tag: &[u8], layers: &[u8], cache: &DynamicSplitCache) -> bool {
+#[cfg(test)]
+pub(super) fn is_layer_prefix_warm(params: &TileComposeParams<'_>, layer_id: u8, lp: &LayerPlan, cache: &mut DynamicSplitCache) -> bool {
+    probe_layer_prefix(params, layer_id, lp, cache, None)
+}
+
+fn probe_band_group(
+    params: &TileComposeParams<'_>,
+    plan: &TilePlan,
+    band_tag: &[u8],
+    layers: &[u8],
+    cache: &mut DynamicSplitCache,
+    mut pin: Option<&mut DynamicSplitCache>,
+) -> bool {
     if layers.is_empty() {
         return true;
     }
     if layers.iter().any(|&l| plan.layers[usize::from(l)].has_preview) {
-        return layers.iter().all(|&l| is_layer_prefix_warm(params, l, &plan.layers[usize::from(l)], cache));
+        let mut all_warm = true;
+        for &l in layers {
+            if !probe_layer_prefix(params, l, &plan.layers[usize::from(l)], cache, pin.as_deref_mut()) {
+                all_warm = false;
+            }
+        }
+        return all_warm;
     }
     let has_anim = layers.iter().any(|&l| plan.layers[usize::from(l)].earliest_anim_rev.is_some());
     if has_anim {
@@ -165,30 +201,91 @@ pub(super) fn is_band_group_warm(params: &TileComposeParams<'_>, plan: &TilePlan
             tile: params.tile,
             band_hash: hash_layer_group(params.index, band_tag, params.hidden_layers, plan, layers, Some(params.elapsed_ms)),
         };
+        if let Some(buf) = cache.get(&exact_key) {
+            if let Some(dst) = pin.as_mut() {
+                dst.insert(exact_key, buf);
+            }
+            return true;
+        }
         let static_sig = hash_layer_group(params.index, band_tag, params.hidden_layers, plan, layers, None);
-        cache.contains_key(&exact_key) || cache.has_latest_anim(params.scope_gen, params.tile, static_sig)
+        if let Some(buf) = cache.get_latest_anim(params.scope_gen, params.tile, static_sig) {
+            if let Some(dst) = pin.as_mut() {
+                let anim_key = cache.latest_anim.get(&(params.scope_gen, params.tile, static_sig)).cloned().unwrap_or(exact_key);
+                dst.insert_anim_accepted(static_sig, anim_key, buf);
+            }
+            return true;
+        }
+        false
     } else {
         let key = SplitBandKey {
             scope_gen: params.scope_gen,
             tile: params.tile,
             band_hash: hash_layer_group(params.index, band_tag, params.hidden_layers, plan, layers, None),
         };
-        cache.contains_key(&key)
+        if let Some(buf) = cache.get(&key) {
+            if let Some(dst) = pin.as_mut() {
+                dst.insert(key, buf);
+            }
+            true
+        } else {
+            false
+        }
     }
 }
 
-pub(super) fn all_required_split_bands_warm(params: &TileComposeParams<'_>, plan: &TilePlan, focus_layer: Option<u8>, cache: &DynamicSplitCache) -> bool {
+#[cfg(test)]
+pub(super) fn is_band_group_warm(params: &TileComposeParams<'_>, plan: &TilePlan, band_tag: &[u8], layers: &[u8], cache: &mut DynamicSplitCache) -> bool {
+    probe_band_group(params, plan, band_tag, layers, cache, None)
+}
+
+/// Probe and LRU-refresh every warm split band required for `(params, plan, focus_layer)`.
+/// When all required bands are resident, returns a pinned local snapshot holding only `Arc`
+/// clones so the caller can release the shared cache mutex with zero TOCTOU eviction race.
+pub(super) fn take_warm_split_snapshot(
+    params: &TileComposeParams<'_>,
+    plan: &TilePlan,
+    focus_layer: Option<u8>,
+    cache: &mut DynamicSplitCache,
+) -> Option<DynamicSplitCache> {
+    let mut snapshot = DynamicSplitCache::new(usize::MAX);
+    let mut all_warm = true;
     let Some(focus) = focus_layer else {
-        return plan.active_order.iter().all(|&l| is_layer_prefix_warm(params, l, &plan.layers[usize::from(l)], cache));
+        for &l in &plan.active_order {
+            if !probe_layer_prefix(params, l, &plan.layers[usize::from(l)], cache, Some(&mut snapshot)) {
+                all_warm = false;
+            }
+        }
+        return all_warm.then_some(snapshot);
     };
     let (below, above) = split_order_around(&plan.active_order, &params.index.world().layer_order, focus);
-    if !is_band_group_warm(params, plan, b"below-band-v1:", &below, cache) {
-        return false;
+    if !probe_band_group(params, plan, b"below-band-v1:", &below, cache, Some(&mut snapshot)) {
+        all_warm = false;
     }
-    if !is_band_group_warm(params, plan, b"above-band-v1:", &above, cache) {
-        return false;
+    if !probe_band_group(params, plan, b"above-band-v1:", &above, cache, Some(&mut snapshot)) {
+        all_warm = false;
     }
-    if usize::from(focus) < LAYER_COUNT { is_layer_prefix_warm(params, focus, &plan.layers[usize::from(focus)], cache) } else { true }
+    if usize::from(focus) < LAYER_COUNT && !probe_layer_prefix(params, focus, &plan.layers[usize::from(focus)], cache, Some(&mut snapshot)) {
+        all_warm = false;
+    }
+    all_warm.then_some(snapshot)
+}
+
+#[cfg(test)]
+pub(super) fn all_required_split_bands_warm(params: &TileComposeParams<'_>, plan: &TilePlan, focus_layer: Option<u8>, cache: &mut DynamicSplitCache) -> bool {
+    let Some(focus) = focus_layer else {
+        let mut all_warm = true;
+        for &l in &plan.active_order {
+            if !is_layer_prefix_warm(params, l, &plan.layers[usize::from(l)], cache) {
+                all_warm = false;
+            }
+        }
+        return all_warm;
+    };
+    let (below, above) = split_order_around(&plan.active_order, &params.index.world().layer_order, focus);
+    let below_warm = is_band_group_warm(params, plan, b"below-band-v1:", &below, cache);
+    let above_warm = is_band_group_warm(params, plan, b"above-band-v1:", &above, cache);
+    let focus_warm = if usize::from(focus) < LAYER_COUNT { is_layer_prefix_warm(params, focus, &plan.layers[usize::from(focus)], cache) } else { true };
+    below_warm && above_warm && focus_warm
 }
 
 pub(super) fn split_order_around(active_order: &[u8], full_order: &[u8; LAYER_COUNT], focus: u8) -> (Vec<u8>, Vec<u8>) {

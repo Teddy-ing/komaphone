@@ -264,11 +264,17 @@ pub fn fallback_quads(target: TileKey, fallback_lod: u8, max_quads: usize) -> Ve
     out
 }
 
-/// Exact world-tick bounds visible in `view`, clamped to the valid world `extent()`.
-pub fn viewport_world_rect(view: &Viewport) -> Result<WorldRect> {
-    validate_view(view)?;
-    let c = center(&view.camera)?;
+fn viewport_world_rect_inner(view: &Viewport, allow_overview: bool) -> Result<WorldRect> {
+    if allow_overview {
+        crate::coordinates::validate_view_overview(view)?;
+    } else {
+        validate_view(view)?;
+    }
+    let c = if allow_overview { crate::coordinates::center_overview(&view.camera)? } else { center(&view.camera)? };
     let unit = local_unit(view.camera.region.depth)? as f64 / view.camera.zoom;
+    if !unit.is_finite() || unit <= 0.0 {
+        return Err(Error::Invalid("viewport scale"));
+    }
     let limit = extent()?;
     let hx = (f64::from(view.width) * 0.5 * unit).ceil().min(limit as f64) as i128;
     let hy = (f64::from(view.height) * 0.5 * unit).ceil().min(limit as f64) as i128;
@@ -278,6 +284,16 @@ pub fn viewport_world_rect(view: &Viewport) -> Result<WorldRect> {
         max_x: c.x.0.saturating_add(hx).min(limit - 1),
         max_y: c.y.0.saturating_add(hy).min(limit - 1),
     })
+}
+
+/// Exact world-tick bounds visible in `view`, clamped to the valid world `extent()`.
+pub fn viewport_world_rect(view: &Viewport) -> Result<WorldRect> {
+    viewport_world_rect_inner(view, false)
+}
+
+/// Thumbnail/overview-only world-tick bounds permitting depth-0 zoom below `MIN_ROOT_ZOOM`.
+pub fn viewport_world_rect_overview(view: &Viewport) -> Result<WorldRect> {
+    viewport_world_rect_inner(view, true)
 }
 
 /// Inclusive tile coordinate bounds `(tx0, tx1, ty0, ty1)` covering `rect` at `lod`.
@@ -329,8 +345,9 @@ pub fn select_target_lod(view: &Viewport, density: f32, max_visible_tiles: usize
         let log_tpp = tpp.log2();
         let prev_log = (pixel_ticks(prev) as f64).log2();
         let lod_log = (pixel_ticks(lod) as f64).log2();
+        let at_min_root = view.camera.region.depth == 0 && view.camera.zoom <= crate::coordinates::MIN_ROOT_ZOOM + 1e-6;
         if (prev == lod.saturating_add(1) && log_tpp >= prev_log - LOD_HYSTERESIS_OCTAVES)
-            || (lod == prev.saturating_add(1) && log_tpp <= lod_log + LOD_HYSTERESIS_OCTAVES)
+            || (!at_min_root && lod == prev.saturating_add(1) && log_tpp <= lod_log + LOD_HYSTERESIS_OCTAVES)
         {
             lod = prev;
         }
@@ -371,10 +388,13 @@ pub fn visible_tiles(view: &Viewport, lod: u8, max_tiles: usize) -> Result<Vec<T
     Ok(out)
 }
 
-/// Project any `WorldRect` into logical screen pixels `[x0, y0, x1, y1]`.
-pub fn world_rect_to_screen(rect: WorldRect, view: &Viewport) -> Result<[f32; 4]> {
-    validate_view(view)?;
-    let c = center(&view.camera)?;
+fn world_rect_to_screen_inner(rect: WorldRect, view: &Viewport, allow_overview: bool) -> Result<[f32; 4]> {
+    if allow_overview {
+        crate::coordinates::validate_view_overview(view)?;
+    } else {
+        validate_view(view)?;
+    }
+    let c = if allow_overview { crate::coordinates::center_overview(&view.camera)? } else { center(&view.camera)? };
     let scale = view.camera.zoom / local_unit(view.camera.region.depth)? as f64;
     let half_w = f64::from(view.width) * 0.5;
     let half_h = f64::from(view.height) * 0.5;
@@ -383,6 +403,16 @@ pub fn world_rect_to_screen(rect: WorldRect, view: &Viewport) -> Result<[f32; 4]
     let x1 = (rect.max_x - c.x.0) as f64 * scale + half_w;
     let y1 = (rect.max_y - c.y.0) as f64 * scale + half_h;
     Ok([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+}
+
+/// Project any `WorldRect` into logical screen pixels `[x0, y0, x1, y1]`.
+pub fn world_rect_to_screen(rect: WorldRect, view: &Viewport) -> Result<[f32; 4]> {
+    world_rect_to_screen_inner(rect, view, false)
+}
+
+/// Thumbnail/overview-only `WorldRect` projection permitting depth-0 zoom below `MIN_ROOT_ZOOM`.
+pub fn world_rect_to_screen_overview(rect: WorldRect, view: &Viewport) -> Result<[f32; 4]> {
+    world_rect_to_screen_inner(rect, view, true)
 }
 
 /// Project a tile's logical `[0, 256]` rectangle into logical screen pixels `[x0, y0, x1, y1]`.
@@ -525,5 +555,41 @@ mod tests {
         assert_eq!(a.logical_rect().max_x, 0);
         assert!(a.physical_rect().max_x > b.logical_rect().min_x);
         assert!(b.physical_rect().min_x < a.logical_rect().max_x);
+    }
+
+    #[test]
+    fn min_root_zoom_bypasses_upward_lod_hysteresis_trap() {
+        let cam_one = coordinates::target(cid(), Point::default(), 0, 1.0).unwrap();
+        let view_one = Viewport { camera: cam_one, width: 512, height: 512 };
+        let lod_one = select_target_lod(&view_one, 1.0, MAX_VISIBLE_TILES_DESKTOP, None).unwrap();
+
+        let cam_half = coordinates::target(cid(), Point::default(), 0, coordinates::MIN_ROOT_ZOOM).unwrap();
+        let view_half = Viewport { camera: cam_half, width: 512, height: 512 };
+        let lod_half_cold = select_target_lod(&view_half, 1.0, MAX_VISIBLE_TILES_DESKTOP, None).unwrap();
+        let lod_half_from_one = select_target_lod(&view_half, 1.0, MAX_VISIBLE_TILES_DESKTOP, Some(lod_one)).unwrap();
+        assert_eq!(lod_half_cold, lod_one + 1);
+        assert_eq!(lod_half_from_one, lod_half_cold, "MIN_ROOT_ZOOM must drop cleanly to coarser LOD without hysteresis trap");
+
+        // Slightly above MIN_ROOT_ZOOM at a deeper level still preserves upward hysteresis.
+        let cam_deep_one = coordinates::target(cid(), Point::default(), 2, 1.0).unwrap();
+        let view_deep_one = Viewport { camera: cam_deep_one, width: 512, height: 512 };
+        let lod_deep = select_target_lod(&view_deep_one, 1.0, MAX_VISIBLE_TILES_DESKTOP, None).unwrap();
+        let cam_deep_half = coordinates::target(cid(), Point::default(), 2, 1.0 / 2.0_f64.powf(0.05)).unwrap();
+        let view_deep_half = Viewport { camera: cam_deep_half, width: 512, height: 512 };
+        assert_eq!(select_target_lod(&view_deep_half, 1.0, MAX_VISIBLE_TILES_DESKTOP, Some(lod_deep)).unwrap(), lod_deep);
+    }
+
+    #[test]
+    fn overview_helpers_allow_zoom_below_min_root_while_strict_validation_rejects() {
+        let cam = coordinates::target_overview(cid(), Point::default(), 0, 0.01).unwrap();
+        assert!(cam.zoom < coordinates::MIN_ROOT_ZOOM);
+        assert!(coordinates::validate_camera(&cam).is_err());
+        assert!(coordinates::validate_camera_overview(&cam).is_ok());
+        let view = Viewport { camera: cam, width: 160, height: 100 };
+        assert!(viewport_world_rect(&view).is_err());
+        let rect = viewport_world_rect_overview(&view).unwrap();
+        assert!(rect.max_x > rect.min_x && rect.max_y > rect.min_y);
+        let screen = world_rect_to_screen_overview(rect, &view).unwrap();
+        assert!(screen[2] > screen[0] && screen[3] > screen[1]);
     }
 }

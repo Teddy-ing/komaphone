@@ -2,20 +2,71 @@ use super::{PhotocraftApp, Rect, Tokens, Viewport, scene};
 use photocraft_engine::{
     scene::{
         shared::{
-            Edit, PatchAssetRole, SharedStroke, WorldState,
+            Edit, PatchAssetRole, PatchId, PatchKind, RasterPatch, SharedStroke, WorldState,
             media::{AssetHash, MediaFrame},
         },
-        spatial::{WorldRect, select_target_lod, visible_tiles},
+        spatial::{
+            TileKey, WorldRect, patch_world_rect, select_target_lod, stroke_world_rect, tile_bounds_for_rect, tile_count_for_rect, viewport_world_rect,
+            visible_tiles, world_rect_to_screen,
+        },
     },
     world_blender::{AsyncWorldBlender, LiveBlendSnapshot},
     world_brush::LiveTileBrush,
     world_media::{WorldRenderer, decode_frame},
-    world_tiles::{GrayFrame, RgbaFrame, ScopeKey, TileBudget, WorldTileManager},
+    world_tiles::{GrayFrame, RgbaFrame, ScopeKey, TileBudget, WorldTileManager, decode_patch_gray8_png},
 };
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+const MAX_LIVE_FILL_OVERLAYS: usize = 16;
+const LIVE_FILL_OVERLAY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const CAMERA_JUMP_THRESHOLD_PX: f64 = 100.0;
+const MAX_CAMERA_JUMP_EVENTS: usize = 32;
+const CAMERA_JUMP_LOG_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct LiveFillOverlay {
+    canvas: scene::CanvasId,
+    scope_gen: u64,
+    patch_id: PatchId,
+    layer: u8,
+    world_rect: WorldRect,
+    pixel_w: u32,
+    pixel_h: u32,
+    rgba: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
+    created_at: web_time::Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CameraJumpEvent {
+    pub(super) dx_px: f64,
+    pub(super) dy_px: f64,
+    pub(super) prev_depth: u8,
+    pub(super) prev_zoom: f64,
+    pub(super) cur_depth: u8,
+    pub(super) cur_zoom: f64,
+    pub(super) preparing: bool,
+    pub(super) can_render_current: bool,
+    pub(super) pending_edits: usize,
+    pub(super) rendered_rev: Option<u64>,
+    pub(super) hint: &'static str,
+}
+
+pub(super) fn measure_camera_jump_px(prev: &scene::Camera, cur: &scene::Camera) -> Option<[f64; 2]> {
+    let prev_c = scene::coordinates::center(prev).ok()?;
+    let cur_c = scene::coordinates::center(cur).ok()?;
+    let unit = scene::coordinates::local_unit(cur.region.depth).ok()? as f64;
+    if !unit.is_finite() || unit <= 0.0 || !cur.zoom.is_finite() || cur.zoom <= 0.0 {
+        return None;
+    }
+    let scale = cur.zoom / unit;
+    let dx = (cur_c.x.0 - prev_c.x.0) as f64 * scale;
+    let dy = (cur_c.y.0 - prev_c.y.0) as f64 * scale;
+    (dx.is_finite() && dy.is_finite()).then_some([dx, dy])
+}
 
 static NEXT_LIVE_BLEND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -74,6 +125,12 @@ pub struct Presentation {
     live_tile: Option<Box<(scene::StrokeId, LiveTileBrush)>>,
     pub(super) live_blender: Option<Box<ActiveBlender>>,
     smoothing_string: Option<([f64; 2], [f64; 2])>,
+    last_view_lod: Option<(Viewport, u8)>,
+    live_fill_overlays: Vec<LiveFillOverlay>,
+    last_telemetry_camera: Option<(u64, scene::CanvasId, scene::Camera, [u32; 2], bool)>,
+    camera_jump_events: VecDeque<CameraJumpEvent>,
+    last_camera_jump_log: Option<web_time::Instant>,
+    camera_jump_log_count: u64,
     pending_dirty_rects: Option<Option<Vec<WorldRect>>>,
     pub render_ms: f64,
     pub preparing: bool,
@@ -98,6 +155,183 @@ impl Presentation {
         self.renderer.as_ref().is_some_and(|r| r.world().canvas == canvas && r.world().strokes.contains_key(&id))
     }
 
+    pub(super) fn rect_tiles_valid_in_view(&self, canvas: scene::CanvasId, target_rect: WorldRect) -> bool {
+        let (Some(mgr), Some((view, lod))) = (self.tile_manager.as_ref(), self.last_view_lod.as_ref()) else {
+            return true;
+        };
+        if view.camera.canvas != canvas {
+            return true;
+        }
+        let Ok(vrect) = viewport_world_rect(view) else {
+            return true;
+        };
+        let Some(clipped) = vrect.intersection(&target_rect) else {
+            return true;
+        };
+        if tile_count_for_rect(clipped, *lod) > 256 {
+            return true;
+        }
+        let (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(clipped, *lod);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if !mgr.has_valid_cpu_tile(TileKey { lod: *lod, tx, ty }) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn stroke_tiles_rendered(&self, canvas: scene::CanvasId, id: scene::StrokeId) -> bool {
+        let Some(r) = self.renderer.as_ref() else {
+            return false;
+        };
+        if r.world().canvas != canvas {
+            return false;
+        }
+        let Some(shared) = r.world().strokes.get(&id) else {
+            return false;
+        };
+        if !shared.visible {
+            return true;
+        }
+        let Ok(srect) = stroke_world_rect(&shared.stroke) else {
+            return true;
+        };
+        self.rect_tiles_valid_in_view(canvas, srect)
+    }
+
+    pub(super) fn record_live_fill_overlay(&mut self, canvas: scene::CanvasId, patch: &RasterPatch, mask_png: &[u8]) {
+        let PatchKind::Fill { color, .. } = patch.kind else {
+            return;
+        };
+        let Ok(world_rect) = patch_world_rect(patch) else {
+            return;
+        };
+        let Ok(mask) = decode_patch_gray8_png(mask_png, patch.pixel_w, patch.pixel_h) else {
+            return;
+        };
+        let r = (color.rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let g = (color.rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let b = (color.rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let a_f = color.rgba[3].clamp(0.0, 1.0);
+        let mut rgba = Vec::with_capacity(mask.gray.len().saturating_mul(4));
+        for &m in &mask.gray {
+            let alpha = (f32::from(m) * a_f).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, alpha]);
+        }
+        let scope_gen = self.tile_manager_scope_gen();
+        self.live_fill_overlays.retain(|o| !(o.canvas == canvas && o.patch_id == patch.id));
+        while self.live_fill_overlays.len() >= MAX_LIVE_FILL_OVERLAYS {
+            self.live_fill_overlays.remove(0);
+        }
+        self.live_fill_overlays.push(LiveFillOverlay {
+            canvas,
+            scope_gen,
+            patch_id: patch.id,
+            layer: patch.layer,
+            world_rect,
+            pixel_w: patch.pixel_w,
+            pixel_h: patch.pixel_h,
+            rgba,
+            texture: None,
+            created_at: web_time::Instant::now(),
+        });
+    }
+
+    pub(super) fn prune_live_fill_overlays(&mut self, canvas: scene::CanvasId, active_display: Option<&WorldState>, in_review: bool) {
+        if self.live_fill_overlays.is_empty() {
+            return;
+        }
+        if in_review {
+            self.live_fill_overlays.clear();
+            return;
+        }
+        let cur_scope_gen = self.tile_manager_scope_gen();
+        let now = web_time::Instant::now();
+        let pending_tiles = self.stats.pending_tiles;
+        let mut keep = Vec::with_capacity(self.live_fill_overlays.len());
+        for entry in std::mem::take(&mut self.live_fill_overlays) {
+            if entry.canvas != canvas
+                || (entry.scope_gen != 0 && cur_scope_gen != 0 && entry.scope_gen != cur_scope_gen)
+                || now.saturating_duration_since(entry.created_at) >= LIVE_FILL_OVERLAY_TTL
+            {
+                continue;
+            }
+            if active_display.is_some_and(|d| d.patches.get(&entry.patch_id).is_some_and(|p| !p.visible)) {
+                continue;
+            }
+            let rendered_in_scene = self.renderer.as_ref().is_some_and(|r| r.world().canvas == canvas && r.world().patches.contains_key(&entry.patch_id));
+            if rendered_in_scene && pending_tiles == 0 && self.rect_tiles_valid_in_view(canvas, entry.world_rect) {
+                continue;
+            }
+            keep.push(entry);
+        }
+        self.live_fill_overlays = keep;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe_camera_telemetry(
+        &mut self,
+        activation: u64,
+        canvas: scene::CanvasId,
+        view: &Viewport,
+        in_review: bool,
+        expected_move: bool,
+        pending_edits: usize,
+        hint: &'static str,
+    ) {
+        let dims = [view.width, view.height];
+        if let Some((prev_act, prev_canvas, prev_cam, prev_dims, prev_review)) = &self.last_telemetry_camera
+            && *prev_act == activation
+            && *prev_canvas == canvas
+            && *prev_dims == dims
+            && *prev_review == in_review
+            && !expected_move
+            && let Some([dx_px, dy_px]) = measure_camera_jump_px(prev_cam, &view.camera)
+            && (dx_px.abs() > CAMERA_JUMP_THRESHOLD_PX || dy_px.abs() > CAMERA_JUMP_THRESHOLD_PX)
+        {
+            while self.camera_jump_events.len() >= MAX_CAMERA_JUMP_EVENTS {
+                self.camera_jump_events.pop_front();
+            }
+            let event = CameraJumpEvent {
+                dx_px,
+                dy_px,
+                prev_depth: prev_cam.region.depth,
+                prev_zoom: prev_cam.zoom,
+                cur_depth: view.camera.region.depth,
+                cur_zoom: view.camera.zoom,
+                preparing: self.preparing,
+                can_render_current: self.can_render_current,
+                pending_edits,
+                rendered_rev: self.rendered_revision,
+                hint,
+            };
+            let now = web_time::Instant::now();
+            if self.last_camera_jump_log.is_none_or(|t| now.saturating_duration_since(t) >= CAMERA_JUMP_LOG_COOLDOWN) {
+                self.last_camera_jump_log = Some(now);
+                self.camera_jump_log_count = self.camera_jump_log_count.saturating_add(1);
+                eprintln!(
+                    "komaphone unexpected camera jump: dx={:.1}px dy={:.1}px d{}@{:.3} -> d{}@{:.3} preparing={} can_render={} pending={} rev={:?} hint={} (total_logs={})",
+                    event.dx_px,
+                    event.dy_px,
+                    event.prev_depth,
+                    event.prev_zoom,
+                    event.cur_depth,
+                    event.cur_zoom,
+                    event.preparing,
+                    event.can_render_current,
+                    event.pending_edits,
+                    event.rendered_rev,
+                    event.hint,
+                    self.camera_jump_log_count
+                );
+            }
+            self.camera_jump_events.push_back(event);
+        }
+        self.last_telemetry_camera = Some((activation, canvas, view.camera.clone(), dims, in_review));
+    }
+
     pub(super) fn current_index_for(&self, display: &WorldState) -> Option<Arc<photocraft_engine::world_tiles::WorldSceneIndex>> {
         self.renderer
             .as_ref()
@@ -118,7 +352,9 @@ impl Presentation {
     }
 
     pub(super) fn register_patch_asset_png(&mut self, hash: AssetHash, pixel_w: u32, pixel_h: u32, role: PatchAssetRole, png_bytes: &[u8]) {
-        if let Some(mgr) = self.tile_manager.as_mut() {
+        if let Some(mgr) = self.tile_manager.as_mut()
+            && !mgr.is_decode_failed(&hash)
+        {
             let _ = mgr.register_patch_png(hash, pixel_w, pixel_h, role, png_bytes);
         }
     }
@@ -144,7 +380,14 @@ impl Presentation {
     }
 
     pub(crate) fn shows_preparing_overlay(&self) -> bool {
-        self.preparing && (!self.can_render_current || self.preparing_since.is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(300)))
+        if !self.preparing {
+            return false;
+        }
+        // EW-20: never flash the "Preparing…" pill during Live drawing when a valid canvas is already renderable.
+        if self.can_render_current && self.key.as_ref().is_some_and(|k| matches!(k.revision, Revision::Live { .. })) {
+            return false;
+        }
+        !self.can_render_current || self.preparing_since.is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(300))
     }
 
     #[cfg(test)]
@@ -170,9 +413,7 @@ impl Presentation {
             }
             if completed.key == *wanted || completed.key.may_show_before(wanted) {
                 self.preparing = completed.key != *wanted;
-                if !self.preparing {
-                    self.preparing_since = None;
-                }
+                self.preparing_since = self.preparing.then(web_time::Instant::now);
                 match completed.result {
                     Ok(renderer) => {
                         self.install_with_dirty(renderer, completed.key, completed.dirty_rects);
@@ -191,7 +432,29 @@ impl Presentation {
 
     fn request_if_needed(&mut self, wanted: &Key, source: impl FnOnce() -> Arc<WorldState>) -> Result<(), String> {
         if self.key.as_ref() != Some(wanted) {
-            self.worker.as_ref().ok_or_else(|| "Canvas preparation worker unavailable".to_owned())?.request(wanted.clone(), source())?;
+            // EW-20: skip re-queueing the preparation worker on pure `canonical`/`pending` ACK bumps
+            // when the rendered live `display` revision and history prefix are identical.
+            let payload = if !self.preparing
+                && let (Some(ready), Some(renderer)) = (self.ready.as_ref(), self.renderer.as_ref())
+                && ready.scope == wanted.scope
+                && let (Revision::Live { display: old_disp, pending: old_pending, .. }, Revision::Live { display: new_disp, .. }) =
+                    (&ready.revision, &wanted.revision)
+                && old_disp == new_disp
+            {
+                let candidate = source();
+                if preparation::same_history_prefix(renderer.world(), &candidate, *new_disp, *old_pending) {
+                    self.key = Some(wanted.clone());
+                    self.ready = Some(wanted.clone());
+                    self.prepare_error = None;
+                    self.preparing = false;
+                    self.preparing_since = None;
+                    return Ok(());
+                }
+                candidate
+            } else {
+                source()
+            };
+            self.worker.as_ref().ok_or_else(|| "Canvas preparation worker unavailable".to_owned())?.request(wanted.clone(), payload)?;
             self.key = Some(wanted.clone());
             self.prepare_error = None;
             self.preparing = true;
@@ -246,7 +509,7 @@ impl Presentation {
                     && edit_seq != 0
                     && let Some(gpu) = self.gpu.as_mut()
                 {
-                    gpu.begin_undo_barrier(edit_seq);
+                    gpu.clear_live_blend_handoff();
                 }
             } else {
                 self.pending_dirty_rects = None;
@@ -359,12 +622,19 @@ pub(super) fn sample_visible_pixel(app: &mut PhotocraftApp, view: &Viewport, scr
     Ok([r, g, b, 1.0])
 }
 
-pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport) {
+pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport, camera_changed_by_input: bool) {
     prune(app);
     let mut presentation = std::mem::take(&mut app.world_render);
+    let (in_review, pending_edits) =
+        app.session.worlds.active.as_ref().map_or((false, 0), |a| (a.viewer.review.as_ref().is_some_and(|r| r.interval.is_some()), a.pending));
+    let expected_move =
+        camera_changed_by_input || app.ui.world.pan.is_some() || app.session.worlds.flight.is_some() || app.session.worlds.tour_playback.is_some();
+    presentation.observe_camera_telemetry(app.session.worlds.activation, view.camera.canvas, view, in_review, expected_move, pending_edits, "render::paint");
     let start = web_time::Instant::now();
     let result = paint_inner(app, ui, rect, view, &mut presentation);
     presentation.render_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let active_display = app.session.worlds.active.as_ref().filter(|a| a.info.canvas == view.camera.canvas).map(|a| Arc::clone(&a.display));
+    presentation.prune_live_fill_overlays(view.camera.canvas, active_display.as_deref(), in_review);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
     match result {
@@ -382,12 +652,41 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
             }
         }
     }
-    paint_overlays(app, ui, &painter, rect, view, &presentation);
+    paint_overlays(app, ui, &painter, rect, view, &mut presentation);
     app.world_render = presentation;
 }
 
-fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, view: &Viewport, presentation: &Presentation) {
+fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, view: &Viewport, presentation: &mut Presentation) {
     let tokens = Tokens::get(ui.ctx());
+    if !presentation.live_fill_overlays.is_empty()
+        && let Some(active) = app.session.worlds.active.as_ref()
+        && active.info.canvas == view.camera.canvas
+        && active.viewer.review.as_ref().is_none_or(|review| review.interval.is_none())
+    {
+        for entry in &mut presentation.live_fill_overlays {
+            if entry.canvas != view.camera.canvas || (active.viewer.hidden_layers & (1u8 << entry.layer)) != 0 {
+                continue;
+            }
+            let layer_opacity = active.display.layers.get(usize::from(entry.layer)).map_or(1.0, |l| l.opacity.clamp(0.0, 1.0));
+            if layer_opacity <= 0.0 {
+                continue;
+            }
+            let Ok([x0, y0, x1, y1]) = world_rect_to_screen(entry.world_rect, view) else {
+                continue;
+            };
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let tex = entry.texture.get_or_insert_with(|| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([entry.pixel_w as usize, entry.pixel_h as usize], &entry.rgba);
+                ui.ctx().load_texture(format!("world-live-fill-{}", entry.patch_id.as_str()), img, egui::TextureOptions::LINEAR)
+            });
+            let screen_rect = Rect::from_min_max(rect.min + egui::vec2(x0, y0), rect.min + egui::vec2(x1, y1));
+            let tint = egui::Color32::from_white_alpha((layer_opacity * 255.0).round() as u8);
+            painter.image(tex.id(), screen_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
+        }
+        ui.ctx().request_repaint();
+    }
     if let Some(active) = app.session.worlds.active.as_ref()
         && active.viewer.review.as_ref().is_some_and(|review| review.interval.is_some())
         && let Some(stroke) = app.ui.world.highlights.stroke.and_then(|id| active.canonical.strokes.get(&id))
@@ -523,6 +822,11 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.live_blender = None;
     *blender_active = false;
     p.smoothing_string = None;
+    p.last_view_lod = None;
+    p.live_fill_overlays.clear();
+    p.last_telemetry_camera = None;
+    p.camera_jump_events.clear();
+    p.last_camera_jump_log = None;
     p.ready = None;
     p.rendered_revision = None;
     p.preparing_since = None;
@@ -577,10 +881,12 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         }
         return Ok(None);
     }
+    let source_world = if cursor.is_some() { Arc::clone(&active.canonical) } else { Arc::clone(&active.display) };
     // Always drain completed worker results BEFORE computing/issuing the next request so
     // unconsumed dirty rects are merged and absorbed in order.
     p.poll_worker(&key);
-    p.request_if_needed(&key, || if cursor.is_some() { Arc::clone(&active.canonical) } else { Arc::clone(&active.display) })?;
+    app.session.worlds.prune_rendered_peer_previews(|c, id| p.rendered_scene_contains_stroke(c, id));
+    p.request_if_needed(&key, || Arc::clone(&source_world))?;
     if let Some(error) = &p.prepare_error {
         return Err(error.clone());
     }
@@ -632,10 +938,13 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         }
         if let Some(mgr) = p.tile_manager.as_mut()
             && !mgr.has_media_frame(&frame.hash)
+            && !mgr.is_decode_failed(&frame.hash)
             && let Ok(Some(bytes)) = app.session.worlds.assets.bytes(frame)
-            && let Ok(decoded) = decode_frame(frame, &bytes)
         {
-            mgr.register_media_frame(frame.hash, Arc::new(RgbaFrame::from(decoded)));
+            match decode_frame(frame, &bytes) {
+                Ok(decoded) => mgr.register_media_frame(frame.hash, Arc::new(RgbaFrame::from(decoded))),
+                Err(err) => mgr.record_decode_failure(frame.hash, "media frame", &err.to_string()),
+            }
         }
     }
 
@@ -646,6 +955,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         Some(gpu) => gpu.target_lod(view, density)?,
         None => select_target_lod(view, density, budget.max_visible_tiles, None).map_err(|e| e.to_string())?,
     };
+    p.last_view_lod = Some((view.clone(), target_lod));
 
     p.smoothing_string = None;
     if let Some((draft_id, drawing, draft_stroke)) = local_brush_draft {
@@ -707,8 +1017,10 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         let Some(bytes) = app.session.worlds.assets.bytes(frame)? else {
             return Ok(None);
         };
-        let decoded = decode_frame(frame, &bytes)?;
-        Ok(Some(Arc::new(RgbaFrame::from(decoded))))
+        match decode_frame(frame, &bytes) {
+            Ok(decoded) => Ok(Some(Arc::new(RgbaFrame::from(decoded)))),
+            Err(_) => Ok(None),
+        }
     };
 
     let texture = if let Some(gpu) = p.gpu.as_mut() {
@@ -777,8 +1089,6 @@ pub(super) fn collect_previews(
     if in_review {
         return (previews, local_brush_draft);
     }
-    let active = app.session.worlds.active.as_ref().filter(|a| a.info.canvas == view.camera.canvas);
-    let is_committed = |id: &scene::StrokeId| active.is_some_and(|a| a.display.strokes.contains_key(id) || a.canonical.strokes.contains_key(id));
     let is_rendered = |id: &scene::StrokeId| rendered_world.is_some_and(|w| w.canvas == view.camera.canvas && w.strokes.contains_key(id));
     let local_draft_id = app
         .ui
@@ -795,7 +1105,7 @@ pub(super) fn collect_previews(
         if let Some(style) = &peer.stroke
             && !peer.preview.is_empty()
             && local_draft_id != Some(style.id)
-            && !is_committed(&style.id)
+            && !is_rendered(&style.id)
             && seen_ids.insert(style.id)
         {
             previews.push(SharedStroke {
@@ -827,7 +1137,7 @@ pub(super) fn collect_previews(
             || app.session.worlds.account.as_ref().is_some_and(|a| a.device == *device)
             || now.saturating_duration_since(retained.last_seen) >= std::time::Duration::from_secs(5)
             || local_draft_id == Some(*stroke_id)
-            || is_committed(stroke_id)
+            || is_rendered(stroke_id)
             || !seen_ids.insert(*stroke_id)
         {
             continue;
@@ -1120,4 +1430,89 @@ fn present_cpu_fallback(
         ..Default::default()
     };
     Ok(tex)
+}
+
+#[cfg(test)]
+mod b8_render_tests {
+    use super::*;
+    use photocraft_engine::scene::{OwnerId, Point, Srgba, Wide, coordinates, shared::DeviceId};
+    use photocraft_engine::world_flood_fill::build_fill_patch;
+    use photocraft_engine::worlds::Account;
+
+    fn test_scope() -> (scene::CanvasId, OwnerId, Scope) {
+        let canvas = scene::CanvasId::new(&"1".repeat(32)).unwrap();
+        let profile = OwnerId::new(&"2".repeat(32)).unwrap();
+        let device = DeviceId::new(&"3".repeat(32)).unwrap();
+        let account = Account { endpoint: "https://example.invalid".into(), profile, device };
+        (canvas, profile, Scope { activation: 1, account, canvas })
+    }
+
+    #[test]
+    fn ew20_preparing_overlay_suppressed_on_live_renderable_and_skips_requeue_on_identical_display() {
+        let (canvas, profile, scope) = test_scope();
+        let world = Arc::new(WorldState::new(canvas, profile, "EW20".into()).unwrap());
+        let renderer = WorldRenderer::new(&world).unwrap();
+        let mut p = Presentation::default();
+        let live_key = Key { scope: scope.clone(), revision: Revision::Live { canonical: 0, display: 0, pending: 0 } };
+        p.install(renderer, live_key.clone());
+        p.key = Some(live_key);
+        p.can_render_current = true;
+        p.preparing = true;
+        p.preparing_since = Some(web_time::Instant::now() - std::time::Duration::from_secs(2));
+        assert!(!p.shows_preparing_overlay(), "Live mode with can_render_current must suppress Preparing overlay");
+
+        p.can_render_current = false;
+        assert!(p.shows_preparing_overlay(), "Live mode without renderable frame still shows Preparing overlay");
+
+        p.key = Some(Key { scope: scope.clone(), revision: Revision::Review { end: 5, position: 2 } });
+        p.can_render_current = true;
+        assert!(p.shows_preparing_overlay(), "Review mode past 300 ms keeps Preparing overlay");
+
+        // Pure canonical/pending change with identical display skips worker request (even with worker = None!).
+        p.key = Some(Key { scope: scope.clone(), revision: Revision::Live { canonical: 0, display: 0, pending: 1 } });
+        p.ready = Some(Key { scope: scope.clone(), revision: Revision::Live { canonical: 0, display: 0, pending: 0 } });
+        p.preparing = false;
+        let acked = Key { scope, revision: Revision::Live { canonical: 0, display: 0, pending: 0 } };
+        p.request_if_needed(&acked, || Arc::clone(&world)).expect("identical display must skip worker queueing");
+        assert!(!p.preparing);
+        assert_eq!(p.key.as_ref(), Some(&acked));
+    }
+
+    #[test]
+    fn live_fill_overlay_records_and_prunes_on_undo_and_review() {
+        let (canvas, profile, _) = test_scope();
+        let view = Viewport { camera: coordinates::home(canvas), width: 32, height: 32 };
+        let pid = PatchId::new(&"9".repeat(32)).unwrap();
+        let mask = vec![255u8; 4 * 4];
+        let (patch, blobs) = build_fill_patch(pid, canvas, profile, 0, Srgba { rgba: [0.0, 0.5, 1.0, 1.0] }, &view, [0, 0], [4, 4, 8, 8], &mask).unwrap();
+        let mut p = Presentation::default();
+        p.record_live_fill_overlay(canvas, &patch, &blobs[0].1);
+        assert_eq!(p.live_fill_overlays.len(), 1);
+        p.prune_live_fill_overlays(canvas, None, false);
+        assert_eq!(p.live_fill_overlays.len(), 1);
+        p.prune_live_fill_overlays(canvas, None, true);
+        assert!(p.live_fill_overlays.is_empty(), "entering review mode must clear live fill overlays");
+    }
+
+    #[test]
+    fn camera_jump_telemetry_detects_gt_100px_unexpected_and_bounds_events_and_logs() {
+        let (canvas, _, _) = test_scope();
+        let unit = coordinates::local_unit(0).unwrap();
+        let view_at =
+            |x: i128| Viewport { camera: coordinates::target(canvas, Point { x: Wide(x * unit), y: Wide(0) }, 0, 1.0).unwrap(), width: 800, height: 600 };
+        let mut p = Presentation::default();
+        p.observe_camera_telemetry(1, canvas, &view_at(0), false, false, 0, "t");
+        // Small move <= 100 px ignored.
+        p.observe_camera_telemetry(1, canvas, &view_at(80), false, false, 0, "t");
+        assert!(p.camera_jump_events.is_empty());
+        // Large expected move ignored.
+        p.observe_camera_telemetry(1, canvas, &view_at(500), false, true, 0, "t");
+        assert!(p.camera_jump_events.is_empty());
+        // Many unexpected large jumps are bounded at MAX_CAMERA_JUMP_EVENTS and log at most once per cooldown.
+        for i in 1..=(MAX_CAMERA_JUMP_EVENTS as i128 + 10) {
+            p.observe_camera_telemetry(1, canvas, &view_at(500 + i * 250), false, false, 2, "t");
+        }
+        assert_eq!(p.camera_jump_events.len(), MAX_CAMERA_JUMP_EVENTS);
+        assert_eq!(p.camera_jump_log_count, 1, "log cooldown must prevent spamming on rapid jumps");
+    }
 }

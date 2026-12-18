@@ -347,6 +347,7 @@ impl Default for WorldUi {
 struct RetainedVisualDraft {
     scope_gen: u64,
     draft: Box<Draft>,
+    retained_at: web_time::Instant,
 }
 #[derive(Clone, Debug, PartialEq)]
 struct Draft {
@@ -940,14 +941,18 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         if app.session.worlds.durable_strokes.contains(&(canvas, draft.id)) || in_display {
             if let Some(taken) = app.ui.world.draft.take() {
                 #[cfg(not(target_arch = "wasm32"))]
-                let rendered = app.world_render.rendered_scene_contains_stroke(canvas, taken.id);
+                let rendered = app.world_render.stroke_tiles_rendered(canvas, taken.id);
                 #[cfg(target_arch = "wasm32")]
                 let rendered = true;
                 if !rendered {
                     if app.ui.world.retained_visual_drafts.len() >= 16 {
                         app.ui.world.retained_visual_drafts.remove(0);
                     }
-                    app.ui.world.retained_visual_drafts.push(RetainedVisualDraft { scope_gen: cur_scope_gen, draft: taken });
+                    app.ui.world.retained_visual_drafts.push(RetainedVisualDraft {
+                        scope_gen: cur_scope_gen,
+                        draft: taken,
+                        retained_at: web_time::Instant::now(),
+                    });
                 }
             }
         } else if let Some(draft) = app.ui.world.draft.as_mut()
@@ -966,11 +971,14 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         let same_account = app.session.worlds.account.as_ref() == Some(&entry.draft.account);
         let same_canvas = app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == canvas);
         let same_scope = entry.scope_gen == 0 || entry.scope_gen == cur_scope_gen;
+        let within_ttl = entry.retained_at.elapsed() < std::time::Duration::from_secs(5);
+        let undone =
+            app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == canvas && a.display.strokes.get(&entry.draft.id).is_some_and(|s| !s.visible));
         #[cfg(not(target_arch = "wasm32"))]
-        let rendered = app.world_render.rendered_scene_contains_stroke(canvas, entry.draft.id);
+        let rendered = app.world_render.stroke_tiles_rendered(canvas, entry.draft.id);
         #[cfg(target_arch = "wasm32")]
         let rendered = true;
-        same_account && same_canvas && same_scope && !rendered
+        same_account && same_canvas && same_scope && within_ttl && !undone && !rendered
     });
     let now = ui.input(|input| input.time);
     let delta = app.ui.world.last_time.replace(now).map_or(0.0, |last| (now - last).clamp(0.0, 0.25));
@@ -1304,17 +1312,19 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
         width: (rect.width().floor() as u32).clamp(1, scene::MAX_VIEW_SIDE),
         height: (rect.height().floor() as u32).clamp(1, scene::MAX_VIEW_SIDE),
     };
+    let camera_before_input = viewport.camera.clone();
     input::pointer(app, ui, rect, &response, &viewport);
     let viewport = Viewport {
         camera: app.session.worlds.active.as_ref().map_or(viewport.camera, |a| a.viewer.camera.clone()),
         width: viewport.width,
         height: viewport.height,
     };
+    let camera_changed_by_input = viewport.camera != camera_before_input;
     #[cfg(not(target_arch = "wasm32"))]
-    render::paint(app, ui, rect, &viewport);
+    render::paint(app, ui, rect, &viewport, camera_changed_by_input);
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = viewport;
+        let _ = (&viewport, camera_changed_by_input);
         ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
     }
     if app.ui.world.line_draft.is_some() {

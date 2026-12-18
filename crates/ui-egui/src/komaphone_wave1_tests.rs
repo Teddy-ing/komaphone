@@ -388,7 +388,6 @@ fn wave1_shared_eraser_and_author_local_undo_restore_zero_cutout() {
         let b_arm = frame[40 * 256 + 128];
         assert!(a_arm[0] > 200 && a_arm[2] < 40, "undo cutout flash on A-red arm: {a_arm:?}");
         assert!(b_arm[2] > 200 && b_arm[0] < 40, "undo cutout flash on B-blue arm: {b_arm:?}");
-        assert!(gpu.held_undo_frames() <= 15, "atomic undo barrier exceeded 15-frame cap");
 
         if !captured_immediate {
             captured_immediate = true;

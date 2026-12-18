@@ -5,7 +5,7 @@ use image::{ImageDecoder, ImageEncoder, ImageReader};
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::patch::{PatchAssetRole, PatchKind};
 use photocraft_scene::shared::{AcceptedOp, LAYER_COUNT, MediaId, PatchId, WorldState};
-use photocraft_scene::spatial::{WorldRect, viewport_world_rect, world_rect_to_screen};
+use photocraft_scene::spatial::{WorldRect, viewport_world_rect, viewport_world_rect_overview, world_rect_to_screen, world_rect_to_screen_overview};
 use photocraft_scene::{StrokeId, Viewport, coordinates, render, round};
 use sha2::{Digest, Sha256};
 
@@ -208,7 +208,21 @@ impl WorldRenderer {
         resolve: &mut dyn FnMut(&MediaFrame) -> Result<Vec<u8>>,
         progress: &mut dyn FnMut() -> bool,
     ) -> Result<WorldImage> {
-        let pixels = self.render_layers_internal(view, elapsed_ms, u8::MAX, true, true, resolve, progress)?;
+        let pixels = self.render_layers_internal(view, elapsed_ms, u8::MAX, true, true, false, resolve, progress)?;
+        Ok(WorldImage { width: view.width, height: view.height, pixels })
+    }
+
+    /// Thumbnail/overview-only variant of [`Self::render_with`] allowing depth-0 zoom below
+    /// `MIN_ROOT_ZOOM` so wide canvases fit completely inside their thumbnail.
+    /// Never use for interactive or wire-validated viewports.
+    pub fn render_overview_with(
+        &mut self,
+        view: &Viewport,
+        elapsed_ms: u64,
+        resolve: &mut dyn FnMut(&MediaFrame) -> Result<Vec<u8>>,
+        progress: &mut dyn FnMut() -> bool,
+    ) -> Result<WorldImage> {
+        let pixels = self.render_layers_internal(view, elapsed_ms, u8::MAX, true, true, true, resolve, progress)?;
         Ok(WorldImage { width: view.width, height: view.height, pixels })
     }
 
@@ -226,7 +240,7 @@ impl WorldRenderer {
         apply_layer_opacity: bool,
         resolve: &mut dyn FnMut(&MediaFrame) -> Result<Vec<u8>>,
     ) -> Result<Vec<[f32; 4]>> {
-        self.render_layers_internal(view, elapsed_ms, layer_mask, opaque_paper, apply_layer_opacity, resolve, &mut || true)
+        self.render_layers_internal(view, elapsed_ms, layer_mask, opaque_paper, apply_layer_opacity, false, resolve, &mut || true)
     }
 
     /// Render a bounded viewport capture as straight RGBA8 bytes (suitable for
@@ -269,17 +283,22 @@ impl WorldRenderer {
         layer_mask: u8,
         opaque_paper: bool,
         apply_layer_opacity: bool,
+        allow_overview: bool,
         resolve: &mut dyn FnMut(&MediaFrame) -> Result<Vec<u8>>,
         progress: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<[f32; 4]>> {
-        coordinates::validate_view(view).map_err(other)?;
+        if allow_overview {
+            coordinates::validate_view_overview(view).map_err(other)?;
+        } else {
+            coordinates::validate_view(view).map_err(other)?;
+        }
         if view.camera.canvas != self.world().canvas || view.width > MAX_RENDER_SIDE || view.height > MAX_RENDER_SIDE {
             return Err(error("Choose a same-canvas output no larger than 2048 × 2048"));
         }
-        let rect = viewport_world_rect(view).map_err(other)?;
+        let rect = if allow_overview { viewport_world_rect_overview(view).map_err(other)? } else { viewport_world_rect(view).map_err(other)? };
         let tpp = view_pixel_pitch(view)?;
         let query = self.index.query_rect_at_pitch(rect, tpp);
-        let plans = build_export_plans_by_layer(&self.index, &query, view, layer_mask)?;
+        let plans = build_export_plans_by_layer(&self.index, &query, view, layer_mask, allow_overview)?;
 
         self.stats = RenderStats {
             indexed_references: self.index.indexed_references(),
@@ -317,7 +336,11 @@ impl WorldRenderer {
                     ExportItem::Stroke(id) => {
                         let source = &self.index.world().strokes.get(id).ok_or_else(|| error("Missing stroke"))?.stroke;
                         let extent = stroke_extent(source);
-                        let scale = coordinates::scale_ratio(source.anchor.depth, &view.camera).map_err(other)?;
+                        let scale = if allow_overview {
+                            coordinates::scale_ratio_overview(source.anchor.depth, &view.camera).map_err(other)?
+                        } else {
+                            coordinates::scale_ratio(source.anchor.depth, &view.camera).map_err(other)?
+                        };
                         let summary;
                         let stroke = if extent * scale <= 2.0 {
                             summary = render::decimate(source, photocraft_scene::MAX_SUMMARY_POINTS).map_err(other)?;
@@ -328,12 +351,19 @@ impl WorldRenderer {
                         self.stats.source_points += stroke.points.len();
                         let mut stroke_work = 0u64;
                         if stroke.brush.is_some() {
-                            if let Some(raster) = crate::world_brush::rasterize_world_stroke(stroke, view, 1.0, &mut stroke_work, MAX_STROKE_RASTER_SAMPLES)? {
+                            let raster = if allow_overview {
+                                crate::world_brush::rasterize_world_stroke_overview(stroke, view, 1.0, &mut stroke_work, MAX_STROKE_RASTER_SAMPLES)?
+                            } else {
+                                crate::world_brush::rasterize_world_stroke(stroke, view, 1.0, &mut stroke_work, MAX_STROKE_RASTER_SAMPLES)?
+                            };
+                            if let Some(raster) = raster {
                                 self.stats.raster_samples = self.stats.raster_samples.saturating_add(stroke_work);
                                 layer_buf.composite_brush(&raster, view.width);
                                 self.stats.rendered_objects += 1;
                             }
-                        } else if let Some(projected) = render::project(stroke, view).map_err(other)? {
+                        } else if let Some(projected) =
+                            (if allow_overview { render::project_overview(stroke, view) } else { render::project(stroke, view) }).map_err(other)?
+                        {
                             let mesh =
                                 round::mesh(&projected.paths, projected.width, [view.width, view.height], 1.0, round::MAX_MESH_VERTICES).map_err(other)?;
                             for triangle in mesh.indices.as_chunks::<3>().0 {
@@ -362,12 +392,12 @@ impl WorldRenderer {
                         }
                         let image = &self.decoded.as_ref().ok_or_else(|| error("Missing decoded frame"))?.1;
                         self.stats.decoded_asset_bytes = image.as_raw().len();
-                        let start = coordinates::point_to_screen(view, coordinates::point(&media.anchor, media.offset).map_err(other)?).map_err(other)?;
-                        let end = coordinates::point_to_screen(
+                        let start = project_point(view, coordinates::point(&media.anchor, media.offset).map_err(other)?, allow_overview)?;
+                        let end = project_point(
                             view,
                             coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(other)?,
-                        )
-                        .map_err(other)?;
+                            allow_overview,
+                        )?;
                         let mut media_work = 0u64;
                         layer_buf.image(image, start, end, view, &mut media_work)?;
                         self.stats.raster_samples = self.stats.raster_samples.saturating_add(media_work);
@@ -375,12 +405,12 @@ impl WorldRenderer {
                     }
                     ExportItem::Patch(id) => {
                         let patch = self.world().patches.get(id).ok_or_else(|| error("Missing raster patch"))?.patch.clone();
-                        let start = coordinates::point_to_screen(view, coordinates::point(&patch.anchor, patch.offset).map_err(other)?).map_err(other)?;
-                        let end = coordinates::point_to_screen(
+                        let start = project_point(view, coordinates::point(&patch.anchor, patch.offset).map_err(other)?, allow_overview)?;
+                        let end = project_point(
                             view,
                             coordinates::point(&patch.anchor, [patch.offset[0] + patch.width, patch.offset[1] + patch.height]).map_err(other)?,
-                        )
-                        .map_err(other)?;
+                            allow_overview,
+                        )?;
                         let mut patch_work = 0u64;
                         match &patch.kind {
                             PatchKind::Blend { asset, byte_len, mask_asset, mask_byte_len } => {
@@ -411,7 +441,7 @@ impl WorldRenderer {
                         self.stats.rendered_objects += 1;
                     }
                     ExportItem::Summary(skey, epoch) => {
-                        layer_buf.summary(*skey, epoch, view)?;
+                        layer_buf.summary(*skey, epoch, view, allow_overview)?;
                         self.stats.rendered_objects += 1;
                     }
                 }
@@ -431,35 +461,43 @@ fn view_pixel_pitch(view: &Viewport) -> Result<i128> {
     Ok(tpp.floor() as i128)
 }
 
+fn project_point(view: &Viewport, pt: photocraft_scene::Point, allow_overview: bool) -> Result<[f64; 2]> {
+    if allow_overview { coordinates::point_to_screen_overview(view, pt).map_err(other) } else { coordinates::point_to_screen(view, pt).map_err(other) }
+}
+
 fn object_intersects_screen(world: &WorldState, obj: SceneObject, view: &Viewport) -> Result<bool> {
     match obj {
         SceneObject::Stroke(_) => Ok(true),
-        SceneObject::Media(id) => media_intersects_screen(world, id, view),
-        SceneObject::Patch(id) => patch_intersects_screen(world, id, view),
+        SceneObject::Media(id) => media_intersects_screen(world, id, view, false),
+        SceneObject::Patch(id) => patch_intersects_screen(world, id, view, false),
     }
 }
 
-fn media_intersects_screen(world: &WorldState, id: MediaId, view: &Viewport) -> Result<bool> {
+fn media_intersects_screen(world: &WorldState, id: MediaId, view: &Viewport, allow_overview: bool) -> Result<bool> {
     let Some(shared) = world.media.get(&id) else {
         return Ok(false);
     };
     let media = &shared.media;
-    let start = coordinates::point_to_screen(view, coordinates::point(&media.anchor, media.offset).map_err(other)?).map_err(other)?;
-    let end =
-        coordinates::point_to_screen(view, coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(other)?)
-            .map_err(other)?;
+    let start = project_point(view, coordinates::point(&media.anchor, media.offset).map_err(other)?, allow_overview)?;
+    let end = project_point(
+        view,
+        coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(other)?,
+        allow_overview,
+    )?;
     Ok(!(end[0] <= 0.0 || end[1] <= 0.0 || start[0] >= f64::from(view.width) || start[1] >= f64::from(view.height)))
 }
 
-fn patch_intersects_screen(world: &WorldState, id: PatchId, view: &Viewport) -> Result<bool> {
+fn patch_intersects_screen(world: &WorldState, id: PatchId, view: &Viewport, allow_overview: bool) -> Result<bool> {
     let Some(shared) = world.patches.get(&id) else {
         return Ok(false);
     };
     let patch = &shared.patch;
-    let start = coordinates::point_to_screen(view, coordinates::point(&patch.anchor, patch.offset).map_err(other)?).map_err(other)?;
-    let end =
-        coordinates::point_to_screen(view, coordinates::point(&patch.anchor, [patch.offset[0] + patch.width, patch.offset[1] + patch.height]).map_err(other)?)
-            .map_err(other)?;
+    let start = project_point(view, coordinates::point(&patch.anchor, patch.offset).map_err(other)?, allow_overview)?;
+    let end = project_point(
+        view,
+        coordinates::point(&patch.anchor, [patch.offset[0] + patch.width, patch.offset[1] + patch.height]).map_err(other)?,
+        allow_overview,
+    )?;
     Ok(!(end[0] <= 0.0 || end[1] <= 0.0 || start[0] >= f64::from(view.width) || start[1] >= f64::from(view.height)))
 }
 
@@ -468,6 +506,7 @@ fn build_export_plans_by_layer(
     query: &crate::world_tiles::TileQuery,
     view: &Viewport,
     layer_mask: u8,
+    allow_overview: bool,
 ) -> Result<[Vec<(ChronologicalKey, ExportItem)>; LAYER_COUNT]> {
     let mut plans: [Vec<(ChronologicalKey, ExportItem)>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
     let mut direct_revs: [Vec<(u64, WorldRect)>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
@@ -484,14 +523,14 @@ fn build_export_plans_by_layer(
                 direct_revs[li].push((entry.created_rev, entry.rect));
             }
             SceneObject::Media(id) => {
-                if !media_intersects_screen(index.world(), id, view)? {
+                if !media_intersects_screen(index.world(), id, view, allow_overview)? {
                     continue;
                 }
                 plans[li].push((ChronologicalKey::media(entry.created_rev, entry.device, id), ExportItem::Media(id)));
                 direct_revs[li].push((entry.created_rev, entry.rect));
             }
             SceneObject::Patch(id) => {
-                if !patch_intersects_screen(index.world(), id, view)? {
+                if !patch_intersects_screen(index.world(), id, view, allow_overview)? {
                     continue;
                 }
                 plans[li].push((ChronologicalKey::patch(entry.created_rev, entry.device, id), ExportItem::Patch(id)));
@@ -632,14 +671,18 @@ impl LayerBuffer {
             }
         });
     }
-    fn summary(&mut self, skey: SummaryKey, epoch: &SummaryEpoch, view: &Viewport) -> Result<()> {
+    fn summary(&mut self, skey: SummaryKey, epoch: &SummaryEpoch, view: &Viewport, allow_overview: bool) -> Result<()> {
         let w = view.width as usize;
         let h = view.height as usize;
         for &(sub_idx, px) in &epoch.cells {
             if px[3] <= 0.0 {
                 continue;
             }
-            let [x0, y0, x1, y1] = world_rect_to_screen(skey.subcell_rect(sub_idx), view).map_err(other)?;
+            let [x0, y0, x1, y1] = if allow_overview {
+                world_rect_to_screen_overview(skey.subcell_rect(sub_idx), view).map_err(other)?
+            } else {
+                world_rect_to_screen(skey.subcell_rect(sub_idx), view).map_err(other)?
+            };
             let sx0 = f64::from(x0).clamp(0.0, f64::from(view.width));
             let sy0 = f64::from(y0).clamp(0.0, f64::from(view.height));
             let sx1 = f64::from(x1).clamp(0.0, f64::from(view.width));

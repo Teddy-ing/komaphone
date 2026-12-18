@@ -1,6 +1,6 @@
 use super::{Thumbnail, error};
 use crate::{Result, world_media};
-use photocraft_room_client::{world_queue::WorldScope, world_worker::WorldAccess};
+use photocraft_room_client::{Transport, world_queue::WorldScope, world_worker::WorldAccess};
 use photocraft_scene::{CanvasId, Viewport, shared::WorldState, world_protocol::CanvasSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,7 @@ const DISK_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHE_FILE: u64 = 512 * 1024;
 const MEDIA_BYTES: u64 = 32 * 1024 * 1024;
 const OBSERVE_DEBOUNCE: Duration = Duration::from_millis(750);
+const MAX_LOCAL_STREAK: u8 = 2;
 const MAX_FRAME_SCAN: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,7 @@ struct Job {
 struct Completed {
     key: Key,
     generation: u64,
+    has_visible_ink: bool,
     result: std::result::Result<Thumbnail, String>,
 }
 #[derive(Default)]
@@ -51,6 +53,7 @@ struct Mailbox {
     generation: u64,
     allowed: BTreeMap<CanvasId, Key>,
     requests: VecDeque<Job>,
+    in_flight: Option<(CanvasId, u64, u64, bool)>,
     completed: VecDeque<Completed>,
     closed: bool,
 }
@@ -70,16 +73,14 @@ struct DiskIndex {
     latest_by_canvas: BTreeMap<ScopeCanvasKey, DiskEntry>,
 }
 impl DiskIndex {
-    fn record(&mut self, key: Key, path: PathBuf) {
+    fn record(&mut self, key: Key, path: PathBuf) -> Option<PathBuf> {
         self.known_paths.insert(path.clone());
         let map_key = scope_canvas_key(&key.scope, key.info.canvas);
         let replace = self
             .latest_by_canvas
             .get(&map_key)
             .is_none_or(|existing| (key.info.epoch, key.info.revision) >= (existing.key.info.epoch, existing.key.info.revision));
-        if replace {
-            self.latest_by_canvas.insert(map_key, DiskEntry { key, path });
-        }
+        if replace { self.latest_by_canvas.insert(map_key, DiskEntry { key, path: path.clone() }).map(|old| old.path).filter(|old| *old != path) } else { None }
     }
     fn evict_path(&mut self, path: &Path) {
         self.known_paths.remove(path);
@@ -111,7 +112,9 @@ impl DiskIndex {
             }
             self.known_paths.insert(path.clone());
             match read_cache_meta(&path) {
-                Ok(Some(key)) => self.record(key, path),
+                Ok(Some(key)) => {
+                    let _ = self.record(key, path);
+                }
                 Ok(None) => {}
                 Err(_) => {
                     let _ = std::fs::remove_file(&path);
@@ -171,7 +174,7 @@ pub(super) struct State {
     pending: BTreeMap<CanvasId, Key>,
     failures: BTreeMap<CanvasId, (Instant, String)>,
     last_observe_at: BTreeMap<CanvasId, Instant>,
-    debounced: BTreeSet<CanvasId>,
+    debounced: BTreeMap<CanvasId, Option<Arc<WorldState>>>,
     disk_miss: BTreeSet<(CanvasId, u64)>,
     active_canvas: Option<CanvasId>,
 }
@@ -229,7 +232,7 @@ impl State {
         self.pending.retain(|canvas, key| self.catalog.get(canvas).is_some_and(|cur| same_grant(key, cur)));
         self.failures.retain(|canvas, _| self.catalog.contains_key(canvas));
         self.last_observe_at.retain(|canvas, _| self.catalog.contains_key(canvas));
-        self.debounced.retain(|canvas| self.catalog.contains_key(canvas));
+        self.debounced.retain(|canvas, _| self.catalog.contains_key(canvas));
         self.disk_miss.retain(|(canvas, _)| self.catalog.contains_key(canvas));
         self.lru.retain(|canvas| self.memory.contains_key(canvas));
         if let Some(worker) = &self.worker {
@@ -257,7 +260,7 @@ impl State {
         }
         self.reconcile();
     }
-    pub fn observe(&mut self, info: &CanvasSummary) {
+    pub fn observe(&mut self, info: &CanvasSummary, source: Option<Arc<WorldState>>) {
         if let Some(prev) = self.active_canvas
             && prev != info.canvas
         {
@@ -277,7 +280,8 @@ impl State {
             let in_burst = self.pending.contains_key(&info.canvas) || self.last_observe_at.get(&info.canvas).is_some_and(|at| at.elapsed() < OBSERVE_DEBOUNCE);
             self.last_observe_at.insert(info.canvas, now);
             if in_burst {
-                self.debounced.insert(info.canvas);
+                let valid = source.filter(|w| w.canvas == info.canvas && w.revision >= info.revision && w.owner == info.owner);
+                self.debounced.insert(info.canvas, valid);
             }
             if let Some(worker) = &self.worker {
                 let mut state = lock(&worker.shared);
@@ -288,15 +292,19 @@ impl State {
         }
     }
     pub fn flush(&mut self, canvas: CanvasId) {
-        self.debounced.remove(&canvas);
+        let retained = self.debounced.remove(&canvas).flatten();
         let Some(key) = self.catalog.get(&canvas).cloned() else { return };
         if self.memory.get(&canvas).is_some_and(|(stored, _)| *stored == key) {
             return;
         }
+        let valid_source = retained.filter(|w| w.canvas == canvas && w.revision >= key.info.revision && w.owner == key.info.owner);
         if self.pending.get(&canvas).is_some_and(|p| same_grant(p, &key)) {
+            if let Some(world) = valid_source {
+                self.upgrade_pending_job(key, world);
+            }
             return;
         }
-        self.enqueue_job(key, None);
+        self.enqueue_job(key, valid_source);
     }
     fn insert_job_prioritized(requests: &mut VecDeque<Job>, job: Job) {
         if job.source.is_some() {
@@ -335,6 +343,8 @@ impl State {
                 self.pending.insert(canvas, key);
                 worker.shared.wake.notify_one();
             }
+        } else if state.in_flight.is_some_and(|(c, rev, job_gen, _)| c == canvas && job_gen == state.generation && rev >= key.info.revision) {
+            // An equally fresh or newer job for this canvas is already executing; do not enqueue a duplicate.
         } else if state.requests.len() < JOBS && state.completed.len() < JOBS {
             let generation = state.generation;
             let job = Job { key: key.clone(), generation, access: access.copy_for_worker(), source: Some(world) };
@@ -458,7 +468,10 @@ impl State {
                         stored.info.revision > item.key.info.revision
                             || (existing.revision > 0
                                 && !is_blank_thumbnail(existing)
-                                && (image.revision == 0 || (is_blank_thumbnail(&image) && image.revision < cur_key.info.revision)))
+                                && (image.revision == 0
+                                    || (is_blank_thumbnail(&image)
+                                        && (image.revision < cur_key.info.revision
+                                            || (item.has_visible_ink && item.key.info.revision <= cur_key.info.revision)))))
                     });
                     if keep_existing {
                         continue;
@@ -474,26 +487,29 @@ impl State {
         }
         let ready_debounced: Vec<Key> = self
             .debounced
-            .iter()
+            .keys()
             .filter(|canvas| !self.pending.contains_key(*canvas) && self.last_observe_at.get(*canvas).is_none_or(|at| at.elapsed() >= OBSERVE_DEBOUNCE))
             .filter_map(|canvas| self.catalog.get(canvas).cloned())
             .collect();
         for key in ready_debounced {
             let canvas = key.info.canvas;
-            self.debounced.remove(&canvas);
+            let retained =
+                self.debounced.remove(&canvas).flatten().filter(|w| w.canvas == canvas && w.revision >= key.info.revision && w.owner == key.info.owner);
             if !self.memory.get(&canvas).is_some_and(|(stored, _)| *stored == key) {
-                self.enqueue_job(key, None);
+                self.enqueue_job(key, retained);
             }
         }
     }
     pub fn get(&mut self, canvas: CanvasId, source: Option<Arc<WorldState>>) -> Result<Option<Arc<Thumbnail>>> {
-        if let Some(prev) = self.active_canvas
-            && prev != canvas
-        {
-            self.flush(prev);
-        }
-        self.active_canvas = Some(canvas);
         let Some(key) = self.catalog.get(&canvas).cloned() else { return Ok(None) };
+        if key.info.revision == 0 {
+            let thumb = Arc::new(Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![255u8; (WIDTH * HEIGHT * 4) as usize], revision: 0 });
+            self.failures.remove(&canvas);
+            self.debounced.remove(&canvas);
+            self.pending.remove(&canvas);
+            self.insert_memory(key, Arc::clone(&thumb));
+            return Ok(Some(thumb));
+        }
         let valid_source = source.filter(|world| world.canvas == canvas && world.revision >= key.info.revision && world.owner == key.info.owner);
         if let Some((stored, image)) = self.memory.get(&canvas)
             && *stored == key
@@ -527,17 +543,35 @@ impl State {
             }
             return Ok(fallback);
         }
-        if self.debounced.contains(&canvas) {
+        let mut effective_source = valid_source;
+        if self.debounced.contains_key(&canvas) {
             if self.last_observe_at.get(&canvas).is_some_and(|at| at.elapsed() < OBSERVE_DEBOUNCE) {
+                if effective_source.is_some() {
+                    self.debounced.insert(canvas, effective_source);
+                }
                 return Ok(fallback);
             }
-            self.debounced.remove(&canvas);
+            let retained =
+                self.debounced.remove(&canvas).flatten().filter(|w| w.canvas == canvas && w.revision >= key.info.revision && w.owner == key.info.owner);
+            effective_source = effective_source.or(retained);
         }
-        self.enqueue_job(key, valid_source);
+        self.enqueue_job(key, effective_source);
         Ok(fallback)
     }
 }
+fn pop_next_job(requests: &mut VecDeque<Job>, local_streak: &mut u8) -> Option<Job> {
+    let pop_idx = if *local_streak >= MAX_LOCAL_STREAK { requests.iter().position(|j| j.source.is_none()).unwrap_or(0) } else { 0 };
+    let job = requests.remove(pop_idx)?;
+    if job.source.is_some() {
+        *local_streak = local_streak.saturating_add(1);
+    } else {
+        *local_streak = 0;
+    }
+    Some(job)
+}
 fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
+    let mut local_streak = 0u8;
+    let mut shared_transport: Option<Transport> = None;
     loop {
         let job = {
             let mut state = lock(&shared);
@@ -547,24 +581,34 @@ fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
             if state.closed {
                 return;
             }
-            let Some(job) = state.requests.pop_front() else { continue };
+            let Some(job) = pop_next_job(&mut state.requests, &mut local_streak) else { continue };
+            state.in_flight = Some((job.key.info.canvas, job.key.info.revision, job.generation, job.source.is_some()));
             job
         };
         if !current(&shared, &job.key, job.generation) {
+            lock(&shared).in_flight = None;
             continue;
         }
-        let result = prepare(&root, &shared, &job, certificate.as_deref()).map_err(|e| e.to_string());
+        if shared_transport.is_none() {
+            shared_transport = Transport::new(certificate.as_deref()).ok();
+        }
+        let outcome = prepare(&root, &shared, &job, certificate.as_deref(), shared_transport.as_ref()).map_err(|e| e.to_string());
+        let (has_visible_ink, result) = match outcome {
+            Ok((thumb, has_ink)) => (has_ink, Ok(thumb)),
+            Err(e) => (false, Err(e)),
+        };
         let mut state = lock(&shared);
+        state.in_flight = None;
         if !state.closed && state.generation == job.generation && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed)) {
             // Completed outcomes are small decoded previews; the UI drains this
             // bounded mailbox, never a whole scene or a secret-bearing job.
             if state.completed.len() < JOBS {
-                state.completed.push_back(Completed { key: job.key, generation: job.generation, result });
+                state.completed.push_back(Completed { key: job.key, generation: job.generation, has_visible_ink, result });
             }
         }
     }
 }
-fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) -> Result<Thumbnail> {
+fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>, transport: Option<&Transport>) -> Result<(Thumbnail, bool)> {
     let mut alive = || current(shared, &job.key, job.generation);
     if !alive() {
         return Err(error("Thumbnail cancelled"));
@@ -574,7 +618,8 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
     match read_cache(&path, &job.key) {
         Ok(Some(image)) => {
             lock_disk(shared).record(job.key.clone(), path);
-            return Ok(image);
+            let has_ink = !is_blank_thumbnail(&image);
+            return Ok((image, has_ink));
         }
         Ok(None) => {}
         Err(_) => {
@@ -582,12 +627,15 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
             lock_disk(shared).evict_path(&path);
         }
     }
-    let reader = job.access.thumbnail_reader(certificate).map_err(error)?;
+    let reader = match transport {
+        Some(t) => job.access.thumbnail_reader_with_transport(t),
+        None => job.access.thumbnail_reader(certificate).map_err(error)?,
+    };
     let loaded;
     let source = match job
         .source
         .as_ref()
-        .filter(|world| world.canvas == job.key.info.canvas && world.revision == job.key.info.revision && world.owner == job.key.info.owner)
+        .filter(|world| world.canvas == job.key.info.canvas && world.revision >= job.key.info.revision && world.owner == job.key.info.owner)
     {
         Some(world) => world.as_ref(),
         None => {
@@ -598,9 +646,10 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
     if job.key.info.revision > 0 && source.revision < job.key.info.revision {
         return Err(error("Thumbnail source history is incomplete"));
     }
-    if source.name != job.key.info.name || source.replay_to(0).map_err(error)?.name != job.key.info.initial_name {
+    if (source.revision == job.key.info.revision && source.name != job.key.info.name) || source.replay_to(0).map_err(error)?.name != job.key.info.initial_name {
         return Err(error("Thumbnail source identity differs from its catalog"));
     }
+    let has_visible_ink = !collect_visible_bounds(source)?.is_empty();
     let mut bytes = 0u64;
     let thumbnail = render_scene(
         source,
@@ -617,7 +666,7 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>) 
     if !alive() {
         return Err(error("Thumbnail scope changed before publication"));
     }
-    Ok(thumbnail)
+    Ok((thumbnail, has_visible_ink))
 }
 fn stroke_is_visible_on_white(stroke: &photocraft_scene::Stroke) -> bool {
     if stroke.erase || stroke.points.is_empty() {
@@ -671,43 +720,21 @@ fn collect_visible_bounds(source: &WorldState) -> Result<Vec<(photocraft_scene::
 }
 
 fn compute_thumbnail_viewport(source: &WorldState) -> Result<Viewport> {
-    use photocraft_scene::{MAX_DEPTH, Point, Wide, coordinates, spatial::WorldRect};
+    use photocraft_scene::{MAX_DEPTH, Point, Wide, coordinates};
     const VIEW_W: u32 = 640;
     const VIEW_H: u32 = 400;
     let items = collect_visible_bounds(source)?;
-    if items.is_empty() {
+    let Some(first) = items.first().copied() else {
         let mut camera = coordinates::home(source.canvas);
         camera.zoom = coordinates::MIN_ROOT_ZOOM;
         return Ok(Viewport { camera, width: VIEW_W, height: VIEW_H });
+    };
+    let mut target_rect = first.0;
+    for &(rect, _) in items.iter().skip(1) {
+        target_rect = target_rect.union(&rect);
     }
     let d0_unit = coordinates::local_unit(0).map_err(error)? as f64;
-    let max_tpp = d0_unit / coordinates::MIN_ROOT_ZOOM;
-    let max_span_x = f64::from(VIEW_W) * max_tpp;
-    let max_span_y = f64::from(VIEW_H) * max_tpp;
-    let fits_root = |r: WorldRect| -> bool {
-        let w = (r.max_x.saturating_sub(r.min_x) as f64) * 1.2;
-        let h = (r.max_y.saturating_sub(r.min_y) as f64) * 1.2;
-        w.is_finite() && h.is_finite() && w <= max_span_x && h <= max_span_y
-    };
-
-    let mut union = items[0].0;
-    for &(rect, _) in items.iter().skip(1) {
-        union = union.union(&rect);
-    }
-    let target_rect = if fits_root(union) {
-        union
-    } else {
-        // Artwork spans wider than MIN_ROOT_ZOOM: frame the cluster around the most recent visible edit.
-        let anchor_rect = items.iter().max_by_key(|(_, rev)| *rev).map_or(items[0].0, |(r, _)| *r);
-        let mut cluster = anchor_rect;
-        for &(rect, _) in &items {
-            let expanded = cluster.union(&rect);
-            if fits_root(expanded) {
-                cluster = expanded;
-            }
-        }
-        cluster
-    };
+    let max_tpp = d0_unit / coordinates::MIN_OVERVIEW_ZOOM;
 
     let limit = coordinates::extent().map_err(error)?;
     let mid_x = target_rect.min_x.saturating_add(target_rect.max_x.saturating_sub(target_rect.min_x) / 2).clamp(-limit, limit - 1);
@@ -727,8 +754,9 @@ fn compute_thumbnail_viewport(source: &WorldState) -> Result<Viewport> {
         }
     }
     let unit_d = coordinates::local_unit(depth).map_err(error)? as f64;
-    let zoom = (unit_d / tpp).clamp(if depth == 0 { coordinates::MIN_ROOT_ZOOM } else { 1.0 }, coordinates::MAX_LOCAL_ZOOM * 0.99);
-    let camera = coordinates::target(source.canvas, Point { x: Wide(mid_x), y: Wide(mid_y) }, depth, zoom).map_err(error)?;
+    let min_zoom = if depth == 0 { coordinates::MIN_OVERVIEW_ZOOM } else { 1.0 };
+    let zoom = (unit_d / tpp).clamp(min_zoom, coordinates::MAX_LOCAL_ZOOM * 0.99);
+    let camera = coordinates::target_overview(source.canvas, Point { x: Wide(mid_x), y: Wide(mid_y) }, depth, zoom).map_err(error)?;
     Ok(Viewport { camera, width: VIEW_W, height: VIEW_H })
 }
 
@@ -739,7 +767,7 @@ fn render_scene(
 ) -> Result<Thumbnail> {
     let mut renderer = world_media::WorldRenderer::new(source)?;
     let view = compute_thumbnail_viewport(source)?;
-    let image = renderer.render_with(&view, 0, resolve, alive)?;
+    let image = renderer.render_overview_with(&view, 0, resolve, alive)?;
     if !alive() {
         return Err(error("Thumbnail scope changed"));
     }
@@ -887,17 +915,28 @@ fn write_cache_indexed(root: &Path, path: &Path, key: &Key, image: &Thumbnail, i
     let mut temporary = tempfile::NamedTempFile::new_in(root).map_err(error)?;
     temporary.write_all(&bytes).map_err(error)?;
     temporary.as_file().sync_all().map_err(error)?;
+    let record_and_evict_prev = |index: Option<&Mutex<DiskIndex>>| {
+        if let Some(index) = index {
+            let replaced = {
+                let mut guard = index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let old = guard.record(key.clone(), path.to_path_buf());
+                if let Some(ref old_path) = old {
+                    guard.known_paths.remove(old_path);
+                }
+                old
+            };
+            if let Some(old_path) = replaced {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
+    };
     match temporary.persist_noclobber(path) {
         Ok(_) => {
-            if let Some(index) = index {
-                index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(key.clone(), path.to_path_buf());
-            }
+            record_and_evict_prev(index);
             Ok(())
         }
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if let Some(index) = index {
-                index.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(key.clone(), path.to_path_buf());
-            }
+            record_and_evict_prev(index);
             Ok(())
         }
         Err(e) => Err(error(e.error)),
@@ -1108,29 +1147,34 @@ mod wave1_tests {
         // 2. MUST coalesce rev 2 & rev 3 under debounce!
         let mut info2 = k1.info.clone();
         info2.revision = 2;
-        state.observe(&info2);
+        state.observe(&info2, None);
         assert!(current(&shared, &k1, generation), "forward observe must let in-flight rev 1 finish");
         assert!(state.is_pending(c1));
 
         let mut info3 = k1.info.clone();
         info3.revision = 3;
-        state.observe(&info3);
-        assert!(state.debounced.contains(&c1));
+        state.observe(&info3, None);
+        assert!(state.debounced.contains_key(&c1));
 
         // Rev 1 finishes and is accepted without Loading flash.
         let non_blank = vec![120u8; (WIDTH * HEIGHT * 4) as usize];
         lock(&shared).completed.push_back(Completed {
             key: k1.clone(),
             generation,
+            has_visible_ink: true,
             result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: non_blank, revision: 1 }),
         });
         state.poll();
         assert_eq!(state.get(c1, None).unwrap().unwrap().revision, 1);
         assert!(!state.is_pending(c1), "coalesced rev 3 must wait for 750ms debounce during active editing");
 
-        // Switching to canvas c2 immediately flushes c1's pending debounced rev 3!
+        // Reading c2's thumbnail must NOT flush c1's debounced rev 3 (avoids sidebar scroll/render churn).
         let _ = state.get(c2, None).unwrap();
-        assert!(state.is_pending(c1), "switching away from c1 must flush debounced rev 3 immediately");
+        assert!(!state.is_pending(c1), "get(c2) must not flush c1's debounced update");
+
+        // Switching active observed canvas to c2 immediately flushes c1's pending debounced rev 3!
+        state.observe(&k2.info, None);
+        assert!(state.is_pending(c1), "switching away from c1 via observe must flush debounced rev 3 immediately");
     }
 
     #[test]
@@ -1154,6 +1198,7 @@ mod wave1_tests {
         lock(&shared).completed.push_back(Completed {
             key: k.clone(),
             generation,
+            has_visible_ink: false,
             result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: blank_rgba, revision: 0 }),
         });
         state.poll();
@@ -1161,10 +1206,10 @@ mod wave1_tests {
         // Canvas advances to rev 2 and prepare fails: `get()` MUST return Err instead of stale blank Rev 0!
         let mut rev2_info = k.info.clone();
         rev2_info.revision = 2;
-        state.observe(&rev2_info);
+        state.observe(&rev2_info, None);
         let mut rev2_key = k.clone();
         rev2_key.info = rev2_info;
-        lock(&shared).completed.push_back(Completed { key: rev2_key.clone(), generation, result: Err("network error".into()) });
+        lock(&shared).completed.push_back(Completed { key: rev2_key.clone(), generation, has_visible_ink: false, result: Err("network error".into()) });
         state.poll();
         assert!(state.get(canvas, None).is_err(), "errors at rev > 0 must NOT be masked by stale blank Rev 0 fallback");
 
@@ -1173,6 +1218,7 @@ mod wave1_tests {
         lock(&shared).completed.push_back(Completed {
             key: rev2_key.clone(),
             generation,
+            has_visible_ink: true,
             result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: art_rgba.clone(), revision: 2 }),
         });
         state.poll();
@@ -1182,10 +1228,11 @@ mod wave1_tests {
         // Incomplete catch-up blank Rev 0 render MUST NOT overwrite non-blank cached thumbnail!
         let mut rev3_info = rev2_key.info.clone();
         rev3_info.revision = 3;
-        state.observe(&rev3_info);
+        state.observe(&rev3_info, None);
         lock(&shared).completed.push_back(Completed {
             key: rev2_key,
             generation,
+            has_visible_ink: true,
             result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![255u8; (WIDTH * HEIGHT * 4) as usize], revision: 0 }),
         });
         state.poll();
@@ -1227,6 +1274,7 @@ mod wave1_tests {
                 mailbox.completed.push_back(Completed {
                     key: k1.clone(),
                     generation: generation.saturating_add(99), // stale generation so poll wouldn't install it
+                    has_visible_ink: false,
                     result: Err(format!("stall {idx}")),
                 });
             }
@@ -1380,8 +1428,197 @@ mod wave1_tests {
         };
 
         // Running `prepare` on the upgraded job renders locally with zero network access.
-        let thumb = prepare(root.path(), &shared, &upgraded, None).unwrap();
+        let (thumb, has_ink) = prepare(root.path(), &shared, &upgraded, None, None).unwrap();
+        assert!(has_ink);
         assert_eq!(thumb.revision, 1);
         assert!(thumb.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 200 && px[1] < 100 && px[2] < 100));
+    }
+
+    #[test]
+    fn ew21_rev0_instant_white_inflight_dedup_fair_sched_retained_source_and_gte_prepare() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let shared = Arc::new(Shared::default());
+        let mut state = State { worker: Some(Worker { shared: Arc::clone(&shared) }), ..Default::default() };
+        state.access(Some(&access));
+
+        let mut k0 = make_key(1);
+        k0.scope = access.scope().clone();
+        k0.info.owner = k0.scope.profile;
+        k0.info.revision = 0;
+        let c0 = k0.info.canvas;
+
+        let mut k1 = k0.clone();
+        k1.info.canvas = CanvasId::new(&hex(2)).unwrap();
+        k1.info.revision = 1;
+        let c1 = k1.info.canvas;
+
+        let mut k2 = k0.clone();
+        k2.info.canvas = CanvasId::new(&hex(3)).unwrap();
+        k2.info.revision = 1;
+
+        state.catalog(&[k0.info.clone(), k1.info.clone(), k2.info.clone()]);
+
+        // 1. Rev 0 synthesizes instant 160x100 white thumbnail with zero queued worker job.
+        let blank = state.get(c0, None).unwrap().expect("rev 0 must synthesize instant thumbnail");
+        assert_eq!((blank.width, blank.height, blank.revision), (WIDTH, HEIGHT, 0));
+        assert!(is_blank_thumbnail(&blank));
+        assert!(!state.is_pending(c0));
+        assert!(lock(&shared).requests.is_empty());
+
+        // 2. `in_flight` prevents `upgrade_pending_job` from enqueuing a duplicate when worker popped c1.
+        assert!(state.get(c1, None).unwrap().is_none());
+        let mut scene1 = WorldState::new(c1, k1.info.owner, k1.info.name.clone()).unwrap();
+        let mut s1 = simple_stroke(1, 1, c1, vec![[0.0, 0.0], [20.0, 0.0]], [1.0, 0.0, 0.0, 1.0], false);
+        s1.owner = k1.info.owner;
+        scene1
+            .apply(&AcceptedOp {
+                revision: 1,
+                op: WorldOp {
+                    id: OpId::new(&hex(80_001)).unwrap(),
+                    canvas: c1,
+                    author: k1.info.owner,
+                    device: k1.scope.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke { stroke: s1 },
+                },
+            })
+            .unwrap();
+        let scene1_arc = Arc::new(scene1.clone());
+        {
+            let mut mb = lock(&shared);
+            let popped = mb.requests.pop_front().unwrap();
+            mb.in_flight = Some((popped.key.info.canvas, popped.key.info.revision, popped.generation, false));
+        }
+        assert!(state.get(c1, Some(Arc::clone(&scene1_arc))).unwrap().is_none());
+        assert!(lock(&shared).requests.is_empty(), "upgrade_pending_job must not duplicate an in-flight canvas job of equal/newer revision");
+        lock(&shared).in_flight = None;
+
+        // 3. `prepare()` accepts `world.revision >= job.key.info.revision` (aligned with `get()`).
+        let mut scene2 = scene1;
+        let mut s2 = simple_stroke(2, 1, c1, vec![[0.0, 10.0], [20.0, 10.0]], [0.0, 1.0, 0.0, 1.0], false);
+        s2.owner = k1.info.owner;
+        scene2
+            .apply(&AcceptedOp {
+                revision: 2,
+                op: WorldOp {
+                    id: OpId::new(&hex(80_002)).unwrap(),
+                    canvas: c1,
+                    author: k1.info.owner,
+                    device: k1.scope.device,
+                    sequence: 2,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke { stroke: s2 },
+                },
+            })
+            .unwrap();
+        let scene2_arc = Arc::new(scene2);
+        let job_gte = Job { key: k1.clone(), generation: lock(&shared).generation, access: access.copy_for_worker(), source: Some(Arc::clone(&scene2_arc)) };
+        let transport = Transport::new(None).unwrap();
+        let (thumb_gte, _) = prepare(root.path(), &shared, &job_gte, None, Some(&transport)).unwrap();
+        assert_eq!(thumb_gte.revision, 2);
+
+        // 4. `observe()` retains `Arc<WorldState>` through debounce into `flush()`.
+        let mut info2 = k1.info.clone();
+        info2.revision = 2;
+        state.pending.remove(&c1);
+        state.last_observe_at.insert(c1, Instant::now());
+        state.observe(&info2, Some(Arc::clone(&scene2_arc)));
+        state.flush(c1);
+        let flushed = lock(&shared).requests.pop_front().expect("flush must enqueue debounced c1");
+        assert!(flushed.source.is_some(), "flushed debounced job must retain Arc<WorldState>");
+
+        // 5. Fair scheduling serves a waiting `source: None` job after `MAX_LOCAL_STREAK` local jobs.
+        let mut q = VecDeque::new();
+        for _ in 0..3 {
+            q.push_back(Job { key: k1.clone(), generation: 0, access: access.copy_for_worker(), source: Some(Arc::clone(&scene1_arc)) });
+        }
+        q.push_back(Job { key: k2.clone(), generation: 0, access: access.copy_for_worker(), source: None });
+        let mut streak = 0u8;
+        assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_some());
+        assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_some());
+        assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_none(), "network job must not be starved past MAX_LOCAL_STREAK");
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn ew21_disk_cache_evicts_previous_revision_per_canvas_and_ew22_blocks_equal_rev_blank() {
+        let root = tempfile::tempdir().unwrap();
+        let access = make_access(root.path());
+        let shared = Arc::new(Shared::default());
+        let mut k1 = make_key(1);
+        k1.scope = access.scope().clone();
+        k1.info.owner = k1.scope.profile;
+        k1.info.revision = 1;
+        let mut k2 = k1.clone();
+        k2.info.revision = 2;
+
+        let p1 = root.path().join(format!("{}.thumb", k1.id().unwrap()));
+        let p2 = root.path().join(format!("{}.thumb", k2.id().unwrap()));
+        let art = Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![80u8; (WIDTH * HEIGHT * 4) as usize], revision: 1 };
+        let art2 = Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![40u8; (WIDTH * HEIGHT * 4) as usize], revision: 2 };
+        write_cache_indexed(root.path(), &p1, &k1, &art, Some(&shared.disk_index)).unwrap();
+        assert!(p1.exists());
+        write_cache_indexed(root.path(), &p2, &k2, &art2, Some(&shared.disk_index)).unwrap();
+        assert!(p2.exists());
+        assert!(!p1.exists(), "writing rev 2 for same canvas must evict previous rev 1 file");
+
+        // EW-22: blank completion at equal revision must NOT overwrite non-blank thumbnail while visible ink remains.
+        let mut state = State { worker: Some(Worker { shared: Arc::clone(&shared) }), ..Default::default() };
+        state.access(Some(&access));
+        state.catalog(std::slice::from_ref(&k2.info));
+        let generation = lock(&shared).generation;
+        lock(&shared).completed.push_back(Completed { key: k2.clone(), generation, has_visible_ink: true, result: Ok(art2.clone()) });
+        state.poll();
+        lock(&shared).completed.push_back(Completed {
+            key: k2,
+            generation,
+            has_visible_ink: true,
+            result: Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![255u8; (WIDTH * HEIGHT * 4) as usize], revision: 2 }),
+        });
+        state.poll();
+        let kept = state.get(k1.info.canvas, None).unwrap().unwrap();
+        assert_eq!(kept.rgba, art2.rgba, "blank thumbnail at equal revision must not overwrite non-blank artwork when visible ink remains");
+    }
+
+    #[test]
+    fn sk_d10_wide_canvas_thumbnail_frames_below_min_root_zoom() {
+        let canvas = CanvasId::new(&hex(42)).unwrap();
+        let author = OwnerId::new(&hex(43)).unwrap();
+        let device = DeviceId::new(&hex(44)).unwrap();
+        let mut world = WorldState::new(canvas, author, "Wide".into()).unwrap();
+        let mut left = simple_stroke(1, 1, canvas, vec![[-8000.0, 0.0], [-7900.0, 0.0]], [1.0, 0.0, 0.0, 1.0], false);
+        left.owner = author;
+        left.width = 400.0;
+        let mut right = simple_stroke(2, 1, canvas, vec![[7900.0, 0.0], [8000.0, 0.0]], [0.0, 0.0, 1.0, 1.0], false);
+        right.owner = author;
+        right.width = 400.0;
+        for (rev, stroke) in [(1, left), (2, right)] {
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&hex(90_000 + u128::from(rev))).unwrap(),
+                        canvas,
+                        author,
+                        device,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        let view = compute_thumbnail_viewport(&world).unwrap();
+        assert_eq!(view.camera.region.depth, 0);
+        assert!(
+            view.camera.zoom < photocraft_scene::coordinates::MIN_ROOT_ZOOM,
+            "wide canvas thumbnail must zoom below MIN_ROOT_ZOOM, got {}",
+            view.camera.zoom
+        );
+        let thumb = render_scene(&world, &mut |_| Err(error("no media")), &mut || true).unwrap();
+        assert_eq!((thumb.width, thumb.height), (WIDTH, HEIGHT));
+        assert!(!is_blank_thumbnail(&thumb), "wide overview thumbnail must render artwork");
     }
 }

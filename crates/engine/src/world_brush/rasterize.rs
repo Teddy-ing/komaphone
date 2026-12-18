@@ -336,7 +336,7 @@ pub(super) struct BrushTransform {
     pub(super) brush_per_phys_x: f64,
     pub(super) brush_per_phys_y: f64,
     /// Effective isotropic physical pixels per brush unit (for mip level & AA edge).
-    phys_per_brush: f32,
+    pub(super) phys_per_brush: f32,
     /// Exact 106-bit region-aligned brush-space coordinate at the viewport center
     /// (`cam_bx + p0 * brush_per_local`), preserving each pattern's exact native period
     /// and noise/dissolve grid alignment across all 12 depths without arbitrary wrapping.
@@ -346,6 +346,14 @@ pub(super) struct BrushTransform {
 
 impl BrushTransform {
     pub(super) fn new(stroke: &Stroke, brush: &StrokeBrush, view: &Viewport, density: f32) -> Result<Self> {
+        Self::new_inner(stroke, brush, view, density, false)
+    }
+
+    pub(super) fn new_overview(stroke: &Stroke, brush: &StrokeBrush, view: &Viewport, density: f32) -> Result<Self> {
+        Self::new_inner(stroke, brush, view, density, true)
+    }
+
+    fn new_inner(stroke: &Stroke, brush: &StrokeBrush, view: &Viewport, density: f32, allow_overview: bool) -> Result<Self> {
         let p0 = *stroke.points.first().ok_or_else(|| err("Brush stroke has no points"))?;
         let phys_w = (f64::from(view.width) * f64::from(density)).ceil() as u32;
         let phys_h = (f64::from(view.height) * f64::from(density)).ceil() as u32;
@@ -353,9 +361,17 @@ impl BrushTransform {
             return Err(err("Empty viewport"));
         }
         let p0_world = coordinates::point(&stroke.anchor, p0).map_err(|e| err(e.to_string()))?;
-        let cam_world = coordinates::center(&view.camera).map_err(|e| err(e.to_string()))?;
+        let cam_world = if allow_overview {
+            coordinates::center_overview(&view.camera).map_err(|e| err(e.to_string()))?
+        } else {
+            coordinates::center(&view.camera).map_err(|e| err(e.to_string()))?
+        };
         let anchor_unit = coordinates::local_unit(stroke.anchor.depth).map_err(|e| err(e.to_string()))?;
-        let ratio = coordinates::scale_ratio(stroke.anchor.depth, &view.camera).map_err(|e| err(e.to_string()))?;
+        let ratio = if allow_overview {
+            coordinates::scale_ratio_overview(stroke.anchor.depth, &view.camera).map_err(|e| err(e.to_string()))?
+        } else {
+            coordinates::scale_ratio(stroke.anchor.depth, &view.camera).map_err(|e| err(e.to_string()))?
+        };
         let brush_per_local = f64::from(brush.authored_size) / stroke.width;
         let local_per_brush = stroke.width / f64::from(brush.authored_size);
         let scale_x = f64::from(phys_w) / f64::from(view.width);
@@ -423,6 +439,15 @@ impl BrushTransform {
             tex_base_bx,
             tex_base_by,
         }))
+    }
+
+    /// Outward-padded brush-space AABB `[min_x, min_y, max_x, max_y]` covered by this transform.
+    pub(super) fn brush_bounds(&self) -> [f64; 4] {
+        let half_w = (f64::from(self.phys_w) * 0.5 + 2.0) * self.brush_per_phys_x;
+        let half_h = (f64::from(self.phys_h) * 0.5 + 2.0) * self.brush_per_phys_y;
+        let cx = self.cam_bx.value();
+        let cy = self.cam_by.value();
+        [cx - half_w, cy - half_h, cx + half_w, cy + half_h]
     }
 
     /// Exact pattern-period-wrapped brush coordinates `(bx0, by0)` at tile pixel `(x0, y0)`.
@@ -747,19 +772,8 @@ impl StrokeRenderCtx {
         }
     }
 
-    fn dab_reach_brush(&self, d: &Dab, dual: bool) -> f64 {
-        let sampled = if dual { self.assets.dual_tip.is_some() } else { self.assets.tip.is_some() };
-        let hardness = if dual { self.brush.dual_brush.as_deref().map_or(1.0, |db| db.hardness) } else { self.brush.hardness };
-        let aliased = self.brush.aliased && !dual;
-        let reach = if sampled || (aliased && self.brush.square) {
-            f64::from(d.radius) * std::f64::consts::SQRT_2
-        } else if aliased {
-            f64::from(d.radius)
-        } else {
-            let profile = ScaledTipProfile::new(d.radius, hardness, self.xf.phys_per_brush);
-            f64::from(profile.reach.max(d.radius))
-        };
-        reach + self.xf.brush_per_phys_x.max(self.xf.brush_per_phys_y)
+    pub(super) fn dab_reach_brush(&self, d: &Dab, dual: bool) -> f64 {
+        dab_reach_brush_params(&self.brush, &self.assets, d, dual, self.xf.phys_per_brush, self.xf.brush_per_phys_x.max(self.xf.brush_per_phys_y))
     }
 
     pub(super) fn prepare_dab(&self, d: &Dab, dual: bool) -> Option<PreparedDab> {
@@ -1311,6 +1325,8 @@ fn accum_round_early_out(tile: &mut AccumTile, ctx: &StrokeRenderCtx, span: &Til
         let sub_att = pd.subpixel_att;
         let alpha = pd.alpha;
         let opacity = pd.opacity;
+        let mut min_lanes = [f32::INFINITY; 4];
+        let mut rem_min = f32::INFINITY;
         for ly in span.ly0..span.ly1 {
             let py = span.tile_y0 + ly as u32;
             let dy_f = (pd.dab_off_y + (f64::from(py) + 0.5 - half_h) * dby) as f32;
@@ -1334,7 +1350,9 @@ fn accum_round_early_out(tile: &mut AccumTile, ctx: &StrokeRenderCtx, span: &Til
                     let vv = ((soft_exp(x * x) * sub_att) * alpha) * mask;
                     let c = chunk[lane];
                     let gap = (opacity - c).max(0.0);
-                    chunk[lane] = c + vv * gap;
+                    let next_c = c + vv * gap;
+                    chunk[lane] = next_c;
+                    min_lanes[lane] = min_lanes[lane].min(next_c);
                 }
                 base_i += 4;
             }
@@ -1348,10 +1366,18 @@ fn accum_round_early_out(tile: &mut AccumTile, ctx: &StrokeRenderCtx, span: &Til
                 let vv = ((soft_exp(x * x) * sub_att) * alpha) * mask;
                 let c = *cov_slot;
                 let gap = (opacity - c).max(0.0);
-                *cov_slot = c + vv * gap;
+                let next_c = c + vv * gap;
+                *cov_slot = next_c;
+                rem_min = rem_min.min(next_c);
             }
         }
         tile.touched = true;
+        if span.full_tile {
+            let local_min = min_lanes[0].min(min_lanes[1]).min(min_lanes[2]).min(min_lanes[3]).min(rem_min);
+            if local_min.is_finite() && local_min > tile.min_cov {
+                tile.min_cov = local_min;
+            }
+        }
         return;
     }
 
@@ -2225,6 +2251,22 @@ pub fn stroke_points_in_brush_space(stroke: &Stroke, brush: &StrokeBrush) -> Vec
     out
 }
 
+/// Conservative brush-space reach of a single dab at `phys_per_brush` / `brush_per_phys`.
+pub(super) fn dab_reach_brush_params(brush: &StrokeBrush, assets: &PreparedAssets, d: &Dab, dual: bool, phys_per_brush: f32, brush_per_phys: f64) -> f64 {
+    let sampled = if dual { assets.dual_tip.is_some() } else { assets.tip.is_some() };
+    let hardness = if dual { brush.dual_brush.as_deref().map_or(1.0, |db| db.hardness) } else { brush.hardness };
+    let aliased = brush.aliased && !dual;
+    let reach = if sampled || (aliased && brush.square) {
+        f64::from(d.radius) * std::f64::consts::SQRT_2
+    } else if aliased {
+        f64::from(d.radius)
+    } else {
+        let profile = ScaledTipProfile::new(d.radius, hardness, phys_per_brush);
+        f64::from(profile.reach.max(d.radius))
+    };
+    reach + brush_per_phys
+}
+
 /// Rasterize one shared-canvas brush stroke clipped to `view` at `density`.
 /// Returns `Ok(None)` when `stroke.brush` is `None` or the stroke is completely offscreen.
 pub fn rasterize_world_stroke(stroke: &Stroke, view: &Viewport, density: f32, work: &mut u64, max_work: u64) -> Result<Option<RasterizedBrushStroke>> {
@@ -2232,6 +2274,16 @@ pub fn rasterize_world_stroke(stroke: &Stroke, view: &Viewport, density: f32, wo
         return Ok(None);
     };
     let xf = BrushTransform::new(stroke, brush, view, density)?;
+    rasterize_with_transform(stroke, brush, xf, work, max_work, true, None)
+}
+
+/// Thumbnail/overview-only variant of [`rasterize_world_stroke`] allowing depth-0 zoom below
+/// `MIN_ROOT_ZOOM`. Never use for interactive or wire-validated viewports.
+pub fn rasterize_world_stroke_overview(stroke: &Stroke, view: &Viewport, density: f32, work: &mut u64, max_work: u64) -> Result<Option<RasterizedBrushStroke>> {
+    let Some(brush) = stroke.brush.as_deref() else {
+        return Ok(None);
+    };
+    let xf = BrushTransform::new_overview(stroke, brush, view, density)?;
     rasterize_with_transform(stroke, brush, xf, work, max_work, true, None)
 }
 

@@ -7,7 +7,7 @@ use photocraft_engine::scene::{
 };
 use photocraft_engine::world_brush::to_stroke_brush;
 use photocraft_engine::world_media::WorldRenderer;
-use photocraft_engine::world_tiles::ScopeKey;
+use photocraft_engine::world_tiles::{ScopeKey, WorldSceneIndex};
 
 fn hex(n: u128) -> String {
     format!("{n:032x}")
@@ -165,7 +165,7 @@ fn layer_a_uses_cached_cpu_tile_and_layer_b_supports_lod_minus_4_and_rapid_zoom_
 }
 
 #[test]
-fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
+fn live_undo_releases_progressively_without_whole_frame_stall_or_white_flash() {
     let _lock = photocraft_testkit::gpu_lock();
     let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
     // Use `max_uploads_per_frame = 1` on a 4-tile (`512x512`) viewport so atomic multi-frame barrier is 100% deterministic.
@@ -204,32 +204,48 @@ fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
     let dirty: Vec<_> = renderer.apply_accepted(&ev_undo).unwrap().into_iter().collect();
     mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty));
 
-    // Drive until all background static tiles finish; while incomplete (with 1 upload/frame across >=4 tiles),
-    // the undo barrier MUST hold the exact pre-undo image with ZERO partial-tile tears, then swap all tiles atomically!
-    let mut saw_held = false;
+    // Present once to enqueue the 4 dirty tiles, then wait until at least one completes in `cpu_cache`
+    // while `max_uploads_per_frame = 1` forces a multi-frame progressive swap (no 850 ms stall!).
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < wait_deadline {
+        if !mgr.poll_completed().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    let mut saw_partial_progress = false;
     let mut swapped = false;
-    for _ in 0..40 {
+    for _ in 0..80 {
         gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
         let px = readback(&gpu);
-        if gpu.held_undo_frames() > 0 {
-            saw_held = true;
-            assert_eq!(px, pre_undo, "held undo frame must keep exact pre-undo presentation without partial tile tears");
-        } else if !gpu.stats.is_refining {
-            // Atomic swap landed: ALL 4 quadrants must now be pure red!
-            for (qx, qy) in [(64, 64), (448, 64), (64, 448), (448, 448)] {
-                let q = px[qy * 512 + qx];
-                assert!(q[0] > 200 && q[2] < 50, "post-undo quadrant ({qx},{qy}) not atomically swapped: {q:?}");
+        let mut red_quads = 0usize;
+        for (qx, qy) in [(64, 64), (448, 64), (64, 448), (448, 448)] {
+            let q = px[qy * 512 + qx];
+            let is_red = q[0] > 200 && q[2] < 50;
+            let is_blue = q[2] > 200 && q[0] < 50;
+            assert!(is_red || is_blue, "unfinished undo quadrant ({qx},{qy}) must hold prior pixels instead of flashing white: {q:?}");
+            if is_red {
+                red_quads += 1;
             }
+        }
+        if (1..4).contains(&red_quads) {
+            saw_partial_progress = true;
+        }
+        if !gpu.stats.is_refining {
+            assert_eq!(red_quads, 4, "all 4 quadrants must be red once undo finishes");
             swapped = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(saw_held, "multi-tile undo with bounded uploads must hold pre-undo frames");
-    assert!(swapped, "atomic undo swap must complete once dirty visible tiles finish");
+    assert!(saw_partial_progress, "multi-tile undo with max_uploads_per_frame=1 must present progressively without stalling the whole frame");
+    assert!(swapped, "progressive undo must complete once dirty visible tiles finish");
+    assert_ne!(readback(&gpu), pre_undo);
 
-    // Verify the 850 ms wall-clock timeout cap on a 25-tile viewport (`1024x1024` with `max_uploads_per_frame = 1`):
-    // holds cleanly past frame 15 while elapsed < 850 ms, then releases cleanly once elapsed >= 850 ms.
+    // Repeated rapid redo/undo on a 25-tile viewport (`1024x1024`, `max_uploads_per_frame = 1`) must also
+    // release updated tiles immediately on the next frame instead of resetting an 850 ms stall timer.
     let big_view = Viewport { camera: coordinates::home(canvas), width: 1024, height: 1024 };
     for _ in 0..150 {
         gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
@@ -242,15 +258,19 @@ fn live_atomic_undo_swap_barrier_holds_up_to_15_frames_and_swaps_atomically() {
     let ev_redo = apply_op(&mut world, author, device, 523, Edit::SetStrokeVisible { stroke: blue_id, visible: true });
     let dirty_redo: Vec<_> = renderer.apply_accepted(&ev_redo).unwrap().into_iter().collect();
     mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty_redo));
-    gpu.set_undo_hold_elapsed_for_test(Some(std::time::Duration::from_millis(849)));
-    for frame_idx in 1..=20 {
+    let ev_undo2 = apply_op(&mut world, author, device, 524, Edit::SetStrokeVisible { stroke: blue_id, visible: false });
+    let dirty_undo2: Vec<_> = renderer.apply_accepted(&ev_undo2).unwrap().into_iter().collect();
+    mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty_undo2));
+    let mut big_settled = false;
+    for _ in 0..150 {
         gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
-        assert_eq!(gpu.held_undo_frames(), frame_idx, "expected undo barrier to keep holding below 850 ms (frame {frame_idx})");
+        if !gpu.stats.is_refining {
+            big_settled = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    gpu.set_undo_hold_elapsed_for_test(Some(std::time::Duration::from_millis(850)));
-    gpu.present_interactive(&mut mgr, &big_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
-    assert_eq!(gpu.held_undo_frames(), 0, "undo barrier MUST release once elapsed reaches 850 ms wall-clock budget");
-    gpu.set_undo_hold_elapsed_for_test(None);
+    assert!(big_settled, "rapid redo/undo on large viewport must settle promptly without stall");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
 
@@ -360,14 +380,14 @@ fn set_hidden_layers_invalidates_vram_slots_across_zoom_tiers_and_triggers_atomi
     let before = readback(&gpu)[128 * 256 + 128];
     assert!(before[0] > 200 && before[1] < 50 && before[2] < 50, "settled red before hide: {before:?}");
 
-    // 2. Hide layer 0 locally: stationary atomic hold must trigger, and zooming to `lod 95` must NEVER serve
-    //    pre-hide red VRAM slots from either `present_cold_or_stale_tile` or `fallback.rs` Layer A/B!
+    // 2. Hide layer 0 locally: stationary hide retains prior pixels without re-tagging (no white flash
+    //    before tiles finish), and zooming to `lod 95` must NEVER serve pre-hide red VRAM slots!
     mgr.set_hidden_layers(1u8 << 0);
     gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
     // Wait for `view94` to finish re-rendering hidden white.
     for _ in 0..80 {
         gpu.present_interactive(&mut mgr, &view94, 1.0, 0, &[], None, &mut resolve, false).unwrap();
-        if !gpu.stats.is_refining && gpu.held_undo_frames() == 0 {
+        if !gpu.stats.is_refining {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -899,4 +919,157 @@ fn cst05_06_07_async_blender_sample_all_layers_dulling_and_blur_gpu_readback() {
     let blur_px = readback(&gpu)[128 * 256 + 120];
     assert!(blur_px[0] < 160 && (blur_px[1] > 140 || blur_px[2] > 140), "CST-06 Blur with Color 55% must preserve color, not dump opaque white: {blur_px:?}");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn stationary_layer_hide_retains_stale_vis_placeholder_without_retagging() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+    let canvas = CanvasId::new(&hex(911)).unwrap();
+    let author = OwnerId::new(&hex(912)).unwrap();
+    let device = DeviceId::new(&hex(913)).unwrap();
+    let mut world = WorldState::new(canvas, author, "EW03 Placeholder".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 914, vec![[-120.0, 0.0], [120.0, 0.0]], 300.0, [0.95, 0.05, 0.05, 1.0]);
+    let _ = apply_op(&mut world, author, device, 915, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew03.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let old_gen = mgr.layers_vis_gen();
+    let tile = TileKey::new(gpu.stats.target_lod, 0, 0).unwrap();
+    mgr.set_hidden_layers(1u8 << 0);
+    let new_gen = mgr.layers_vis_gen();
+    assert!(new_gen > old_gen);
+    // Immediately on Frame 1 after stationary toggle, while tile is still pending, stale slot stays untagged.
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    if let Some((_, meta)) = gpu.atlas.peek_slot(tile, false)
+        && mgr.get_valid_cpu_tile(tile).is_none()
+    {
+        assert_eq!(meta.layers_vis_gen, old_gen, "stale-vis placeholder GPU slot must NOT be re-tagged to new_gen");
+    }
+}
+
+#[test]
+fn has_fresher_fallback_scans_pm4_strictly_valid_only_and_rejects_stale_parents() {
+    let canvas = CanvasId::new(&hex(921)).unwrap();
+    let author = OwnerId::new(&hex(922)).unwrap();
+    let device = DeviceId::new(&hex(923)).unwrap();
+    let world = WorldState::new(canvas, author, "EW05_06".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew05.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
+    let mut atlas = TileAtlas::new(TileBudget::desktop());
+    let sg = mgr.scope_gen();
+    let lvg = mgr.layers_vis_gen();
+    let target = TileKey::new(90, 0, 0).unwrap();
+    let parent4 = fallback_quads(target, 94, 4)[0].0;
+
+    // Advance dirty edit twice: parent4 at `seq1` is strictly fresher than `seq0` yet STALE vs `seq2`.
+    let seq0 = mgr.edit_seq();
+    mgr.update_scene(Arc::clone(&idx), Some(&[target.logical_rect()]));
+    let seq1 = mgr.edit_seq();
+    mgr.update_scene(Arc::clone(&idx), Some(&[target.logical_rect()]));
+    let seq2 = mgr.edit_seq();
+
+    atlas.allocate(parent4, false, SlotKind::CoarseFallback, seq1, sg, lvg, 1);
+    assert!(!has_fresher_fallback(&mgr, &atlas, target, sg, lvg, seq0), "stale coarser parent must NEVER replace crisp same-LOD tile");
+
+    // Once parent4 is strictly valid at `seq2`, the extended `lod + 4` scan detects it.
+    let layer = atlas.peek_slot(parent4, false).unwrap().0;
+    atlas.update_validated_seq(layer, seq2);
+    assert!(has_fresher_fallback(&mgr, &atlas, target, sg, lvg, seq0), "strictly valid lod + 4 parent must be detected");
+
+    // On a fresh atlas with strictly valid children (no stale/missing child), `lod - 1` is detected;
+    // leaving even one child stale blocks `has_fresher_fallback`.
+    let mut child_atlas = TileAtlas::new(TileBudget::desktop());
+    let children = fallback_quads(target, 89, 256);
+    assert!(!children.is_empty());
+    for (i, &(ckey, _, _)) in children.iter().enumerate() {
+        let seq = if i == 0 { seq1 } else { seq2 };
+        child_atlas.allocate(ckey, false, SlotKind::Static, seq, sg, lvg, 1);
+    }
+    assert!(!has_fresher_fallback(&mgr, &child_atlas, target, sg, lvg, seq0), "partially stale child set must not pass has_fresher_fallback");
+    let first_layer = child_atlas.peek_slot(children[0].0, false).unwrap().0;
+    child_atlas.update_validated_seq(first_layer, seq2);
+    assert!(has_fresher_fallback(&mgr, &child_atlas, target, sg, lvg, seq0), "strictly valid child set must pass has_fresher_fallback");
+}
+
+#[test]
+fn ew04_non_erase_provisional_dyn_preferred_over_strictly_older_stat() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+    let canvas = CanvasId::new(&hex(941)).unwrap();
+    let author = OwnerId::new(&hex(942)).unwrap();
+    let device = DeviceId::new(&hex(943)).unwrap();
+    let world = WorldState::new(canvas, author, "EW04 DynPeek".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew04.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let sg = mgr.scope_gen();
+    let lvg = mgr.layers_vis_gen();
+    let tile = TileKey::new(90, 0, 0).unwrap();
+    let seq0 = mgr.edit_seq();
+    mgr.update_scene(Arc::clone(&idx), Some(&[tile.logical_rect()]));
+    let seq1 = mgr.edit_seq();
+
+    let stat_layer = gpu.atlas.allocate(tile, false, SlotKind::Static, seq0, sg, lvg, 1).unwrap();
+    let dyn_layer = gpu.atlas.allocate(tile, true, SlotKind::Dynamic, seq1, sg, lvg, 1).unwrap();
+    gpu.atlas.set_provisional(dyn_layer, true);
+    gpu.atlas.set_erase_provisional(dyn_layer, false);
+
+    let mut uploads = Vec::new();
+    let mut used = 0;
+    let mut budget = 64;
+    gpu.quads.clear();
+    let fb = gpu.present_cold_or_stale_tile(&mut mgr, tile, &view, sg, lvg, 10, false, &mut uploads, &mut used, &mut budget).unwrap();
+    assert!(fb.drew_any);
+    assert_eq!(gpu.atlas.peek_slot(tile, true).unwrap().1.last_frame, 10, "non-erase provisional dyn must beat strictly older stat");
+    assert_eq!(gpu.atlas.peek_slot(tile, false).unwrap().1.last_frame, 1);
+
+    // Flip `erase_provisional = true`: must fall back to older stat instead of the cold-erase provisional slot.
+    gpu.atlas.set_erase_provisional(dyn_layer, true);
+    gpu.quads.clear();
+    let _ = gpu.present_cold_or_stale_tile(&mut mgr, tile, &view, sg, lvg, 20, false, &mut uploads, &mut used, &mut budget).unwrap();
+    assert_eq!(gpu.atlas.peek_slot(tile, false).unwrap().1.last_frame, 20, "erase provisional dyn must NOT beat older stat");
+    assert_eq!(gpu.atlas.peek_slot(tile, true).unwrap().1.last_frame, 10);
+    let _ = stat_layer;
+}
+
+#[test]
+fn sync_overview_pins_retains_stale_lod97_during_active_edits() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let canvas = CanvasId::new(&hex(931)).unwrap();
+    let author = OwnerId::new(&hex(932)).unwrap();
+    let device = DeviceId::new(&hex(933)).unwrap();
+    let world = WorldState::new(canvas, author, "EW13".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew13.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let root97 = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    let _ = mgr.render_static_tile_blocking(root97, 0, &mut resolve).unwrap();
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.pinned_overview_tiles.contains(&root97));
+
+    // Dirty root97 without re-rendering it: stale LOD 97 must stay pinned.
+    mgr.update_scene(Arc::clone(&idx), Some(&[root97.logical_rect()]));
+    let mut uploads = Vec::new();
+    let mut used = 0;
+    let (sg, lvg, ag) = (mgr.scope_gen(), mgr.layers_vis_gen(), mgr.patch_assets_gen());
+    gpu.sync_overview_pins(&mut mgr, sg, lvg, ag, 99, &mut uploads, &mut used);
+    assert!(gpu.pinned_overview_tiles.contains(&root97), "stale LOD 97 overview tile must remain pinned during active edits");
 }

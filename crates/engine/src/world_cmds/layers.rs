@@ -166,7 +166,8 @@ pub(crate) fn run_paint_bucket_with_index(
     if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
         return Err(error("Paint bucket scale must be between 0.0 and 1.0"));
     }
-    let expand = p.expand.unwrap_or(1);
+    let sample_all_layers = p.sample_all_layers.unwrap_or(true);
+    let expand = p.expand.unwrap_or_else(|| crate::world_flood_fill::FloodFillOptions::default_expand(sample_all_layers));
     if expand > 2 {
         return Err(error("Paint bucket expand must be between 0 and 2 pixels"));
     }
@@ -197,7 +198,6 @@ pub(crate) fn run_paint_bucket_with_index(
             photocraft_scene::coordinates::target(canvas, center, raw_camera.region.depth, raw_camera.zoom * scale).map_err(error)?
         };
         let hidden_layers = active(s)?.viewer.hidden_layers;
-        let sample_all_layers = p.sample_all_layers.unwrap_or(true);
         let view = photocraft_scene::Viewport { camera, width: p.width, height: p.height };
         let (layer_mask, opaque_paper, apply_layer_opacity) = if sample_all_layers { (!hidden_layers, true, true) } else { (1u8 << layer, false, false) };
 

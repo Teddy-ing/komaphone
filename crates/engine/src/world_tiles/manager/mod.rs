@@ -31,6 +31,7 @@ const MAX_COARSE_PREFETCH_TILES: usize = 16;
 const OVERVIEW_PIN_CAP_DESKTOP: usize = 16;
 const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 6;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
+const MAX_FAILED_DECODE_HASHES: usize = 512;
 
 /// Process-wide monotonic scope generation so distinct `WorldTileManager` instances
 /// never collide on `scope_gen` when sharing a `WorldGpu` presenter.
@@ -216,6 +217,7 @@ impl DirtyLog {
 pub struct CachedCpuTile {
     pub rgba8: Arc<Vec<u8>>,
     pub validated_seq: u64,
+    pub layers_vis_gen: u64,
     pub pending_assets: usize,
     pub device_layers: usize,
     pub rendered_objects: usize,
@@ -410,6 +412,8 @@ pub struct WorldTileManager {
     active_local_stroke: Option<StrokeId>,
     active_local_tiles: BTreeSet<TileKey>,
     provisional_live_tiles: BTreeMap<TileKey, (StrokeId, u64)>,
+    failed_decode_hashes: BTreeSet<AssetHash>,
+    failed_decode_lru: VecDeque<AssetHash>,
     split_cache: Arc<std::sync::Mutex<DynamicSplitCache>>,
     compose_errors: Arc<AtomicU64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -426,6 +430,7 @@ pub struct WorldTileManager {
 pub type SplitWarmJob = (TileKey, u64, u64, Arc<[DeviceId]>);
 
 struct FallbackCandidate {
+    vis_match: bool,
     valid: bool,
     full: bool,
     min_seq: u64,
@@ -484,6 +489,8 @@ impl WorldTileManager {
             active_local_stroke: None,
             active_local_tiles: BTreeSet::new(),
             provisional_live_tiles: BTreeMap::new(),
+            failed_decode_hashes: BTreeSet::new(),
+            failed_decode_lru: VecDeque::new(),
             split_cache,
             compose_errors,
             #[cfg(not(target_arch = "wasm32"))]
@@ -592,7 +599,8 @@ impl WorldTileManager {
     }
 
     fn compute_overview_tiles(&self, view: &Viewport, target_lod: u8) -> BTreeSet<TileKey> {
-        let cap = self.overview_pin_cap();
+        let cpu_slots = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
+        let cap = self.overview_pin_cap().min(cpu_slots.saturating_sub(1));
         let mut out = BTreeSet::new();
         let Ok(rect) = viewport_world_rect(view) else {
             return out;
@@ -621,7 +629,38 @@ impl WorldTileManager {
                 }
             }
         }
-        let deltas: &[u8] = if target_lod.saturating_add(2) <= MAX_TILE_LOD { &[6, 4] } else { &[1] };
+        // Pin the 4 root `LOD 97` quadrants `(-1..=0, -1..=0)` and a compact `±1` neighbor ring
+        // around the current viewport's `LOD 97` footprint within `cap`.
+        for ty in -1_i128..=0 {
+            for tx in -1_i128..=0 {
+                if out.len() >= cap {
+                    return out;
+                }
+                out.insert(TileKey { lod: MAX_TILE_LOD, tx, ty });
+            }
+        }
+        let (rx0, rx1, ry0, ry1) = tile_bounds_for_rect(rect, MAX_TILE_LOD);
+        let rnx = rx1.saturating_sub(rx0).saturating_add(1);
+        let rny = ry1.saturating_sub(ry0).saturating_add(1);
+        if rnx > 0 && rny > 0 && rnx.saturating_mul(rny) <= 4 {
+            for ty in ry0.saturating_sub(1)..=ry1.saturating_add(1) {
+                for tx in rx0.saturating_sub(1)..=rx1.saturating_add(1) {
+                    if out.len() >= cap {
+                        return out;
+                    }
+                    out.insert(TileKey { lod: MAX_TILE_LOD, tx, ty });
+                }
+            }
+        }
+        let deltas: &[u8] = if target_lod.saturating_add(6) <= MAX_TILE_LOD {
+            &[6, 4]
+        } else if target_lod.saturating_add(4) <= MAX_TILE_LOD {
+            &[4, 2]
+        } else if target_lod.saturating_add(2) <= MAX_TILE_LOD {
+            &[2, 1]
+        } else {
+            &[1]
+        };
         for &delta in deltas {
             if out.len() >= cap {
                 break;
@@ -648,19 +687,66 @@ impl WorldTileManager {
     }
 
     /// Update the personal local hidden-layers bitmask (bit `L` set = layer `L` hidden).
-    /// Immediately invalidates cached tiles when the bitmask changes so toggling the Eye
-    /// icon never serves stale pixels.
+    /// Bumps `layers_vis_gen`, preserves untouched cached tiles (and keeps stale-`layers_vis_gen`
+    /// cached tiles for affected tiles without re-tagging them so the presenter can avoid flashing
+    /// bare white while affected tiles re-render), and clears dynamic/handoff/split caches.
     pub fn set_hidden_layers(&mut self, hidden_layers: u8) {
         if self.hidden_layers == hidden_layers {
             return;
         }
+        let toggled_mask = self.hidden_layers ^ hidden_layers;
+        let prev_vis_gen = self.layers_vis_gen;
         self.hidden_layers = hidden_layers;
         self.layers_vis_gen = self.layers_vis_gen.saturating_add(1);
+        let new_vis_gen = self.layers_vis_gen;
         self.layers_fp = self.scene.as_ref().map(|s| s.layers_fingerprint(hidden_layers));
-        self.dirty_log.invalidate_all();
-        self.cpu_cache.clear();
-        self.cpu_lru.clear();
-        self.cpu_bytes = 0;
+
+        let scene = self.scene.clone();
+        let effective_mask = scene.as_ref().map_or(toggled_mask, |s| {
+            let mut m = 0u8;
+            for (idx, layer) in s.world().layers.iter().enumerate() {
+                if layer.opacity > 0.0 {
+                    m |= 1u8 << idx;
+                }
+            }
+            toggled_mask & m
+        });
+        let prev_dirty = self.dirty_log.clone();
+        let targeted_rects = scene.as_ref().and_then(|s| s.layer_mask_dirty_rects(effective_mask, MAX_DIRTY_LOG));
+        let mut preserved_tiles = Vec::new();
+        match targeted_rects.as_deref() {
+            Some(rects) => {
+                for &rect in rects {
+                    self.dirty_log.push_rect(rect);
+                }
+                let cur_seq = self.dirty_log.current_seq();
+                for (&tile, entry) in &mut self.cpu_cache {
+                    if entry.layers_vis_gen == prev_vis_gen
+                        && prev_dirty.is_tile_valid(tile, entry.validated_seq)
+                        && self.dirty_log.is_tile_valid(tile, entry.validated_seq)
+                    {
+                        entry.layers_vis_gen = new_vis_gen;
+                        entry.validated_seq = cur_seq;
+                        preserved_tiles.push(tile);
+                    }
+                }
+            }
+            None => {
+                let cur_seq = self.dirty_log.invalidate_all();
+                if let Some(s) = scene.as_ref() {
+                    for (&tile, entry) in &mut self.cpu_cache {
+                        if entry.layers_vis_gen == prev_vis_gen
+                            && prev_dirty.is_tile_valid(tile, entry.validated_seq)
+                            && !s.tile_intersects_layer_mask(tile, effective_mask)
+                        {
+                            entry.layers_vis_gen = new_vis_gen;
+                            entry.validated_seq = cur_seq;
+                            preserved_tiles.push(tile);
+                        }
+                    }
+                }
+            }
+        }
         self.dynamic_cache.clear();
         self.dynamic_lru.clear();
         self.dynamic_bytes = 0;
@@ -671,9 +757,15 @@ impl WorldTileManager {
         self.split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.pool.set_layers_vis_gen(self.layers_vis_gen);
-            self.pool.sync_dirty_log(&self.dirty_log, None);
+            self.pool.set_layers_vis_gen(new_vis_gen);
+            self.pool.sync_dirty_log(&self.dirty_log, targeted_rects.as_deref());
+            let cur_seq = self.dirty_log.current_seq();
+            for tile in preserved_tiles {
+                self.pool.set_cpu_validated_seq(tile, cur_seq);
+            }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = preserved_tiles;
     }
 
     pub fn stats(&self) -> TileManagerStats {
@@ -745,6 +837,8 @@ impl WorldTileManager {
         self.active_local_stroke = None;
         self.active_local_tiles.clear();
         self.provisional_live_tiles.clear();
+        self.failed_decode_hashes.clear();
+        self.failed_decode_lru.clear();
         self.split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
@@ -828,6 +922,7 @@ impl WorldTileManager {
 
     /// Register a decoded media frame so background tile workers can composite it lock-free.
     pub fn register_media_frame(&mut self, hash: AssetHash, frame: Arc<RgbaFrame>) {
+        self.clear_decode_failure(&hash);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pool.media_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash, frame);
@@ -845,9 +940,40 @@ impl WorldTileManager {
         self.media_wasm.get(hash).is_some()
     }
 
+    /// Return `true` if `hash` previously failed PNG/image decoding in the current scope.
+    pub fn is_decode_failed(&self, hash: &AssetHash) -> bool {
+        self.failed_decode_hashes.contains(hash)
+    }
+
+    /// Quarantine a corrupt media/patch asset hash (bounded FIFO, cleared on `purge_scope`)
+    /// and log the decode error once so broken assets never re-decode every frame.
+    pub fn record_decode_failure(&mut self, hash: AssetHash, context: &str, detail: &str) {
+        if self.failed_decode_hashes.contains(&hash) {
+            return;
+        }
+        while self.failed_decode_hashes.len() >= MAX_FAILED_DECODE_HASHES {
+            let Some(oldest) = self.failed_decode_lru.pop_front() else {
+                break;
+            };
+            self.failed_decode_hashes.remove(&oldest);
+        }
+        self.failed_decode_hashes.insert(hash);
+        self.failed_decode_lru.push_back(hash);
+        let h = hash.as_str();
+        let prefix = h.get(..12).unwrap_or(h);
+        eprintln!("komaphone {context} decode failed (hash={prefix}…): {detail}");
+    }
+
+    fn clear_decode_failure(&mut self, hash: &AssetHash) {
+        if self.failed_decode_hashes.remove(hash) {
+            self.failed_decode_lru.retain(|h| h != hash);
+        }
+    }
+
     /// Register a decoded `RasterPatch` blob so background tile workers and live composition can
     /// render it lock-free, and invalidate any cached tiles that previously had pending assets.
     pub fn register_patch_asset(&mut self, hash: AssetHash, role: PatchAssetRole, asset: DecodedPatchAsset) {
+        self.clear_decode_failure(&hash);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash, role, asset);
@@ -860,7 +986,13 @@ impl WorldTileManager {
 
     /// Decode and register a `RasterPatch` PNG blob (`Rgba8` or `Gray8`) in one step.
     pub fn register_patch_png(&mut self, hash: AssetHash, expected_w: u32, expected_h: u32, role: PatchAssetRole, png_bytes: &[u8]) -> Result<()> {
-        let decoded = decode_patch_asset_png(png_bytes, expected_w, expected_h, role)?;
+        let decoded = match decode_patch_asset_png(png_bytes, expected_w, expected_h, role) {
+            Ok(d) => d,
+            Err(e) => {
+                self.record_decode_failure(hash, "patch PNG", &e.to_string());
+                return Err(e);
+            }
+        };
         self.register_patch_asset(hash, role, decoded);
         Ok(())
     }
@@ -908,7 +1040,7 @@ impl WorldTileManager {
                 continue;
             }
             for (hash, byte_len, role) in shared.patch.typed_assets() {
-                if !self.has_patch_asset(&hash, role) && seen.insert((hash, patch_role_key(role))) {
+                if !self.has_patch_asset(&hash, role) && !self.is_decode_failed(&hash) && seen.insert((hash, patch_role_key(role))) {
                     out.push((hash, byte_len, shared.patch.pixel_w, shared.patch.pixel_h, role));
                 }
             }
@@ -939,7 +1071,7 @@ impl WorldTileManager {
     /// if no recent dirty rects intersect it (preserving unaffected tiles across edits!).
     pub fn get_valid_cpu_tile(&mut self, tile: TileKey) -> Option<CachedCpuTile> {
         let cur_seq = self.dirty_log.current_seq();
-        let valid = self.cpu_cache.get(&tile).is_some_and(|c| self.dirty_log.is_tile_valid(tile, c.validated_seq));
+        let valid = self.cpu_cache.get(&tile).is_some_and(|c| c.layers_vis_gen == self.layers_vis_gen && self.dirty_log.is_tile_valid(tile, c.validated_seq));
         if !valid {
             return None;
         }
@@ -980,12 +1112,16 @@ impl WorldTileManager {
             return;
         }
         if let Some(existing) = self.cpu_cache.get(&tile)
-            && entry.validated_seq < existing.validated_seq
+            && (entry.layers_vis_gen < existing.layers_vis_gen
+                || (entry.layers_vis_gen == existing.layers_vis_gen && entry.validated_seq < existing.validated_seq))
         {
             return;
         }
         if let Some(handoff) = self.live_handoff.get(&tile)
             && entry.validated_seq > handoff.seq
+            && entry.layers_vis_gen == self.layers_vis_gen
+            && entry.pending_assets == 0
+            && self.dirty_log.is_tile_valid(tile, entry.validated_seq)
         {
             self.live_handoff.remove(&tile);
             if let Some(pos) = self.live_handoff_lru.iter().position(|t| *t == tile) {
@@ -1026,7 +1162,7 @@ impl WorldTileManager {
 
     /// Read-only check whether `tile` currently has a valid entry in `cpu_cache`.
     pub fn has_valid_cpu_tile(&self, tile: TileKey) -> bool {
-        self.cpu_cache.get(&tile).is_some_and(|c| self.dirty_log.is_tile_valid(tile, c.validated_seq))
+        self.cpu_cache.get(&tile).is_some_and(|c| c.layers_vis_gen == self.layers_vis_gen && self.dirty_log.is_tile_valid(tile, c.validated_seq))
     }
 
     /// Record a freshly composed non-provisional local live-brush tile so a rapid follow-up
@@ -1140,12 +1276,16 @@ impl WorldTileManager {
         }
         let mut found = Vec::with_capacity(quads.len());
         let mut all_valid = true;
+        let mut all_vis_match = true;
         let mut min_seq = u64::MAX;
         for (fkey, _, _) in &quads {
             if let Some(cached) = self.cpu_cache.get(fkey)
                 && cached.rgba8.len() == TILE_RGBA_BYTES
             {
-                if !self.dirty_log.is_tile_valid(*fkey, cached.validated_seq) {
+                if cached.layers_vis_gen != self.layers_vis_gen {
+                    all_vis_match = false;
+                    all_valid = false;
+                } else if !self.dirty_log.is_tile_valid(*fkey, cached.validated_seq) {
                     all_valid = false;
                 }
                 min_seq = min_seq.min(cached.validated_seq);
@@ -1156,7 +1296,7 @@ impl WorldTileManager {
             return None;
         }
         let full = found.len() == quads.len();
-        Some(FallbackCandidate { valid: full && all_valid, full, min_seq, lod: f_lod, sources: found })
+        Some(FallbackCandidate { vis_match: full && all_vis_match, valid: full && all_valid, full, min_seq, lod: f_lod, sources: found })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1183,7 +1323,7 @@ impl WorldTileManager {
         }
         let full = found.len() == quads.len();
         let seq = self.dirty_log.current_seq();
-        Some(FallbackCandidate { valid: full, full, min_seq: seq, lod: f_lod, sources: found })
+        Some(FallbackCandidate { vis_match: full, valid: full, full, min_seq: seq, lod: f_lod, sources: found })
     }
 
     fn find_fallback_candidate(&self, tile: TileKey) -> Option<FallbackCandidate> {
@@ -1193,9 +1333,8 @@ impl WorldTileManager {
                 let Some(cand) = self.collect_cpu_fallback_for_lod(tile, f_lod, 4) else {
                     continue;
                 };
-                let cand_rank = (cand.valid, cand.full, cand.min_seq);
-                let better =
-                    best_sources.as_ref().is_none_or(|b| (cand_rank, std::cmp::Reverse(f_lod)) > ((b.valid, b.full, b.min_seq), std::cmp::Reverse(b.lod)));
+                let cand_rank = (cand.vis_match, cand.valid, cand.full, std::cmp::Reverse(f_lod), cand.min_seq);
+                let better = best_sources.as_ref().is_none_or(|b| cand_rank > (b.vis_match, b.valid, b.full, std::cmp::Reverse(b.lod), b.min_seq));
                 if better {
                     let is_valid = cand.valid;
                     best_sources = Some(cand);
@@ -1215,7 +1354,8 @@ impl WorldTileManager {
                 if !cand.full {
                     continue;
                 }
-                let take_children = best_sources.as_ref().is_none_or(|b| (cand.valid, cand.full, cand.min_seq) > (b.valid, b.full, b.min_seq));
+                let take_children =
+                    best_sources.as_ref().is_none_or(|b| (cand.vis_match, cand.valid, cand.full, cand.min_seq) > (b.vis_match, b.valid, b.full, b.min_seq));
                 if take_children {
                     best_sources = Some(cand);
                     if best_sources.as_ref().is_some_and(|b| b.valid) {
@@ -1233,9 +1373,8 @@ impl WorldTileManager {
                 let Some(cand) = self.collect_disk_fallback_for_lod(tile, f_lod, 4) else {
                     continue;
                 };
-                let cand_rank = (cand.valid, cand.full, cand.min_seq);
-                let better =
-                    best_sources.as_ref().is_none_or(|b| (cand_rank, std::cmp::Reverse(f_lod)) > ((b.valid, b.full, b.min_seq), std::cmp::Reverse(b.lod)));
+                let cand_rank = (cand.vis_match, cand.valid, cand.full, std::cmp::Reverse(f_lod), cand.min_seq);
+                let better = best_sources.as_ref().is_none_or(|b| cand_rank > (b.vis_match, b.valid, b.full, std::cmp::Reverse(b.lod), b.min_seq));
                 if better {
                     let is_valid = cand.valid;
                     best_sources = Some(cand);
@@ -1254,7 +1393,8 @@ impl WorldTileManager {
                 if !cand.full {
                     continue;
                 }
-                let take_children = best_sources.as_ref().is_none_or(|b| (cand.valid, cand.full, cand.min_seq) > (b.valid, b.full, b.min_seq));
+                let take_children =
+                    best_sources.as_ref().is_none_or(|b| (cand.vis_match, cand.valid, cand.full, cand.min_seq) > (b.vis_match, b.valid, b.full, b.min_seq));
                 if take_children {
                     best_sources = Some(cand);
                     if best_sources.as_ref().is_some_and(|b| b.valid) {
@@ -1541,6 +1681,7 @@ impl WorldTileManager {
                 let cached = CachedCpuTile {
                     rgba8: done.rgba8,
                     validated_seq: done.validated_seq,
+                    layers_vis_gen: done.layers_vis_gen,
                     pending_assets: done.pending_assets,
                     device_layers: done.device_layers,
                     rendered_objects: done.rendered_objects,
@@ -1553,7 +1694,15 @@ impl WorldTileManager {
                 {
                     let cur_seq = self.dirty_log.current_seq();
                     if !self.pool.is_tile_compose_exhausted(done.tile, cur_seq) {
-                        self.pool.schedule_followup_static_tile(done.tile, cur_sg, self.view_gen.load(Ordering::Acquire), cur_seq, self.hidden_layers, scene);
+                        self.pool.schedule_followup_static_tile(
+                            done.tile,
+                            done.priority,
+                            cur_sg,
+                            self.view_gen.load(Ordering::Acquire),
+                            cur_seq,
+                            self.hidden_layers,
+                            scene,
+                        );
                     }
                 }
             }
@@ -1570,6 +1719,20 @@ impl WorldTileManager {
     /// Schedule missing visible tiles and (when `allow_prefetch` is true and visible tiles are
     /// already crisp) warm covering `lod + 1` / `lod + 2` zoom-out parents plus a 1-tile pan ring.
     pub fn schedule_view_interactive(&mut self, view: &Viewport, target_lod: u8, visible: &[TileKey], missing_no_fallback: &[TileKey], allow_prefetch: bool) {
+        self.schedule_view_with_resident(view, target_lod, visible, missing_no_fallback, &BTreeSet::new(), allow_prefetch);
+    }
+
+    /// Variant of [`Self::schedule_view_interactive`] aware of tiles that already have a stale
+    /// same-LOD slot resident in GPU VRAM, demoting `ColdCoarse` below `VisibleTarget` for them.
+    pub fn schedule_view_with_resident(
+        &mut self,
+        view: &Viewport,
+        target_lod: u8,
+        visible: &[TileKey],
+        missing_no_fallback: &[TileKey],
+        stale_same_lod: &BTreeSet<TileKey>,
+        allow_prefetch: bool,
+    ) {
         let Some(scene) = self.scene.as_ref().map(Arc::clone) else {
             return;
         };
@@ -1622,26 +1785,36 @@ impl WorldTileManager {
             }
         }
 
-        // Compute cold coarse `lod + 2` preview tiles ONLY for visible tiles lacking any valid full fallback.
-        let mut cold_coarse = BTreeSet::new();
+        // Compute coarse `lod + 2` preview tiles ONLY for visible tiles lacking any valid full fallback.
+        // Demote to `DeferredCoarse` (below `VisibleTarget`) when every contributing tile already has
+        // a stale same-LOD tile resident in CPU or GPU cache so crisp re-renders finish first.
+        let mut cold_coarse: BTreeMap<TileKey, bool> = BTreeMap::new();
         if !missing_no_fallback.is_empty() && target_lod.saturating_add(2) <= MAX_TILE_LOD {
             let coarse_lod = target_lod.saturating_add(2);
             for &vis in missing_no_fallback {
+                let has_stale_same_lod = stale_same_lod.contains(&vis) || self.cpu_cache.contains_key(&vis);
                 for (ckey, _, _) in photocraft_scene::spatial::fallback_quads(vis, coarse_lod, 4) {
                     if self.get_valid_cpu_tile(ckey).is_none() {
-                        cold_coarse.insert(ckey);
+                        let urgent = cold_coarse.entry(ckey).or_insert(false);
+                        if !has_stale_same_lod {
+                            *urgent = true;
+                        }
                     }
                 }
             }
+        }
+        for &ckey in cold_coarse.keys() {
+            active_set.insert(ckey);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pool.set_active_tiles(active_set);
             let mut missing_visible_count = 0usize;
-            for (rank, &ckey) in cold_coarse.iter().enumerate() {
+            for (rank, (&ckey, &is_truly_cold)) in cold_coarse.iter().enumerate() {
+                let priority = if is_truly_cold { pool::JobPriority::ColdCoarse(rank as u128) } else { pool::JobPriority::DeferredCoarse(rank as u128) };
                 self.pool.enqueue(pool::TileJob {
-                    priority: pool::JobPriority::ColdCoarse(rank as u128),
+                    priority,
                     tile: ckey,
                     scope_gen: sg,
                     view_gen: vg,
@@ -1745,6 +1918,7 @@ impl WorldTileManager {
                             CachedCpuTile {
                                 rgba8: Arc::new(composed.rgba8),
                                 validated_seq: cur_seq,
+                                layers_vis_gen: self.layers_vis_gen,
                                 pending_assets: composed.pending_assets.len(),
                                 device_layers: composed.device_layers,
                                 rendered_objects: composed.rendered_objects,
@@ -1786,7 +1960,14 @@ impl WorldTileManager {
                 && let Some(rgba8) = pool::read_disk_tile(dir, &h)
             {
                 self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
-                let cached = CachedCpuTile { rgba8: Arc::new(rgba8), validated_seq: cur_seq, pending_assets: 0, device_layers: 0, rendered_objects: 0 };
+                let cached = CachedCpuTile {
+                    rgba8: Arc::new(rgba8),
+                    validated_seq: cur_seq,
+                    layers_vis_gen: self.layers_vis_gen,
+                    pending_assets: 0,
+                    device_layers: 0,
+                    rendered_objects: 0,
+                };
                 self.insert_cpu_tile(tile, cached.clone());
                 return Ok(cached);
             }
@@ -1828,6 +2009,7 @@ impl WorldTileManager {
         let cached = CachedCpuTile {
             rgba8: Arc::new(composed.rgba8),
             validated_seq: cur_seq,
+            layers_vis_gen: self.layers_vis_gen,
             pending_assets: composed.pending_assets.len(),
             device_layers: composed.device_layers,
             rendered_objects: composed.rendered_objects,
@@ -2358,7 +2540,14 @@ impl WorldTileManager {
             let h = scene.tile_content_hash_for_view(tile, &query, self.hidden_layers);
             if let Some(rgba8) = pool::read_disk_tile(dir, &h) {
                 self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
-                let cached = CachedCpuTile { rgba8: Arc::new(rgba8), validated_seq: cur_seq, pending_assets: 0, device_layers: 0, rendered_objects: 0 };
+                let cached = CachedCpuTile {
+                    rgba8: Arc::new(rgba8),
+                    validated_seq: cur_seq,
+                    layers_vis_gen: self.layers_vis_gen,
+                    pending_assets: 0,
+                    device_layers: 0,
+                    rendered_objects: 0,
+                };
                 self.insert_cpu_tile(tile, cached.clone());
                 return Some(cached);
             }
@@ -2369,7 +2558,7 @@ impl WorldTileManager {
     }
 
     fn record_live_provisional_state(&mut self, tile: TileKey, local_stroke_id: StrokeId, cur_seq: u64, missing_base: bool, res: &TileComposeResult) {
-        if missing_base && res.used_stale_base {
+        if (missing_base && res.used_stale_base) || (res.used_cold_split_fallback && res.rendered_objects == 0) {
             self.provisional_live_tiles.insert(tile, (local_stroke_id, cur_seq));
         } else if !res.used_stale_base && !res.used_cold_split_fallback {
             self.provisional_live_tiles.remove(&tile);

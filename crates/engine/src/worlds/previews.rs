@@ -42,24 +42,19 @@ impl Worlds {
     }
     pub fn prune_retained_peer_previews(&mut self) {
         let now = web_time::Instant::now();
-        self.retained_peer_previews.retain(|(canvas, _, stroke_id), entry| {
-            if now.saturating_duration_since(entry.last_seen) >= RETAINED_PREVIEW_TTL {
-                return false;
-            }
-            if let Some(active) = self.active.as_ref()
-                && active.info.canvas == *canvas
-                && (active.display.strokes.contains_key(stroke_id) || active.canonical.strokes.contains_key(stroke_id))
-            {
-                return false;
-            }
-            true
-        });
+        self.retained_peer_previews.retain(|_, entry| now.saturating_duration_since(entry.last_seen) < RETAINED_PREVIEW_TTL);
+    }
+    /// Prune expired retained peer previews and any preview whose stroke has already been installed
+    /// into the rendered world scene (never dropping early on `active.display`/`canonical` alone).
+    pub fn prune_rendered_peer_previews(&mut self, mut is_rendered: impl FnMut(CanvasId, photocraft_scene::StrokeId) -> bool) {
+        let now = web_time::Instant::now();
+        self.retained_peer_previews
+            .retain(|(canvas, _, stroke_id), entry| now.saturating_duration_since(entry.last_seen) < RETAINED_PREVIEW_TTL && !is_rendered(*canvas, *stroke_id));
     }
     pub fn retain_peer_previews(&mut self, canvas: CanvasId, peers: &[wire::Peer]) {
         self.prune_retained_peer_previews();
         let now = web_time::Instant::now();
         let local_device = self.account.as_ref().map(|a| a.device);
-        let active_for_canvas = self.active.as_ref().filter(|a| a.info.canvas == canvas);
         for peer in peers {
             if peer.camera.canvas != canvas || local_device == Some(peer.device) {
                 continue;
@@ -68,10 +63,6 @@ impl Worlds {
                 continue;
             };
             if peer.preview.is_empty() {
-                continue;
-            }
-            if active_for_canvas.is_some_and(|a| a.display.strokes.contains_key(&style.id) || a.canonical.strokes.contains_key(&style.id)) {
-                self.retained_peer_previews.remove(&(canvas, peer.device, style.id));
                 continue;
             }
             let shared = photocraft_scene::shared::SharedStroke {

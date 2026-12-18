@@ -9,6 +9,9 @@ use crate::{
 /// cells. Lateral navigation is independent; fitting the entire canvas is not
 /// promised by this bounded prototype.
 pub const MIN_ROOT_ZOOM: f64 = 0.5;
+/// Smallest depth-0 zoom permitted by thumbnail/overview-only helpers.
+/// Interactive and wire-validated cameras always enforce [`MIN_ROOT_ZOOM`].
+pub const MIN_OVERVIEW_ZOOM: f64 = 1e-12;
 pub const MAX_LOCAL_ZOOM: f64 = 100.0;
 
 pub fn region_span(depth: u8) -> Result<i128> {
@@ -70,7 +73,7 @@ pub fn local_at(region: &RegionKey, value: Point) -> Result<[f64; 2]> {
     Ok([(value.x.0 - origin.x.0) as f64 / unit, (value.y.0 - origin.y.0) as f64 / unit])
 }
 
-pub fn validate_camera(camera: &Camera) -> Result<()> {
+fn validate_camera_with_min_root(camera: &Camera, min_root_zoom: f64) -> Result<()> {
     let span = region_span(camera.region.depth)?;
     region_origin(&camera.region)?;
     if camera.offset.iter().any(|n| n.0 < 0 || n.0 >= span) {
@@ -79,7 +82,7 @@ pub fn validate_camera(camera: &Camera) -> Result<()> {
     if !camera.zoom.is_finite()
         || camera.zoom <= 0.0
         || camera.zoom >= MAX_LOCAL_ZOOM
-        || (camera.region.depth == 0 && camera.zoom < MIN_ROOT_ZOOM)
+        || (camera.region.depth == 0 && camera.zoom < min_root_zoom)
         || (camera.region.depth > 0 && camera.zoom < 1.0)
     {
         return Err(Error::Invalid("camera scale"));
@@ -87,16 +90,34 @@ pub fn validate_camera(camera: &Camera) -> Result<()> {
     Ok(())
 }
 
-pub fn center(camera: &Camera) -> Result<Point> {
-    validate_camera(camera)?;
+pub fn validate_camera(camera: &Camera) -> Result<()> {
+    validate_camera_with_min_root(camera, MIN_ROOT_ZOOM)
+}
+
+/// Thumbnail/overview-only camera validation permitting depth-0 zoom below [`MIN_ROOT_ZOOM`].
+/// Never use for interactive or wire-validated cameras.
+pub fn validate_camera_overview(camera: &Camera) -> Result<()> {
+    validate_camera_with_min_root(camera, MIN_OVERVIEW_ZOOM)
+}
+
+fn center_inner(camera: &Camera, min_root_zoom: f64) -> Result<Point> {
+    validate_camera_with_min_root(camera, min_root_zoom)?;
     let origin = region_origin(&camera.region)?;
     let result = Point { x: Wide(origin.x.0 + camera.offset[0].0), y: Wide(origin.y.0 + camera.offset[1].0) };
     validate_point(result)?;
     Ok(result)
 }
 
-/// Normalize scale and region while retaining every tick of the camera center.
-pub fn target(canvas: CanvasId, value: Point, mut depth: u8, mut zoom: f64) -> Result<Camera> {
+pub fn center(camera: &Camera) -> Result<Point> {
+    center_inner(camera, MIN_ROOT_ZOOM)
+}
+
+/// Thumbnail/overview-only center calculation permitting depth-0 zoom below [`MIN_ROOT_ZOOM`].
+pub fn center_overview(camera: &Camera) -> Result<Point> {
+    center_inner(camera, MIN_OVERVIEW_ZOOM)
+}
+
+fn target_inner(canvas: CanvasId, value: Point, mut depth: u8, mut zoom: f64, min_root_zoom: f64) -> Result<Camera> {
     validate_point(value)?;
     region_span(depth)?;
     if !zoom.is_finite() || zoom <= 0.0 {
@@ -111,9 +132,9 @@ pub fn target(canvas: CanvasId, value: Point, mut depth: u8, mut zoom: f64) -> R
         zoom *= CHILD_SCALE as f64;
     }
     if depth == 0 {
-        zoom = zoom.max(MIN_ROOT_ZOOM);
+        zoom = zoom.max(min_root_zoom);
     }
-    if !(MIN_ROOT_ZOOM..MAX_LOCAL_ZOOM).contains(&zoom) {
+    if !(min_root_zoom..MAX_LOCAL_ZOOM).contains(&zoom) {
         return Err(Error::Limit("zoom range"));
     }
     let span = region_span(depth)?;
@@ -123,8 +144,19 @@ pub fn target(canvas: CanvasId, value: Point, mut depth: u8, mut zoom: f64) -> R
         offset: [Wide(value.x.0.rem_euclid(span)), Wide(value.y.0.rem_euclid(span))],
         zoom,
     };
-    validate_camera(&camera)?;
+    validate_camera_with_min_root(&camera, min_root_zoom)?;
     Ok(camera)
+}
+
+/// Normalize scale and region while retaining every tick of the camera center.
+pub fn target(canvas: CanvasId, value: Point, depth: u8, zoom: f64) -> Result<Camera> {
+    target_inner(canvas, value, depth, zoom, MIN_ROOT_ZOOM)
+}
+
+/// Thumbnail/overview-only camera framing permitting depth-0 zoom below [`MIN_ROOT_ZOOM`].
+/// Never send to the server or assign to an interactive viewport.
+pub fn target_overview(canvas: CanvasId, value: Point, depth: u8, zoom: f64) -> Result<Camera> {
+    target_inner(canvas, value, depth, zoom, MIN_OVERVIEW_ZOOM)
 }
 
 pub fn home(canvas: CanvasId) -> Camera {
@@ -132,12 +164,21 @@ pub fn home(canvas: CanvasId) -> Camera {
     Camera { canvas, region: RegionKey::default(), offset: [Wide(0), Wide(0)], zoom: 1.0 }
 }
 
-pub fn validate_view(view: &Viewport) -> Result<()> {
-    validate_camera(&view.camera)?;
+fn validate_view_with_min_root(view: &Viewport, min_root_zoom: f64) -> Result<()> {
+    validate_camera_with_min_root(&view.camera, min_root_zoom)?;
     if view.width == 0 || view.height == 0 || view.width > MAX_VIEW_SIDE || view.height > MAX_VIEW_SIDE {
         return Err(Error::Invalid("viewport dimensions"));
     }
     Ok(())
+}
+
+pub fn validate_view(view: &Viewport) -> Result<()> {
+    validate_view_with_min_root(view, MIN_ROOT_ZOOM)
+}
+
+/// Thumbnail/overview-only viewport validation permitting depth-0 zoom below [`MIN_ROOT_ZOOM`].
+pub fn validate_view_overview(view: &Viewport) -> Result<()> {
+    validate_view_with_min_root(view, MIN_OVERVIEW_ZOOM)
 }
 
 fn tick_delta(camera: &Camera, screen: [f64; 2]) -> Result<[i128; 2]> {
@@ -164,12 +205,21 @@ pub fn screen_to_point(view: &Viewport, screen: [f64; 2]) -> Result<Point> {
     Ok(value)
 }
 
-pub fn point_to_screen(view: &Viewport, value: Point) -> Result<[f64; 2]> {
-    validate_view(view)?;
+fn point_to_screen_inner(view: &Viewport, value: Point, min_root_zoom: f64) -> Result<[f64; 2]> {
+    validate_view_with_min_root(view, min_root_zoom)?;
     validate_point(value)?;
-    let c = center(&view.camera)?;
+    let c = center_inner(&view.camera, min_root_zoom)?;
     let scale = view.camera.zoom / local_unit(view.camera.region.depth)? as f64;
     Ok([(value.x.0 - c.x.0) as f64 * scale + f64::from(view.width) * 0.5, (value.y.0 - c.y.0) as f64 * scale + f64::from(view.height) * 0.5])
+}
+
+pub fn point_to_screen(view: &Viewport, value: Point) -> Result<[f64; 2]> {
+    point_to_screen_inner(view, value, MIN_ROOT_ZOOM)
+}
+
+/// Thumbnail/overview-only projection permitting depth-0 zoom below [`MIN_ROOT_ZOOM`].
+pub fn point_to_screen_overview(view: &Viewport, value: Point) -> Result<[f64; 2]> {
+    point_to_screen_inner(view, value, MIN_OVERVIEW_ZOOM)
 }
 
 /// Positive drag displacement moves the paper right/down.
@@ -234,6 +284,12 @@ pub fn visible_regions(view: &Viewport, depth: u8, max_cells: usize) -> Result<V
 
 pub fn scale_ratio(stroke_depth: u8, camera: &Camera) -> Result<f64> {
     validate_camera(camera)?;
+    Ok(local_unit(stroke_depth)? as f64 / local_unit(camera.region.depth)? as f64 * camera.zoom)
+}
+
+/// Thumbnail/overview-only scale ratio permitting depth-0 zoom below [`MIN_ROOT_ZOOM`].
+pub fn scale_ratio_overview(stroke_depth: u8, camera: &Camera) -> Result<f64> {
+    validate_camera_overview(camera)?;
     Ok(local_unit(stroke_depth)? as f64 / local_unit(camera.region.depth)? as f64 * camera.zoom)
 }
 

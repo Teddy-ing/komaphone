@@ -1,9 +1,9 @@
 use super::super::index::{SceneObject, TileQuery, WorldSceneIndex};
 use super::render::{composite_live_blend_onto_rgba8, compute_legacy_stroke_coverage, dither_noise, rasterize_legacy_stroke_in_tile, src_over_layer};
-use super::split_cache::{DynamicSplitCache, SplitCacheRef, all_required_split_bands_warm};
+use super::split_cache::{DynamicSplitCache, SplitCacheRef, take_warm_split_snapshot};
 use super::{
     BAND_BYTES, PlanItem, RgbaFrame, SIDE, TILE_PIXELS, TileComposeParams, TileComposeResult, build_layered_plan, compose_layers_with_split_cache,
-    compose_world_tile_inner,
+    compose_world_tile_inner, compose_world_tile_with_focus,
 };
 use crate::Result;
 use crate::world_brush::{
@@ -71,13 +71,22 @@ pub(crate) fn compose_world_tile_nonblocking_live(
             });
         }
         let focus = Some(live.layer);
-        let (cache_disabled, bands_warm) = {
-            let guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (cache_disabled, snapshot) = {
+            let mut guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let disabled = guard.max_bytes() < BAND_BYTES;
-            let warm = !any_committed || all_required_split_bands_warm(params, &plan, focus, &guard);
-            (disabled, warm)
+            let snap = if disabled {
+                None
+            } else if !any_committed {
+                Some(DynamicSplitCache::new(usize::MAX))
+            } else {
+                take_warm_split_snapshot(params, &plan, focus, &mut guard)
+            };
+            (disabled, snap)
         };
-        if cache_disabled || bands_warm {
+        if let Some(mut snap) = snapshot {
+            return compose_world_tile_with_focus(params, Some(SplitCacheRef::Direct(&mut snap)), true, focus, resolve_media);
+        }
+        if cache_disabled {
             return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
         }
         let base_bytes = base.rgba8.unwrap_or(&[]);
@@ -195,18 +204,44 @@ pub(crate) fn compose_world_tile_nonblocking_live(
         });
     }
 
-    // Check if Below-L, Layer-L prefix, and Above-L bands are warm in `DynamicSplitCache`.
-    let (cache_disabled, bands_warm) = {
-        let guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Atomically probe, LRU-refresh, and snapshot Below-L, Layer-L prefix, and Above-L bands
+    // under a single mutex acquisition to eliminate the TOCTOU eviction race on the UI thread.
+    let focus = Some(local_layer);
+    let (cache_disabled, snapshot) = {
+        let mut guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let disabled = guard.max_bytes() < BAND_BYTES;
-        let warm = !any_committed || all_required_split_bands_warm(params, &plan, Some(local_layer), &guard);
-        (disabled, warm)
+        let snap = if disabled {
+            None
+        } else if !any_committed {
+            Some(DynamicSplitCache::new(usize::MAX))
+        } else {
+            take_warm_split_snapshot(params, &plan, focus, &mut guard)
+        };
+        (disabled, snap)
     };
-    if cache_disabled || bands_warm {
+    if let Some(mut snap) = snapshot {
+        return compose_world_tile_with_focus(params, Some(SplitCacheRef::Direct(&mut snap)), true, focus, resolve_media);
+    }
+    if cache_disabled {
         return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
     }
 
     // Cold tile requiring split-band isolation: never block UI thread rasterizing committed bands.
+    // Never blend live erase toward white onto flattened `base.rgba8` when lower layers exist,
+    // because doing so punches through untouched lower layers until `WarmSplitBands` finishes.
+    if local_shared.stroke.erase && has_layers_below {
+        let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
+        return Ok(TileComposeResult {
+            rgba8,
+            pending_assets: BTreeSet::new(),
+            device_layers,
+            rendered_objects: 0,
+            cancelled: false,
+            used_stale_anim_cache: !base.is_exact_anim,
+            used_cold_split_fallback: true,
+            used_stale_base: !base_is_exact_static,
+        });
+    }
     let base_bytes = base.rgba8.unwrap_or(&[]);
     let rgba8 = if local_shared.stroke.erase {
         composite_live_erase_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?

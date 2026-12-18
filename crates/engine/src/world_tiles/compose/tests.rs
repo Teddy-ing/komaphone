@@ -388,3 +388,98 @@ fn live_blend_cold_split_bands_renders_preview_immediately() {
     let oracle = compose_world_tile(&params, None, &mut |_| Ok(None)).unwrap();
     assert_eq!(warm_res.rgba8, oracle.rgba8);
 }
+
+#[test]
+fn cold_live_erase_with_layers_below_returns_unmodified_base_and_flags_fallback() {
+    let mut world = WorldState::new(cid(), owner(0), "ColdErase".into()).unwrap();
+    let base_stroke = brush_stroke(1, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [100.0, 100.0]], 80.0);
+    let top_stroke = brush_stroke(2, 0, 1, [0.1, 0.2, 0.9, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [100.0, 100.0]], 80.0);
+    append(&mut world, 0, Edit::AddStroke { stroke: base_stroke });
+    append(&mut world, 0, Edit::AddStroke { stroke: top_stroke });
+    let idx = WorldSceneIndex::new(&world).unwrap();
+    let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+    let lod = select_target_lod(&view, 1.0, 64, None).unwrap();
+    let tile = TileKey::new(lod, 0, 0).unwrap();
+
+    let base_params = TileComposeParams {
+        index: &idx,
+        tile,
+        scope_gen: 1,
+        validated_seq: 1,
+        elapsed_ms: 0,
+        hidden_layers: 0,
+        previews: &[],
+        live_brush: None,
+        live_blend: None,
+        patch_assets: None,
+        allow_parallel_brush: false,
+        cancel: None,
+    };
+    let base_res = compose_world_tile(&base_params, None, &mut |_| Ok(None)).unwrap();
+
+    let erase = brush_stroke(3, 0, 1, [1.0, 1.0, 1.0, 1.0], true, BlendMode::Normal, vec![[20.0, 20.0], [90.0, 90.0]], 80.0);
+    let erase_id = erase.id;
+    let preview = SharedStroke { stroke: erase, device: dev(0), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
+    let cold_cache = std::sync::Mutex::new(DynamicSplitCache::new(64 * 1024 * 1024));
+    let params = TileComposeParams { previews: std::slice::from_ref(&preview), ..base_params };
+    let base = LiveColdBase { rgba8: Some(&base_res.rgba8), is_exact_anim: true, is_exact_static: true };
+
+    let cold_res = compose_world_tile_nonblocking_live(&params, erase_id, base, &cold_cache, &mut |_| Ok(None)).unwrap();
+    assert!(cold_res.used_cold_split_fallback, "cold erase over lower layer must flag used_cold_split_fallback");
+    assert_eq!(cold_res.rendered_objects, 0, "cold erase fallback must not claim rendered erase objects");
+    assert_eq!(cold_res.rgba8, base_res.rgba8, "cold erase over lower layer must return unmodified base instead of washing toward white");
+}
+
+#[test]
+fn split_cache_warm_probe_refreshes_lru_and_snapshot_avoids_toctou() {
+    use super::split_cache::{SplitBandKey, all_required_split_bands_warm, take_warm_split_snapshot};
+
+    let mut world = WorldState::new(cid(), owner(0), "SplitLru".into()).unwrap();
+    let s0 = brush_stroke(10, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 40.0);
+    let s1 = brush_stroke(11, 0, 1, [0.1, 0.9, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 40.0);
+    append(&mut world, 0, Edit::AddStroke { stroke: s0 });
+    append(&mut world, 0, Edit::AddStroke { stroke: s1 });
+    let idx = WorldSceneIndex::new(&world).unwrap();
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let erase = brush_stroke(12, 0, 1, [1.0, 1.0, 1.0, 1.0], true, BlendMode::Normal, vec![[20.0, 20.0], [50.0, 50.0]], 30.0);
+    let preview = SharedStroke { stroke: erase, device: dev(0), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
+
+    // Capacity fits 3 bands (below + focus = 2 bands for tile, plus 1 extra filler band).
+    let cache_mutex = std::sync::Mutex::new(DynamicSplitCache::new(BAND_BYTES * 3));
+    let warm_params = TileComposeParams {
+        index: &idx,
+        tile,
+        scope_gen: 1,
+        validated_seq: 1,
+        elapsed_ms: 0,
+        hidden_layers: 0,
+        previews: &[],
+        live_brush: None,
+        live_blend: None,
+        patch_assets: None,
+        allow_parallel_brush: false,
+        cancel: None,
+    };
+    assert!(warm_dynamic_split_bands(&warm_params, 1, &cache_mutex, &mut |_| Ok(None)).unwrap());
+    let live_params = TileComposeParams { previews: std::slice::from_ref(&preview), ..warm_params };
+    let plan = build_layered_plan(&live_params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
+
+    // Insert filler A (fills 3rd slot), probe tile (must refresh both tile bands past filler A),
+    // then insert filler B (must evict filler A, keeping tile bands warm!).
+    let filler_a = SplitBandKey { scope_gen: 1, tile: TileKey::new(94, 9, 9).unwrap(), band_hash: [0xAA; 32] };
+    let filler_b = SplitBandKey { scope_gen: 1, tile: TileKey::new(94, 9, 10).unwrap(), band_hash: [0xBB; 32] };
+    let mut snap = {
+        let mut guard = cache_mutex.lock().unwrap();
+        guard.insert(filler_a.clone(), Arc::new(vec![[0.0; 4]; TILE_PIXELS]));
+        assert!(all_required_split_bands_warm(&live_params, &plan, Some(1), &mut guard));
+        guard.insert(filler_b, Arc::new(vec![[0.0; 4]; TILE_PIXELS]));
+        assert!(guard.get(&filler_a).is_none(), "LRU-refreshed tile bands must cause older filler_a to be evicted first");
+        take_warm_split_snapshot(&live_params, &plan, Some(1), &mut guard).expect("tile bands must remain warm and snapshottable")
+    };
+    // Clear the shared cache (simulating concurrent worker eviction) — snapshot still holds the Arcs!
+    cache_mutex.lock().unwrap().clear();
+    assert!(all_required_split_bands_warm(&live_params, &plan, Some(1), &mut snap));
+    let out = compose_world_tile_with_focus(&live_params, Some(SplitCacheRef::Direct(&mut snap)), true, Some(1), &mut |_| Ok(None)).unwrap();
+    let oracle = compose_world_tile(&live_params, None, &mut |_| Ok(None)).unwrap();
+    assert_eq!(out.rgba8, oracle.rgba8);
+}

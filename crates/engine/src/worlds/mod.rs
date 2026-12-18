@@ -327,7 +327,11 @@ fn apply_optimistic_edit(
             action: action.clone(),
         },
     };
-    let _ = Arc::make_mut(display).apply(&accepted);
+    if let Err(err) = Arc::make_mut(display).apply(&accepted) {
+        let cid = display.canvas.as_str();
+        let prefix = cid.get(..12).unwrap_or(cid);
+        eprintln!("komaphone optimistic edit skipped (canvas={prefix}…, rev={rev}): {err}");
+    }
 }
 /// Allocate a transient stroke identity before sending its ephemeral preview.
 impl Session {
@@ -653,7 +657,8 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_world_assets();
         self.poll_world_thumbnails();
-        if self.worlds.peers_received.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(2)) {
+        // Matches server `PEER_TTL_MS = 6_000` (Batch 7 #3 / SK-A10) paired with EW-23 idle heartbeat.
+        if self.worlds.peers_received.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(6)) {
             for (evicted_seq, _) in self.worlds.presence_requests.drain(..) {
                 self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
             }

@@ -20,6 +20,7 @@ pub(super) enum JobPriority {
     ColdCoarse(u128),
     AnimatedMedia(u128),
     VisibleTarget(u128),
+    DeferredCoarse(u128),
     LiveSplitPrefetch(u128),
     Prefetch(u128),
 }
@@ -44,6 +45,7 @@ pub(super) struct TileJob {
 
 pub(super) struct CompletedTile {
     pub tile: TileKey,
+    pub priority: JobPriority,
     pub scope_gen: u64,
     pub validated_seq: u64,
     #[allow(dead_code)] // Coordinator seam for manager/mod.rs
@@ -549,17 +551,23 @@ impl WorkerPool {
     }
 
     #[allow(dead_code)] // Coordinator seam for manager/mod.rs
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn schedule_followup_static_tile(
         &self,
         tile: TileKey,
+        priority: JobPriority,
         scope_gen: u64,
         view_gen: u64,
         validated_seq: u64,
         hidden_layers: u8,
         scene: Arc<WorldSceneIndex>,
     ) {
+        let is_active = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active_tiles.contains(&tile);
+        if !is_active {
+            return;
+        }
         self.enqueue(TileJob {
-            priority: JobPriority::VisibleTarget(0),
+            priority,
             tile,
             scope_gen,
             view_gen,
@@ -744,8 +752,9 @@ fn job_pop_key(job: &TileJob) -> (u8, std::cmp::Reverse<u64>, u128) {
         JobPriority::ColdCoarse(r) => (1, rev_seq, r),
         JobPriority::AnimatedMedia(r) => (2, rev_seq, r),
         JobPriority::VisibleTarget(r) => (3, rev_seq, r),
-        JobPriority::LiveSplitPrefetch(r) => (4, rev_seq, r),
-        JobPriority::Prefetch(r) => (5, rev_seq, r),
+        JobPriority::DeferredCoarse(r) => (4, rev_seq, r),
+        JobPriority::LiveSplitPrefetch(r) => (5, rev_seq, r),
+        JobPriority::Prefetch(r) => (6, rev_seq, r),
     }
 }
 
@@ -867,6 +876,7 @@ fn run_static_job(ctx: &WorkerCtx, job: &TileJob, job_layers_vis_gen: u64) {
                 guard.persistent_compose_errors.remove(&job.tile);
                 guard.completed.push_back(CompletedTile {
                     tile: job.tile,
+                    priority: job.priority,
                     scope_gen: job.scope_gen,
                     validated_seq: job.validated_seq,
                     layers_vis_gen: job_layers_vis_gen,
@@ -1026,6 +1036,7 @@ fn run_static_job(ctx: &WorkerCtx, job: &TileJob, job_layers_vis_gen: u64) {
         guard.persistent_compose_errors.remove(&job.tile);
         guard.completed.push_back(CompletedTile {
             tile: job.tile,
+            priority: job.priority,
             scope_gen: job.scope_gen,
             validated_seq: job.validated_seq,
             layers_vis_gen: job_layers_vis_gen,
@@ -1086,6 +1097,7 @@ fn run_dynamic_job(ctx: &WorkerCtx, job: &TileJob, job_layers_vis_gen: u64, elap
     if !guard.closed && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen && ctx.layers_vis_gen.load(Ordering::Acquire) == job_layers_vis_gen {
         guard.completed.push_back(CompletedTile {
             tile: job.tile,
+            priority: job.priority,
             scope_gen: job.scope_gen,
             validated_seq: job.validated_seq,
             layers_vis_gen: job_layers_vis_gen,
@@ -1141,6 +1153,7 @@ fn run_warm_split_job(ctx: &WorkerCtx, job: &TileJob, job_layers_vis_gen: u64, e
         if !guard.closed {
             guard.completed.push_back(CompletedTile {
                 tile: job.tile,
+                priority: job.priority,
                 scope_gen: job.scope_gen,
                 validated_seq: job.validated_seq,
                 layers_vis_gen: job_layers_vis_gen,
