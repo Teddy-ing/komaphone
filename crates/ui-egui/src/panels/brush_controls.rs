@@ -13,6 +13,12 @@ pub(super) fn tool_mode_dropdown(ui: &mut egui::Ui, id: &str, modes: &[Option<Bl
 /// after Dissolve (#3439). Clear erases with the brush (`clear`); it shows while chosen, or while
 /// `~` is held (`held`). The wheel over it steps the mode, as over the Layers panel's (#2061).
 pub(super) fn paint_mode_dropdown(ui: &mut egui::Ui, id: &str, b: &mut photocraft_engine::BrushSettings, clear: &mut bool, held: bool) {
+    paint_mode_dropdown_width(ui, id, b, clear, held, 96.0);
+}
+
+/// [`paint_mode_dropdown`] with an explicit dropdown width (reused by Komaphone's options bar and
+/// Shared Canvas floating brush pill).
+pub(crate) fn paint_mode_dropdown_width(ui: &mut egui::Ui, id: &str, b: &mut photocraft_engine::BrushSettings, clear: &mut bool, held: bool, width: f32) {
     let opts = crate::brush_mode_menu::choices();
     let mut mode = if *clear || held {
         (None, false)
@@ -21,7 +27,7 @@ pub(super) fn paint_mode_dropdown(ui: &mut egui::Ui, id: &str, b: &mut photocraf
     } else {
         (Some(b.mode), false)
     };
-    if !widgets::dropdown_wheel_hovered(ui, id, tl!("Mode"), &mut mode, &opts, 96.0).0.is_empty() {
+    if !widgets::dropdown_wheel_hovered(ui, id, tl!("Mode"), &mut mode, &opts, width).0.is_empty() {
         *clear = mode == (None, false);
         b.behind = mode.1;
         if mode.1 {

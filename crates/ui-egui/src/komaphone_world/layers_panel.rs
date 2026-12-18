@@ -62,30 +62,34 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
 
     ui.spacing_mut().item_spacing.y = 2.0;
 
-    // Fixed 8-layer stack displayed top-to-bottom (`layer_order.iter().rev()`).
+    // Fixed 8-layer stack displayed top-to-bottom (`layer_order.iter().rev()`) inside a single
+    // pane-local `ScrollArea` (no outer `ScrollArea` wraps the stacked dock).
     let mut action: Option<LayerRowAction> = None;
-    for (rev_idx, &layer_id) in layer_order.iter().rev().enumerate() {
-        let Some(layer) = layers.get(usize::from(layer_id)) else {
-            continue;
-        };
-        let state = RowState {
-            layer_id,
-            stack_idx: LAYER_COUNT.saturating_sub(1).saturating_sub(rev_idx),
-            is_active: layer_id == active_layer,
-            is_hidden: layer_is_hidden(hidden_mask, layer_id),
-            is_renaming: app.ui.world.renaming_layer.as_ref().is_some_and(|(id, _)| *id == layer_id),
-            idle,
-            can_edit,
-            can_dispatch,
-        };
-        layer_row(app, ui, layer, state, &tokens, &mut action);
-    }
-
-    // Render active-layer lock/hidden notices and unhide chip below the fixed 8-layer stack
-    // so toggling visibility never shifts layer rows vertically underneath the pointer (UI-17).
     let active_locked = layers.get(usize::from(active_layer)).is_some_and(|l| l.locked);
     let active_hidden = layer_is_hidden(hidden_mask, active_layer);
-    below_stack_notices(app, ui, active_locked, active_hidden, hidden_mask, idle, &tokens);
+    egui::ScrollArea::vertical().id_salt("world-dock-layers-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (rev_idx, &layer_id) in layer_order.iter().rev().enumerate() {
+            let Some(layer) = layers.get(usize::from(layer_id)) else {
+                continue;
+            };
+            let state = RowState {
+                layer_id,
+                stack_idx: LAYER_COUNT.saturating_sub(1).saturating_sub(rev_idx),
+                is_active: layer_id == active_layer,
+                is_hidden: layer_is_hidden(hidden_mask, layer_id),
+                is_renaming: app.ui.world.renaming_layer.as_ref().is_some_and(|(id, _)| *id == layer_id),
+                idle,
+                can_edit,
+                can_dispatch,
+            };
+            layer_row(app, ui, layer, state, &tokens, &mut action);
+        }
+
+        // Render active-layer lock/hidden notices and unhide chip below the fixed 8-layer stack
+        // so toggling visibility never shifts layer rows vertically underneath the pointer (UI-17).
+        below_stack_notices(app, ui, active_locked, active_hidden, hidden_mask, idle, &tokens);
+    });
 
     if let Some(act) = action {
         apply_action(app, ui.ctx(), act, can_dispatch);
@@ -183,7 +187,7 @@ struct RowState {
 fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, state: RowState, tokens: &Tokens, action: &mut Option<LayerRowAction>) {
     let layer_id = state.layer_id;
     ui.push_id(("world-layer-row", layer_id), |ui| {
-        let row_w = ui.available_width().max(160.0);
+        let row_w = (ui.available_width() - 2.0).max(120.0);
         let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, LAYER_ROW_HEIGHT), Sense::hover());
         if state.is_active {
             ui.painter().rect_filled(row_rect, CornerRadius::same(CHIP_RADIUS), tokens.accent_soft);

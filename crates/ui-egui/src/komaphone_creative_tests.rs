@@ -152,6 +152,7 @@ fn layers_panel_eye_local_only_lock_hidden_refusal_rename_opacity_and_reorder() 
     let world = WorldState::new(cid, me, "Layer Controls Test".into()).unwrap();
     let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
     app.ui.komaphone.studio_mode = true;
+    app.ui.komaphone.dock.splits = crate::komaphone_presets::DockSplits { color: 0.22, layers: 0.56 };
     let ctx = egui::Context::default();
     let size = Vec2::new(1280.0, 720.0);
 
@@ -515,7 +516,7 @@ fn workroom_and_advanced_color_smudge_preset_wiring_and_f5_panel() {
         let bctx = egui::Context::default();
         PhotocraftApp::setup_context(&bctx, app.ui.theme);
         let mut out =
-            bctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 2400.0))), ..Default::default() }, |ui| {
+            bctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 4200.0))), ..Default::default() }, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| crate::brushes_tab::show(app, ui));
             });
         out.textures_delta.clear();
@@ -1149,6 +1150,7 @@ mod visual_captures {
                 assert!(komaphone_workspace::control_rect(&harness.ctx, "world.activeLayerBadge").is_some(), "{tag}: expected active layer badge");
                 // Open the right dock to inspect the 8-layer stack and the "2 hidden" recovery chip beneath it.
                 crate::komaphone_world::set_right_dock_visible(harness.state_mut(), true);
+                harness.state_mut().ui.komaphone.dock.splits = crate::komaphone_presets::DockSplits { color: 0.22, layers: 0.56 };
                 harness.run_steps(2);
                 assert!(komaphone_workspace::control_rect(&harness.ctx, "world.hiddenLayersBadge").is_some(), "{tag}: expected 2 hidden badge");
                 let shot = harness.render().unwrap();

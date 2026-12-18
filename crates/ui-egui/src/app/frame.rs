@@ -469,7 +469,11 @@ impl PhotocraftApp {
         tool_memory::persist(self, &ctx);
         // So are View › Extras, Show and Snap To (#3762).
         view_cmds::persist(self, &ctx);
-        // So are Komaphone local view preferences (shared-canvas sidebar & peer name labels).
+        // Flush any pending dock color pick once the pointer is released.
+        crate::komaphone_dock::flush_pending_recent_color(self, &ctx);
+        // Track per-preset overrides whenever the active preset's brush settings change.
+        crate::komaphone_presets::sync_from_session(self);
+        // So are Komaphone local view preferences (shared-canvas sidebar, dock splits, recents, presets).
         crate::komaphone_world::persist_view_prefs(self, &ctx);
         // Remember the 0.37 panel sizes so a later 0.36 rollback's newer old-key values win on
         // the next upgrade (see `panels::migrate_panel_state`).

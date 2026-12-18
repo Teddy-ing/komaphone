@@ -71,12 +71,14 @@ pub(crate) fn prune(app: &mut PhotocraftApp, ctx: &egui::Context) {
 }
 
 /// Active tab inside the Shared Canvas hideable right dock.
+///
+/// Legacy `"layers"` and `"colors"` serialized values map safely to [`Self::Draw`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorldDockTab {
     #[default]
-    Layers,
-    Colors,
+    #[serde(alias = "layers", alias = "colors")]
+    Draw,
     World,
 }
 
@@ -287,7 +289,7 @@ impl Default for WorldUi {
             open: false,
             sidebar_collapsed: false,
             show_peer_labels: true,
-            active_drawer: WorldDockTab::Layers,
+            active_drawer: WorldDockTab::Draw,
             canvas_gallery_open: false,
             share_modal_open: false,
             tool: WorldTool::Brush,
@@ -436,19 +438,27 @@ fn remembered_view_prefs(app: &PhotocraftApp) -> Value {
     if !app.ui.world.show_peer_labels {
         map.insert("worldShowPeerLabels".into(), Value::Bool(false));
     }
+    crate::komaphone_presets::write_to_view_prefs(&app.ui.komaphone.dock, &app.ui.komaphone.quick_wheel, &mut map);
     if map.is_empty() { Value::Null } else { Value::Object(map) }
 }
 
-/// Persist local Komaphone view preferences (shared-canvas sidebar collapse & collaborator name
-/// label visibility) once the pointer is released. Never synced to the server or other users.
+/// Persist local Komaphone view preferences (shared-canvas sidebar collapse, peer name labels,
+/// stacked dock splits, recent colors, preset favorites/tags, and per-preset overrides) once the
+/// pointer is released. Never synced to the server or other users.
 pub(crate) fn persist_view_prefs(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    let sig = app.ui.komaphone.dock.persistence_sig(app.ui.world.sidebar_collapsed, app.ui.world.show_peer_labels, &app.ui.komaphone.quick_wheel.recent_colors);
+    if app.ui.komaphone.dock.last_saved_sig == Some(sig) {
         return;
     }
     let now = remembered_view_prefs(app);
     if app.session.prefs().komaphone_view != now {
         app.session.prefs.edit(|p| p.komaphone_view = now);
+        ctx.request_repaint();
     }
+    app.ui.komaphone.dock.last_saved_sig = Some(sig);
 }
 
 /// Restore local Komaphone view preferences at launch; invalid or unexpected values keep defaults.
@@ -456,6 +466,7 @@ pub(crate) fn restore_view_prefs(app: &mut PhotocraftApp) {
     let saved = app.session.prefs().komaphone_view.clone();
     if !saved.is_null() && !saved.is_object() {
         log::warn!("Preferences: komaphoneView is not an object; using defaults");
+        crate::komaphone_presets::acknowledge_brush_state(app);
         return;
     }
     if let Some(collapsed) = saved.get("worldSidebarCollapsed").and_then(Value::as_bool) {
@@ -464,6 +475,10 @@ pub(crate) fn restore_view_prefs(app: &mut PhotocraftApp) {
     if let Some(show_labels) = saved.get("worldShowPeerLabels").and_then(Value::as_bool) {
         app.ui.world.show_peer_labels = show_labels;
     }
+    if saved.is_object() {
+        crate::komaphone_presets::restore_from_view_prefs(&saved, &mut app.ui.komaphone.dock, &mut app.ui.komaphone.quick_wheel);
+    }
+    crate::komaphone_presets::acknowledge_brush_state(app);
 }
 pub(crate) fn can_retry_unfinished(app: &PhotocraftApp) -> bool {
     app.ui.world.draft.as_ref().is_some_and(|draft| {
@@ -722,6 +737,7 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.world.share_modal_open = false;
     app.ui.world.line_draft = None;
     forget_controls(ctx);
+    crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
 }
 
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -739,6 +755,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     } else {
         hud::forget_canvas_controls(ui.ctx());
         panels::forget_dock_rects(ui.ctx(), true);
+        crate::komaphone_dock::forget_preset_rects(ui.ctx(), &app.session.tools.presets);
     }
     let mut canvas_rect: Option<Rect> = None;
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tokens.canvas)).show(ui, |ui| {
@@ -1206,13 +1223,14 @@ pub(crate) fn on_world_preset_picked(app: &mut PhotocraftApp) {
     if !app.ui.world.open {
         return;
     }
-    if app.ui.world.tool == WorldTool::Blender {
+    if app.ui.world.tool == WorldTool::Blender || !matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser) {
         select_world_tool_kind(app, WorldTool::Brush);
     }
     if !app.ui.world.unfinished() {
         crate::komaphone_workspace::sanitize_komaphone_brush(app);
     }
     refresh_locked_width_from_brush(app);
+    app.ui.world.tools.brush_width = f64::from(app.session.tools.brush.size).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE));
 }
 
 #[cfg(test)]
@@ -1834,9 +1852,11 @@ mod tests {
             .clear();
         };
 
-        // 0. WorldDockTab defaults to Layers, and deserializing legacy WorldTool::Blender maps to Brush.
-        assert_eq!(WorldDockTab::default(), WorldDockTab::Layers);
-        assert_eq!(serde_json::to_value(WorldDockTab::Colors).unwrap(), json!("colors"));
+        // 0. WorldDockTab defaults to Draw (legacy "layers"/"colors" alias to Draw), and WorldTool::Blender maps to Brush.
+        assert_eq!(WorldDockTab::default(), WorldDockTab::Draw);
+        assert_eq!(serde_json::to_value(WorldDockTab::Draw).unwrap(), json!("draw"));
+        assert_eq!(serde_json::from_value::<WorldDockTab>(json!("layers")).unwrap(), WorldDockTab::Draw);
+        assert_eq!(serde_json::from_value::<WorldDockTab>(json!("colors")).unwrap(), WorldDockTab::Draw);
         assert_eq!(serde_json::from_value::<WorldDockTab>(json!("world")).unwrap(), WorldDockTab::World);
         assert_eq!(serde_json::from_value::<WorldTool>(json!("Blender")).unwrap(), WorldTool::Brush);
         assert_eq!(serde_json::from_value::<WorldTool>(json!("Pencil")).unwrap(), WorldTool::Pencil);
@@ -1929,13 +1949,12 @@ mod tests {
         let inspected = crate::control::inspect(&app, &ctx);
         let inspected_str = inspected.to_string();
         assert!(!inspected_str.contains("SECRET-INVITE-9999"), "inspect leaked accept_code");
-        assert_eq!(inspected["world"]["active_drawer"], json!("layers"));
+        assert_eq!(inspected["world"]["active_drawer"], json!("draw"));
         assert!(inspected["world"].get("simpleDockOpen").is_none());
         assert_eq!(inspected["world"]["canvasGalleryOpen"], json!(false));
         assert_eq!(inspected["world"]["shareModalOpen"], json!(false));
         assert_eq!(inspected["world"]["rightDockVisible"], json!(true));
-        for id in
-            ["world.canvasMenu", "world.syncPill", "world.revision", "world.share", "world.dock.tab.layers", "world.hud.bookmarks", "world.layer.0.select"]
+        for id in ["world.canvasMenu", "world.syncPill", "world.revision", "world.share", "world.dock.tab.draw", "world.hud.bookmarks", "world.layer.7.select"]
         {
             assert!(inspected["roomControls"].get(id).is_some(), "inspect roomControls missing {id}");
         }
@@ -1957,7 +1976,8 @@ mod tests {
             "world.share",
             "world.tool.brush",
             "world.hud.bookmarks",
-            "world.dock.tab.layers",
+            "world.dock.tab.draw",
+            "world.dock.tab.world",
             "world.section.layers",
             "world.layer.0.select",
             "world.canvasGallery.close",

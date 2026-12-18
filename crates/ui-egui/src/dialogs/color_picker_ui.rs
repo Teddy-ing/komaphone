@@ -1010,6 +1010,10 @@ fn confirm_target(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Val
     let r = app.run("tools.setColors", params)?;
     if target == "foreground" {
         crate::apply_color::foreground_changed(app, None);
+        if crate::komaphone_workspace::hides_blender_ui(app) {
+            let fg = app.session.tools.foreground;
+            crate::komaphone_quick_wheel::record_recent_color(&mut app.ui.komaphone.quick_wheel, [fg[0], fg[1], fg[2]]);
+        }
     }
     Ok(r)
 }

@@ -911,8 +911,7 @@ fn qol009_ui_screenshots_and_controls() {
         "world.color",
         "world.color.swap",
         "world.color.bg",
-        "world.dock.tab.layers",
-        "world.dock.tab.colors",
+        "world.dock.tab.draw",
         "world.dock.tab.world",
         "world.lockWidth",
         "komaphone.world.undo",
@@ -948,13 +947,13 @@ fn qol009_ui_screenshots_and_controls() {
         harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
         harness.run_steps(4);
     };
-    click_control(&mut harness, "world.dock.tab.colors");
-    assert_eq!(harness.state().ui.world.active_drawer, crate::komaphone_world::WorldDockTab::Colors);
+    click_control(&mut harness, "world.dock.tab.world");
+    assert_eq!(harness.state().ui.world.active_drawer, crate::komaphone_world::WorldDockTab::World);
     if let Some(dir) = &out_dir {
         harness.render().unwrap().save(dir.join("renders/06-ui-world-colors-popover.png")).unwrap();
     }
-    click_control(&mut harness, "world.dock.tab.layers");
-    assert_eq!(harness.state().ui.world.active_drawer, crate::komaphone_world::WorldDockTab::Layers);
+    click_control(&mut harness, "world.dock.tab.draw");
+    assert_eq!(harness.state().ui.world.active_drawer, crate::komaphone_world::WorldDockTab::Draw);
 
     // 4. Open Brush Settings (F5) window alongside Shared Canvas.
     harness.state_mut().ui.panels.brush_settings = true;

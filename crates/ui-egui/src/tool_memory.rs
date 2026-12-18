@@ -159,6 +159,8 @@ pub(crate) fn save_on_exit(app: &mut PhotocraftApp) -> Result<(), String> {
     let ctx = egui::Context::default();
     crate::last_brush::persist(app, &ctx);
     persist(app, &ctx);
+    crate::komaphone_presets::sync_from_session(app);
+    crate::komaphone_world::persist_view_prefs(app, &ctx);
     crate::prefs_ui::save_preferences(app)
 }
 

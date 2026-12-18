@@ -37,7 +37,10 @@ use crate::theme::Tokens;
 use crate::{PhotocraftApp, Tool, brush_panel, brush_picker, canvas_popup, color_hud, icons, paint_mouse, tool_memory, widgets};
 
 pub const WHEEL_RADIUS: f32 = 148.0; // ~296 pt diameter
-pub const RECENT_COLOR_LIMIT: usize = 6;
+/// Shared capacity for recent colors across the right dock and Quick Wheel.
+pub const RECENT_COLOR_LIMIT: usize = 20;
+/// Number of most-recent swatches displayed in the Quick Wheel's compact bottom row.
+pub const QUICK_WHEEL_RECENT_SLOTS: usize = 6;
 pub const FAVORITE_SLOT_COUNT: usize = 8;
 
 const EDGE_PAD: f32 = 8.0;
@@ -142,7 +145,7 @@ pub struct QuickWheelState {
     pub cached_sat: f32,
     #[serde(skip)]
     pub active_drag: u8,
-    /// Last 6 distinct RGB colors used/picked (persisted across sessions).
+    /// Last 20 distinct RGB colors used/picked (shared with the stacked right dock).
     pub recent_colors: Vec<[f32; 3]>,
     /// Optional custom favorite brush preset names (up to 8); empty uses defaults.
     pub favorites: Vec<String>,
@@ -318,6 +321,11 @@ pub fn record_recent_color(state: &mut QuickWheelState, rgb: [f32; 3]) {
     state.recent_colors.retain(|existing| existing.iter().all(|c| c.is_finite()) && !colors_close(*existing, clamped));
     state.recent_colors.insert(0, clamped);
     state.recent_colors.truncate(RECENT_COLOR_LIMIT);
+}
+
+/// Clears all recorded recent colors shared between the Quick Wheel and stacked right dock.
+pub fn clear_recent_colors(state: &mut QuickWheelState) {
+    state.recent_colors.clear();
 }
 
 /// Returns `true` while the Quick Wheel should block canvas press handling.
@@ -637,7 +645,7 @@ fn fg_rgb(app: &PhotocraftApp) -> [f32; 3] {
     sanitize_rgb([c[0], c[1], c[2]])
 }
 
-fn colors_close(a: [f32; 3], b: [f32; 3]) -> bool {
+pub(crate) fn colors_close(a: [f32; 3], b: [f32; 3]) -> bool {
     (a[0] - b[0]).abs() <= RECENT_COLOR_EPS && (a[1] - b[1]).abs() <= RECENT_COLOR_EPS && (a[2] - b[2]).abs() <= RECENT_COLOR_EPS
 }
 
@@ -665,7 +673,7 @@ fn sync_wheel_color(app: &mut PhotocraftApp, center: Pos2) -> WheelColor {
     WheelColor { hue, sat, val, tri: sv_triangle(center, TRI_RADIUS, hue) }
 }
 
-fn apply_foreground_color(app: &mut PhotocraftApp, ctx: &Context, target: QuickWheelTarget, rgb: [f32; 3]) {
+pub(crate) fn apply_foreground_color(app: &mut PhotocraftApp, ctx: &Context, target: QuickWheelTarget, rgb: [f32; 3]) {
     let rgb = sanitize_rgb(rgb);
     match target {
         QuickWheelTarget::Document => set_color(app, ctx, false, rgb),
@@ -877,7 +885,7 @@ fn apply_slot(app: &mut PhotocraftApp, target: QuickWheelTarget, index: usize) {
         }
     }
 
-    let applied_preset = slot.preset_name.as_deref().is_some_and(|name| app.run("tools.setBrush", json!({ "preset": name })).is_ok());
+    let applied_preset = slot.preset_name.as_deref().is_some_and(|name| crate::komaphone_presets::select_preset(app, name, false));
     if !applied_preset {
         apply_slot_fallback(app, slot.kind);
     }
@@ -1092,10 +1100,10 @@ fn paint_dock(app: &mut PhotocraftApp, ui: &mut Ui, screen: Rect, layout: &Wheel
 fn paint_recent_colors(app: &mut PhotocraftApp, ui: &mut Ui, screen: Rect, inner_w: f32, tokens: &Tokens) {
     let target = app.ui.komaphone.quick_wheel.target;
     let rmb_held = app.ui.komaphone.quick_wheel.rmb_held;
-    let recents: [Option<[f32; 3]>; RECENT_COLOR_LIMIT] = array::from_fn(|i| app.ui.komaphone.quick_wheel.recent_colors.get(i).copied());
+    let recents: [Option<[f32; 3]>; QUICK_WHEEL_RECENT_SLOTS] = array::from_fn(|i| app.ui.komaphone.quick_wheel.recent_colors.get(i).copied());
     let current_fg = fg_rgb(app);
     let (row_rect, _) = ui.allocate_exact_size(vec2(inner_w, RECENT_ROW_H), Sense::hover());
-    let total_w = RECENT_COLOR_LIMIT as f32 * (RECENT_DOT_RADIUS * 2.0) + (RECENT_COLOR_LIMIT - 1) as f32 * RECENT_DOT_GAP;
+    let total_w = QUICK_WHEEL_RECENT_SLOTS as f32 * (RECENT_DOT_RADIUS * 2.0) + (QUICK_WHEEL_RECENT_SLOTS - 1) as f32 * RECENT_DOT_GAP;
     let start_x = row_rect.center().x - total_w * 0.5 + RECENT_DOT_RADIUS;
     let cy = row_rect.center().y;
 
@@ -1297,24 +1305,38 @@ mod tests {
     #[test]
     fn record_recent_color_deduplicates_promotes_and_caps() {
         let mut state = QuickWheelState::default();
-        let palette = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.5, 0.5, 0.5]];
-        for color in palette {
+        assert_eq!(RECENT_COLOR_LIMIT, 20);
+        // 24 distinct RGB entries spaced well beyond RECENT_COLOR_EPS (0.015).
+        let palette: Vec<[f32; 3]> = (0..24)
+            .map(|i| {
+                let r = ((i % 4) as f32) * 0.3;
+                let g = (((i / 4) % 3) as f32) * 0.4;
+                let b = ((i / 12) as f32) * 0.8;
+                [r, g, b]
+            })
+            .collect();
+        for &color in &palette {
             record_recent_color(&mut state, color);
         }
         assert_eq!(state.recent_colors.len(), RECENT_COLOR_LIMIT);
-        assert_eq!(state.recent_colors[0], [0.5, 0.5, 0.5]);
-        assert!(!state.recent_colors.contains(&[1.0, 0.0, 0.0]));
+        assert_eq!(state.recent_colors[0], palette[23]);
+        assert!(!state.recent_colors.contains(&palette[0]));
+        assert!(!state.recent_colors.contains(&palette[3]));
 
-        // Nearly identical entry deduplicates and moves to the front.
-        record_recent_color(&mut state, [0.005, 0.995, 0.005]);
+        // Nearly identical entry to palette[4] deduplicates and moves to the front.
+        let near = [palette[4][0] + 0.005, palette[4][1] - 0.005, palette[4][2] + 0.005];
+        record_recent_color(&mut state, near);
         assert_eq!(state.recent_colors.len(), RECENT_COLOR_LIMIT);
-        assert_eq!(state.recent_colors[0], [0.005, 0.995, 0.005]);
-        assert_eq!(state.recent_colors[1], [0.5, 0.5, 0.5]);
+        assert_eq!(state.recent_colors[0], near);
+        assert_eq!(state.recent_colors[1], palette[23]);
 
         // Non-finite inputs are ignored.
         record_recent_color(&mut state, [f32::NAN, 0.2, 0.3]);
         assert_eq!(state.recent_colors.len(), RECENT_COLOR_LIMIT);
-        assert_eq!(state.recent_colors[0], [0.005, 0.995, 0.005]);
+        assert_eq!(state.recent_colors[0], near);
+
+        super::clear_recent_colors(&mut state);
+        assert!(state.recent_colors.is_empty());
     }
 
     #[test]

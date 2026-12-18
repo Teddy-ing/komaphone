@@ -420,6 +420,7 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
         Ok(val) => {
             app.ui.world.message = None;
             app.ui.world.cursor_toast = None;
+            crate::komaphone_quick_wheel::record_recent_color(&mut app.ui.komaphone.quick_wheel, [color.rgba[0], color.rgba[1], color.rgba[2]]);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(patch_str) = val.get("patch").and_then(serde_json::Value::as_str)
                 && let Ok(patch_id) = scene::shared::PatchId::new(patch_str)
@@ -451,7 +452,10 @@ fn sample_eyedropper(app: &mut PhotocraftApp, current: &Viewport, screen: [f64; 
     match super::render::sample_visible_pixel(app, current, screen, elapsed_ms) {
         Ok(rgba) => {
             app.ui.world.message = None;
-            let _ = app.run("tools.setColors", json!({ "foreground": rgba }));
+            if app.run("tools.setColors", json!({ "foreground": rgba })).is_ok() {
+                app.ui.world.tools.color = app.session.tools.foreground;
+                crate::komaphone_quick_wheel::record_recent_color(&mut app.ui.komaphone.quick_wheel, [rgba[0], rgba[1], rgba[2]]);
+            }
         }
         Err(error) => {
             app.ui.world.message = Some(error);

@@ -242,7 +242,7 @@ fn qol003_sidebar_collapse_expands_canvas_preserves_state_and_avoids_spurious_st
     let initial_hash = app.session.worlds.active.as_ref().unwrap().canonical.canonical_hash().unwrap();
     let initial_bookmarks = app.session.worlds.active.as_ref().unwrap().viewer.bookmarks.clone();
     assert!(!app.ui.world.sidebar_collapsed);
-    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.layers").is_some());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.draw").is_some());
     assert!(komaphone_workspace::control_rect(&ctx, "world.section.layers").is_some());
 
     // Collapse via the right-dock hide chevron button.
@@ -259,8 +259,8 @@ fn qol003_sidebar_collapse_expands_canvas_preserves_state_and_avoids_spurious_st
         expanded_draw_rect,
         collapsed_draw_rect
     );
-    assert!(collapse_rect.left() >= collapsed_draw_rect.right() - 260.0, "right-dock toggle must sit near the right edge: {collapse_rect:?}");
-    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.layers").is_none());
+    assert!(collapse_rect.left() >= collapsed_draw_rect.right() - 300.0, "right-dock toggle must sit near the right edge: {collapse_rect:?}");
+    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.draw").is_none());
     assert!(komaphone_workspace::control_rect(&ctx, "world.section.layers").is_none());
 
     // Navigate (change camera) while collapsed, then reopen via the right-edge floating reopen handle and confirm contents + new camera stay intact.
@@ -273,7 +273,7 @@ fn qol003_sidebar_collapse_expands_canvas_preserves_state_and_avoids_spurious_st
     assert!(!app.ui.world.unfinished(), "clicking expand chevron must never start a stroke");
     assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.camera, navigated);
     assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.bookmarks, initial_bookmarks);
-    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.layers").is_some());
+    assert!(komaphone_workspace::control_rect(&ctx, "world.dock.tab.draw").is_some());
     assert!(komaphone_workspace::control_rect(&ctx, "world.section.layers").is_some());
 
     // Narrow window (760x480) and High DPI (2.0x): toggle remains unclipped and interactive in both states.

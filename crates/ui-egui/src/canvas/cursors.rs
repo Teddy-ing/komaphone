@@ -182,7 +182,9 @@ pub(super) fn sample_eyedropper(app: &mut PhotocraftApp, x: f64, y: f64, mods: e
             rgb = [photocraft_color::convert::rgb_to_gray(rgb); 3];
         }
         let key = if mods.alt { "background" } else { "foreground" };
-        let _ = app.run("tools.setColors", json!({ key: [rgb[0],rgb[1],rgb[2],1.0] }));
+        if app.run("tools.setColors", json!({ key: [rgb[0],rgb[1],rgb[2],1.0] })).is_ok() && !mods.alt && crate::komaphone_workspace::hides_blender_ui(app) {
+            app.ui.komaphone.dock.color_pick_dirty = true;
+        }
     }
 }
 

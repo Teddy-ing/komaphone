@@ -21,10 +21,11 @@ use crate::state::Tool;
 /// session rather than to the tool, so a swap never carries them between tools: picking a colour
 /// or painting with the Eraser works with any tool's brush.
 pub fn sync_tool_brush(app: &mut PhotocraftApp) {
-    let tool = app.ui.tool;
+    let tool = if crate::komaphone_studio::is_raster_line_tool(app, app.ui.tool) { Tool::Brush } else { app.ui.tool };
     if !has_brush_picker(tool) || app.ui.brush_tool == tool {
         return;
     }
+    crate::komaphone_presets::capture_before_tool_swap(app);
     // The live brush is the outgoing tool's, so save it there before the new one takes over: any
     // edit it made since it was last active is in it, so its copy never goes stale.
     let current = app.session.tools.brush.clone();
@@ -54,6 +55,7 @@ pub fn sync_tool_brush(app: &mut PhotocraftApp) {
     app.session.tools.current_preset = app.ui.tool_presets.iter().find(|(t, _)| *t == tool).and_then(|(_, p)| p.clone());
     app.session.tools.brush_changed();
     app.ui.brush_tool = tool;
+    crate::komaphone_presets::acknowledge_brush_state(app);
 }
 
 /// The brush `tool` had when it was last active.
@@ -268,7 +270,7 @@ pub fn pointer_secondary(app: &mut PhotocraftApp, ctx: &egui::Context, down: boo
         app.brush_resize_armed = false;
         return false;
     }
-    let tool = app.ui.tool;
+    let tool = if crate::komaphone_studio::is_raster_line_tool(app, app.ui.tool) { Tool::Brush } else { app.ui.tool };
     // Shift+Alt+right is Photoshop's HUD Color Picker (#6098): the down opens it, the up closes
     // it. As on the canvas, the right-erase preference wins over the HUD, and a tool whose
     // right-click is the canvas tool menu keeps that menu (handled by the caller).
@@ -331,7 +333,7 @@ fn picker_bounds(app: &PhotocraftApp, ctx: &egui::Context) -> egui::Rect {
 /// double-click on a preset closes it.
 pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some([x, y]) = app.ui.brush_picker else { return };
-    if !has_brush_picker(app.ui.tool) {
+    if !has_brush_picker(app.ui.tool) && !crate::komaphone_studio::is_raster_line_tool(app, app.ui.tool) {
         app.ui.brush_picker = None;
         return;
     }

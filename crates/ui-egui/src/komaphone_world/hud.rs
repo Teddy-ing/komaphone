@@ -45,7 +45,8 @@ const TOAST_DISMISSED_ID: &str = "world-toast-dismissed";
 const TRANSPORT_WIDTH_ID: &str = "world-transport-width";
 
 const BRUSH_VALUE_IDS: [&str; 4] = ["world.width", "world.opacity", "world.brush.lockWidth", "world.lockWidth"];
-const STUDIO_BRUSH_ONLY_IDS: [&str; 5] = ["world.brush.preset", "world.brush.presets", "world.brush.settings", "world.flow", "world.hardness"];
+const STUDIO_BRUSH_ONLY_IDS: [&str; 6] =
+    ["world.brush.preset", "world.brush.presets", "world.brush.mode", "world.brush.settings", "world.flow", "world.hardness"];
 const FILL_OPTION_IDS: [&str; 4] = ["world.fill.tolerance", "world.fill.expand", "world.fill.antiAlias", "world.fill.allLayers"];
 const LINE_BUTTON_IDS: [&str; 2] = ["world.line.style", "world.line.arrows"];
 const LINE_STYLE_POPUP_IDS: [&str; 6] =
@@ -709,8 +710,21 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
     let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
     let canvas_w = canvas_rect.width();
     let tight = canvas_w < 860.0;
-    let preset_w = if tight { 86.0 } else { 124.0 };
-    let slider_w = if tight { 60.0 } else { 84.0 };
+    let medium = canvas_w < 1040.0;
+    let preset_w = if tight {
+        78.0
+    } else if medium {
+        96.0
+    } else {
+        124.0
+    };
+    let slider_w = if tight {
+        48.0
+    } else if medium {
+        56.0
+    } else {
+        80.0
+    };
     let anchor = PillAnchor {
         id: "world-studio-pill",
         pivot: Align2::CENTER_TOP,
@@ -752,6 +766,21 @@ fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32
     let before = app.session.tools.brush.clone();
     let mut brush = before.clone();
     let active_tool = active_world_tool(app);
+    if matches!(active_tool, Tool::Brush | Tool::Pencil) {
+        let held = app.held_erase;
+        let mode_w = if canvas_w < 1040.0 { 82.0 } else { 94.0 };
+        let clear = if active_tool == Tool::Pencil { &mut app.ui.tool_options.pencil_clear } else { &mut app.ui.tool_options.brush_clear };
+        let mode_resp = ui
+            .add_enabled_ui(visual_editing, |ui| {
+                crate::panels::paint_mode_dropdown_width(ui, "world-brush-mode", &mut brush, clear, held, mode_w);
+            })
+            .response
+            .on_hover_text("Brush blend mode");
+        remember(ui, "world.brush.mode", &mode_resp);
+        widgets::vline(ui, 18.0);
+    } else {
+        forget_rect(ui.ctx(), "world.brush.mode");
+    }
     let size_changed = size_control(ui, "world-studio-size", slider_w, &mut brush.size, visual_editing, tokens);
     widgets::vline(ui, 18.0);
 
@@ -1248,7 +1277,7 @@ fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnaps
         ui.add(egui::Label::new(RichText::new("Layers (8)").strong().size(11.5).color(tokens.text)).selectable(false));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.small_button("Open panel").clicked() {
-                app.ui.world.active_drawer = WorldDockTab::Layers;
+                app.ui.world.active_drawer = WorldDockTab::Draw;
                 set_right_dock_visible(app, true);
                 ui.close();
             }
@@ -1686,8 +1715,8 @@ fn reopen_dock_handle(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect)
                 ui.painter().rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
                 icons::paint(ui, rect, "chevrons-left", 14.0, if btn.hovered() { tokens.text } else { tokens.icon });
             }
-            btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !disable, "Show Layers, Colors & World panel"));
-            let btn = attach_tooltip(btn, "Show Layers, Colors & World panel", !disable);
+            btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !disable, "Show Draw & World panel"));
+            let btn = attach_tooltip(btn, "Show Draw & World panel", !disable);
             remember(ui, "world.sidebar.toggle", &btn);
             if btn.clicked() {
                 set_right_dock_visible(app, true);
@@ -1967,8 +1996,7 @@ pub(super) fn forget_canvas_controls(ctx: &Context) {
             "world.zoom",
             "world.dimensions",
             "world.sidebar.toggle",
-            "world.dock.tab.layers",
-            "world.dock.tab.colors",
+            "world.dock.tab.draw",
             "world.dock.tab.world",
             "world.drawing",
             "world.review.scrub",

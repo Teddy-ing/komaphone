@@ -259,22 +259,20 @@ fn pencil_pick_move_lasso_ellipse_and_line_produce_real_document_edits() {
         _ => panic!("ellipse must create an editable shape"),
     };
     assert!(matches!(shape.live, Some(photocraft_doc::LiveShape::Ellipse { rect }) if rect[2] > 190.0 && rect[3] > 190.0));
+    // In Komaphone Studio, Line paints directly onto the active raster layer without creating a new
+    // shape layer (Advanced workspace retains PhotoCraft's vector Line tool).
+    let raster_layer = workspace.app.session.active().unwrap().doc.layers[0].id;
+    workspace.app.run("layer.select", json!({"layer": raster_layer.0})).unwrap();
+    workspace.app.run("tools.setColors", json!({"foreground":[0.0,0.0,1.0,1.0]})).unwrap();
+    workspace.app.run("tools.setBrush", json!({"brush":{"size":24.0,"hardness":1.0,"opacity":1.0}})).unwrap();
+    let layers_before_line = workspace.app.session.active().unwrap().doc.layer_count();
     workspace.click("tool.Line");
-    workspace.draw([650.0, 420.0], [850.0, 580.0]);
+    workspace.draw([650.0, 260.0], [850.0, 260.0]);
     let state = workspace.app.session.active().unwrap();
-    let shape = match &state.doc.layer(state.active_layer.unwrap()).unwrap().content {
-        photocraft_doc::LayerContent::Shape(shape) => shape,
-        _ => panic!("line must create an editable shape"),
-    };
-    // The Line UI sends its arrow options even when both ends are disabled, so the engine
-    // preserves those editable options in ArrowLine. Both representations draw a plain line.
-    let (from, to, weight) = match shape.live.as_ref() {
-        Some(photocraft_doc::LiveShape::Line { from, to, weight })
-        | Some(photocraft_doc::LiveShape::ArrowLine { from, to, weight, start: false, end: false, .. }) => (*from, *to, *weight),
-        other => panic!("expected an editable plain line, got {other:?}"),
-    };
-    assert!(to[0] - from[0] > 190.0 && to[1] - from[1] > 150.0 && weight > 0.0, "line retains the mouse drag's geometry: {from:?} to {to:?}");
-    assert!(shape.path.control_bounds().is_some(), "the line has a concrete drawable path");
+    assert_eq!(state.doc.layer_count(), layers_before_line, "Komaphone Studio Line must draw onto the active raster layer");
+    assert_eq!(state.active_layer, Some(raster_layer));
+    let mid = workspace.pixel(750, 260);
+    assert!(mid[2] > 0.9 && mid[3] > 0.9, "Komaphone Studio Line paints opaque blue raster pixels: {mid:?}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

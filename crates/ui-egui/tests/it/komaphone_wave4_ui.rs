@@ -54,7 +54,7 @@ const WINDOWS_CAPTION_WIDTH: f32 = 138.0;
 // Option B geometry constants.
 const WORLD_HEADER_HEIGHT: f32 = 44.0;
 const WORLD_LEFT_RAIL_WIDTH: f32 = 44.0;
-const WORLD_RIGHT_DOCK_WIDTH: f32 = 244.0;
+const WORLD_RIGHT_DOCK_WIDTH: f32 = 270.0;
 
 // Pre-Wave-4 geometry constants (HEAD: 42 px header + 62 px toolbar + 50 px bottom status,
 // 260 px expanded left sidebar / 32 px collapsed left sidebar).
@@ -676,7 +676,7 @@ fn assert_option_b_chrome_at_size(size: Vec2) {
     assert!(harness.state().ui.komaphone.studio_mode);
     assert!(komaphone_workspace::control_rect(&harness.ctx, "world.tool.blender").is_none(), "Blender must be hidden");
     assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.mode.toggle").is_none(), "mode toggle must be hidden");
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.layers").is_some(), "right dock defaults open");
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.draw").is_some(), "right dock defaults open");
     assert_world_rail_fits(&harness.ctx, size, WORLD_TOOLS);
 
     let old_expanded_area = (size.x - OLD_SIDEBAR_EXPANDED) * (size.y - OLD_VERTICAL_CHROME);
@@ -756,8 +756,16 @@ fn assert_studio_option_b_at_size(harness: &mut Wave4Harness, size: Vec2, old_ex
     for &id in ["world.line.style", "world.line.arrows"].iter().chain(WORLD_LINE_STYLE_IDS.iter()) {
         assert!(komaphone_workspace::control_rect(&harness.ctx, id).is_none(), "stale Line control `{id}` after switching to Brush");
     }
-    let studio_brush_ids =
-        ["world.brush.preset", "world.width", "world.opacity", "world.flow", "world.hardness", "world.brush.lockWidth", "world.brush.settings"];
+    let studio_brush_ids = [
+        "world.brush.preset",
+        "world.brush.mode",
+        "world.width",
+        "world.opacity",
+        "world.flow",
+        "world.hardness",
+        "world.brush.lockWidth",
+        "world.brush.settings",
+    ];
     for &id in &studio_brush_ids {
         let r = require_rect(&harness.ctx, size, id);
         assert!(r.left() >= draw_studio_open.left() && r.right() <= draw_studio_open.right(), "Studio Brush `{id}` clipped at {size:?}: {r:?}");
@@ -880,7 +888,10 @@ fn shared_canvas_option_b_chrome_line_coexistence_and_occlusion() {
         "world.tool.blender",
         "world.color",
         "komaphone.world.undo",
-        "world.dock.tab.layers",
+        "world.dock.tab.draw",
+        "world.dock.tab.world",
+        "dock.split.0",
+        "dock.split.1",
         "world.section.layers",
         "world.layer.0.select",
         "world.hud.bookmarks",
@@ -916,22 +927,47 @@ fn shared_canvas_right_dock_layers_colors_world_and_transport() {
 
     // Studio-only dock defaults open; clicking hide (`»`) collapses it; clicking reopen (`«`) restores it.
     assert!(!harness.state().ui.world.sidebar_collapsed);
-    require_rect(&harness.ctx, size, "world.dock.tab.layers");
+    require_rect(&harness.ctx, size, "world.dock.tab.draw");
     click_control(&mut harness, size, "world.sidebar.toggle");
     assert!(harness.state().ui.world.sidebar_collapsed);
-    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.layers").is_none());
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "world.dock.tab.draw").is_none());
     click_control(&mut harness, size, "world.sidebar.toggle");
     assert!(!harness.state().ui.world.sidebar_collapsed);
-    assert_eq!(harness.state().ui.world.active_drawer, WorldDockTab::Layers);
+    assert_eq!(harness.state().ui.world.active_drawer, WorldDockTab::Draw);
     let dock_left = size.x - WORLD_RIGHT_DOCK_WIDTH;
-    let tab_ids = ["world.dock.tab.layers", "world.dock.tab.colors", "world.dock.tab.world", "world.sidebar.toggle"];
+    let tab_ids = ["world.dock.tab.draw", "world.dock.tab.world", "world.sidebar.toggle"];
     for &id in &tab_ids {
         let r = require_rect(&harness.ctx, size, id);
-        assert!(r.left() >= dock_left - 1.0 && r.right() <= size.x + 0.5, "dock header `{id}` outside 244px dock: {r:?}");
+        assert!(r.left() >= dock_left - 1.0 && r.right() <= size.x + 0.5, "dock header `{id}` outside 270px dock: {r:?}");
     }
     assert_left_to_right(&harness.ctx, size, &tab_ids, 0.0);
 
-    // Layers tab: `Layers (8)`, 24x24 pt eye/lock/up/down targets, and UI-17 zero-shift below-stack chip.
+    // Draw tab stacks Color (top) -> split -> Layers (middle) -> split -> Brush Presets (bottom).
+    // Verify `f32` `color_field_fill_id` (not `f64`), Color Wheel mesh, split handles, and presets pane at 720p.
+    let fill_id = Id::unique("color-field-fill-height");
+    let fill_f32 = harness.ctx.data(|d| d.get_temp::<f32>(fill_id));
+    let fill_f64 = harness.ctx.data(|d| d.get_temp::<f64>(fill_id));
+    assert!(fill_f32.is_some_and(|v| (60.0..=268.0).contains(&v)), "expected bounded f32 color_field_fill_id, got {fill_f32:?}");
+    assert!(fill_f64.is_none(), "unexpected f64 color_field_fill_id: {fill_f64:?}");
+    let meshes = collect_colored_mesh_bounds(&harness.output().shapes);
+    let wheel_mesh = meshes
+        .iter()
+        .copied()
+        .find(|r| r.left() >= dock_left - 1.0 && r.right() <= size.x + 1.0 && r.width() >= 60.0 && r.height() >= 60.0)
+        .expect("missing Color Wheel mesh inside right dock at 720p");
+    let split0 = require_rect(&harness.ctx, size, "dock.split.0");
+    let split1 = require_rect(&harness.ctx, size, "dock.split.1");
+    assert!(wheel_mesh.bottom() <= split0.top() + 30.0, "Color Wheel must sit above dock.split.0");
+    assert!(split1.top() > split0.bottom() + 100.0, "Layers pane starved between split handles");
+    require_rect(&harness.ctx, size, "dock.presets.filter");
+    require_rect(&harness.ctx, size, "dock.presets.search");
+
+    // Expand the Layers split so all 8 rows + below-stack notices sit inside the 720p viewport simultaneously
+    // for UI-17 zero-shift verification.
+    harness.state_mut().ui.komaphone.dock.splits.color = 0.20;
+    harness.state_mut().ui.komaphone.dock.splits.layers = 0.62;
+    harness.run_steps(4);
+
     let layers_hdr = require_rect(&harness.ctx, size, "world.section.layers");
     assert!(collect_shape_texts(&harness.output().shapes).iter().any(|t| t == "Layers (8)"));
     assert!(layers_hdr.left() >= dock_left);
@@ -969,24 +1005,11 @@ fn shared_canvas_right_dock_layers_colors_world_and_transport() {
     assert!(badge.top() >= lowest_layer_bottom + 2.0, "hiddenLayersBadge must sit strictly below 8-layer stack: {badge:?} vs {lowest_layer_bottom}");
     assert!(collect_shape_texts(&harness.output().shapes).iter().any(|t| t == "2 hidden — Show all"));
 
-    // Colors tab: writes `f32` `color_field_fill_id` (not `f64`) and fits wheel + swatches cleanly at 720p.
-    click_control(&mut harness, size, "world.dock.tab.colors");
-    assert_eq!(harness.state().ui.world.active_drawer, WorldDockTab::Colors);
-    let fill_id = Id::unique("color-field-fill-height");
-    let fill_f32 = harness.ctx.data(|d| d.get_temp::<f32>(fill_id));
-    let fill_f64 = harness.ctx.data(|d| d.get_temp::<f64>(fill_id));
-    assert!(fill_f32.is_some_and(|v| (160.0..=268.0).contains(&v)), "expected bounded f32 color_field_fill_id, got {fill_f32:?}");
-    assert!(fill_f64.is_none(), "unexpected f64 color_field_fill_id: {fill_f64:?}");
-    let meshes = collect_colored_mesh_bounds(&harness.output().shapes);
-    let wheel_mesh = meshes
-        .iter()
-        .copied()
-        .find(|r| r.left() >= dock_left - 1.0 && r.right() <= size.x + 1.0 && r.width() >= 60.0 && r.height() >= 60.0)
-        .expect("missing Color Wheel mesh inside right dock at 720p");
-    let dock_texts = collect_text_rects(&harness.output().shapes);
-    let swatches_hdr = dock_texts.iter().find(|(t, r)| r.left() >= dock_left && t == "Swatches").map(|(_, r)| *r).expect("missing Swatches heading");
-    assert!(wheel_mesh.bottom() < swatches_hdr.top() + 24.0 || swatches_hdr.top() > wheel_mesh.top(), "Swatches must sit below Color Wheel");
-    assert!(size.y - swatches_hdr.bottom() >= 80.0, "Swatches region starved at 720p: swatches_hdr={swatches_hdr:?}");
+    // Restore default split and verify Swatches toggle inside the Color pane.
+    harness.state_mut().ui.komaphone.dock.splits = Default::default();
+    harness.run_steps(4);
+    click_control(&mut harness, size, "studio.sidebar.swatches");
+    assert!(harness.state().ui.komaphone.studio_swatches_tab);
 
     // World tab: bookmarks, review, tours, media, export, canvas options.
     click_control(&mut harness, size, "world.dock.tab.world");
@@ -1493,7 +1516,7 @@ fn assert_gallery_place_picker_flows(harness: &mut Wave4Harness, size: Vec2) {
         st.session.worlds.active = Some(make_canvas(s1, w1.clone()));
         st.ui.world.open = false;
         st.ui.world.source = None;
-        st.ui.world.active_drawer = WorldDockTab::Layers;
+        st.ui.world.active_drawer = WorldDockTab::Draw;
         st.ui.world.sidebar_collapsed = true;
         st.ui.gallery.open = true;
     }
@@ -1527,7 +1550,7 @@ fn assert_gallery_place_picker_flows(harness: &mut Wave4Harness, size: Vec2) {
         st.session.worlds.active = Some(make_canvas(s2, w2));
         st.ui.world.open = false;
         st.ui.world.source = None;
-        st.ui.world.active_drawer = WorldDockTab::Colors;
+        st.ui.world.active_drawer = WorldDockTab::Draw;
         st.ui.komaphone.studio_mode = true;
         st.ui.world.sidebar_collapsed = true;
         st.ui.gallery.open = true;
@@ -1623,7 +1646,7 @@ fn wave4_visual_screenshots_when_dir_requested() {
                         ..Default::default()
                     },
                 );
-                app.ui.world.active_drawer = WorldDockTab::Layers;
+                app.ui.world.active_drawer = WorldDockTab::Draw;
                 app.run("tools.setColors", json!({ "foreground": [0.86, 0.36, 0.24, 1.0], "background": [0.95, 0.92, 0.82, 1.0] })).expect("colors");
                 app.run("tools.setBrush", json!({ "preset": "Hard Round", "brush": { "size": 18.0, "opacity": 0.92, "hardness": 0.85 } })).expect("brush");
             },
@@ -1638,7 +1661,7 @@ fn wave4_visual_screenshots_when_dir_requested() {
         vec2(1280.0, 720.0),
         |app| {
             setup_world(app, WorldSetup { name: "Weekend Mural", studio_mode: true, collapsed: false, remote_peers: 1, ..Default::default() });
-            app.ui.world.active_drawer = WorldDockTab::Colors;
+            app.ui.world.active_drawer = WorldDockTab::Draw;
             app.ui.world.tool = WorldTool::Blender;
             app.run("tools.setColors", json!({ "foreground": [0.22, 0.58, 0.86, 1.0], "background": [0.96, 0.78, 0.32, 1.0] })).expect("colors");
             app.run("tools.setBrush", json!({ "preset": "Blender Basic", "brush": { "size": 36.0, "opacity": 0.85 } })).expect("blender");

@@ -12,8 +12,9 @@ use egui::{
 use photocraft_paint::{BrushSettings, MAX_BRUSH_SIZE, TipShape};
 use serde_json::{Value, json};
 
+use crate::canvas::{ViewXform, paint_target};
+use crate::komaphone_dock::{self, DockHost};
 use crate::komaphone_workspace::{TOOLS, editing_in_progress, forget_rect, forget_rects, layers, remember, sanitize_komaphone_brush};
-use crate::state::ColorPanelMode;
 use crate::theme::{self, Tokens};
 use crate::{PhotocraftApp, Tool, icons, menus, panels, widgets};
 
@@ -23,7 +24,7 @@ const CONTROL_HEIGHT: f32 = 24.0;
 
 const STUDIO_RAIL_WIDTH: f32 = 50.0;
 const STUDIO_OPTIONS_HEIGHT: f32 = 38.0;
-const STUDIO_SIDEBAR_WIDTH: f32 = 284.0;
+const STUDIO_SIDEBAR_WIDTH: f32 = komaphone_dock::DEFAULT_DOCK_WIDTH;
 const STUDIO_RAIL_PAD_X: i8 = 5;
 const STUDIO_RAIL_PAD_Y: i8 = 6;
 const STUDIO_TOOL_W: f32 = 34.0;
@@ -43,6 +44,7 @@ const STUDIO_ONLY_IDS: &[&str] = &[
     "studio.color.fg",
     "studio.color.bg",
     "studio.color.swap",
+    "studio.brush.mode",
     "studio.brush.size",
     "studio.brush.opacity",
     "studio.brush.hardness",
@@ -80,17 +82,9 @@ struct SliderSpec {
 }
 
 #[derive(Clone, Copy)]
-struct ButtonState {
-    selected: bool,
-    enabled: bool,
-}
-
-fn bounded_swatches_panel(app: &mut PhotocraftApp, ui: &mut Ui, height: f32) {
-    let width = ui.available_width().max(40.0);
-    let (slot, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let mut child = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::top_down(Align::Min)));
-    child.set_clip_rect(child.clip_rect().intersect(slot));
-    panels::swatches_ui::panel(app, &mut child);
+pub(crate) struct ButtonState {
+    pub(crate) selected: bool,
+    pub(crate) enabled: bool,
 }
 
 /// Minimum height needed by [`studio_tools_rail`] to fit all 14 tools, the 2x2 action grid,
@@ -261,10 +255,10 @@ pub fn studio_options_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     studio_preset_button(app, ui, &tokens);
                     widgets::vline(ui, 18.0);
+                    studio_mode_control(app, ui, bar_w, &mut brush, &tokens);
                     studio_size_control(ui, &mut brush.size, &tokens);
                     widgets::vline(ui, 18.0);
                     studio_opacity_control(ui, &mut brush.opacity, &tokens);
-                    widgets::vline(ui, 18.0);
                     studio_standard_brush_controls(ui, app.ui.tool, &mut brush, &tokens);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -308,6 +302,26 @@ fn studio_preset_button(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     }
 }
 
+fn studio_mode_control(app: &mut PhotocraftApp, ui: &mut Ui, bar_w: f32, brush: &mut BrushSettings, tokens: &Tokens) {
+    if !matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Line) {
+        forget_rect(ui.ctx(), "studio.brush.mode");
+        return;
+    }
+    if bar_w >= 1120.0 {
+        ui.label(RichText::new("Mode").size(11.5).color(tokens.text_dim));
+    }
+    let held = app.held_erase;
+    let clear = if app.ui.tool == Tool::Pencil { &mut app.ui.tool_options.pencil_clear } else { &mut app.ui.tool_options.brush_clear };
+    let resp = ui
+        .scope(|ui| {
+            panels::paint_mode_dropdown_width(ui, "studio-brush-mode", brush, clear, held, 92.0);
+        })
+        .response
+        .on_hover_text("Brush blend mode");
+    remember(ui, "studio.brush.mode", &resp);
+    widgets::vline(ui, 18.0);
+}
+
 fn studio_size_control(ui: &mut Ui, size: &mut f32, tokens: &Tokens) {
     ui.label(RichText::new("Size").size(11.5).color(tokens.text_dim));
     let spec = SliderSpec {
@@ -319,7 +333,7 @@ fn studio_size_control(ui: &mut Ui, size: &mut f32, tokens: &Tokens) {
         wheel_step: Some(1.0),
         enabled: true,
     };
-    let resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-size"), 88.0, size, spec, tokens);
+    let resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-size"), 78.0, size, spec, tokens);
     remember(ui, "studio.brush.size", &resp);
     widgets::compact_value_field(ui, size, 1.0..=MAX_BRUSH_SIZE, "", 46.0, 22.0).accessible_name("Brush size value");
     ui.label(RichText::new("px").size(11.0).color(tokens.text_dim));
@@ -328,7 +342,7 @@ fn studio_size_control(ui: &mut Ui, size: &mut f32, tokens: &Tokens) {
 fn studio_opacity_control(ui: &mut Ui, opacity: &mut f32, tokens: &Tokens) {
     ui.label(RichText::new("Opac").size(11.5).color(tokens.text_dim));
     let spec = SliderSpec { label: "Brush opacity", min: 0.0, max: 1.0, curve: None, reset: Some(1.0), wheel_step: Some(0.02), enabled: true };
-    let resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-opacity"), 72.0, opacity, spec, tokens);
+    let resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-opacity"), 64.0, opacity, spec, tokens);
     remember(ui, "studio.brush.opacity", &resp);
     let mut pct = opacity.clamp(0.0, 1.0) * 100.0;
     if widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", 46.0, 22.0).accessible_name("Brush opacity value").changed() {
@@ -338,23 +352,31 @@ fn studio_opacity_control(ui: &mut Ui, opacity: &mut f32, tokens: &Tokens) {
 
 fn studio_standard_brush_controls(ui: &mut Ui, tool: Tool, brush: &mut BrushSettings, tokens: &Tokens) {
     if tool != Tool::Pencil && matches!(brush.tip, TipShape::Round) {
+        widgets::vline(ui, 18.0);
         ui.label(RichText::new("Hard").size(11.5).color(tokens.text_dim));
         let spec = SliderSpec { label: "Brush hardness", min: 0.0, max: 1.0, curve: None, reset: Some(1.0), wheel_step: Some(0.05), enabled: true };
-        let resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-hard"), 58.0, &mut brush.hardness, spec, tokens);
+        let resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-hard"), 54.0, &mut brush.hardness, spec, tokens);
         remember(ui, "studio.brush.hardness", &resp);
         let mut pct = brush.hardness.clamp(0.0, 1.0) * 100.0;
         if widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", 42.0, 22.0).accessible_name("Brush hardness value").changed() {
             brush.hardness = (pct / 100.0).clamp(0.0, 1.0);
         }
-        widgets::vline(ui, 18.0);
     } else {
         forget_rect(ui.ctx(), "studio.brush.hardness");
     }
 
+    if tool == Tool::Line {
+        forget_rect(ui.ctx(), "studio.brush.smoothing");
+        widgets::vline(ui, 18.0);
+        ui.label(RichText::new("Draws on active layer · Shift: 45°").size(11.0).color(tokens.accessible_meta_on(tokens.chrome)));
+        return;
+    }
+
+    widgets::vline(ui, 18.0);
     ui.label(RichText::new("Smooth").size(11.5).color(tokens.text_dim));
     let mut amount = if brush.smoothing.enabled { brush.smoothing.amount.clamp(0.0, 1.0) } else { 0.0 };
     let spec = SliderSpec { label: "Brush smoothing", min: 0.0, max: 1.0, curve: None, reset: Some(0.0), wheel_step: Some(0.05), enabled: true };
-    let smooth_resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-smooth"), 58.0, &mut amount, spec, tokens);
+    let smooth_resp = paint_horizontal_slider(ui, ui.scope_id().with("studio-brush-smooth"), 54.0, &mut amount, spec, tokens);
     let mut smooth_changed = smooth_resp.changed();
     remember(ui, "studio.brush.smoothing", &smooth_resp);
     let mut pct = amount * 100.0;
@@ -368,8 +390,8 @@ fn studio_standard_brush_controls(ui: &mut Ui, tool: Tool, brush: &mut BrushSett
     }
 }
 
-/// Studio Mode's 284 px resizable right dock: segmented `Color | Swatches` tab header with
-/// Wheel/Cube toggle above the full PhotoCraft Layers panel.
+/// Studio Mode's 284 px resizable right dock using the shared Krita-style 3-pane vertical stack:
+/// Color (+ vertical recent colors) → Layers → Brush Presets.
 pub fn studio_sidebar(app: &mut PhotocraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
     let margin = widgets::body_margin(tokens.pro);
@@ -380,81 +402,96 @@ pub fn studio_sidebar(app: &mut PhotocraftApp, ui: &mut Ui) {
         .frame(egui::Frame::NONE.fill(tokens.chrome).inner_margin(margin))
         .show(ui, |ui| {
             paint_vertical_panel_edge(ui, margin, false, tokens.separator);
-            studio_sidebar_tabs(app, ui, &tokens);
-            ui.add_space(6.0);
-            let min_layers: f32 = if tokens.pro { 256.0 } else { 280.0 };
-            if !app.ui.komaphone.studio_swatches_tab {
-                let is_wheel = app.ui.color_panel.mode == ColorPanelMode::ColorWheel;
-                let (extra, min_h, max_h) = if is_wheel { (48.0, 160.0, 244.0) } else { (16.0, 148.0, 220.0) };
-                let fill: f32 = studio_sidebar_top_height(ui.available_height(), min_layers + extra, min_h, max_h);
-                ui.data_mut(|data| data.insert_temp::<f32>(panels::color_field_fill_id(), fill));
-                panels::color_panel_ui::panel(app, ui);
-                if is_wheel {
-                    ui.add_space(4.0);
-                    studio_hex_rgb_readout(app, ui, &tokens);
-                }
-            } else {
-                let swatch_h: f32 = studio_sidebar_top_height(ui.available_height(), min_layers + 26.0, 120.0, 248.0);
-                bounded_swatches_panel(app, ui, swatch_h);
-                ui.add_space(10.0);
-            }
-            ui.add_space(4.0);
-            widgets::hairline(ui);
-            ui.add_space(4.0);
-            layers(app, ui);
+            komaphone_dock::show_stacked_dock(app, ui, DockHost::Studio, |app, ui| {
+                layers(app, ui);
+            });
         });
 }
 
-fn studio_sidebar_top_height(available: f32, reserve: f32, min_h: f32, max_h: f32) -> f32 {
-    let avail = if available.is_finite() { available } else { max_h + reserve };
-    (avail - reserve).clamp(min_h, max_h)
+/// True when `tool` should paint straight raster lines directly onto the active layer
+/// (Komaphone Solo/Party Workroom only; `Advanced` retains PhotoCraft's vector Line tool).
+pub(crate) fn is_raster_line_tool(app: &PhotocraftApp, tool: Tool) -> bool {
+    app.ui.komaphone.enabled && !app.ui.world.open && !app.ui.canvas.open && tool == Tool::Line
 }
 
-fn studio_sidebar_tabs(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
-    let swatches_tab = app.ui.komaphone.studio_swatches_tab;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (outer, outer_resp) = ui.allocate_exact_size(vec2(148.0, CONTROL_HEIGHT), Sense::hover());
-        let inner = outer.shrink(2.0);
-        let mid_x = inner.center().x;
-        let color_rect = Rect::from_min_max(inner.min, pos2(mid_x - 0.5, inner.max.y));
-        let swatch_rect = Rect::from_min_max(pos2(mid_x + 0.5, inner.min.y), inner.max);
-        let color_resp = ui.interact(color_rect, outer_resp.id.with("color-tab"), Sense::click());
-        let swatch_resp = ui.interact(swatch_rect, outer_resp.id.with("swatches-tab"), Sense::click());
-        if ui.is_rect_visible(outer) {
-            ui.painter().rect(outer, CornerRadius::same(CONTROL_RADIUS), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
-            paint_segment(ui, color_rect, &color_resp, "Color", ButtonState { selected: !swatches_tab, enabled: true }, tokens);
-            paint_segment(ui, swatch_rect, &swatch_resp, "Swatches", ButtonState { selected: swatches_tab, enabled: true }, tokens);
-        }
-        color_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, !swatches_tab, "Color tab"));
-        swatch_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, swatches_tab, "Swatches tab"));
-        remember(ui, "studio.sidebar.color", &color_resp);
-        remember(ui, "studio.sidebar.swatches", &swatch_resp);
-        if color_resp.clicked() {
-            app.ui.komaphone.studio_swatches_tab = false;
-        } else if swatch_resp.clicked() {
-            app.ui.komaphone.studio_swatches_tab = true;
-        }
+/// Computes the raster line endpoint in document coordinates, snapping to 45° when `Shift` is held.
+/// Returns `None` for non-finite coordinates or drags shorter than `1.0 px`.
+pub(crate) fn raster_line_endpoint(start: [f64; 2], end: [f64; 2], shift: bool) -> Option<[f64; 2]> {
+    if !(start.iter().all(|v| v.is_finite()) && end.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let (mut dx, mut dy) = (end[0] - start[0], end[1] - start[1]);
+    if shift {
+        let angle = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round() * std::f64::consts::FRAC_PI_4;
+        let len = dx.hypot(dy);
+        dx = len * angle.cos();
+        dy = len * angle.sin();
+    }
+    let to = [start[0] + dx, start[1] + dy];
+    (dx.hypot(dy) >= 1.0 && to[0].is_finite() && to[1].is_finite()).then_some(to)
+}
 
-        if !swatches_tab {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let is_wheel = app.ui.color_panel.mode == ColorPanelMode::ColorWheel;
-                let (icon_name, tip) = if is_wheel { ("grid-2x2", "Switch to Hue Cube") } else { ("circle-dot", "Switch to Color Wheel") };
-                let mode_btn = paint_icon_button(ui, vec2(24.0, 24.0), icon_name, 14.0, ButtonState { selected: false, enabled: true }, tokens);
-                mode_btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-                let mode_btn = attach_tooltip(mode_btn, tip, true);
-                remember(ui, "studio.sidebar.colorMode", &mode_btn);
-                if mode_btn.clicked() {
-                    app.ui.color_panel.mode = if is_wheel { ColorPanelMode::HueCube } else { ColorPanelMode::ColorWheel };
-                }
-            });
-        } else {
-            forget_rect(ui.ctx(), "studio.sidebar.colorMode");
-        }
+/// Commits a straight 2-point raster brush stroke onto the active layer (undoable & replay-captured).
+pub(crate) fn finish_raster_line(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) {
+    let Some(to) = raster_line_endpoint(start, end, mods.shift) else {
+        return;
+    };
+    let clear = app.ui.tool_options.brush_clear && app.ui.brush_tool == Tool::Brush;
+    let mut params = json!({
+        "points": [[start[0], start[1], 1.0], [to[0], to[1], 1.0]],
+        "erase": clear,
+        "zoom": app.point_zoom(),
+        "target": paint_target(app),
+        "brush": {
+            "smoothing": { "enabled": false, "amount": 0.0, "pulledString": false },
+            "smudge": Value::Null,
+        },
     });
+    if clear {
+        params["mode"] = json!("clear");
+    }
+    match app.run("paint.stroke", params) {
+        Ok(_) => {
+            app.ui.status_error = false;
+            if !clear {
+                let fg = app.session.tools.foreground;
+                crate::komaphone_quick_wheel::record_recent_color(&mut app.ui.komaphone.quick_wheel, [fg[0], fg[1], fg[2]]);
+            }
+        }
+        Err(err) => {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+    }
 }
 
-fn studio_hex_rgb_readout(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
+/// Draws a live straight-line preview for Komaphone Studio's raster Line tool.
+pub(crate) fn draw_raster_line_preview(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, start: [f64; 2], end: [f64; 2], mods: egui::Modifiers) {
+    let Some(to) = raster_line_endpoint(start, end, mods.shift) else {
+        return;
+    };
+    let a = xf.to_screen(start[0] as f32, start[1] as f32);
+    let b = xf.to_screen(to[0] as f32, to[1] as f32);
+    if !(a.is_finite() && b.is_finite()) {
+        return;
+    }
+    let brush = &app.session.tools.brush;
+    let width = (brush.size * xf.zoom).clamp(1.0, 2048.0);
+    let alpha = (brush.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let [r, g, bl] = rgb_to_bytes([app.session.tools.foreground[0], app.session.tools.foreground[1], app.session.tools.foreground[2]]);
+    let color = Color32::from_rgba_unmultiplied(r, g, bl, alpha);
+    let clipped = if let Some(st) = app.session.active() { painter.with_clip_rect(xf.doc_rect(st.doc.bounds())) } else { painter.clone() };
+    clipped.add(egui::Shape::line(vec![a, b], Stroke::new(width, color)));
+    if width >= 2.0 {
+        let cap_r = width * 0.5;
+        clipped.circle_filled(a, cap_r, color);
+        clipped.circle_filled(b, cap_r, color);
+    }
+    let accent = Tokens::get(painter.ctx()).accent;
+    painter.extend(crate::tool_feedback::contrast_path(vec![a, b], true, accent));
+}
+
+pub(crate) fn studio_hex_rgb_readout(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     let background = app.ui.color_panel.background;
     let rgb = panels::color_panel_ui::active(app);
     let mut updated: Option<[f32; 3]> = None;
@@ -506,6 +543,7 @@ fn studio_hex_rgb_readout(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens)
 /// Clears every tracked automation hit-rect owned by Studio Mode.
 pub fn forget_all_studio_controls(ctx: &egui::Context) {
     forget_rects(ctx, STUDIO_ONLY_IDS.iter().chain(STUDIO_ONLY_TOOL_IDS.iter()).copied());
+    komaphone_dock::forget_controls(ctx);
 }
 
 // ------------------------------------------------------------------ Shared matte primitives
@@ -606,7 +644,7 @@ fn slider_thumb_fill(resp: &Response, enabled: bool, tokens: &Tokens) -> Color32
     }
 }
 
-fn paint_segment(ui: &Ui, rect: Rect, resp: &Response, label: &str, state: ButtonState, tokens: &Tokens) {
+pub(crate) fn paint_segment(ui: &Ui, rect: Rect, resp: &Response, label: &str, state: ButtonState, tokens: &Tokens) {
     let ButtonState { selected, enabled } = state;
     let (fill, text_color) = if selected {
         if enabled { (tokens.primary_bg, tokens.primary_text) } else { (tokens.hover, tokens.text_dim) }
@@ -638,7 +676,7 @@ fn icon_button_colors(resp: &Response, selected: bool, enabled: bool, tokens: &T
     }
 }
 
-fn paint_icon_button(ui: &mut Ui, size: Vec2, icon_name: &str, icon_size: f32, state: ButtonState, tokens: &Tokens) -> Response {
+pub(crate) fn paint_icon_button(ui: &mut Ui, size: Vec2, icon_name: &str, icon_size: f32, state: ButtonState, tokens: &Tokens) -> Response {
     let ButtonState { selected, enabled } = state;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
@@ -704,7 +742,7 @@ fn paint_dropdown_pill(ui: &mut Ui, label: &str, max_width: f32, active: bool, t
     resp
 }
 
-fn attach_tooltip(resp: Response, tip: &str, enabled: bool) -> Response {
+pub(crate) fn attach_tooltip(resp: Response, tip: &str, enabled: bool) -> Response {
     let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
     resp.on_hover_text(tip).on_disabled_hover_text(tip)
 }
@@ -728,7 +766,7 @@ fn paint_bottom_panel_edge(ui: &Ui, margin: Margin, color: Color32) {
     ui.painter().with_clip_rect(outer.intersect(ui.ctx().content_rect())).hline(outer.x_range(), outer.bottom() - 0.5, Stroke::new(1.0, color));
 }
 
-fn rgb_to_bytes(rgb: [f32; 3]) -> [u8; 3] {
+pub(crate) fn rgb_to_bytes(rgb: [f32; 3]) -> [u8; 3] {
     rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
 }
 
@@ -754,8 +792,8 @@ mod tests {
     use crate::{PhotocraftApp, Services};
 
     use super::{
-        STUDIO_OPTIONS_HEIGHT, brush_settings_label, curve_fraction, curve_value, studio_options_bar, studio_sidebar, studio_sidebar_top_height,
-        studio_tools_rail_min_height,
+        STUDIO_OPTIONS_HEIGHT, brush_settings_label, curve_fraction, curve_value, finish_raster_line, is_raster_line_tool, raster_line_endpoint,
+        studio_options_bar, studio_sidebar, studio_tools_rail_min_height,
     };
 
     #[test]
@@ -784,11 +822,9 @@ mod tests {
 
     #[test]
     fn sidebar_writes_f32_color_field_fill_and_options_bar_sanitizes_blender() {
-        assert!(studio_sidebar_top_height(536.0, 256.0 + 48.0, 160.0, 244.0) <= 232.0);
-        assert_eq!(studio_sidebar_top_height(716.0, 256.0 + 48.0, 160.0, 244.0), 244.0);
-
         let mut app = PhotocraftApp::new(Session::new(), Services::default());
         app.ui.komaphone.enabled = true;
+        app.ui.tool = crate::Tool::Brush;
         app.run("file.new", json!({"width": 256, "height": 256})).unwrap();
         app.run("tools.setBrush", json!({"preset": "Blender Basic"})).unwrap();
         assert!(app.session.tools.brush.smudge.is_some());
@@ -808,5 +844,55 @@ mod tests {
         let id = panels::color_field_fill_id();
         assert!(ctx.data(|d| d.get_temp::<f32>(id)).is_some(), "expected f32 color_field_fill_id");
         assert!(ctx.data(|d| d.get_temp::<f64>(id)).is_none(), "unexpected f64 color_field_fill_id");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "studio.brush.mode").is_some());
+    }
+
+    #[test]
+    fn raster_line_draws_on_active_layer_with_snap_and_guards_locked_or_shape_layers() {
+        assert_eq!(raster_line_endpoint([10.0, 10.0], [10.2, 10.2], false), None);
+        assert_eq!(raster_line_endpoint([f64::NAN, 0.0], [50.0, 50.0], false), None);
+        let snapped = raster_line_endpoint([0.0, 0.0], [100.0, 5.0], true).expect("snapped");
+        assert!(snapped[1].abs() < 1e-6, "Shift must snap near-horizontal line to 0°: {snapped:?}");
+
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        app.run("file.new", json!({"width": 128, "height": 128, "background": "white"})).unwrap();
+        app.run("tools.setColors", json!({"foreground": "#cc2211"})).unwrap();
+        app.run("tools.setBrush", json!({"brush": {"size": 6.0, "hardness": 1.0, "opacity": 1.0}})).unwrap();
+        assert!(is_raster_line_tool(&app, crate::Tool::Line));
+
+        let layers_before = app.session.active().unwrap().doc.layers.len();
+        finish_raster_line(&mut app, [16.0, 64.0], [112.0, 64.0], egui::Modifiers::NONE);
+        assert!(!app.ui.status_error, "unexpected error: {}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().doc.layers.len(), layers_before, "raster line must not create a new layer");
+        assert!(!app.ui.komaphone.quick_wheel.recent_colors.is_empty(), "raster line should record recent color");
+        let mid = photocraft_compose::render(&app.session.active().unwrap().doc, photocraft_geom::Rect::new(64, 64, 65, 65)).px[0];
+        assert!(mid[0] > 0.6 && mid[1] < 0.3, "expected red line pixel at midpoint, got {mid:?}");
+
+        // Undo reverts the raster line cleanly.
+        app.run("edit.undo", json!({})).unwrap();
+        let after_undo = photocraft_compose::render(&app.session.active().unwrap().doc, photocraft_geom::Rect::new(64, 64, 65, 65)).px[0];
+        assert!(after_undo[0] > 0.95 && after_undo[1] > 0.95, "undo must restore pixel: {after_undo:?}");
+
+        // Locked layer produces an error without adding a layer.
+        app.run("layer.new.layer", json!({"name": "Locked"})).unwrap();
+        let locked_id = app.session.active().unwrap().active_layer.unwrap().0;
+        app.run("layer.setProps", json!({"layer": locked_id, "locks": {"pixels": true}})).unwrap();
+        let count_locked = app.session.active().unwrap().doc.layers.len();
+        finish_raster_line(&mut app, [10.0, 10.0], [90.0, 90.0], egui::Modifiers::NONE);
+        assert!(app.ui.status_error, "locked layer must report an error");
+        assert_eq!(app.session.active().unwrap().doc.layers.len(), count_locked);
+
+        // Vector shape layer in Komaphone reports an error instead of creating another layer.
+        app.run("shape.create", json!({"kind": "rect", "rect": [4, 4, 20, 20], "fill": "#000000"})).unwrap();
+        let count_shape = app.session.active().unwrap().doc.layers.len();
+        app.ui.status_error = false;
+        finish_raster_line(&mut app, [10.0, 10.0], [90.0, 90.0], egui::Modifiers::NONE);
+        assert!(app.ui.status_error, "non-raster shape layer must report an error");
+        assert_eq!(app.session.active().unwrap().doc.layers.len(), count_shape);
+
+        // Advanced workspace retains vector Tool::Line.
+        app.ui.komaphone.enabled = false;
+        assert!(!is_raster_line_tool(&app, crate::Tool::Line));
     }
 }

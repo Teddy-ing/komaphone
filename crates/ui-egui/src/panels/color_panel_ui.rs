@@ -536,7 +536,6 @@ fn rgb3(c: [f32; 4]) -> [f32; 3] {
 /// through yellow and green) around a triangle whose tip is the hue, with white and black at its
 /// other corners; the add-to-swatches button sits under it.
 pub(crate) fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
     let top = ui.cursor().top();
     let background = app.ui.color_panel.background;
     let rgb = active(app);
@@ -563,7 +562,26 @@ pub(crate) fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // it past the bottom of the Color group at its default height.
     let used = ui.cursor().top() - top;
     let side = fill.filter(|f| f.is_finite()).map_or(w.min(220.0), |f| (f - used).min(w)).max(28.0);
-    let (area, resp) = ui.allocate_exact_size(vec2(w, side), Sense::click_and_drag());
+    changed |= wheel_picker_with_values(app, ui, w, side, &mut v, rgb, true);
+    if changed {
+        apply_values(app, ui, Model::Hsb, v);
+    }
+}
+
+/// Compact Color Wheel without the HSB slider header (reused by Komaphone's stacked right dock).
+pub(crate) fn wheel_picker(app: &mut PhotocraftApp, ui: &mut egui::Ui, width: f32, side: f32, show_add_swatch: bool) {
+    let background = app.ui.color_panel.background;
+    let rgb = active(app);
+    let mut v = current_values(ui, Model::Hsb, background, rgb);
+    if wheel_picker_with_values(app, ui, width, side, &mut v, rgb, show_add_swatch) {
+        apply_values(app, ui, Model::Hsb, v);
+    }
+}
+
+fn wheel_picker_with_values(app: &mut PhotocraftApp, ui: &mut egui::Ui, w: f32, side: f32, v: &mut [f32; 4], rgb: [f32; 3], show_add_swatch: bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let mut changed = false;
+    let (area, resp) = ui.allocate_exact_size(vec2(w.max(28.0), side.max(28.0)), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, ui.is_enabled(), "Color Wheel"));
     let (center, inner, outer) = wheel_geometry(area);
     let ring_w = outer - inner;
@@ -615,22 +633,22 @@ pub(crate) fn wheel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ui.painter().circle_stroke(k, 5.0, Stroke::new(1.5, Color32::WHITE));
         ui.painter().circle_stroke(k, 6.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
     }
-    // Photoshop's add-to-swatches button under the wheel.
-    let add = Rect::from_min_size(pos2(area.right() - 16.0, area.bottom() - 16.0), vec2(14.0, 14.0));
-    ui.painter().rect_stroke(add, 1.0, Stroke::new(1.0, t.text_dim), StrokeKind::Inside);
-    ui.painter().line_segment([pos2(add.center().x, add.top() + 3.5), pos2(add.center().x, add.bottom() - 3.5)], Stroke::new(1.0, t.text_dim));
-    ui.painter().line_segment([pos2(add.left() + 3.5, add.center().y), pos2(add.right() - 3.5, add.center().y)], Stroke::new(1.0, t.text_dim));
-    let add_resp = ui.interact(add, ui.scope_id().with("color-wheel-add"), Sense::click());
-    add_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Add to Swatches"));
-    if add_resp.on_hover_text(tl!("Create new swatch")).clicked()
-        && let Err(e) = app.run("swatches.add", json!({"color": hex(rgb)}))
-    {
-        app.ui.status = e;
-        app.ui.status_error = true;
+    if show_add_swatch {
+        // Photoshop's add-to-swatches button under the wheel.
+        let add = Rect::from_min_size(pos2(area.right() - 16.0, area.bottom() - 16.0), vec2(14.0, 14.0));
+        ui.painter().rect_stroke(add, 1.0, Stroke::new(1.0, t.text_dim), StrokeKind::Inside);
+        ui.painter().line_segment([pos2(add.center().x, add.top() + 3.5), pos2(add.center().x, add.bottom() - 3.5)], Stroke::new(1.0, t.text_dim));
+        ui.painter().line_segment([pos2(add.left() + 3.5, add.center().y), pos2(add.right() - 3.5, add.center().y)], Stroke::new(1.0, t.text_dim));
+        let add_resp = ui.interact(add, ui.scope_id().with("color-wheel-add"), Sense::click());
+        add_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Add to Swatches"));
+        if add_resp.on_hover_text(tl!("Create new swatch")).clicked()
+            && let Err(e) = app.run("swatches.add", json!({"color": hex(rgb)}))
+        {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
     }
-    if changed {
-        apply_values(app, ui, Model::Hsb, v);
-    }
+    changed
 }
 
 /// The wheel in `area`: its centre and the hue ring's inner and outer radii.

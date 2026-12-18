@@ -17,6 +17,7 @@ impl PhotocraftApp {
         if gate.is_some() {
             self.session.authorize = gate;
         }
+        let record_bucket = id == "paint.bucket" && self.ui.komaphone.enabled && params.get("mode").and_then(Value::as_str) != Some("clear");
         let result = self.run_command(id, params);
         if gate.is_some() {
             self.session.authorize = None;
@@ -30,6 +31,10 @@ impl PhotocraftApp {
                 self.ui.vector_mask_target = t == ChannelTarget::VectorMask;
             }
             self.sync_mask_targets();
+        }
+        if result.is_ok() && record_bucket {
+            let fg = self.session.tools.foreground;
+            crate::komaphone_quick_wheel::record_recent_color(&mut self.ui.komaphone.quick_wheel, [fg[0], fg[1], fg[2]]);
         }
         result
     }

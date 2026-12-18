@@ -103,7 +103,7 @@ fn recolour(app: &mut PhotocraftApp, gesture: Option<String>, any_tool: bool) {
     let (do_texts, do_shapes) = match tool {
         _ if any_tool => (true, true),
         t if t.is_type() && !t.is_type_mask() => (true, false),
-        t if recolours_shapes(t) => (false, true),
+        t if !crate::komaphone_studio::is_raster_line_tool(app, t) && recolours_shapes(t) => (false, true),
         _ => return,
     };
     let Some(st) = app.session.active() else { return };

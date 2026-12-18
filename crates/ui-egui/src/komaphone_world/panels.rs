@@ -1,26 +1,24 @@
-//! Hideable right dock (`[ Layers | Colors | World ]`) and shared section helpers for Shared Canvases.
+//! Hideable right dock (`[ Draw | World ]`) and shared section helpers for Shared Canvases.
 //!
 //! All durable mutations route through the existing `komaphone.world.*` and `tools.*` engine
 //! commands. Zero nested `ScrollArea`s are placed inside the right dock.
 use super::{PhotocraftApp, Tokens, WorldDockTab, button, json, remember, reviewing, run, scene};
+use crate::komaphone_dock::{self, DockHost};
 use crate::komaphone_workspace::forget_rects;
-use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_engine::scene::shared::TourStop;
 
-const RIGHT_DOCK_WIDTH: f32 = 244.0;
+const RIGHT_DOCK_WIDTH: f32 = komaphone_dock::DEFAULT_DOCK_WIDTH;
 const DOCK_HEADER_HEIGHT: f32 = 24.0;
 const INLINE_VIRTUALIZE_THRESHOLD: usize = 16;
 
 pub(super) const CONTROL_RADIUS: u8 = 4;
 pub(super) const CHIP_RADIUS: u8 = 3;
 
-const DOCK_TABS: [(WorldDockTab, &str, &str); 3] = [
-    (WorldDockTab::Layers, "Layers", "world.dock.tab.layers"),
-    (WorldDockTab::Colors, "Colors", "world.dock.tab.colors"),
-    (WorldDockTab::World, "World", "world.dock.tab.world"),
-];
+const DOCK_TABS: [(WorldDockTab, &str, &str); 2] =
+    [(WorldDockTab::Draw, "Draw", "world.dock.tab.draw"), (WorldDockTab::World, "World", "world.dock.tab.world")];
 
-const DOCK_TAB_IDS: [&str; 4] = ["world.dock.tab.layers", "world.dock.tab.colors", "world.dock.tab.world", "world.sidebar.toggle"];
+const DOCK_TAB_IDS: [&str; 3] = ["world.dock.tab.draw", "world.dock.tab.world", "world.sidebar.toggle"];
 
 const ACTIVE_WORLD_SECTION_IDS: [&str; 26] = [
     "world.section.bookmarks",
@@ -191,6 +189,7 @@ pub(super) fn forget_dock_rects(ctx: &egui::Context, include_tabs: bool) {
         forget_rects(ctx, DOCK_TAB_IDS);
     }
     super::layers_panel::forget_rects(ctx);
+    komaphone_dock::forget_controls(ctx);
     forget_world_tab_rects(ctx);
 }
 
@@ -213,11 +212,12 @@ fn paint_double_chevron_right(painter: &egui::Painter, rect: Rect, color: Color3
     }
 }
 
-/// Hideable `244 px` right dock with `[ Layers | Colors | World ]` segmented tabs.
+/// Hideable right dock with `[ Draw | World ]` segmented tabs.
 /// Returns immediately (and forgets dock-only rects) when collapsed or signed out.
 pub(super) fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if !super::is_right_dock_visible(app) || !app.session.worlds.connected() {
         forget_dock_rects(ui.ctx(), true);
+        komaphone_dock::forget_preset_rects(ui.ctx(), &app.session.tools.presets);
         return;
     }
     let tokens = Tokens::get(ui.ctx());
@@ -234,23 +234,21 @@ pub(super) fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             if !super::is_right_dock_visible(app) {
                 forget_dock_rects(ui.ctx(), false);
+                komaphone_dock::forget_preset_rects(ui.ctx(), &app.session.tools.presets);
                 return;
             }
             let idle = !app.ui.world.has_stranded_draft();
             match app.ui.world.active_drawer {
-                WorldDockTab::Layers => {
+                WorldDockTab::Draw => {
                     forget_world_tab_rects(ui.ctx());
-                    egui::ScrollArea::vertical().id_salt(("world-right-dock-scroll", "layers")).auto_shrink([false, false]).show(ui, |ui| {
+                    komaphone_dock::show_stacked_dock(app, ui, DockHost::World, |app, ui| {
                         super::layers_panel::show(app, ui, idle);
                     });
                 }
-                WorldDockTab::Colors => {
-                    super::layers_panel::forget_rects(ui.ctx());
-                    forget_world_tab_rects(ui.ctx());
-                    colors_tab(app, ui, &tokens);
-                }
                 WorldDockTab::World => {
                     super::layers_panel::forget_rects(ui.ctx());
+                    komaphone_dock::forget_controls(ui.ctx());
+                    komaphone_dock::forget_preset_rects(ui.ctx(), &app.session.tools.presets);
                     egui::ScrollArea::vertical().id_salt(("world-right-dock-scroll", "world")).auto_shrink([false, false]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         world_tab(app, ui, idle, &tokens);
@@ -271,10 +269,10 @@ fn right_dock_header(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens
         }
         let inner = outer.shrink(2.0);
         let gap = 1.0;
-        let seg_w = ((inner.width() - gap * 2.0) / 3.0).max(1.0);
+        let seg_w = ((inner.width() - gap) / 2.0).max(1.0);
         for (idx, (tab, label, control_id)) in DOCK_TABS.into_iter().enumerate() {
             let left = inner.left() + (idx as f32) * (seg_w + gap);
-            let right = if idx == 2 { inner.right() } else { left + seg_w };
+            let right = if idx == 1 { inner.right() } else { left + seg_w };
             let seg_rect = Rect::from_min_max(pos2(left, inner.top()), pos2(right, inner.bottom()));
             let seg_resp = ui.interact(seg_rect, outer_resp.id.with(control_id), Sense::click());
             let selected = active == tab;
@@ -312,42 +310,6 @@ fn right_dock_header(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens
             }
         });
     });
-}
-
-fn colors_tab_heights(available: f32) -> (f32, f32) {
-    let reserve: f32 = 36.0;
-    let avail = if available.is_finite() { available } else { 520.0_f32 };
-    let budget = (avail - reserve).max(200.0_f32);
-    let wheel_fill: f32 = (budget * 0.52_f32).clamp(160.0_f32, 268.0_f32);
-    let swatch_h: f32 = (budget - wheel_fill).max(80.0_f32);
-    (wheel_fill, swatch_h)
-}
-
-fn colors_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
-    let before = (app.session.tools.foreground, app.session.tools.background);
-    let (wheel_fill, _) = colors_tab_heights(ui.available_height());
-    ui.add(egui::Label::new(RichText::new("Color").font(crate::theme::semibold(12.0)).color(tokens.text)).selectable(false));
-    ui.add_space(2.0);
-    ui.data_mut(|d| d.insert_temp::<f32>(crate::panels::color_field_fill_id(), wheel_fill));
-    crate::panels::color_panel_ui::wheel(app, ui);
-    crate::apply_color::track_focus(ui.ctx());
-
-    ui.add_space(6.0);
-    crate::widgets::hairline(ui);
-    ui.add_space(4.0);
-    ui.add(egui::Label::new(RichText::new("Swatches").font(crate::theme::semibold(12.0)).color(tokens.text)).selectable(false));
-    ui.add_space(2.0);
-    let swatch_w = ui.available_width().max(40.0);
-    let swatch_h = ui.available_height().max(80.0);
-    let (slot, _) = ui.allocate_exact_size(vec2(swatch_w, swatch_h), Sense::hover());
-    let mut child = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::top_down(Align::Min)));
-    child.set_clip_rect(child.clip_rect().intersect(slot));
-    crate::panels::swatches_ui::panel(app, &mut child);
-
-    if (app.session.tools.foreground, app.session.tools.background) != before {
-        app.ui.world.message = None;
-        app.ui.world.tools.color = app.session.tools.foreground;
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1108,10 +1070,7 @@ pub(super) fn build_komaphone_join_link(code: &str, endpoint: Option<&str>) -> S
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WorldDockTab, build_komaphone_join_link, colors_tab_heights, credit_name, directory_index, format_short_invite_code, list_rows, person_index,
-        right_dock,
-    };
+    use super::{WorldDockTab, build_komaphone_join_link, credit_name, directory_index, format_short_invite_code, list_rows, person_index, right_dock};
     use crate::PhotocraftApp;
     use egui::{Pos2, Rect, vec2};
     use photocraft_engine::scene;
@@ -1145,15 +1104,12 @@ mod tests {
     }
 
     #[test]
-    fn right_dock_colors_tab_writes_f32_color_field_fill_id_and_hides_cleanly() {
-        let (wheel_h, swatch_h) = colors_tab_heights(624.0);
-        assert_eq!(wheel_h, 268.0_f32);
-        assert!(swatch_h >= 80.0_f32);
-
+    fn right_dock_draw_tab_writes_f32_color_field_fill_id_and_hides_cleanly() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.ui.komaphone.studio_mode = true;
+        app.ui.world.open = true;
         app.session.worlds.account = Some(test_account());
-        app.ui.world.active_drawer = WorldDockTab::Colors;
+        app.ui.world.active_drawer = WorldDockTab::Draw;
         super::super::set_right_dock_visible(&mut app, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let ctx = egui::Context::default();
@@ -1167,7 +1123,7 @@ mod tests {
         let id = crate::panels::color_field_fill_id();
         assert!(ctx.data(|d| d.get_temp::<f32>(id)).is_some(), "expected f32 color_field_fill_id");
         assert!(ctx.data(|d| d.get_temp::<f64>(id)).is_none(), "unexpected f64 color_field_fill_id");
-        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.dock.tab.colors").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.dock.tab.draw").is_some());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.sidebar.toggle").is_some());
 
         super::super::set_right_dock_visible(&mut app, false);
@@ -1176,7 +1132,7 @@ mod tests {
         })
         .textures_delta
         .clear();
-        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.dock.tab.colors").is_none());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.dock.tab.draw").is_none());
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.sidebar.toggle").is_none());
         assert_eq!(format_short_invite_code("abcd1234"), "ABCD-1234");
         assert_eq!(build_komaphone_join_link("ABCD-1234", None), "komaphone://join/ABCD-1234");

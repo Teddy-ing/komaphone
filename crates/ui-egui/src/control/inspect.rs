@@ -40,6 +40,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.account.pill",
         "account.popover.signIn",
         "account.modal.close",
+        "studio.brush.mode",
         "studio.brush.size",
         "studio.brush.opacity",
         "studio.brush.hardness",
@@ -50,6 +51,35 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "studio.sidebar.color",
         "studio.sidebar.swatches",
         "studio.sidebar.colorMode",
+        "dock.split.0",
+        "dock.split.1",
+        "dock.recent.clear",
+        "dock.recent.0",
+        "dock.recent.1",
+        "dock.recent.2",
+        "dock.recent.3",
+        "dock.recent.4",
+        "dock.recent.5",
+        "dock.recent.6",
+        "dock.recent.7",
+        "dock.recent.8",
+        "dock.recent.9",
+        "dock.recent.10",
+        "dock.recent.11",
+        "dock.recent.12",
+        "dock.recent.13",
+        "dock.recent.14",
+        "dock.recent.15",
+        "dock.recent.16",
+        "dock.recent.17",
+        "dock.recent.18",
+        "dock.recent.19",
+        "dock.presets.filter",
+        "dock.presets.search",
+        "dock.presets.search.clear",
+        "dock.presets.favorite",
+        "dock.presets.tagMenu",
+        "dock.presets.reset",
         "quickWheel.panel",
         "quickWheel.slot.0",
         "quickWheel.slot.1",
@@ -111,8 +141,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.empty.gallery",
         "world.disconnected.signIn",
         "world.sidebar.toggle",
-        "world.dock.tab.layers",
-        "world.dock.tab.colors",
+        "world.dock.tab.draw",
         "world.dock.tab.world",
         "world.dock.openGallery",
         "world.dock.openShare",
@@ -206,6 +235,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.smoothing",
         "world.brush.preset",
         "world.brush.presets",
+        "world.brush.mode",
         "world.brush.settings",
         "world.brush.lockWidth",
         "world.color",
@@ -436,6 +466,12 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     .collect::<serde_json::Map<String, Value>>();
     for kind in crate::theme::ThemeKind::ALL {
         let id = format!("account.theme.{}", kind.id());
+        if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+            room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+        }
+    }
+    for preset in &app.session.tools.presets {
+        let id = format!("dock.preset.{}", preset.name);
         if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
             room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
         }

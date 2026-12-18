@@ -93,6 +93,9 @@ pub struct WorkspaceState {
     /// Krita-style right-click Quick Wheel state and persisted recent colors / favorites.
     #[serde(default)]
     pub quick_wheel: crate::komaphone_quick_wheel::QuickWheelState,
+    /// Shared stacked right-dock splits, favorites, tags, and per-preset overrides (boxed per `HIC-10`).
+    #[serde(default)]
+    pub dock: Box<crate::komaphone_presets::KomaphoneDockState>,
 }
 
 impl Default for WorkspaceState {
@@ -113,6 +116,7 @@ impl Default for WorkspaceState {
             studio_mode: true,
             studio_swatches_tab: false,
             quick_wheel: crate::komaphone_quick_wheel::QuickWheelState::default(),
+            dock: Box::default(),
         }
     }
 }
@@ -243,9 +247,14 @@ const HEADER_ONLY_CONTROL_IDS: &[&str] = &[
     "workspace.advanced",
 ];
 
-fn forget_all_drawing_controls(ctx: &egui::Context) {
-    crate::komaphone_home::forget_drawing_controls(ctx);
+fn forget_studio_and_presets(app: &PhotocraftApp, ctx: &egui::Context) {
     crate::komaphone_studio::forget_all_studio_controls(ctx);
+    crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
+}
+
+fn forget_all_drawing_controls(app: &PhotocraftApp, ctx: &egui::Context) {
+    crate::komaphone_home::forget_drawing_controls(ctx);
+    forget_studio_and_presets(app, ctx);
     forget_rects(ctx, ["workspace.advanced", "workspace.gallery", "file.placeEmbedded"]);
 }
 
@@ -271,7 +280,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     sync_home_state(app);
     if crate::komaphone_rooms::is_lobby_active(app) {
         crate::komaphone_home::forget_home_controls(ui.ctx());
-        forget_all_drawing_controls(ui.ctx());
+        forget_all_drawing_controls(app, ui.ctx());
         close_quick_wheel_if_open(app, ui.ctx());
         crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_reveal::forget_controls(ui.ctx());
@@ -286,7 +295,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::komaphone_rooms::forget_lobby_controls(ui.ctx());
     if crate::komaphone_game_view::has_reveal(app) && !app.ui.gallery.open {
         crate::komaphone_home::forget_home_controls(ui.ctx());
-        forget_all_drawing_controls(ui.ctx());
+        forget_all_drawing_controls(app, ui.ctx());
         close_quick_wheel_if_open(app, ui.ctx());
         crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_reveal::top_bar(app, ui);
@@ -300,7 +309,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::komaphone_reveal::forget_controls(ui.ctx());
     if is_home_active(app) {
         crate::komaphone_home::forget_drawing_controls(ui.ctx());
-        crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+        forget_studio_and_presets(app, ui.ctx());
         close_quick_wheel_if_open(app, ui.ctx());
         crate::komaphone_game_view::forget_party_controls(ui.ctx());
         crate::komaphone_home::top_bar(app, ui);
@@ -316,7 +325,7 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         forget_header_only_controls(ui.ctx());
         crate::komaphone_game_view::party_banner(app, ui);
         if crate::komaphone_rooms::is_lobby_active(app) {
-            forget_all_drawing_controls(ui.ctx());
+            forget_all_drawing_controls(app, ui.ctx());
             close_quick_wheel_if_open(app, ui.ctx());
             crate::komaphone_game_view::forget_party_controls(ui.ctx());
             ui.ctx().request_repaint();
@@ -327,33 +336,33 @@ pub fn chrome(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         header(app, ui);
         if is_home_active(app) {
             crate::komaphone_home::forget_drawing_controls(ui.ctx());
-            crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+            forget_studio_and_presets(app, ui.ctx());
             close_quick_wheel_if_open(app, ui.ctx());
             crate::komaphone_game_view::forget_party_controls(ui.ctx());
             ui.ctx().request_repaint();
             return;
         }
         if crate::komaphone_rooms::is_lobby_active(app) {
-            forget_all_drawing_controls(ui.ctx());
+            forget_all_drawing_controls(app, ui.ctx());
             close_quick_wheel_if_open(app, ui.ctx());
             crate::komaphone_game_view::forget_party_controls(ui.ctx());
             ui.ctx().request_repaint();
             return;
         }
         if app.ui.gallery.open {
-            crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+            forget_studio_and_presets(app, ui.ctx());
             close_quick_wheel_if_open(app, ui.ctx());
             return;
         }
         if !app.ui.komaphone.enabled {
-            crate::komaphone_studio::forget_all_studio_controls(ui.ctx());
+            forget_studio_and_presets(app, ui.ctx());
             close_quick_wheel_if_open(app, ui.ctx());
         }
     }
     if !editing_in_progress(app) {
         sanitize_komaphone_brush(app);
     }
-    if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) && app.ui.transform.is_none() {
+    if matches!(app.ui.tool, Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::Line) && app.ui.transform.is_none() {
         crate::komaphone_studio::studio_options_bar(app, ui);
     } else {
         panels::options_bar(app, ui);
@@ -398,6 +407,7 @@ pub(crate) fn sanitize_komaphone_brush(app: &mut PhotocraftApp) {
                 app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case("Hard Round") && !is_blender_preset(p)).map(|p| p.name.clone())
             && app.run("tools.setBrush", json!({ "preset": fallback })).is_ok()
         {
+            crate::komaphone_presets::acknowledge_brush_state(app);
             return;
         }
         let before = app.session.tools.brush.clone();
@@ -890,7 +900,9 @@ fn footer(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
             });
             if !app.ui.status.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&app.ui.status).small().color(tokens.text_dim)).truncate()).on_hover_text(&app.ui.status);
+                let status_color =
+                    if app.ui.status_error && crate::theme::contrast_ratio(tokens.danger, tokens.chrome) >= 4.5 { tokens.danger } else { tokens.text_dim };
+                ui.add(egui::Label::new(RichText::new(&app.ui.status).small().color(status_color)).truncate()).on_hover_text(&app.ui.status);
             }
         },
     );

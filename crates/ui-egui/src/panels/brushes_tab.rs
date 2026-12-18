@@ -228,11 +228,21 @@ fn view_actions(st: &mut BrushesPanelState, acts: Vec<Action>) -> Vec<Action> {
 pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
     for a in acts {
         match a {
-            Action::Select(name) => run_or_status(app, "tools.setBrush", json!({ "preset": name })),
+            Action::Select(name) => {
+                if crate::komaphone_workspace::hides_blender_ui(app) {
+                    crate::komaphone_presets::select_preset(app, &name, false);
+                } else {
+                    run_or_status(app, "tools.setBrush", json!({ "preset": name }));
+                }
+            }
             Action::Choose(name) => {
                 // The double-click's first click already picked it.
                 if app.session.tools.current_preset.as_deref() != Some(name.as_str()) {
-                    run_or_status(app, "tools.setBrush", json!({ "preset": name }));
+                    if crate::komaphone_workspace::hides_blender_ui(app) {
+                        crate::komaphone_presets::select_preset(app, &name, false);
+                    } else {
+                        run_or_status(app, "tools.setBrush", json!({ "preset": name }));
+                    }
                 }
             }
             Action::ToggleGroup(_) | Action::BeginRename(_) => {}

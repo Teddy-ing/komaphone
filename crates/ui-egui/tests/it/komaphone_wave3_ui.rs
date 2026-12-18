@@ -575,7 +575,15 @@ fn studio_mode_rail_options_bar_blender_strip_and_dock() {
         // 38 px single-row options bar (standard Brush).
         let bar_top = SOLO_HEADER_HEIGHT;
         let bar_bottom = SOLO_HEADER_HEIGHT + STUDIO_OPTIONS_HEIGHT;
-        let std_ids = ["brush.presets", "studio.brush.size", "studio.brush.opacity", "studio.brush.hardness", "studio.brush.smoothing", "brush.settings"];
+        let std_ids = [
+            "brush.presets",
+            "studio.brush.mode",
+            "studio.brush.size",
+            "studio.brush.opacity",
+            "studio.brush.hardness",
+            "studio.brush.smoothing",
+            "brush.settings",
+        ];
         for id in std_ids {
             let r = require_rect(&harness.ctx, size, id);
             assert!(r.top() >= bar_top - 0.5 && r.bottom() <= bar_bottom + 0.5, "studio `{id}` outside 38px bar at {size:?}: {r:?}");
@@ -732,16 +740,15 @@ fn quick_wheel_solo_party_corners_flick_recent_colors_and_advanced_untouched() {
     assert_eq!(harness.state().session.tools.brush, snap_brush);
     assert_eq!(harness.state().session.tools.foreground, snap_fg);
 
-    // 4e. Picking color on the wheel updates foreground and records recent_colors (deduped, capped at 6).
+    // 4e. Picking color on the wheel updates foreground and records recent_colors (deduped, capped at 20).
     pointer_btn(&mut harness, center, PointerButton::Secondary, true, Modifiers::NONE);
     pointer_btn(&mut harness, center, PointerButton::Secondary, false, Modifiers::NONE);
     harness.run_steps(2);
     let wheel_center = Pos2::from(harness.state().ui.komaphone.quick_wheel.center);
     harness.state_mut().ui.komaphone.quick_wheel.recent_colors.clear();
-    // Sample 7 distinct hues around the hue ring (radius 64 is midway between HUE_INNER_R=56 and HUE_OUTER_R=72).
-    // Offset by +0.5 so step 0 does not land on `[0.9, 0.2, 0.2]`'s existing 0° red hue.
-    for k in 0..7 {
-        let angle = (k as f32 + 0.5) * (std::f32::consts::TAU / 7.0);
+    // Sample 22 distinct hues around the hue ring (radius 64 is midway between HUE_INNER_R=56 and HUE_OUTER_R=72).
+    for k in 0..22 {
+        let angle = (k as f32 + 0.5) * (std::f32::consts::TAU / 22.0);
         let p = wheel_center + vec2(angle.cos(), -angle.sin()) * 64.0;
         let prev_fg = harness.state().session.tools.foreground;
         click_pos(&mut harness, p);
@@ -749,14 +756,14 @@ fn quick_wheel_solo_party_corners_flick_recent_colors_and_advanced_untouched() {
         let next_fg = harness.state().session.tools.foreground;
         assert_ne!(next_fg, prev_fg, "clicking hue ring step {k} must update foreground color");
     }
-    assert_eq!(harness.state().ui.komaphone.quick_wheel.recent_colors.len(), 6, "recent_colors must cap at 6");
+    assert_eq!(harness.state().ui.komaphone.quick_wheel.recent_colors.len(), 20, "recent_colors must cap at 20");
     let newest = harness.state().ui.komaphone.quick_wheel.recent_colors[0];
-    // Re-click the exact same hue spot (step 6): must deduplicate, keeping length 6 and newest at index 0.
-    let dup_angle = 6.5 * (std::f32::consts::TAU / 7.0);
+    // Re-click the exact same hue spot (step 21): must deduplicate, keeping length 20 and newest at index 0.
+    let dup_angle = 21.5 * (std::f32::consts::TAU / 22.0);
     let dup_p = wheel_center + vec2(dup_angle.cos(), -dup_angle.sin()) * 64.0;
     click_pos(&mut harness, dup_p);
     harness.run_steps(2);
-    assert_eq!(harness.state().ui.komaphone.quick_wheel.recent_colors.len(), 6, "duplicate color must dedupe");
+    assert_eq!(harness.state().ui.komaphone.quick_wheel.recent_colors.len(), 20, "duplicate color must dedupe");
     assert_eq!(harness.state().ui.komaphone.quick_wheel.recent_colors[0], newest);
 
     // 4f. `quickWheel.allBrushes` closes Quick Wheel and opens `app.ui.brush_picker`.

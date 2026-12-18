@@ -61,7 +61,7 @@ const STUDIO_RAIL_WIDTH: f32 = 50.0;
 const STUDIO_OPTIONS_HEIGHT: f32 = 38.0;
 const WORLD_HEADER_HEIGHT: f32 = 44.0;
 const WORLD_LEFT_RAIL_WIDTH: f32 = 44.0;
-const WORLD_RIGHT_DOCK_WIDTH: f32 = 244.0;
+const WORLD_RIGHT_DOCK_WIDTH: f32 = 270.0;
 const MAX_HIDPI_DRIFT_PT: f32 = 2.0;
 
 const REPRESENTATIVE_THEMES: [ThemeKind; 8] = [
@@ -121,7 +121,7 @@ const WORLD_TOOLS_STUDIO: &[&str] =
 
 const WORLD_RAIL_EXTRAS: &[&str] = &["world.color", "world.color.bg", "world.color.swap", "komaphone.world.undo", "komaphone.world.redo"];
 const WORLD_STUDIO_LINE_IDS: &[&str] = &["world.width", "world.opacity", "world.line.style", "world.line.arrows", "world.brush.lockWidth"];
-const WORLD_DOCK_TABS: &[&str] = &["world.dock.tab.layers", "world.dock.tab.colors", "world.dock.tab.world", "world.sidebar.toggle"];
+const WORLD_DOCK_TABS: &[&str] = &["world.dock.tab.draw", "world.dock.tab.world", "world.sidebar.toggle"];
 
 // ========================================================================= Color / Contrast Helpers
 
@@ -821,7 +821,7 @@ fn setup_world_studio(app: &mut PhotocraftApp, tool: WorldTool, with_review: boo
     app.ui.komaphone.studio_mode = true;
     app.ui.world.open = true;
     app.ui.world.sidebar_collapsed = false;
-    app.ui.world.active_drawer = WorldDockTab::Layers;
+    app.ui.world.active_drawer = WorldDockTab::Draw;
     app.ui.world.tool = tool;
     app.run("tools.setColors", json!({ "foreground": [0.86, 0.36, 0.24, 1.0], "background": [0.95, 0.92, 0.82, 1.0] })).expect("colors");
     app.run("tools.setBrush", json!({ "preset": "Hard Round", "brush": { "size": 18.0, "opacity": 0.92, "hardness": 0.85 } })).expect("brush");
@@ -1163,14 +1163,20 @@ fn check_world_studio_line(
     let dock_left = size.x - WORLD_RIGHT_DOCK_WIDTH;
     for &id in WORLD_DOCK_TABS {
         let r = require_rect(&harness.ctx, size, id);
-        assert!(r.left() >= dock_left - 1.0 && r.right() <= size.x + 0.5, "{label}: dock tab `{id}` outside 244px dock: {r:?}");
+        assert!(r.left() >= dock_left - 1.0 && r.right() <= size.x + 0.5, "{label}: dock tab `{id}` outside 270px dock: {r:?}");
     }
     assert_left_to_right(&harness.ctx, size, WORLD_DOCK_TABS, 0.0);
+    // In the stacked Draw dock at 720p, the 8 layers scroll inside the middle pane (top-down 7..=0).
+    let mut visible_layers = 0usize;
     for layer_id in 0..8 {
-        for suffix in ["eye", "lock", "up", "down", "select"] {
-            require_rect(&harness.ctx, size, &format!("world.layer.{layer_id}.{suffix}"));
+        if komaphone_workspace::control_rect(&harness.ctx, &format!("world.layer.{layer_id}.select")).is_some() {
+            for suffix in ["eye", "lock", "up", "down", "select"] {
+                require_rect(&harness.ctx, size, &format!("world.layer.{layer_id}.{suffix}"));
+            }
+            visible_layers += 1;
         }
     }
+    assert!(visible_layers >= 4, "{label}: expected at least 4 visible shared layers in stacked Draw dock, got {visible_layers}");
 
     let shapes = harness.output().shapes.clone();
     let texts = collect_text_samples(&shapes);
@@ -1222,7 +1228,7 @@ fn check_world_studio_line(
         }
     }
 
-    assert!(harness.query_by_label("Layers").is_some(), "{label}: missing Layers tab AccessKit node");
+    assert!(harness.query_by_label("Draw").is_some(), "{label}: missing Draw tab AccessKit node");
 
     let mut snap_ids: Vec<&str> = Vec::new();
     snap_ids.extend_from_slice(WORLD_HEADER_IDS);

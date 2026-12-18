@@ -91,6 +91,9 @@ pub(crate) fn finish_gesture(app: &mut PhotocraftApp, d: Drag) {
                 crate::vector_ui::freeform_finish_owned(app, &d.points, d.lasso.as_ref().map_or(&[], |l| l.straight()), owner);
             }
         }
+        t if crate::komaphone_studio::is_raster_line_tool(app, t) => {
+            crate::komaphone_studio::finish_raster_line(app, d.start, [end[0], end[1]], d.live);
+        }
         // Photoshop: a click without dragging opens Create Rectangle / Ellipse / … instead.
         t if crate::vector_ui::is_shape_tool(t)
             && crate::shape_dialog::is_click(d.start, &d.points, app.point_zoom())
