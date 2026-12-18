@@ -129,6 +129,7 @@ impl Fixture {
             note: format!("private note {n}"),
             seam,
             extent: Some(photocraft_party::ImageExtent { width, height }),
+            guide: None,
         }
     }
 }
@@ -547,9 +548,10 @@ fn variable_height_corpse_submissions_derive_exact_bottom_seam_and_reject_mismat
             let chain = assigned.assignment.id.chain;
             if round > 0 {
                 // Verify seam matches previous round's actual bottom 24 rows, not row 512 - 24.
-                let Some(Reference::Seam { image: seam_ref, width: 1024, height: 24 }) = assigned.reference else {
+                let Some(Reference::Seam { image: seam_ref, width: 1024, height: 24, source_height }) = assigned.reference else {
                     panic!("expected seam reference for round {round}");
                 };
+                assert_eq!(source_height, Some(expected_heights[&(chain, (round - 1) as u8)]));
                 let RpcResponse::AssetChunk { bytes, total } = f.call(player, Operation::Fetch { room: f.id, hash: seam_ref.hash, offset: 0 }).unwrap() else {
                     panic!("asset chunk");
                 };

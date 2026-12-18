@@ -1,8 +1,9 @@
 use photocraft_party::{
     Error,
     contracts::{
-        AssetHash, AssetRef, CheckpointId, CheckpointRef, DeviceId, GameId, MAX_ASSETS, MAX_MESSAGE_BYTES, MAX_NOTE_BYTES, MAX_ROOM_SNAPSHOT_BYTES, Mode,
-        Participant, ParticipantId, ProjectId, ReplayId, ReplayRef, RoomId, Submission, SubmissionId, TRANSFER_GRACE_MS,
+        AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, GameId, MAX_ANIMATION_ROUNDS, MAX_ASSETS, MAX_ASSIGNMENTS, MAX_MESSAGE_BYTES,
+        MAX_NOTE_BYTES, MAX_PLAYERS, MAX_ROOM_SNAPSHOT_BYTES, Mode, Participant, ParticipantId, ProjectId, ReplayId, ReplayRef, RoomId, Submission,
+        SubmissionId, TRANSFER_GRACE_MS,
     },
     room::{Action, ApplyOutcome, Assignment, PauseReason, Phase, Reference, RevealedEntry, Room},
 };
@@ -37,7 +38,7 @@ fn started(players: u8, mode: Mode, timer: Option<u64>) -> (Room, Vec<Participan
 
 fn submission(room: &Room, actor: ParticipantId) -> Submission {
     let assignment = room.view(actor).unwrap().assignment.unwrap().assignment;
-    let n = 1 + u64::from(assignment.id.round) * 3 + u64::from(assignment.id.chain);
+    let n = 1 + u64::from(assignment.id.round) * MAX_PLAYERS as u64 + u64::from(assignment.id.chain);
     let asset = |offset| AssetRef { hash: AssetHash::new(&format!("{:064x}", n * 10 + offset)).unwrap(), bytes: 4 };
     let checkpoint = CheckpointRef { id: CheckpointId::new(&format!("{n:032x}")).unwrap(), asset: asset(1) };
     let image = asset(2);
@@ -64,6 +65,7 @@ fn submission(room: &Room, actor: ParticipantId) -> Submission {
         note: format!("private-note-{n}"),
         seam,
         extent: None,
+        guide: None,
     }
 }
 
@@ -141,11 +143,11 @@ fn projections_authorize_only_current_rendered_reference() {
         let reference = view.assignment.unwrap().reference.unwrap();
         match mode {
             Mode::Animation { .. } => {
-                assert_eq!(reference, Reference::Animation { image: previous.image, note: previous.note.clone() });
+                assert_eq!(reference, Reference::Animation { image: previous.image, note: previous.note.clone(), guide: None });
                 assert!(room.can_fetch(members[1].id, previous.image.hash));
             }
             Mode::ExquisiteCorpse => {
-                assert_eq!(reference, Reference::Seam { image: previous.seam.unwrap(), width: 1024, height: 24 });
+                assert_eq!(reference, Reference::Seam { image: previous.seam.unwrap(), width: 1024, height: 24, source_height: Some(512) });
                 assert!(room.can_fetch(members[1].id, previous.seam.unwrap().hash));
                 assert!(!room.can_fetch(members[1].id, previous.image.hash));
                 assert!(!serde_json::to_string(&room.view(members[1].id).unwrap()).unwrap().contains(&previous.note));
@@ -343,12 +345,18 @@ fn moderator_loss_at_reveal_does_not_strand_archive() {
 
 #[test]
 fn largest_valid_room_snapshot_fits_its_separate_storage_budget() {
-    let (mut room, members) = started(3, Mode::Animation { rotations: 4 }, None);
-    for _ in 0..12 {
+    let (mut room, members) = started(MAX_PLAYERS as u8, Mode::Animation { rotations: 4 }, None);
+    for round in 0..MAX_ANIMATION_ROUNDS {
         for member in &members {
             let mut value = submission(&room, member.id);
             for n in 0..MAX_ASSETS - value.assets.len() {
-                value.assets.push(AssetRef { hash: AssetHash::new(&format!("{:064x}", 10000 + n)).unwrap(), bytes: 1 });
+                value.assets.push(AssetRef { hash: AssetHash::new(&format!("{:064x}", 100_000 + n)).unwrap(), bytes: 1 });
+            }
+            if round + 1 < MAX_ANIMATION_ROUNDS {
+                value.guide = Some(AssetRef {
+                    hash: AssetHash::new(&format!("{:064x}", 900_000 + u64::from(round) * 16 + u64::from(value.assignment.chain))).unwrap(),
+                    bytes: 64,
+                });
             }
             value.note = "n".repeat(MAX_NOTE_BYTES);
             submit(&mut room, member.id, value);
@@ -358,6 +366,10 @@ fn largest_valid_room_snapshot_fits_its_separate_storage_budget() {
     assert!(bytes.len() > MAX_MESSAGE_BYTES);
     assert!(bytes.len() < MAX_ROOM_SNAPSHOT_BYTES);
     assert_eq!(Room::from_snapshot(&bytes).unwrap(), room);
+    let view = room.view(members[0].id).unwrap();
+    assert_eq!(view.reveal.len(), MAX_ASSIGNMENTS);
+    assert_eq!(room.notes(members[0].id).unwrap().len(), MAX_ASSIGNMENTS);
+    assert!(serde_json::to_vec(&view).unwrap().len() <= photocraft_party::protocol::MAX_RESPONSE_BYTES);
     assert!(Room::from_snapshot(&vec![b' '; MAX_ROOM_SNAPSHOT_BYTES + 1]).is_err());
 }
 
@@ -434,4 +446,190 @@ fn variable_height_corpse_submissions_validate_bounds_and_preserve_legacy_snapsh
     bad_anim.extent = Some(ImageExtent { width: 1536, height: 768 });
     let epoch = anim.epoch();
     assert!(anim.apply(anim_members[0].id, anim.revision(), 0, Action::Submit { epoch, submission: bad_anim }).is_err());
+}
+
+#[test]
+fn corpse_seam_reports_source_height_and_omits_when_none() {
+    use photocraft_party::ImageExtent;
+    let (mut room, members) = started(2, Mode::ExquisiteCorpse, None);
+    let mut s0 = submission(&room, members[0].id);
+    s0.extent = None; // Legacy/default resolves to 512.
+    let mut s1 = submission(&room, members[1].id);
+    s1.extent = Some(ImageExtent { width: 1024, height: 1536 });
+    let seam0 = s0.seam.unwrap();
+    let seam1 = s1.seam.unwrap();
+    submit(&mut room, members[0].id, s0);
+    submit(&mut room, members[1].id, s1);
+
+    assert_eq!(
+        room.view(members[1].id).unwrap().assignment.unwrap().reference,
+        Some(Reference::Seam { image: seam0, width: 1024, height: 24, source_height: Some(512) })
+    );
+    assert_eq!(
+        room.view(members[0].id).unwrap().assignment.unwrap().reference,
+        Some(Reference::Seam { image: seam1, width: 1024, height: 24, source_height: Some(1536) })
+    );
+    let omitted = Reference::Seam { image: seam0, width: 1024, height: 24, source_height: None };
+    let wire = serde_json::to_string(&omitted).unwrap();
+    assert!(!wire.contains("source_height"));
+    assert_eq!(serde_json::from_str::<Reference>(&wire).unwrap(), omitted);
+}
+
+fn guide_asset(n: u64) -> AssetRef {
+    AssetRef { hash: AssetHash::new(&format!("{:064x}", 700_000 + n)).unwrap(), bytes: 128 }
+}
+
+#[test]
+fn animation_guide_fetch_window_and_active_assets() {
+    let shared_guide = guide_asset(1);
+    let (mut room, members) = started(3, Mode::Animation { rotations: 1 }, Some(1000));
+    let waiter = participant(4);
+    send(&mut room, waiter.id, 0, Action::Join { participant: waiter.clone() });
+    assert!(room.active_guide_assets().is_empty());
+
+    // Round 0: m0 (chain 0) & m1 (chain 1) attach identical guide (tests dedup); m2 submits none.
+    let mut r0_m0 = submission(&room, members[0].id);
+    r0_m0.guide = Some(shared_guide);
+    submit(&mut room, members[0].id, r0_m0);
+    assert!(room.can_fetch(members[0].id, shared_guide.hash));
+    assert!(!room.can_fetch(members[1].id, shared_guide.hash) && !room.can_fetch(waiter.id, shared_guide.hash));
+    let mut r0_m1 = submission(&room, members[1].id);
+    r0_m1.guide = Some(shared_guide);
+    submit(&mut room, members[1].id, r0_m1);
+    assert_eq!(room.active_guide_assets(), vec![shared_guide]);
+    let r0_m2 = submission(&room, members[2].id);
+    submit(&mut room, members[2].id, r0_m2);
+
+    // Round 1: m1 (chain 0) & m2 (chain 1) see shared_guide; m0 (chain 2) sees None.
+    assert!(matches!(room.view(members[1].id).unwrap().assignment.unwrap().reference, Some(Reference::Animation { guide: Some(g), .. }) if g == shared_guide));
+    assert!(matches!(room.view(members[0].id).unwrap().assignment.unwrap().reference, Some(Reference::Animation { guide: None, .. })));
+    assert!(room.can_fetch(members[1].id, shared_guide.hash) && room.can_fetch(members[2].id, shared_guide.hash));
+    assert!(!room.can_fetch(members[0].id, shared_guide.hash) && !room.can_fetch(waiter.id, shared_guide.hash));
+
+    // Transfer preserves guide window; FreezeReport-only guides are excluded from active_guide_assets until Submit.
+    assert!(room.tick(1000).unwrap());
+    assert!(room.can_fetch(members[1].id, shared_guide.hash));
+    let g_r1 = guide_asset(2);
+    let mut r1_m0 = submission(&room, members[0].id);
+    r1_m0.guide = Some(g_r1);
+    let epoch = room.epoch();
+    send(&mut room, members[0].id, 1000, Action::FreezeReport { epoch, submission: r1_m0.clone() });
+    assert_eq!(room.active_guide_assets(), vec![shared_guide]);
+    send(&mut room, members[0].id, 1000, Action::Submit { epoch, submission: r1_m0 });
+    assert_eq!(room.active_guide_assets(), vec![shared_guide, g_r1]);
+    for m in [&members[1], &members[2]] {
+        let s = submission(&room, m.id);
+        send(&mut room, m.id, 1000, Action::FreezeReport { epoch, submission: s.clone() });
+        send(&mut room, m.id, 1000, Action::Submit { epoch, submission: s });
+    }
+
+    // Round 2 (final): r0 guide expired; r1 guide (chain 2 -> m1) visible only to m1.
+    assert_eq!(room.active_guide_assets(), vec![g_r1]);
+    assert!(members.iter().all(|m| !room.can_fetch(m.id, shared_guide.hash)));
+    assert!(room.can_fetch(members[1].id, g_r1.hash) && !room.can_fetch(members[0].id, g_r1.hash) && !room.can_fetch(members[2].id, g_r1.hash));
+
+    let final_epoch = room.epoch();
+    for m in &members {
+        let s = submission(&room, m.id);
+        send(&mut room, m.id, 1000, Action::Submit { epoch: final_epoch, submission: s });
+    }
+    assert_eq!(room.phase(), Phase::Reveal);
+    assert!(room.active_guide_assets().is_empty());
+    let reveal_json = serde_json::to_string(&room.view(members[0].id).unwrap()).unwrap();
+    assert!(!reveal_json.contains(shared_guide.hash.as_str()) && !reveal_json.contains(g_r1.hash.as_str()));
+    assert!(members.iter().all(|m| !room.can_fetch(m.id, shared_guide.hash) && !room.can_fetch(m.id, g_r1.hash)));
+    send(&mut room, members[0].id, 1000, Action::Archive);
+    assert!(room.active_guide_assets().is_empty() && !room.can_fetch(members[1].id, g_r1.hash));
+}
+
+#[test]
+fn animation_guide_rejects_final_round_corpse_and_corrupt_snapshot() {
+    let (mut room, members) = started(2, Mode::Animation { rotations: 1 }, Some(1000));
+    for m in &members {
+        let s = submission(&room, m.id);
+        submit(&mut room, m.id, s);
+    }
+    // Now on round 1 (final round for 2 players × 1 rotation).
+    let mut bad_final = submission(&room, members[0].id);
+    bad_final.guide = Some(guide_asset(9));
+    let epoch = room.epoch();
+    assert_eq!(
+        room.apply(members[0].id, room.revision(), 0, Action::Submit { epoch, submission: bad_final.clone() }),
+        Err(Error::Invalid("guide asset is not permitted on the final round"))
+    );
+    assert!(room.tick(1000).unwrap());
+    assert_eq!(
+        room.apply(members[0].id, room.revision(), 1000, Action::FreezeReport { epoch, submission: bad_final }),
+        Err(Error::Invalid("guide asset is not permitted on the final round"))
+    );
+    for m in &members {
+        let s = submission(&room, m.id);
+        send(&mut room, m.id, 1000, Action::FreezeReport { epoch, submission: s.clone() });
+        send(&mut room, m.id, 1000, Action::Submit { epoch, submission: s });
+    }
+    let mut bad_snap: serde_json::Value = serde_json::from_slice(&room.snapshot_bytes().unwrap()).unwrap();
+    if let Some(entry) = bad_snap["entries"].as_array_mut().unwrap().iter_mut().find(|e| e["value"]["assignment"]["round"] == 1) {
+        entry["value"]["guide"] = serde_json::to_value(guide_asset(9)).unwrap();
+    }
+    assert!(Room::from_snapshot(&serde_json::to_vec(&bad_snap).unwrap()).is_err());
+
+    // Exquisite Corpse rejects guides on Submit, FreezeReport, and snapshot restore.
+    let (mut corpse, cm) = started(2, Mode::ExquisiteCorpse, Some(1000));
+    let mut bad_corpse = submission(&corpse, cm[0].id);
+    bad_corpse.guide = Some(guide_asset(3));
+    let epoch = corpse.epoch();
+    assert_eq!(
+        corpse.apply(cm[0].id, corpse.revision(), 0, Action::Submit { epoch, submission: bad_corpse.clone() }),
+        Err(Error::Invalid("guide asset is only permitted in animation mode"))
+    );
+    assert!(corpse.tick(1000).unwrap());
+    assert_eq!(
+        corpse.apply(cm[0].id, corpse.revision(), 1000, Action::FreezeReport { epoch, submission: bad_corpse }),
+        Err(Error::Invalid("guide asset is only permitted in animation mode"))
+    );
+}
+
+#[test]
+fn player_cap_eight_and_corpse_three_distinct_authors() {
+    let mut lobby = Room::new(RoomId::new(&format!("{:032x}", 900)).unwrap(), participant(1), Mode::ExquisiteCorpse, None).unwrap();
+    for n in 2..=(MAX_PLAYERS as u8) {
+        let p = participant(n);
+        send(&mut lobby, p.id, 0, Action::Join { participant: p });
+    }
+    let ninth = participant(MAX_PLAYERS as u8 + 1);
+    assert_eq!(lobby.apply(ninth.id, lobby.revision(), 0, Action::Join { participant: ninth }), Err(Error::Limit("players")));
+
+    for count in 3..=(MAX_PLAYERS as u8) {
+        let (mut room, members) = started(count, Mode::ExquisiteCorpse, None);
+        for _ in 0..3 {
+            for member in &members {
+                let s = submission(&room, member.id);
+                submit(&mut room, member.id, s);
+            }
+        }
+        assert_eq!(room.phase(), Phase::Reveal);
+        let view = room.view(members[0].id).unwrap();
+        assert_eq!(view.reveal.len(), usize::from(count) * 3);
+        let mut authors_by_chain = vec![std::collections::BTreeSet::new(); usize::from(count)];
+        for entry in &view.reveal {
+            let RevealedEntry::Artwork { assignment, .. } = entry else { panic!("expected artwork") };
+            authors_by_chain[usize::from(assignment.id.chain)].insert(assignment.player);
+        }
+        for authors in authors_by_chain {
+            assert_eq!(authors.len(), 3, "every creature must have 3 distinct authors for N={count}");
+        }
+    }
+
+    // 8-player Animation single rotation completes cleanly across 8 rounds / 64 assignments.
+    let (mut anim, members) = started(MAX_PLAYERS as u8, Mode::Animation { rotations: 1 }, None);
+    for round in 0..8u8 {
+        for (idx, member) in members.iter().enumerate() {
+            let a = anim.view(member.id).unwrap().assignment.unwrap().assignment;
+            assert_eq!(a.id, AssignmentId { game: a.id.game, chain: ((8 + idx - usize::from(round)) % 8) as u8, round });
+            let s = submission(&anim, member.id);
+            submit(&mut anim, member.id, s);
+        }
+    }
+    assert_eq!(anim.phase(), Phase::Reveal);
+    assert_eq!(anim.view(members[0].id).unwrap().reveal.len(), 64);
 }

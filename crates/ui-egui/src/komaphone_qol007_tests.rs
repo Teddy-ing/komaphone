@@ -115,7 +115,7 @@ fn active_corpse_app() -> (tempfile::TempDir, PhotocraftApp) {
         assignment: Some(AssignmentView {
             assignment: Assignment { id: AssignmentId { game: game_id, chain: 1, round: 1 }, player: alice.id, project },
             submitted: false,
-            reference: Some(Reference::Seam { image: seam_ref, width: WIDTH, height: SEAM_HEIGHT }),
+            reference: Some(Reference::Seam { image: seam_ref, width: WIDTH, height: SEAM_HEIGHT, source_height: None }),
         }),
         reveal: vec![],
     });

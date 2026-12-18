@@ -70,6 +70,7 @@ fn frozen_baseline(room: &Room, author: ParticipantId) -> Submission {
         note: String::new(),
         seam: Some(asset(3)),
         extent: None,
+        guide: None,
     }
 }
 

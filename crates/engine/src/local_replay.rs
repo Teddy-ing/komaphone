@@ -60,6 +60,10 @@ impl Recorder {
         self.enabled
     }
 
+    pub(crate) fn set_enabled_for_swap(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.enabled, enabled)
+    }
+
     /// Native worker polling must not publish tentative compound-command edits.
     pub fn in_command(&self) -> bool {
         self.current.is_some()

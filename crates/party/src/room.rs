@@ -2,8 +2,9 @@
 //! This module neither authenticates a transport nor promises durable storage.
 
 use crate::contracts::{
-    AssetHash, AssetRef, AssignmentId, CheckpointRef, GameId, ImageExtent, MAX_PLAYERS, MAX_ROOM_SNAPSHOT_BYTES, MAX_TIMER_MS, Mode, Participant,
-    ParticipantId, ProjectId, ReplayRef, RoomId, Submission, TRANSFER_GRACE_MS,
+    AssetHash, AssetRef, AssignmentId, CORPSE_SEAM_HEIGHT, CORPSE_WIDTH, CheckpointRef, GameId, ImageExtent, MAX_BLOCKED_INVITES_PER_MEMBER,
+    MAX_KICKED_MEMBERS, MAX_PLAYERS, MAX_ROOM_SNAPSHOT_BYTES, MAX_TIMER_MS, Mode, Participant, ParticipantId, ProjectId, ReplayRef, RequestId, RoomId,
+    Submission, TRANSFER_GRACE_MS,
 };
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,14 @@ struct Member {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct KickedMember {
+    participant: ParticipantId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked_invites: Vec<RequestId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub id: AssignmentId,
     pub player: ParticipantId,
@@ -71,6 +80,8 @@ struct State {
     members: Vec<Member>,
     #[serde(default)]
     waiting: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kicked: Vec<KickedMember>,
     mode: Mode,
     timer_ms: Option<u64>,
     revision: u64,
@@ -107,6 +118,9 @@ pub enum Action {
         timer_ms: Option<u64>,
     },
     Leave,
+    Kick {
+        participant: ParticipantId,
+    },
     /// The durable adapter archives the terminal snapshot in the same transaction.
     NextGame,
     /// Projects are unique fresh IDs, ordered by round then chain.
@@ -155,12 +169,16 @@ pub enum Reference {
     Animation {
         image: AssetRef,
         note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide: Option<AssetRef>,
     },
     /// A separately derived asset, never the full previous segment.
     Seam {
         image: AssetRef,
         width: u32,
         height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_height: Option<u32>,
     },
     Missing,
 }
@@ -172,7 +190,7 @@ pub struct AssignmentView {
     pub reference: Option<Reference>,
 }
 
-#[allow(clippy::large_enum_variant)] // Artwork is the common variant in a bounded reveal list (<= 36 entries).
+#[allow(clippy::large_enum_variant)] // Artwork is the common variant in a bounded reveal list (<= MAX_ASSIGNMENTS entries).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RevealedEntry {
@@ -238,6 +256,7 @@ impl Room {
                 moderator,
                 members: vec![Member { participant: host, connected: true, ready: false }],
                 waiting: Vec::new(),
+                kicked: Vec::new(),
                 mode,
                 timer_ms,
                 revision: 0,
@@ -278,6 +297,60 @@ impl Room {
                 Entry::Missing { .. } => None,
             })
             .flatten()
+    }
+    /// Guides required while an active round is in progress (submitted in the current round or
+    /// referenced from the immediately preceding round), deduplicated by `(hash, bytes)`.
+    pub fn active_guide_assets(&self) -> Vec<AssetRef> {
+        if !matches!(self.phase(), Phase::Drawing | Phase::Transfer) {
+            return Vec::new();
+        }
+        let current = self.state.round;
+        let mut seen = BTreeSet::new();
+        let mut guides = Vec::new();
+        for entry in &self.state.entries {
+            if let Entry::Submitted { value, .. } = entry
+                && let Some(guide) = value.guide
+                && (value.assignment.round == current || (current > 0 && value.assignment.round == current - 1))
+                && seen.insert((guide.hash, guide.bytes))
+            {
+                guides.push(guide);
+            }
+        }
+        guides
+    }
+    pub fn is_kicked(&self, participant: ParticipantId) -> bool {
+        self.state.kicked.iter().any(|entry| entry.participant == participant)
+    }
+    pub fn is_invite_blocked_for(&self, participant: ParticipantId, invitation: RequestId) -> bool {
+        self.state.kicked.iter().any(|entry| entry.participant == participant && entry.blocked_invites.contains(&invitation))
+    }
+    /// Records public invitation IDs (never raw secrets) that a kicked participant may not reuse.
+    /// Intended to be invoked by the service authority in the same transaction as `Action::Kick`.
+    pub fn record_kicked_invites(&mut self, participant: ParticipantId, invitations: &[RequestId]) -> Result<()> {
+        let mut candidate = self.clone();
+        let entry = candidate.state.kicked.iter_mut().find(|entry| entry.participant == participant).ok_or(Error::Invalid("participant is not kicked"))?;
+        for &invitation in invitations {
+            if !entry.blocked_invites.contains(&invitation) {
+                if entry.blocked_invites.len() >= MAX_BLOCKED_INVITES_PER_MEMBER {
+                    return Err(Error::Limit("blocked invitations"));
+                }
+                entry.blocked_invites.push(invitation);
+            }
+        }
+        candidate.snapshot_bytes()?;
+        *self = candidate;
+        Ok(())
+    }
+    /// Drops invitation IDs no longer in `active_invitations` from kicked-member blocklists while
+    /// retaining each kicked participant record until they rejoin with a fresh invitation.
+    pub fn prune_kicked_invites(&mut self, active_invitations: &[RequestId]) {
+        if self.state.kicked.is_empty() {
+            return;
+        }
+        let active: BTreeSet<RequestId> = active_invitations.iter().copied().collect();
+        for entry in &mut self.state.kicked {
+            entry.blocked_invites.retain(|id| active.contains(id));
+        }
     }
     /// Trusted service membership enumeration; artwork stays in participant projections.
     pub fn participants(&self) -> Vec<Participant> {
@@ -330,6 +403,7 @@ impl Room {
             if self.state.members.len().saturating_add(self.state.waiting.len()) >= MAX_PLAYERS {
                 return Err(Error::Limit("players"));
             }
+            self.state.kicked.retain(|entry| entry.participant != actor);
             let member = Member { participant, connected: true, ready: false };
             if self.phase() == Phase::Lobby {
                 self.state.members.push(member);
@@ -380,6 +454,28 @@ impl Room {
                         self.pause(now_ms, PauseReason::Disconnected);
                     }
                 }
+            }
+            Action::Kick { participant } => {
+                self.require_moderator(actor)?;
+                if participant == actor {
+                    return Err(Error::Invalid("cannot kick yourself"));
+                }
+                if let Some(pos) = self.state.waiting.iter().position(|m| m.participant.id == participant) {
+                    self.state.waiting.remove(pos);
+                } else if self.state.members.iter().any(|m| m.participant.id == participant) {
+                    if self.phase() != Phase::Lobby {
+                        return Err(Error::Phase);
+                    }
+                    self.state.members.retain(|m| m.participant.id != participant);
+                } else if self.is_kicked(participant) {
+                    return Err(Error::Conflict);
+                } else {
+                    return Err(Error::Unauthorized);
+                }
+                if self.state.kicked.len() >= MAX_KICKED_MEMBERS {
+                    return Err(Error::Limit("kicked members"));
+                }
+                self.state.kicked.push(KickedMember { participant, blocked_invites: Vec::new() });
             }
             Action::NextGame => {
                 self.require_moderator(actor)?;
@@ -441,6 +537,8 @@ impl Room {
                 }
                 submission.validate()?;
                 submission.resolved_extent(self.state.mode)?;
+                let rounds = self.state.mode.rounds(self.state.members.len())?;
+                validate_submission_guide(self.state.mode, rounds, &submission)?;
                 if self.phase() == Phase::Transfer && !self.state.frozen.iter().any(|frozen| frozen == &submission) {
                     return Err(Error::Conflict);
                 }
@@ -467,6 +565,8 @@ impl Room {
                 }
                 submission.validate()?;
                 submission.resolved_extent(self.state.mode)?;
+                let rounds = self.state.mode.rounds(self.state.members.len())?;
+                validate_submission_guide(self.state.mode, rounds, &submission)?;
                 let assignment = self.current_assignment(actor)?;
                 if submission.assignment != assignment.id || submission.author != actor || submission.project != assignment.project {
                     return Err(Error::Unauthorized);
@@ -642,8 +742,13 @@ impl Room {
                 let previous = AssignmentId { round: assignment.id.round - 1, ..assignment.id };
                 Some(match self.entry(previous) {
                     Some(Entry::Submitted { value, .. }) => match self.state.mode {
-                        Mode::Animation { .. } => Reference::Animation { image: value.image, note: value.note.clone() },
-                        Mode::ExquisiteCorpse => Reference::Seam { image: value.seam.ok_or(Error::Invalid("missing derived seam"))?, width: 1024, height: 24 },
+                        Mode::Animation { .. } => Reference::Animation { image: value.image, note: value.note.clone(), guide: value.guide },
+                        Mode::ExquisiteCorpse => Reference::Seam {
+                            image: value.seam.ok_or(Error::Invalid("missing derived seam"))?,
+                            width: CORPSE_WIDTH,
+                            height: CORPSE_SEAM_HEIGHT,
+                            source_height: Some(value.resolved_extent(self.state.mode)?.height),
+                        },
                     },
                     _ => Reference::Missing,
                 })
@@ -711,7 +816,8 @@ impl Room {
         };
         if let Some(assignment) = &view.assignment {
             if assignment.reference.as_ref().is_some_and(|reference| match reference {
-                Reference::Animation { image, .. } | Reference::Seam { image, .. } => image.hash == hash,
+                Reference::Animation { image, guide, .. } => image.hash == hash || guide.is_some_and(|asset| asset.hash == hash),
+                Reference::Seam { image, .. } => image.hash == hash,
                 Reference::Missing => false,
             }) {
                 return true;
@@ -745,6 +851,22 @@ impl Room {
         for member in state.members.iter().chain(&state.waiting) {
             member.participant.validate()?;
             if !participants.insert(member.participant.id) || !devices.insert(member.participant.device) {
+                return Err(Error::Conflict);
+            }
+        }
+        if state.kicked.len() > MAX_KICKED_MEMBERS {
+            return Err(Error::Limit("kicked members"));
+        }
+        let mut kicked_ids = BTreeSet::new();
+        for entry in &state.kicked {
+            if participants.contains(&entry.participant) || !kicked_ids.insert(entry.participant) {
+                return Err(Error::Conflict);
+            }
+            if entry.blocked_invites.len() > MAX_BLOCKED_INVITES_PER_MEMBER {
+                return Err(Error::Limit("blocked invitations"));
+            }
+            let mut invites = BTreeSet::new();
+            if entry.blocked_invites.iter().any(|id| !invites.insert(*id)) {
                 return Err(Error::Conflict);
             }
         }
@@ -805,6 +927,7 @@ impl Room {
         for frozen in &state.frozen {
             frozen.validate()?;
             frozen.resolved_extent(state.mode)?;
+            validate_submission_guide(state.mode, rounds, frozen)?;
             let assignment = self.current_assignment(frozen.author)?;
             if frozen.assignment != assignment.id || frozen.project != assignment.project || !frozen_assignments.insert(frozen.assignment) {
                 return Err(Error::Invalid("frozen manifest ownership"));
@@ -825,6 +948,7 @@ impl Room {
                 Entry::Submitted { value, accepted_revision } => {
                     value.validate()?;
                     value.resolved_extent(state.mode)?;
+                    validate_submission_guide(state.mode, rounds, value)?;
                     if value.author != assignment.player
                         || id.round > state.round
                         || value.project != assignment.project
@@ -875,10 +999,17 @@ impl Room {
     }
 
     fn member(&self, id: ParticipantId) -> Result<&Member> {
-        self.state.members.iter().find(|m| m.participant.id == id).ok_or(Error::Unauthorized)
+        if let Some(member) = self.state.members.iter().find(|m| m.participant.id == id) {
+            Ok(member)
+        } else if self.is_kicked(id) {
+            Err(Error::Kicked)
+        } else {
+            Err(Error::Unauthorized)
+        }
     }
     fn member_mut(&mut self, id: ParticipantId) -> Result<&mut Member> {
-        self.state.members.iter_mut().find(|m| m.participant.id == id).ok_or(Error::Unauthorized)
+        let kicked = self.is_kicked(id);
+        self.state.members.iter_mut().find(|m| m.participant.id == id).ok_or(if kicked { Error::Kicked } else { Error::Unauthorized })
     }
     fn current_assignment(&self, id: ParticipantId) -> Result<&Assignment> {
         self.state.assignments.iter().find(|a| a.player == id && a.id.round == self.state.round).ok_or(Error::Unauthorized)
@@ -960,10 +1091,23 @@ fn validate_reason(reason: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_submission_guide(mode: Mode, rounds: u8, submission: &Submission) -> Result<()> {
+    if submission.guide.is_some() {
+        if !matches!(mode, Mode::Animation { .. }) {
+            return Err(Error::Invalid("guide asset is only permitted in animation mode"));
+        }
+        if submission.assignment.round.saturating_add(1) >= rounds {
+            return Err(Error::Invalid("guide asset is not permitted on the final round"));
+        }
+    }
+    Ok(())
+}
+
 fn submission_has_asset(submission: &Submission, hash: AssetHash) -> bool {
     submission.image.hash == hash
         || submission.checkpoint.asset.hash == hash
         || submission.replay.baseline.asset.hash == hash
         || submission.assets.iter().any(|asset| asset.hash == hash)
         || submission.seam.is_some_and(|asset| asset.hash == hash)
+        || submission.guide.is_some_and(|asset| asset.hash == hash)
 }

@@ -310,7 +310,7 @@ fn setup_active_corpse_round(app: &mut PhotocraftApp, names: [&str; 3]) {
         assignment: Some(AssignmentView {
             assignment: assignment.clone(),
             submitted: false,
-            reference: Some(Reference::Seam { image: seam_asset, width: CORPSE_WIDTH, height: SEAM_HEIGHT }),
+            reference: Some(Reference::Seam { image: seam_asset, width: CORPSE_WIDTH, height: SEAM_HEIGHT, source_height: None }),
         }),
         reveal: vec![],
     };

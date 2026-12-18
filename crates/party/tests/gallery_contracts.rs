@@ -136,3 +136,60 @@ fn portable_schema_and_unrevealed_source_remain_closed() {
     });
     assert!(manifest.validate().is_err());
 }
+
+#[test]
+fn gallery_supports_eight_players_and_rejects_out_of_range_chain_frame_or_authors() {
+    let authors: Vec<_> = (1..=(MAX_PLAYERS as u8)).map(participant).collect();
+    let game = GameId::new(&"e".repeat(32)).unwrap();
+    let mut reveal = Vec::new();
+    for round in 0..3u8 {
+        for chain in 0..(MAX_PLAYERS as u8) {
+            reveal.push(RevealedEntry::Missing {
+                assignment: Assignment {
+                    id: AssignmentId { game, chain, round },
+                    player: authors[(usize::from(chain) + usize::from(round)) % MAX_PLAYERS].id,
+                    project: ProjectId::new(&format!("{:032x}", u16::from(round) * 16 + u16::from(chain) + 200)).unwrap(),
+                },
+                reason: "Host ended incomplete game".into(),
+            });
+        }
+    }
+    let view = RoomView {
+        id: RoomId::new(&"f".repeat(32)).unwrap(),
+        revision: 25,
+        epoch: 3,
+        phase: Phase::Archived,
+        round: 2,
+        mode: Mode::ExquisiteCorpse,
+        timer_ms: None,
+        moderator: authors[0].id,
+        members: authors.iter().cloned().map(|participant| MemberView { participant, connected: true, ready: true }).collect(),
+        waiting: Vec::new(),
+        paused: None,
+        deadline_ms: None,
+        assignment: None,
+        reveal,
+    };
+    let mut m = GalleryManifest::from_reveal(ProjectId::new(&"d".repeat(32)).unwrap(), &view, authors[0].id, "2026-12-18T00:00:00.000Z".into()).unwrap();
+    m.provenance = Some(RemixProvenance {
+        source_entry: ProjectId::new(&"1".repeat(32)).unwrap(),
+        source_game: Some(game),
+        source_revision: 1,
+        chain: MAX_PLAYERS as u8 - 1,
+        frame: Some(MAX_ANIMATION_ROUNDS - 1),
+        authors: authors.clone(),
+    });
+    m.validate().unwrap();
+
+    let mut bad_chain = m.clone();
+    bad_chain.provenance.as_mut().unwrap().chain = MAX_PLAYERS as u8;
+    assert!(bad_chain.validate().is_err());
+
+    let mut bad_frame = m.clone();
+    bad_frame.provenance.as_mut().unwrap().frame = Some(MAX_ANIMATION_ROUNDS);
+    assert!(bad_frame.validate().is_err());
+
+    let mut bad_authors = m;
+    bad_authors.provenance.as_mut().unwrap().authors.push(participant(MAX_PLAYERS as u8 + 1));
+    assert!(bad_authors.validate().is_err());
+}

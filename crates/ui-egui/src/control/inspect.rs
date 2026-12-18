@@ -27,6 +27,24 @@ pub fn inspect(app: &PhotocraftApp, ctx: &egui::Context) -> Value {
 
 /// Frame probes may omit the full retained-history digest. This never changes
 /// the scene or the default inspection response's exact canonical hash.
+fn insert_party_dynamic_controls(app: &PhotocraftApp, ctx: &egui::Context, room_controls: &mut serde_json::Map<String, Value>) {
+    for i in 0..photocraft_engine::party::MAX_PLAYERS {
+        for id in [format!("komaphone.animation.chain.{i}"), format!("corpse.chain.{i}"), format!("gallery.chain.{i}")] {
+            if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+                room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+            }
+        }
+    }
+    if let Some(room) = app.session.rooms.status.room.as_ref() {
+        for member in room.members.iter().chain(room.waiting.iter()) {
+            let id = format!("komaphone.room.kick.{}", member.participant.id.as_str());
+            if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+                room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+            }
+        }
+    }
+}
+
 pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_hash: bool) -> Value {
     let screen = ctx.content_rect();
     let mut dialogs: Vec<Value> =
@@ -373,7 +391,6 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.room.connect",
         "komaphone.room.create",
         "komaphone.room.invite",
-        "komaphone.room.revoke",
         "komaphone.room.claim",
         "komaphone.room.leave",
         "komaphone.room.retry",
@@ -389,6 +406,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.room.openDraft",
         "komaphone.room.submit",
         "workspace.return",
+        "home.removed.dismiss",
         "rooms.home",
         "rooms.workroom",
         "rooms.returnToGame",
@@ -397,14 +415,23 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "rooms.invite.copyLink",
         "rooms.mode.animation",
         "rooms.mode.corpse",
+        "rooms.kick.confirm",
+        "rooms.kick.cancel",
+        "rooms.removed.dismiss",
         "party.backToRoom",
         "party.banner.onion",
+        "party.banner.guide",
+        "party.guide.exit",
+        "party.drawer.guide.toggle",
+        "party.drawer.guide.visible",
         "party.refDrawer.toggle",
         "party.refDrawer.close",
         "party.waiting.room",
         "corpse.preset.256",
         "corpse.preset.512",
         "corpse.preset.1024",
+        "corpse.prevHeight.match",
+        "corpse.prevHeight.dismiss",
         "reveal.home",
         "reveal.export",
         "reveal.remix",
@@ -431,17 +458,16 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.animation.onion",
         "komaphone.animation.onionOpacity",
         "komaphone.animation.copyPrevious",
-        "komaphone.animation.chain.0",
-        "komaphone.animation.chain.1",
-        "komaphone.animation.chain.2",
+        "komaphone.animation.guideOverlay",
+        "komaphone.animation.guideOpacity",
+        "komaphone.animation.clearGuide",
+        "studio.guide.row",
+        "studio.guide.visible",
         "komaphone.animation.play",
         "komaphone.animation.loop",
         "komaphone.animation.speed",
         "komaphone.animation.frame",
         "komaphone.animation.notes",
-        "corpse.chain.0",
-        "corpse.chain.1",
-        "corpse.chain.2",
         "corpse.reveal.head",
         "corpse.reveal.torso",
         "corpse.reveal.full",
@@ -464,6 +490,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     .into_iter()
     .filter_map(|id| crate::komaphone_workspace::control_rect(ctx, id).map(|rect| (id.to_owned(), json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]))))
     .collect::<serde_json::Map<String, Value>>();
+    insert_party_dynamic_controls(app, ctx, &mut room_controls);
     for kind in crate::theme::ThemeKind::ALL {
         let id = format!("account.theme.{}", kind.id());
         if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {

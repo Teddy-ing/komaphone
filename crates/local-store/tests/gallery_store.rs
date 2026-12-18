@@ -657,3 +657,168 @@ fn permanent_delete_requires_trash_preserves_shared_blobs_and_tracks_game_and_pr
     store.update(game.manifest.id, None, None, Some(true)).unwrap();
     assert!(store.covered_game_projects().unwrap().is_empty());
 }
+
+#[test]
+fn four_to_eight_player_games_and_256_max_length_notes_round_trip() {
+    use photocraft_party::room::{Assignment, MemberView, Phase, RevealedEntry, RoomView};
+    use photocraft_party::{
+        AssignmentId, CheckpointId, CheckpointRef, GameId, MAX_ANIMATION_ROUNDS, MAX_ASSIGNMENTS, MAX_NOTE_BYTES, MAX_PLAYERS, Mode, ReplayId, ReplayRef,
+        RoomId,
+    };
+
+    let make_authors = |count: usize| -> Vec<Participant> {
+        (0..count)
+            .map(|i| Participant {
+                id: ParticipantId::new(&format!("{:032x}", i + 1)).unwrap(),
+                device: DeviceId::new(&format!("{:032x}", i + 1001)).unwrap(),
+                display_name: format!("Player {i}"),
+            })
+            .collect()
+    };
+
+    let doc = Document::with_background("Anim", Size { width: 1536, height: 1024 }, ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let (cp_bytes, _) = PcraftWriter::new().save_zip(&doc, &SaveOptions::default()).unwrap();
+    let cp_hash = AssetHash::new(&format!("{:x}", Sha256::digest(&cp_bytes))).unwrap();
+    let cp_asset = AssetRef { hash: cp_hash, bytes: cp_bytes.len() as u64 };
+    let img_bytes = b"shared animation rendered frame".to_vec();
+    let img_hash = AssetHash::new(&format!("{:x}", Sha256::digest(&img_bytes))).unwrap();
+    let img_asset = AssetRef { hash: img_hash, bytes: img_bytes.len() as u64 };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gallery.sqlite3");
+    let mut store = GalleryStore::open(&path, StoreOptions::default()).unwrap();
+
+    // 4-player incomplete Exquisite Corpse game stores, lists, and loads.
+    let four_authors = make_authors(4);
+    let four_game = GameId::new(&"4".repeat(32)).unwrap();
+    let four_room = RoomView {
+        id: RoomId::new(&"a".repeat(32)).unwrap(),
+        revision: 4,
+        epoch: 1,
+        phase: Phase::Archived,
+        round: 0,
+        mode: Mode::ExquisiteCorpse,
+        timer_ms: None,
+        moderator: four_authors[0].id,
+        members: four_authors.iter().map(|p| MemberView { participant: p.clone(), connected: true, ready: true }).collect(),
+        waiting: Vec::new(),
+        paused: None,
+        deadline_ms: None,
+        assignment: None,
+        reveal: (0..4u8)
+            .flat_map(|chain| {
+                let authors = &four_authors;
+                (0..3u8).map(move |round| RevealedEntry::Missing {
+                    assignment: Assignment {
+                        id: AssignmentId { game: four_game, chain, round },
+                        player: authors[usize::from((chain + round) % 4)].id,
+                        project: project(200 + u32::from(chain) * 3 + u32::from(round)),
+                    },
+                    reason: "ended".into(),
+                })
+            })
+            .collect(),
+    };
+    let four_bundle = GalleryBundle {
+        manifest: GalleryManifest::from_reveal(project(40), &four_room, four_authors[0].id, "2026-12-18T00:00:00.000Z".into()).unwrap(),
+        objects: BTreeMap::new(),
+    };
+    assert_eq!(store.insert(&four_bundle).unwrap().authors.len(), 4);
+
+    // 8-player × 32-round (256-assignment) Animation game with 256 max-length escaped notes (>500 KiB JSON).
+    let authors = make_authors(MAX_PLAYERS);
+    let game_id = GameId::new(&"8".repeat(32)).unwrap();
+    let mut reveal = Vec::with_capacity(MAX_ASSIGNMENTS);
+    let mut notes = Vec::with_capacity(MAX_ASSIGNMENTS);
+    let max_escaped_note = "\"".repeat(MAX_NOTE_BYTES);
+    assert_eq!(max_escaped_note.len(), MAX_NOTE_BYTES);
+    let mut seq = 1u32;
+    for round in 0..MAX_ANIMATION_ROUNDS {
+        for chain in 0..(MAX_PLAYERS as u8) {
+            let assignment_id = AssignmentId { game: game_id, chain, round };
+            let checkpoint = CheckpointRef { id: CheckpointId::new(&format!("{:032x}", seq)).unwrap(), asset: cp_asset };
+            let replay = Box::new(ReplayRef {
+                id: ReplayId::new(&format!("{:032x}", 10_000 + seq)).unwrap(),
+                manifest: None,
+                baseline: checkpoint,
+                end_event: None,
+                event_count: 0,
+                duration_ms: 0,
+            });
+            reveal.push(RevealedEntry::Artwork {
+                assignment: Assignment {
+                    id: assignment_id,
+                    player: authors[usize::from((chain + round) % (MAX_PLAYERS as u8))].id,
+                    project: project(1000 + seq),
+                },
+                revision: 1,
+                image: img_asset,
+                checkpoint,
+                replay,
+                assets: vec![img_asset, cp_asset],
+                extent: None,
+            });
+            notes.push((assignment_id, max_escaped_note.clone()));
+            seq += 1;
+        }
+    }
+    assert_eq!(reveal.len(), MAX_ASSIGNMENTS);
+    assert!(serde_json::to_vec(&notes).unwrap().len() > 500 * 1024);
+
+    let room = RoomView {
+        id: RoomId::new(&"b".repeat(32)).unwrap(),
+        revision: 32,
+        epoch: 1,
+        phase: Phase::Archived,
+        round: MAX_ANIMATION_ROUNDS - 1,
+        mode: Mode::Animation { rotations: photocraft_party::MAX_ROTATIONS },
+        timer_ms: None,
+        moderator: authors[0].id,
+        members: authors.iter().map(|p| MemberView { participant: p.clone(), connected: true, ready: true }).collect(),
+        waiting: Vec::new(),
+        paused: None,
+        deadline_ms: None,
+        assignment: None,
+        reveal,
+    };
+    let mut bundle = GalleryBundle {
+        manifest: GalleryManifest::from_reveal(project(80), &room, authors[0].id, "2026-12-18T00:00:00.000Z".into()).unwrap(),
+        objects: BTreeMap::from([(cp_hash, cp_bytes), (img_hash, img_bytes)]),
+    };
+    let saved = store.insert(&bundle).unwrap();
+    assert_eq!(saved.authors.len(), MAX_PLAYERS);
+    assert_eq!(store.list(true).unwrap().len(), 2);
+
+    store.set_notes(saved.id, &notes).unwrap();
+    let loaded = store.load(saved.id).unwrap();
+    assert_eq!(loaded.manifest.authors.len(), MAX_PLAYERS);
+    assert_eq!(loaded.manifest.notes.len(), MAX_ASSIGNMENTS);
+    assert_eq!(loaded.manifest.notes, notes);
+
+    // Export and import into a fresh GalleryStore preserves all 8 authors and all 256 notes.
+    let archive_path = dir.path().join("eight-player.komaphone");
+    store.export_archive(saved.id, &archive_path).unwrap();
+    let mut imported_store = GalleryStore::open(dir.path().join("imported.sqlite3"), StoreOptions::default()).unwrap();
+    let imported = imported_store.import_archive(&archive_path).unwrap();
+    assert_eq!(imported.authors.len(), MAX_PLAYERS);
+    let imported_loaded = imported_store.load(imported.id).unwrap();
+    assert_eq!(imported_loaded.manifest.notes, notes);
+    let decoded = decode_archive(&encode_archive(&loaded).unwrap()).unwrap();
+    assert_eq!(decoded.manifest.notes, notes);
+
+    // 9 authors and 257 notes remain rejected.
+    bundle.manifest.id = project(81);
+    bundle.manifest.authors = make_authors(MAX_PLAYERS + 1);
+    assert!(store.insert(&bundle).is_err());
+    let mut too_many_notes = notes.clone();
+    too_many_notes.push((AssignmentId { game: game_id, chain: 99, round: 0 }, "extra".into()));
+    assert!(store.set_notes(saved.id, &too_many_notes).is_err());
+
+    // Oversized gallery_notes row (> 2 MiB) is rejected as corrupt on read.
+    let oversized = vec![b'x'; 2 * 1024 * 1024 + 1];
+    let oversized_hash = format!("{:x}", Sha256::digest(&oversized));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE gallery_notes SET body=?1, hash=?2 WHERE entry=?3", rusqlite::params![oversized, oversized_hash, saved.id.as_str()]).unwrap();
+    drop(db);
+    assert!(matches!(store.load(saved.id), Err(Error::Corrupt(_))));
+}

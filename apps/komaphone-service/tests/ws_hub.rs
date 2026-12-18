@@ -596,6 +596,57 @@ async fn ws_party_room_subscribe_revision_push_and_leave_kick() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_party_room_host_kick_sends_kicked_reason_and_notifies_remaining() {
+    let (_dir, service, http) = setup_service().await;
+    for n in 1..=3 {
+        pair_actor(&http, service.address, n).await;
+    }
+    let RpcResponse::Room { view, .. } = party_rpc(&http, service.address, 1, Operation::Create { mode: Mode::ExquisiteCorpse, timer_ms: None }).await else {
+        panic!("expected Room");
+    };
+    let room = view.id;
+    let scene_room = SceneRoomId::new(room.as_str()).unwrap();
+    let inv = "c".repeat(64);
+    party_rpc(&http, service.address, 1, Operation::Invite { room, secret: inv.clone(), expires_in_ms: 60_000, uses: 2 }).await;
+    party_rpc(&http, service.address, 2, Operation::Join { room, invitation: inv.clone() }).await;
+    let RpcResponse::Room { view: joined, .. } = party_rpc(&http, service.address, 3, Operation::Join { room, invitation: inv }).await else {
+        panic!("expected joined Room");
+    };
+
+    let mut ws1 = WsClient::connect(service.address, &token(1)).await;
+    let mut ws2 = WsClient::connect(service.address, &token(2)).await;
+    let mut ws3 = WsClient::connect(service.address, &token(3)).await;
+    for ws in [&mut ws1, &mut ws2, &mut ws3] {
+        ws.send_client_frame(&WsClientFrame::SubscribeRoom { room: scene_room, epoch: joined.epoch }).await;
+        assert_eq!(ws.recv_server_frame().await, WsServerFrame::SubscribedRoom { room: scene_room, epoch: joined.epoch, revision: joined.revision });
+    }
+
+    let target = ParticipantId::new(&hex(2)).unwrap();
+    party_rpc(
+        &http,
+        service.address,
+        1,
+        Operation::Apply { room, expected_revision: joined.revision, action: Box::new(RoomAction::Kick { participant: target }) },
+    )
+    .await;
+
+    assert_eq!(ws2.expect_kicked_and_closed().await, WsServerFrame::Kicked { canvas: None, room: Some(scene_room), reason: "kicked".into() });
+    for ws in [&mut ws1, &mut ws3] {
+        let WsServerFrame::RoomRevision { room: r_id, revision, .. } = ws.recv_server_frame().await else {
+            panic!("expected RoomRevision");
+        };
+        assert_eq!(r_id, scene_room);
+        assert!(revision > joined.revision);
+    }
+
+    let mut ws2_again = WsClient::connect(service.address, &token(2)).await;
+    ws2_again.send_client_frame(&WsClientFrame::SubscribeRoom { room: scene_room, epoch: joined.epoch }).await;
+    assert_eq!(ws2_again.recv_next_non_presence().await, WsServerFrame::Kicked { canvas: None, room: Some(scene_room), reason: "kicked".into() });
+
+    tokio::time::timeout(Duration::from_secs(5), service.shutdown()).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_enforces_per_profile_cap_and_drops_slow_presence_without_blocking_revisions() {
     let (_dir, service, http) = setup_service().await;
     pair_actor(&http, service.address, 1).await;

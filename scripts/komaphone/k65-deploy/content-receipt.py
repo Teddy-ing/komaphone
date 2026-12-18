@@ -162,7 +162,7 @@ def inspect(path, expectations=None, require_populated=False):
             require(sha(body) == digest, "Canvas media source mismatch")
         games = {}
         for room, body in database.execute("SELECT id,snapshot FROM rooms UNION ALL SELECT room,snapshot FROM archives"):
-            require(len(body) <= 4 * 1024 * 1024, "Room snapshot exceeds limit")
+            require(len(body) <= 12 * 1024 * 1024, "Room snapshot exceeds limit")
             state = json.loads(body)
             require(state["id"] == room, "Room identity mismatch")
             if state["game"] is None:

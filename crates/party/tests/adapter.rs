@@ -43,7 +43,7 @@ fn started_mode(mode: Mode) -> MemoryAuthority {
 }
 fn submission(authority: &mut MemoryAuthority, actor: u64) -> Submission {
     let assignment = authority.room().view(member(actor).id).unwrap().assignment.unwrap().assignment;
-    let n = u64::from(assignment.id.round) * 3 + actor;
+    let n = u64::from(assignment.id.round) * photocraft_party::MAX_PLAYERS as u64 + actor;
     let checkpoint_asset = authority.assets_mut().insert_for(member(actor).id, format!("checkpoint-{n}").as_bytes()).unwrap();
     let image = authority.assets_mut().insert_for(member(actor).id, format!("image-{n}").as_bytes()).unwrap();
     let seam = authority.assets_mut().insert_for(member(actor).id, format!("seam-{n}").as_bytes()).unwrap();
@@ -61,6 +61,7 @@ fn submission(authority: &mut MemoryAuthority, actor: u64) -> Submission {
         note: "Not pixels".into(),
         seam: Some(seam),
         extent: None,
+        guide: None,
     }
 }
 fn submit_action(authority: &MemoryAuthority, submission: Submission) -> Action {
@@ -213,4 +214,34 @@ fn immutable_retry_remains_valid_after_its_borrowed_reference_grant_expires() {
     assert!(receipt.duplicate);
     assert_eq!(authority.room().revision(), before);
     assert_eq!(authority.fetch(member(2).id, borrowed.hash), Err(Error::Unauthorized));
+}
+
+#[test]
+fn memory_assets_validates_guide_grant_and_returns_kicked_on_fetch() {
+    let mut authority = started_mode(Mode::Animation { rotations: 1 });
+    let mut first = submission(&mut authority, 1);
+    first.assets.retain(|a| Some(*a) != first.seam);
+    first.seam = None;
+    let stolen_guide = authority.assets_mut().insert_for(member(2).id, b"other-player-guide").unwrap();
+    first.guide = Some(stolen_guide);
+    let bad = request(&authority, 10, 1, submit_action(&authority, first.clone()));
+    assert_eq!(authority.deliver(member(1).id, &bad, 0), Err(Error::Unauthorized));
+
+    let own_guide = authority.assets_mut().insert_for(member(1).id, b"own-guide").unwrap();
+    first.guide = Some(own_guide);
+    let ok = request(&authority, 11, 1, submit_action(&authority, first));
+    authority.deliver(member(1).id, &ok, 0).unwrap();
+    assert_eq!(authority.fetch(member(1).id, own_guide.hash).unwrap(), b"own-guide");
+
+    let mut second = submission(&mut authority, 2);
+    second.assets.retain(|a| Some(*a) != second.seam);
+    second.seam = None;
+    let ok2 = request(&authority, 12, 2, submit_action(&authority, second));
+    authority.deliver(member(2).id, &ok2, 0).unwrap();
+    assert_eq!(authority.fetch(member(2).id, own_guide.hash).unwrap(), b"own-guide");
+    assert_eq!(authority.fetch(member(1).id, own_guide.hash), Err(Error::Unauthorized));
+
+    send(&mut authority, 13, 3, Action::Join { participant: member(3) });
+    send(&mut authority, 14, 1, Action::Kick { participant: member(3).id });
+    assert_eq!(authority.fetch(member(3).id, own_guide.hash), Err(Error::Kicked));
 }

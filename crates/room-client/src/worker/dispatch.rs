@@ -76,6 +76,7 @@ pub(super) fn handle(store: &mut Outbox, command: ClientCommand) -> Result<()> {
         }
         ClientCommand::Retry => store.retry(),
         ClientCommand::RetainRejected => store.retain_rejected(),
+        ClientCommand::DismissRemovedNotice => store.dismiss_removed_notice(),
         ClientCommand::PinFreeze(pin) => store.pin_freeze(pin),
         ClientCommand::SaveNote(note) => store.save_note(note),
         ClientCommand::SaveReveal(position) => store.save_reveal_position(position),
@@ -92,7 +93,7 @@ fn start(store: &mut Outbox) -> Result<()> {
     let view = store.status().room.ok_or_else(|| Error::Invalid("Room is unavailable".into()))?;
     let rounds = view.mode.rounds(view.members.len()).map_err(|e| Error::Invalid(e.to_string()))?;
     let count = usize::from(rounds).saturating_mul(view.members.len());
-    if count > 36 {
+    if count > photocraft_party::MAX_ASSIGNMENTS {
         return Err(Error::Invalid("Room assignment limit exceeded".into()));
     }
     let projects = (0..count).map(|_| ProjectId::new(&random_hex(16)?).map_err(|e| Error::Invalid(e.to_string()))).collect::<Result<Vec<_>>>()?;
@@ -127,7 +128,8 @@ pub(super) fn submit(store: &mut Outbox, submission: Submission, assets: Vec<Vec
         return Err(Error::Invalid("This deadline already pinned a different acknowledged revision; submit the first pinned revision".into()));
     }
     let total = assets.iter().map(|bytes| bytes.len() as u64).fold(0u64, u64::saturating_add);
-    if total > MAX_PROJECT_BYTES || assets.len() > 256 {
+    let max_objects = photocraft_party::MAX_ASSETS.saturating_add(usize::from(submission.guide.is_some()));
+    if total > MAX_PROJECT_BYTES || assets.len() > max_objects {
         return Err(Error::Invalid("Submission asset budget exceeded; the local draft is retained".into()));
     }
     let mut operations = Vec::new();
@@ -164,6 +166,7 @@ pub(super) fn submit(store: &mut Outbox, submission: Submission, assets: Vec<Vec
 pub(super) struct RoomWsState {
     pub(super) client: Option<crate::world_ws::WsClient>,
     scope: Option<(u64, String)>,
+    kicked_room: Option<(photocraft_scene::world_protocol::RoomId, u64)>,
     stopped: bool,
 }
 
@@ -172,6 +175,7 @@ impl RoomWsState {
         self.client = None;
         self.scope = None;
         if reset_stopped {
+            self.kicked_room = None;
             self.stopped = false;
         }
     }
@@ -212,6 +216,7 @@ impl RoomWsState {
         let status = store.status();
         if !status.paired || status.room.is_none() {
             self.clear(false);
+            self.kicked_room = None;
             return false;
         }
         let Some(endpoint) = status.endpoint.as_ref() else {
@@ -221,8 +226,13 @@ impl RoomWsState {
         if self.scope.as_ref().is_some_and(|(t, ep)| *t != (ticket >> 1) || ep != endpoint) {
             self.clear(true);
         }
+        let desired = status.room.as_ref().and_then(|room| photocraft_scene::world_protocol::RoomId::new(room.id.as_str()).ok().map(|id| (id, room.epoch)));
+        if self.kicked_room.is_some() && self.kicked_room != desired {
+            self.kicked_room = None;
+        }
         if self.client.is_none()
             && !self.stopped
+            && self.kicked_room != desired
             && status.pending == 0
             && !status.blocked
             && room_http_polls >= 2
@@ -248,7 +258,6 @@ impl RoomWsState {
                 }
             }
         }
-        let desired = status.room.as_ref().and_then(|room| photocraft_scene::world_protocol::RoomId::new(room.id.as_str()).ok().map(|id| (id, room.epoch)));
         let mut events = Vec::new();
         if let Some(client) = &self.client {
             client.set_room(desired);
@@ -257,36 +266,66 @@ impl RoomWsState {
             }
         }
         for ev in events {
-            match ev {
-                crate::world_ws::WsEvent::SubscribedRoom { room, epoch, revision } | crate::world_ws::WsEvent::RoomRevision { room, revision, epoch }
-                    if status.room.as_ref().is_some_and(|r| r.id.as_str() == room.as_str() && (r.revision < revision || r.epoch != epoch)) =>
-                {
-                    *force_poll = true;
-                    *next_network = Instant::now();
-                }
-                crate::world_ws::WsEvent::SubscribedRoom { .. } | crate::world_ws::WsEvent::RoomRevision { .. } => {}
-                crate::world_ws::WsEvent::Kicked { room, .. } => {
-                    self.clear(false);
-                    self.stopped = true;
-                    if room.is_none() || status.room.as_ref().is_some_and(|r| room.is_some_and(|id| id.as_str() == r.id.as_str())) {
-                        *force_poll = true;
-                        *next_network = Instant::now();
-                    }
-                    return false;
-                }
-                crate::world_ws::WsEvent::Fatal { .. } => {
-                    self.clear(false);
-                    self.stopped = true;
-                    *next_network = Instant::now();
-                    return false;
-                }
-                crate::world_ws::WsEvent::Disconnected => {
-                    *next_network = Instant::now();
-                }
-                _ => {}
+            if !self.apply_ws_event(&status, ev, force_poll, next_network) {
+                return false;
             }
         }
         self.client.as_ref().is_some_and(|client| desired.is_some_and(|(id, epoch)| client.is_room_subscribed(id, epoch)))
+    }
+
+    pub(super) fn apply_ws_event(
+        &mut self,
+        status: &crate::ClientStatus,
+        ev: crate::world_ws::WsEvent,
+        force_poll: &mut bool,
+        next_network: &mut Instant,
+    ) -> bool {
+        match ev {
+            crate::world_ws::WsEvent::SubscribedRoom { room, epoch, revision } | crate::world_ws::WsEvent::RoomRevision { room, revision, epoch }
+                if status.room.as_ref().is_some_and(|r| r.id.as_str() == room.as_str() && (r.revision < revision || r.epoch != epoch)) =>
+            {
+                *force_poll = true;
+                *next_network = Instant::now();
+            }
+            crate::world_ws::WsEvent::SubscribedRoom { .. } | crate::world_ws::WsEvent::RoomRevision { .. } => {}
+            crate::world_ws::WsEvent::Kicked { room, .. } => {
+                self.clear(false);
+                if let Some(kicked_id) = room {
+                    let kicked_epoch = status.room.as_ref().filter(|r| r.id.as_str() == kicked_id.as_str()).map_or(0, |r| r.epoch);
+                    self.kicked_room = Some((kicked_id, kicked_epoch));
+                    if status.room.as_ref().is_some_and(|r| r.id.as_str() == kicked_id.as_str()) {
+                        *force_poll = true;
+                        *next_network = Instant::now();
+                    }
+                } else {
+                    self.stopped = true;
+                    *force_poll = true;
+                    *next_network = Instant::now();
+                }
+                return false;
+            }
+            crate::world_ws::WsEvent::Fatal { .. } => {
+                self.clear(false);
+                self.stopped = true;
+                *next_network = Instant::now();
+                return false;
+            }
+            crate::world_ws::WsEvent::Disconnected => {
+                *next_network = Instant::now();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_stopped_for_test(&self) -> bool {
+        self.stopped
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_kicked_room_for_test(&self, room: RoomId, epoch: u64) -> bool {
+        self.kicked_room.is_some_and(|(id, e)| id.as_str() == room.as_str() && e == epoch)
     }
 }
 
@@ -331,6 +370,12 @@ pub(super) fn network_step_with_ws(
                 *polled = true;
             }
             Ok(_) => return Err(Error::Invalid("Service returned the wrong room view".into())),
+            Err(Error::Rejected { code, .. }) if code == "kicked" && store.complete_removed_from_room(room.id)? => {
+                *force_poll = false;
+                *last_poll = Instant::now();
+                *polled = true;
+                return Ok(None);
+            }
             Err(Error::Rejected { code, .. }) if code == "unauthorized" && store.complete_already_left(room.id)? => {
                 *force_poll = false;
                 *last_poll = Instant::now();
@@ -362,6 +407,24 @@ pub(super) fn network_step_with_ws(
                 if fence.stopped() {
                     return Err(error);
                 }
+                if matches!(&error, Error::Rejected { code, .. } if code == "kicked") {
+                    match &request.operation {
+                        Operation::Join { .. } if store.complete_kicked_join(request.request_id)? => return Ok(None),
+                        Operation::Apply { room, .. }
+                        | Operation::Upload { room, .. }
+                        | Operation::Fetch { room, .. }
+                        | Operation::Notes { room, .. }
+                        | Operation::Invite { room, .. }
+                        | Operation::RevokeInvite { room, .. }
+                        | Operation::Poll { room, .. }
+                        | Operation::Disconnect { room, .. }
+                            if store.complete_removed_from_room(*room)? =>
+                        {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
                 if let Operation::Apply { room, action, .. } = &request.operation
                     && matches!(action.as_ref(), Action::Leave)
                     && matches!(&error, Error::Rejected { code, .. } if matches!(code.as_str(), "conflict" | "unauthorized"))
@@ -388,6 +451,11 @@ pub(super) fn network_step_with_ws(
                                         if fence.stopped() {
                                             return Err(retry_error);
                                         }
+                                        if matches!(&retry_error, Error::Rejected { code, .. } if code == "kicked")
+                                            && store.complete_removed_from_room(*room)?
+                                        {
+                                            return Ok(None);
+                                        }
                                         let permanent = !matches!(retry_error, Error::Unavailable)
                                             && !matches!(
                                                 &retry_error,
@@ -398,6 +466,10 @@ pub(super) fn network_step_with_ws(
                                     }
                                 }
                             }
+                        }
+                        Err(Error::Rejected { code, .. }) if code == "kicked" && store.complete_removed_from_room(*room)? => {
+                            *last_poll = Instant::now();
+                            return Ok(None);
                         }
                         Err(Error::Rejected { code, .. }) if code == "unauthorized" && store.complete_already_left(*room)? => {
                             *last_poll = Instant::now();

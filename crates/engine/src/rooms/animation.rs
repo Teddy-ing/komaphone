@@ -18,7 +18,8 @@ const HEIGHT: u32 = 1024;
 
 /// Only the current assignee may use the immediately preceding frame supplied by
 /// the service projection. The first round and a skipped predecessor have no image.
-pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Option<(&AssetRef, &str)>> {
+/// Returns `(image, note, optional_guide)`.
+pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Option<(&AssetRef, &str, Option<&AssetRef>)>> {
     if !matches!(room.mode, Mode::Animation { .. }) || !matches!(room.phase, Phase::Drawing | Phase::Transfer) {
         return Err(EngineError::Other("Previous frames are available during Animation rounds".into()));
     }
@@ -31,10 +32,16 @@ pub fn previous_reference(room: &RoomView, actor: ParticipantId) -> Result<Optio
         return Err(EngineError::Other("This Animation assignment belongs to another participant".into()));
     }
     match &assignment.reference {
-        Some(Reference::Animation { image, note }) if assignment.assignment.id.round > 0 => {
+        Some(Reference::Animation { image, note, guide }) if assignment.assignment.id.round > 0 => {
             image.validate().map_err(|e| EngineError::Other(e.to_string()))?;
             photocraft_party::validate_label(note, photocraft_party::MAX_NOTE_BYTES, true).map_err(|e| EngineError::Other(e.to_string()))?;
-            Ok(Some((image, note)))
+            if let Some(guide_ref) = guide {
+                guide_ref.validate().map_err(|e| EngineError::Other(e.to_string()))?;
+                if guide_ref.bytes > photocraft_party::MAX_GUIDE_BYTES {
+                    return Err(EngineError::Other("The Animation guide reference exceeds its size limit".into()));
+                }
+            }
+            Ok(Some((image, note, guide.as_ref())))
         }
         None | Some(Reference::Missing) => Ok(None),
         _ => Err(EngineError::Other("The Animation reference does not match this assignment".into())),
@@ -84,7 +91,7 @@ pub fn copy_previous_frame(session: &mut Session, png: &[u8]) -> Result<LayerId>
     can_copy_previous(session).map_err(EngineError::Other)?;
     let room = session.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("No room".into()))?;
     let actor = session.rooms.status.profile.as_ref().ok_or_else(|| EngineError::Other("No profile".into()))?.id;
-    let (asset, _) = previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
+    let (asset, _, _) = previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
     asset.validate().map_err(|e| EngineError::Other(e.to_string()))?;
     if png.len() as u64 != asset.bytes || format!("{:x}", Sha256::digest(png)) != asset.hash.as_str() {
         return Err(EngineError::Other("Previous-frame bytes do not match the authorized image; refresh the room".into()));
@@ -92,8 +99,8 @@ pub fn copy_previous_frame(session: &mut Session, png: &[u8]) -> Result<LayerId>
     let assignment = room.assignment.as_ref().ok_or_else(|| EngineError::Other("No assignment".into()))?.assignment.id;
     let previous_round = assignment.round.checked_sub(1).ok_or_else(|| EngineError::Other("The first round has no previous frame".into()))?;
     let member_count = room.members.len();
-    if !(2..=3).contains(&member_count) {
-        return Err(EngineError::Other("Animation requires two or three participants".into()));
+    if !(2..=photocraft_party::MAX_PLAYERS).contains(&member_count) {
+        return Err(EngineError::Other(format!("Animation requires 2 to {} participants", photocraft_party::MAX_PLAYERS)));
     }
     let author = room
         .members

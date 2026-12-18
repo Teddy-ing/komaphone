@@ -22,7 +22,8 @@ use objects::{
 
 const APPLICATION_ID: u32 = 0x4b47414c;
 pub(super) const CHUNK_BYTES: usize = 64 * 1024;
-pub(super) const MAX_METADATA_BYTES: usize = MAX_GALLERY_MANIFEST_BYTES + 128 * 1024;
+pub(super) const MAX_GALLERY_NOTES_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_METADATA_BYTES: usize = MAX_GALLERY_MANIFEST_BYTES + MAX_GALLERY_NOTES_BYTES + 128 * 1024;
 pub(super) const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub(super) const ARCHIVE_MAGIC: &[u8; 8] = b"KOMAAR1\0";
 pub(super) const BACKUP_MAGIC: &[u8; 8] = b"KOMABK1\0";
@@ -567,7 +568,7 @@ impl GalleryStore {
     }
 
     pub fn set_notes(&mut self, id: ProjectId, notes: &[(AssignmentId, String)]) -> Result<()> {
-        if notes.len() > 36 {
+        if notes.len() > photocraft_party::MAX_ASSIGNMENTS {
             return Err(invalid("too many handoff notes"));
         }
         for (_, note) in notes {

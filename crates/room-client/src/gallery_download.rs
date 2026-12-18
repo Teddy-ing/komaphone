@@ -43,7 +43,7 @@ pub(crate) fn history(store: &Outbox, transport: &Transport, room: RoomId, after
             let mut previous = after_revision;
             let mut ids = std::collections::BTreeSet::new();
             for game in &games {
-                if game.revision <= previous || !ids.insert(game.game) || !(2..=3).contains(&game.authors.len()) {
+                if game.revision <= previous || !ids.insert(game.game) || !(2..=photocraft_party::MAX_PLAYERS).contains(&game.authors.len()) {
                     return Err(Error::Invalid("Invalid archived game list".into()));
                 }
                 for author in &game.authors {
@@ -63,7 +63,7 @@ pub(crate) fn history(store: &Outbox, transport: &Transport, room: RoomId, after
 
 pub(crate) fn notes(store: &Outbox, transport: &Transport, room: RoomId, game: GameId) -> Result<ClientEvent> {
     match call(store, transport, Operation::GameNotes { room, game })? {
-        RpcResponse::Notes { notes } if notes.len() <= 36 => {
+        RpcResponse::Notes { notes } if notes.len() <= photocraft_party::MAX_ASSIGNMENTS => {
             let mut seen = std::collections::BTreeSet::new();
             for (assignment, note) in &notes {
                 assignment.validate().map_err(|e| Error::Invalid(e.to_string()))?;

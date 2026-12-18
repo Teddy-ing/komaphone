@@ -64,7 +64,12 @@ fn active_corpse_room(actor: &Participant, project: ProjectId, round: u8, phase:
             reference: if round == 0 {
                 None
             } else {
-                Some(Reference::Seam { image: AssetRef { hash: AssetHash::new(&"11".repeat(32)).unwrap(), bytes: 100 }, width: WIDTH, height: SEAM_HEIGHT })
+                Some(Reference::Seam {
+                    image: AssetRef { hash: AssetHash::new(&"11".repeat(32)).unwrap(), bytes: 100 },
+                    width: WIDTH,
+                    height: SEAM_HEIGHT,
+                    source_height: None,
+                })
             },
         }),
         reveal: vec![],
@@ -304,6 +309,7 @@ fn build_prepared_submission(
         note: String::new(),
         seam: Some(seam_asset),
         extent: Some(ImageExtent { width: WIDTH, height: target_height }),
+        guide: None,
     }
 }
 
@@ -332,9 +338,12 @@ fn two_and_three_player_variable_height_games_assemble_export_archive_remix_and_
                 let view = room.view(actor.id).unwrap();
                 let chain = view.assignment.as_ref().unwrap().assignment.id.chain;
                 if round > 0 {
-                    let Some(Reference::Seam { image: seam_ref, width: WIDTH, height: SEAM_HEIGHT }) = view.assignment.as_ref().unwrap().reference else {
+                    let Some(Reference::Seam { image: seam_ref, width: WIDTH, height: SEAM_HEIGHT, source_height }) =
+                        view.assignment.as_ref().unwrap().reference
+                    else {
                         panic!("expected seam reference for round {round}");
                     };
+                    assert_eq!(source_height, expected_heights.get(&(chain, (round - 1) as u8)).copied());
                     let decoded = image::load_from_memory(objects.get(&seam_ref.hash).unwrap()).unwrap().into_rgba8();
                     assert_eq!(decoded.dimensions(), (WIDTH, SEAM_HEIGHT));
                     let prev_col = seam_colors[round - 1];

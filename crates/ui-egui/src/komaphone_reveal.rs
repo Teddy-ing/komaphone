@@ -53,12 +53,6 @@ const REVEAL_CONTROL_IDS: &[&str] = &[
     "corpse.inspect.0",
     "corpse.inspect.1",
     "corpse.inspect.2",
-    "corpse.chain.0",
-    "corpse.chain.1",
-    "corpse.chain.2",
-    "komaphone.animation.chain.0",
-    "komaphone.animation.chain.1",
-    "komaphone.animation.chain.2",
     "komaphone.animation.play",
     "komaphone.animation.loop",
     "komaphone.animation.speed",
@@ -343,6 +337,10 @@ fn sync_reveal_gallery(app: &mut PhotocraftApp, ctx: &egui::Context, game: GameI
 /// Clear all stale hit-rects from Party Reveal Stage controls when Reveal is not active.
 pub fn forget_controls(ctx: &egui::Context) {
     forget_rects(ctx, REVEAL_CONTROL_IDS.iter().copied());
+    for i in 0..photocraft_engine::party::MAX_PLAYERS {
+        forget_rect(ctx, &format!("corpse.chain.{i}"));
+        forget_rect(ctx, &format!("komaphone.animation.chain.{i}"));
+    }
 }
 
 /// Dedicated 48 px custom-titlebar-integrated Krita-matte top bar for the Party Reveal Stage.
@@ -573,9 +571,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
                 match room.mode {
                     Mode::Animation { .. } => {
                         egui::ScrollArea::vertical().id_salt("komaphone-reveal-anim-scroll").auto_shrink([false, false]).show(ui, |ui| {
-                            let show_notes = crate::komaphone_animation::reveal(ui, &mut app.ui.rooms.animation, &room, |hash| {
-                                crate::komaphone_game_view::texture(&ctx, hash)
-                            });
+                            let show_notes = crate::komaphone_animation::reveal(ui, &mut app.ui.rooms.animation, &room, &mut app.session.rooms.media);
                             if show_notes {
                                 ui.add_space(8.0);
                                 render_notes_drawer(app, ui, &room, game, &tokens);
@@ -585,7 +581,9 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
                         });
                     }
                     Mode::ExquisiteCorpse => {
-                        crate::komaphone_corpse::reveal(ui, &room, &mut app.ui.rooms.corpse_view, &mut |hash| crate::komaphone_game_view::texture(&ctx, hash));
+                        crate::komaphone_corpse::reveal(ui, &room, &mut app.ui.rooms.corpse_view, &mut |hash| {
+                            crate::komaphone_game_view::texture_or_decode(&mut app.session.rooms.media, &ctx, hash)
+                        });
                         app.ui.rooms.requested_notes = None;
                     }
                 }
@@ -763,8 +761,8 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
             app.ui.rooms.animation.frame = app.ui.rooms.animation.frame.min(usize::from(frames.saturating_sub(1)));
             let row_right = ui.max_rect().right();
             let chain_row = ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (index, member) in room.members.iter().enumerate().take(3) {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                for (index, member) in room.members.iter().enumerate().take(photocraft_engine::party::MAX_PLAYERS) {
                     let selected = usize::from(app.ui.rooms.animation.chain) == index;
                     let btn = selectable_chip(ui, &format!("{}’s chain", member.participant.display_name), selected, tokens);
                     remember(ui, &format!("komaphone.animation.chain.{index}"), &btn);
@@ -779,17 +777,21 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
                 }
                 ui.cursor().left()
             });
+            for stale in room.members.len()..photocraft_engine::party::MAX_PLAYERS {
+                forget_rect(ui.ctx(), &format!("komaphone.animation.chain.{stale}"));
+            }
             let cur_chain = app.ui.rooms.animation.chain;
             let cur_frame = app.ui.rooms.animation.frame as u8;
             let artist = reveal_frame_artist(room, cur_chain, cur_frame).unwrap_or("Unknown artist");
             let caption = format!("Frame {} of {frames} · {artist}", usize::from(cur_frame).saturating_add(1));
             let right_min_x = (chain_row.inner + 12.0).min(row_right);
             let right_rect = Rect::from_min_max(pos2(right_min_x, chain_row.response.rect.top()), pos2(row_right, chain_row.response.rect.bottom()));
-            if right_rect.width() >= 140.0 {
+            if chain_row.response.rect.height() <= 34.0 && right_rect.width() >= 140.0 {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
                     ui.label(RichText::new(caption).size(12.0).color(tokens.text_dim));
                 });
             } else {
+                ui.add_space(2.0);
                 ui.label(RichText::new(caption).size(12.0).color(tokens.text_dim));
             }
             (cur_chain, cur_frame, Some(frames))
@@ -799,8 +801,8 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
                 app.ui.rooms.corpse_view.select_chain(0);
             }
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for index in 0..room.members.len().min(3) {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                for index in 0..room.members.len().min(photocraft_engine::party::MAX_PLAYERS) {
                     let selected = usize::from(app.ui.rooms.corpse_view.chain) == index;
                     let btn = selectable_chip(ui, &format!("Creature {}", index + 1), selected, tokens);
                     remember(ui, &format!("corpse.chain.{index}"), &btn);
@@ -808,6 +810,9 @@ fn show_inline_replay(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView, pro
                         app.ui.rooms.corpse_view.select_chain(index as u8);
                         local.reset_replay_cursor();
                     }
+                }
+                for stale in room.members.len()..photocraft_engine::party::MAX_PLAYERS {
+                    forget_rect(ui.ctx(), &format!("corpse.chain.{stale}"));
                 }
             });
             app.ui.rooms.reveal_part_replay_index = app.ui.rooms.reveal_part_replay_index.min(2);

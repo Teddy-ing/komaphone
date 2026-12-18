@@ -10,7 +10,8 @@ const APPLICATION_ID: u32 = 0x4b524f4d;
 const SCHEMA: u32 = 2;
 const MAX_PENDING: usize = 8192;
 const MAX_PENDING_BYTES: u64 = 384 * 1024 * 1024;
-const MAX_STATE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const REMOVED_BY_HOST_NOTICE: &str = "You were removed by the host";
 
 mod hosted;
 #[path = "store_notes.rs"]
@@ -340,6 +341,7 @@ impl Outbox {
         if operations.is_empty() || operations.len() > MAX_PENDING {
             return Err(Error::Busy);
         }
+        let clears_removed = operations.iter().any(|operation| matches!(operation, Operation::Create { .. } | Operation::Join { .. }));
         let prepared = operations.into_iter().map(|op| self.prepare(op)).collect::<Result<Vec<_>>>()?;
         if let Some(existing) = self.state.status.submission_project
             && prepared.iter().any(|request| request.submission_project.is_some_and(|project| project != existing))
@@ -363,7 +365,19 @@ impl Outbox {
         for request in &prepared {
             insert(&transaction, request)?;
         }
+        let mut candidate = (clears_removed && self.state.status.removed_notice.is_some()).then(|| {
+            let mut next = self.state.clone();
+            next.status.removed_notice = None;
+            next.status.notice = Some("Saved locally · waiting for service acceptance".into());
+            next
+        });
+        if let Some(next) = candidate.as_ref() {
+            write_state(&transaction, next)?;
+        }
         transaction.commit().map_err(sql)?;
+        if let Some(next) = candidate.take() {
+            self.state = next;
+        }
         self.state.status.notice = Some("Saved locally · waiting for service acceptance".into());
         self.refresh_counts()?;
         Ok(prepared.into_iter().map(|p| p.id).collect())
@@ -438,6 +452,9 @@ impl Outbox {
         candidate.status.remember_game_draft()?;
         candidate.status.connected = candidate.active;
         candidate.status.error = None;
+        if left_room {
+            candidate.status.removed_notice = None;
+        }
         candidate.status.notice = Some(if left_room { "Left room · create or join another room".into() } else { "Service committed the room change".into() });
         let transaction = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         let removed = transaction.execute("DELETE FROM outbox WHERE request_id=?1 AND retained=0", [request.request_id.as_str()]).map_err(sql)?;
@@ -633,6 +650,7 @@ impl Outbox {
         candidate.status.remember_game_draft()?;
         candidate.status.connected = candidate.active;
         candidate.status.error = None;
+        candidate.status.removed_notice = None;
         candidate.status.notice = Some("Left room · create or join another room".into());
         let transaction = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         transaction
@@ -644,6 +662,75 @@ impl Outbox {
         self.state = candidate;
         self.refresh_counts()?;
         Ok(true)
+    }
+
+    /// Clear the active room projection and quarantine all unretained outbox rows when the
+    /// host removes this participant from `target_room`, keeping account access, local notes,
+    /// retained audit rows, drafts and gallery intact.
+    pub fn complete_removed_from_room(&mut self, target_room: RoomId) -> Result<bool> {
+        if !self.state.status.room.as_ref().is_some_and(|room| room.id == target_room) {
+            return Ok(false);
+        }
+        if !self.state.status.blocked && self.unretained_leave_only()?.is_some_and(|(_, room, _)| room == target_room) {
+            return self.complete_already_left(target_room);
+        }
+        let mut candidate = self.state.clone();
+        leave_projection(&mut candidate, target_room)?;
+        candidate.status.remember_game_draft()?;
+        candidate.status.connected = candidate.active;
+        candidate.status.error = None;
+        candidate.status.blocked = false;
+        candidate.status.pending = 0;
+        candidate.status.submission_project = None;
+        candidate.status.notice = Some(REMOVED_BY_HOST_NOTICE.into());
+        candidate.status.removed_notice = Some(REMOVED_BY_HOST_NOTICE.into());
+        let transaction = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+        transaction
+            .execute("UPDATE outbox SET retained=1, rejected=COALESCE(rejected, 'kicked: You were removed by the host') WHERE retained=0", [])
+            .map_err(sql)?;
+        notes::transition(&transaction, &self.state.status, &mut candidate.status)?;
+        write_state(&transaction, &candidate)?;
+        transaction.commit().map_err(sql)?;
+        self.state = candidate;
+        self.refresh_counts()?;
+        Ok(true)
+    }
+
+    /// Auto-retain a `Join` request rejected with `"kicked"` so the user is not stuck blocked
+    /// and can immediately join another room with a different invitation.
+    pub fn complete_kicked_join(&mut self, request_id: RequestId) -> Result<bool> {
+        let transaction = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+        let updated = transaction
+            .execute(
+                "UPDATE outbox SET retained=1, rejected=COALESCE(rejected, 'kicked: You were removed by the host') WHERE request_id=?1 AND retained=0",
+                [request_id.as_str()],
+            )
+            .map_err(sql)?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        let mut candidate = self.state.clone();
+        candidate.status.connected = candidate.active;
+        candidate.status.error = None;
+        candidate.status.notice = Some(REMOVED_BY_HOST_NOTICE.into());
+        candidate.status.removed_notice = Some(REMOVED_BY_HOST_NOTICE.into());
+        write_state(&transaction, &candidate)?;
+        transaction.commit().map_err(sql)?;
+        self.state = candidate;
+        self.refresh_counts()?;
+        Ok(true)
+    }
+
+    pub fn dismiss_removed_notice(&mut self) -> Result<()> {
+        let mut changed = self.state.status.removed_notice.take().is_some();
+        if self.state.status.notice.as_deref() == Some(REMOVED_BY_HOST_NOTICE) {
+            self.state.status.notice = None;
+            changed = true;
+        }
+        if changed {
+            self.save_state()?;
+        }
+        Ok(())
     }
 
     pub fn stop_polling(&mut self) -> Result<()> {
@@ -883,7 +970,7 @@ fn submission_project(operation: &Operation) -> Option<photocraft_party::Project
 fn write_state(transaction: &Transaction<'_>, state: &SavedState) -> Result<()> {
     let body = serde_json::to_vec(state).map_err(|_| Error::Storage("Cannot encode room metadata".into()))?;
     if body.len() > MAX_STATE_BYTES {
-        return Err(Error::Storage("Room metadata exceeds 5 MiB".into()));
+        return Err(Error::Storage("Room metadata exceeds 16 MiB".into()));
     }
     transaction.execute("INSERT OR REPLACE INTO state(id,body,digest) VALUES(1,?1,?2)", params![body, digest(&body)]).map_err(sql)?;
     transaction
@@ -908,6 +995,7 @@ fn apply_response(state: &mut SavedState, request: &RpcRequest, response: &RpcRe
             }
             if matches!(&request.operation, Operation::Create { .. } | Operation::Join { .. }) {
                 state.active = true;
+                state.status.removed_notice = None;
             }
             if matches!(&request.operation, Operation::Apply { action, .. } if matches!(action.as_ref(), photocraft_party::room::Action::Leave)) {
                 leave_projection(state, view.id)?;

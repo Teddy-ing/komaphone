@@ -11,16 +11,23 @@ use crate::{EngineError, Result};
 
 pub(super) enum Request {
     Save { save: Box<SaveRequest>, dedup_existing: bool, exclude_projects: Vec<ProjectId> },
+    SaveGuide { project: ProjectId, revision: u64, png: Vec<u8> },
     List,
     Open(ProjectId),
     OpenAssigned { project: ProjectId, mode: photocraft_party::Mode },
     PrepareRoom(Box<crate::rooms::drafts::PrepareRequest>),
     PruneClosed(Vec<ProjectId>),
 }
+struct OpenedDraft {
+    draft: LoadedDraft,
+    guide: Option<Vec<u8>>,
+    guide_warning: Option<String>,
+}
 enum Response {
     Saved(std::result::Result<(SaveAck, Option<u64>), Failure>),
+    GuideSaved(std::result::Result<(ProjectId, u64), (ProjectId, u64, String)>),
     Listed(std::result::Result<(Vec<DraftInfo>, photocraft_local_store::Usage), String>),
-    Opened(Box<std::result::Result<LoadedDraft, Failure>>),
+    Opened(Box<std::result::Result<OpenedDraft, Failure>>),
     Prepared(Box<std::result::Result<crate::rooms::drafts::Prepared, String>>),
     Pruned(Vec<ProjectId>),
 }
@@ -49,6 +56,10 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    pub(super) fn try_send(&self, request: Request) -> std::result::Result<(), mpsc::TrySendError<Request>> {
+        self.tx.try_send(request)
+    }
+
     fn start(path: PathBuf, options: StoreOptions) -> Result<Self> {
         let (tx, requests) = mpsc::sync_channel(8);
         let (responses, rx) = mpsc::sync_channel(8);
@@ -56,8 +67,16 @@ impl Worker {
             .name("komaphone-local-store".into())
             .spawn(move || {
                 let mut store = None;
+                let mut failed_guide_saves: HashSet<ProjectId> = HashSet::new();
                 let gallery_path = path.parent().map(|root| root.join("gallery.sqlite3"));
                 while let Ok(request) = requests.recv() {
+                    let guide_save_failed = matches!(
+                        &request,
+                        Request::PrepareRoom(req)
+                            if req.allow_guide
+                                && matches!(req.mode, photocraft_party::Mode::Animation { .. })
+                                && failed_guide_saves.contains(&req.project)
+                    );
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if store.is_none() {
                             store = Some(Store::open(&path, options).map_err(|e| e.to_string())?);
@@ -77,26 +96,68 @@ impl Worker {
                                 }
                                 Response::Saved(store.save(save).map(|ack| (ack, None)).map_err(Failure::save))
                             }
+                            Request::SaveGuide { project, revision, png } => Response::GuideSaved(
+                                store.save_guide(*project, png).map(|()| (*project, *revision)).map_err(|e| (*project, *revision, e.to_string())),
+                            ),
                             Request::List => {
                                 Response::Listed(store.list().and_then(|drafts| store.usage().map(|usage| (drafts, usage))).map_err(|e| e.to_string()))
                             }
-                            Request::Open(project) => Response::Opened(Box::new(store.load(*project).map_err(|e| Failure::local(e.to_string())))),
+                            Request::Open(project) => Response::Opened(Box::new(
+                                store
+                                    .load(*project)
+                                    .map(|draft| OpenedDraft { draft, guide: None, guide_warning: None })
+                                    .map_err(|e| Failure::local(e.to_string())),
+                            )),
                             Request::OpenAssigned { project, mode } => {
-                                Response::Opened(Box::new(crate::rooms::drafts::open(store, *project, *mode).map_err(Failure::local)))
+                                let opened = crate::rooms::drafts::open(store, *project, *mode).map_err(Failure::local).map(|draft| {
+                                    let (guide, guide_warning) = if matches!(mode, photocraft_party::Mode::Animation { .. }) {
+                                        match store.load_guide(*project) {
+                                            Ok(bytes) => (bytes, None),
+                                            Err(error) => (None, Some(format!("Saved animation guide could not be read: {error}"))),
+                                        }
+                                    } else {
+                                        (None, None)
+                                    };
+                                    OpenedDraft { draft, guide, guide_warning }
+                                });
+                                Response::Opened(Box::new(opened))
                             }
-                            Request::PrepareRoom(request) => Response::Prepared(Box::new(crate::rooms::drafts::prepare(store, request))),
+                            Request::PrepareRoom(request) => {
+                                if guide_save_failed {
+                                    Response::Prepared(Box::new(Err(
+                                        "Animation guide could not be saved locally; save or clear the guide and retry submitting".into(),
+                                    )))
+                                } else {
+                                    Response::Prepared(Box::new(crate::rooms::drafts::prepare(store, request)))
+                                }
+                            }
                             Request::PruneClosed(projects) => Response::Pruned(prune_closed(store, gallery_path.as_deref(), options, projects)),
                         })
                     }))
                     .unwrap_or_else(|_| Err("The local save worker stopped this operation unexpectedly; retry the retained draft".into()));
                     let response = result.unwrap_or_else(|error| match request {
                         Request::Save { .. } => Response::Saved(Err(Failure::global(error))),
+                        Request::SaveGuide { project, revision, .. } => Response::GuideSaved(Err((project, revision, error))),
                         Request::List => Response::Listed(Err(error)),
                         Request::Open(_) => Response::Opened(Box::new(Err(Failure::global(error)))),
                         Request::OpenAssigned { .. } => Response::Opened(Box::new(Err(Failure::global(error)))),
                         Request::PrepareRoom(_) => Response::Prepared(Box::new(Err(error))),
                         Request::PruneClosed(_) => Response::Pruned(Vec::new()),
                     });
+                    match &response {
+                        Response::GuideSaved(Ok((project, _))) => {
+                            failed_guide_saves.remove(project);
+                        }
+                        Response::GuideSaved(Err((project, _, _))) => {
+                            failed_guide_saves.insert(*project);
+                        }
+                        Response::Pruned(deleted) => {
+                            for project in deleted {
+                                failed_guide_saves.remove(project);
+                            }
+                        }
+                        _ => {}
+                    }
                     if responses.send(response).is_err() {
                         break;
                     }
@@ -183,6 +244,7 @@ impl Session {
                 Some(Ok(response)) => self.apply_local_response(response),
                 Some(Err(TryRecvError::Disconnected)) => {
                     self.local_projects.writing = false;
+                    self.local_projects.in_flight_guide_saves = 0;
                     self.local_projects.loading = false;
                     self.local_projects.error = Some("Local save worker disconnected; the draft remains unsaved".into());
                     break;
@@ -209,6 +271,9 @@ impl Session {
                 Ok(()) => self.local_projects.writing = true,
                 Err(error) => self.local_projects.error = Some(error.to_string()),
             }
+        }
+        if self.local_projects.error.is_none() {
+            self.flush_animation_guide_best_effort();
         }
         if !self.local_projects.pruning && !self.local_projects.writing && self.local_projects.error.is_none() && !self.local_projects.prune_queue.is_empty() {
             let queued = std::mem::take(&mut self.local_projects.prune_queue);
@@ -263,6 +328,16 @@ impl Session {
                     self.rooms.set_submission_error(error.to_string());
                 }
             }
+            Response::GuideSaved(result) => {
+                self.local_projects.in_flight_guide_saves = self.local_projects.in_flight_guide_saves.saturating_sub(1);
+                match result {
+                    Ok((project, revision)) => self.mark_animation_guide_saved(project, revision),
+                    Err((project, revision, error)) => {
+                        self.mark_animation_guide_save_failed(project, revision, &error);
+                        self.local_projects.notice = Some(format!("Animation guide save failed: {error}"));
+                    }
+                }
+            }
             Response::Saved(result) => {
                 self.local_projects.writing = false;
                 match result {
@@ -314,7 +389,14 @@ impl Session {
             Response::Opened(result) => {
                 self.local_projects.loading = false;
                 match *result {
-                    Ok(loaded) => self.install_local_draft(loaded),
+                    Ok(opened) => {
+                        let project = opened.draft.info.project;
+                        self.install_local_draft(opened.draft);
+                        self.attach_loaded_animation_guide(project, opened.guide);
+                        if let Some(warning) = opened.guide_warning {
+                            self.local_projects.notice = Some(warning);
+                        }
+                    }
                     Err(error) => {
                         if error.global {
                             self.local_projects.error = Some(error.message);

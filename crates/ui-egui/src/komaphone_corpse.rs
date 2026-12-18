@@ -7,7 +7,7 @@ use egui::{
 };
 use photocraft_engine::doc::{DocId, Document};
 use photocraft_engine::party::room::RoomView;
-use photocraft_engine::party::{AssetHash, GameId};
+use photocraft_engine::party::{AssetHash, AssignmentId, GameId, MAX_PLAYERS};
 use photocraft_engine::rooms::corpse::{self, BAND_HEIGHT, MAX_BAND_HEIGHT, MIN_BAND_HEIGHT, SEAM_HEIGHT, WIDTH};
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +58,9 @@ pub struct CorpseUi {
     /// Contextual explanation when a drag hits the artwork bound or min/max limits.
     #[serde(skip)]
     pub height_notice: Option<String>,
+    /// Assignment whose previous-player height-change notice was explicitly dismissed.
+    #[serde(skip)]
+    pub dismissed_prev_height: Option<AssignmentId>,
 }
 impl Default for CorpseUi {
     fn default() -> Self {
@@ -73,6 +76,7 @@ impl Default for CorpseUi {
             draft_height_sync: None,
             pending_crop_height: None,
             height_notice: None,
+            dismissed_prev_height: None,
         }
     }
 }
@@ -915,20 +919,24 @@ pub fn reveal(ui: &mut egui::Ui, room: &RoomView, state: &mut CorpseUi, texture:
         Some(idx) => c.parts.get(usize::from(idx)).map_or(BAND_HEIGHT, |part| part.height).max(1),
         None => c.total_height().max(1),
     });
-    let est_avail = vec2(ui.available_width(), (ui.available_height() - 36.0).max(1.0));
+    let est_avail = vec2(ui.available_width(), (ui.available_height() - 70.0).max(1.0));
     let (_, est_stage) = reveal_stage_dimensions(est_avail);
     let est_inner = vec2((est_stage.x - REVEAL_STAGE_PAD * 2.0).max(1.0), (est_stage.y - REVEAL_STAGE_PAD * 2.0).max(1.0));
     let est_fit = reveal_fit_scale(est_inner, preview_total_h);
     let est_effective = if state.reveal_zoom <= 0.0 { est_fit } else { state.reveal_zoom.clamp(MIN_REVEAL_ZOOM, MAX_REVEAL_ZOOM) };
 
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for index in 0..room.members.len().min(3) {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        for index in 0..room.members.len().min(MAX_PLAYERS) {
             tracked_choice(ui, &mut selected_chain, index as u8, &format!("Creature {}", index + 1), &format!("corpse.chain.{index}"));
         }
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
+        for stale in room.members.len()..MAX_PLAYERS {
+            crate::komaphone_workspace::forget_rect(ui.ctx(), &format!("corpse.chain.{stale}"));
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         let c1 = tracked_choice(ui, &mut state.visible_parts, 1, "1. Head", "corpse.reveal.head");
         let c2 = tracked_choice(ui, &mut state.visible_parts, 2, "2. + Torso", "corpse.reveal.torso");
         let c3 = tracked_choice(ui, &mut state.visible_parts, 3, "3. Full Creature", "corpse.reveal.full");

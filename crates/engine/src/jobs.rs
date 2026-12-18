@@ -1477,6 +1477,20 @@ impl Session {
         let live_commit = self.live_commit.take();
         self.sync_scratch_state();
         let spec = crate::commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        if self.animation_guide_editing() {
+            match crate::rooms::guide::classify_command(id, spec.journal) {
+                crate::rooms::guide::GuideRoute::Block => {
+                    return Err(EngineError::Other(crate::rooms::guide::BLOCKED_MSG.into()));
+                }
+                crate::rooms::guide::GuideRoute::Swap => {
+                    self.live_commit = live_commit;
+                    return self
+                        .with_guide_swapped(|s| s.dispatch(id, params, false))
+                        .ok_or_else(|| EngineError::Other("Guide layer is unavailable".into()))?;
+                }
+                crate::rooms::guide::GuideRoute::PassThrough => {}
+            }
+        }
         // Params are named fields: anything but an object (or null, meaning none) is a caller
         // mistake, not "use every default".
         if !(params.is_object() || params.is_null()) {
@@ -1574,6 +1588,12 @@ impl Session {
             self.hint_before = None;
         }
         let pending = self.jobs.pending.take();
+        if self.guide_swap_active
+            && let Some(job) = pending
+        {
+            job.ctx.cancel();
+            return Err(EngineError::Other(crate::rooms::guide::BLOCKED_MSG.into()));
+        }
         if let Err(error) = self.end_local_replay(local_context, r.is_ok()) {
             r = Err(error);
         }

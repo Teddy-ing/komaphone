@@ -3,15 +3,20 @@ use crate::{
     Error, Result,
     store::{digest, read_u64, sql_int},
 };
-use image::ImageEncoder;
+use image::{ImageDecoder, ImageEncoder, ImageReader};
 use photocraft_party::protocol::{CHUNK_BYTES, RpcResponse};
 use photocraft_party::room::Room;
 use photocraft_party::{
-    AssetHash, AssetRef, CORPSE_SEAM_HEIGHT, Error as DomainError, ImageExtent, MAX_ASSET_BYTES, MAX_PROJECT_BYTES, Mode, ParticipantId, RoomId, Submission,
+    ANIMATION_HEIGHT, ANIMATION_WIDTH, AssetHash, AssetRef, CORPSE_SEAM_HEIGHT, Error as DomainError, ImageExtent, MAX_ASSET_BYTES, MAX_ASSETS,
+    MAX_ASSIGNMENTS, MAX_GUIDE_BYTES, MAX_PROJECT_BYTES, Mode, ParticipantId, RoomId, Submission,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+
+const MAX_ROOM_OBJECTS: u64 = (MAX_ASSIGNMENTS * (MAX_ASSETS + 1)) as u64;
+const MAX_STORE_OBJECTS: usize = 262_144;
+const MAX_GUIDE_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) fn upload(tx: &Transaction<'_>, key: (RoomId, ParticipantId, AssetHash), payload: (u64, u64, &[u8], bool), now: u64) -> Result<RpcResponse> {
     let (room, actor, hash) = key;
@@ -38,7 +43,7 @@ pub(crate) fn upload(tx: &Transaction<'_>, key: (RoomId, ParticipantId, AssetHas
             }
             let (used, count): (u64, u64) =
                 tx.query_row("SELECT coalesce(sum(total),0),count(*) FROM objects WHERE room=?1", [room.as_str()], |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)))?;
-            if used.saturating_add(total) > MAX_PROJECT_BYTES || count >= 9216 {
+            if used.saturating_add(total) > MAX_PROJECT_BYTES || count >= MAX_ROOM_OBJECTS {
                 return Err(DomainError::Limit("room objects").into());
             }
             tx.execute(
@@ -112,11 +117,11 @@ fn object_id(tx: &Transaction<'_>, room: RoomId, hash: AssetHash) -> Result<(i64
     Ok((id, total))
 }
 pub(crate) fn verify_store(tx: &Transaction<'_>) -> Result<()> {
-    let mut query = tx.prepare("SELECT id,substr(hash,1,65),total,received,complete,length(data) FROM objects LIMIT 65537")?;
+    let mut query = tx.prepare("SELECT id,substr(hash,1,65),total,received,complete,length(data) FROM objects LIMIT 262145")?;
     let rows =
         query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, read_u64(r, 2)?, read_u64(r, 3)?, r.get::<_, bool>(4)?, read_u64(r, 5)?)))?;
     for (index, row) in rows.enumerate() {
-        if index >= 65536 {
+        if index >= MAX_STORE_OBJECTS {
             return Err(DomainError::Limit("stored objects").into());
         }
         let (id, hash, total, received, complete, length) = row?;
@@ -135,7 +140,7 @@ pub(crate) fn verify_store(tx: &Transaction<'_>) -> Result<()> {
 /// removed. Frozen transfer manifests are deliberately excluded: they may still
 /// be waiting for upload and are not accepted submissions.
 pub(crate) fn verify_room_dependencies(tx: &Transaction<'_>, room: &Room) -> Result<()> {
-    for asset in room.submitted_assets() {
+    for asset in room.submitted_assets().chain(room.active_guide_assets()) {
         let (_, bytes) = object_id(tx, room.id(), asset.hash)?;
         if bytes != asset.bytes {
             return Err(Error::Storage);
@@ -233,6 +238,45 @@ pub(crate) fn validate_submission(tx: &Transaction<'_>, room: &Room, submission:
         if encode_png(width, CORPSE_SEAM_HEIGHT, expected)? != seam_bytes {
             return Err(DomainError::Invalid("seam must use canonical metadata-free PNG encoding").into());
         }
+    }
+    if let Some(guide) = submission.guide {
+        validate_guide(tx, room.id(), submission.author, guide)?;
+    }
+    Ok(())
+}
+fn validate_guide(tx: &Transaction<'_>, room: RoomId, author: ParticipantId, guide: AssetRef) -> Result<()> {
+    if guide.bytes == 0 || guide.bytes > MAX_GUIDE_BYTES {
+        return Err(DomainError::Limit("guide asset bytes").into());
+    }
+    let (_, length) = object_id(tx, room, guide.hash)?;
+    if length != guide.bytes {
+        return Err(DomainError::Invalid("asset length").into());
+    }
+    let owns: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE room=?1 AND actor=?2 AND hash=?3 AND complete=1 AND total=?4)",
+        params![room.as_str(), author.as_str(), guide.hash.as_str(), sql_int(guide.bytes)?],
+        |r| r.get(0),
+    )?;
+    if !owns {
+        return Err(DomainError::Unauthorized.into());
+    }
+    let uploaded = load(tx, room, guide)?;
+    let mut reader = ImageReader::with_format(Cursor::new(&uploaded), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(ANIMATION_WIDTH);
+    limits.max_image_height = Some(ANIMATION_HEIGHT);
+    limits.max_alloc = Some(MAX_GUIDE_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|_| DomainError::Invalid("guide must use canonical metadata-free PNG encoding"))?;
+    if decoder.dimensions() != (ANIMATION_WIDTH, ANIMATION_HEIGHT) || decoder.color_type() != image::ColorType::Rgba8 {
+        return Err(DomainError::Invalid("guide dimensions or color type").into());
+    }
+    let decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|_| DomainError::Invalid("guide must use canonical metadata-free PNG encoding"))?
+        .into_rgba8()
+        .into_raw();
+    if encode_png(ANIMATION_WIDTH, ANIMATION_HEIGHT, &decoded)? != uploaded {
+        return Err(DomainError::Invalid("guide must use canonical metadata-free PNG encoding").into());
     }
     Ok(())
 }

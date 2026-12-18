@@ -908,7 +908,12 @@ fn qol004_party_corpse_editing_reports_segment_dimensions_excluding_seam_strip()
         assignment: Some(AssignmentView {
             assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 1 }, player: alice.id, project: project_id(5) },
             submitted: false,
-            reference: Some(Reference::Seam { image: AssetRef { hash: AssetHash::new(&"22".repeat(32)).unwrap(), bytes: 64 }, width: 1024, height: 24 }),
+            reference: Some(Reference::Seam {
+                image: AssetRef { hash: AssetHash::new(&"22".repeat(32)).unwrap(), bytes: 64 },
+                width: 1024,
+                height: 24,
+                source_height: None,
+            }),
         }),
         reveal: vec![],
     });

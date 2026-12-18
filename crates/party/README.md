@@ -9,7 +9,7 @@ archives terminal games transactionally before resetting the lobby. Runtime evid
 and incomplete integration gates are tracked in the status document below.
 
 Run `cargo test -p photocraft-party` and `cargo clippy -p photocraft-party --all-targets -- -D warnings`.
-The tests complete two/three-player schedules for both modes, including all animation
+The tests complete two-to-eight-player schedules for both modes, including all animation
 rotation options, and exercise invalid input, privacy projections, deadlines, reconnect,
 immutable retries, missing submissions, bounded snapshots, and failed memory commits.
 
@@ -18,7 +18,9 @@ immutable retries, missing submissions, bounded snapshots, and failed memory com
 - `contracts`: schema-1 typed IDs, project/event envelopes, immutable submission,
   checkpoint/replay/image references, validation and byte/allocation bounds.
 - `room::Room`: deterministic authority. `new`, `apply`, `tick`, `set_connected`,
-  `restart`, `snapshot_bytes`, `from_snapshot`, `view`, `notes`, and `can_fetch`.
+  `restart`, `snapshot_bytes`, `from_snapshot`, `view`, `notes`, `can_fetch`,
+  `active_guide_assets`, `is_kicked`, `is_invite_blocked_for`, `record_kicked_invites`,
+  and `prune_kicked_invites`.
   Clock values are injected monotonic milliseconds. They are never calendar dates.
 - `adapter`: bounded in-memory byte transport, SHA-256 object store with actor upload
   grants, atomic compare-and-set room/receipt store, and fault injection. This is a test
@@ -50,8 +52,11 @@ allocation with each local event. IDs are lowercase nonzero hex, opaque labels r
 credentials; their distinct Rust types and containing schema field establish their kind.
 Use a new device ID after cloning/restoring an installation before it becomes a writer.
 
-An animation reference contains only the flattened prior frame and its next-editor note.
-A corpse reference contains only a service-derived 1024 by 24 strip. Native checkpoints,
+An animation reference contains only the flattened prior frame, its next-editor note, and an
+optional ephemeral handoff guide overlay (`<= 8 MiB`, stored outside `Submission.assets` and
+omitted from reveals/gallery/replays; access expires after the next round).
+A corpse reference contains only a service-derived 1024 by 24 strip plus optional `source_height`
+metadata for the prior segment. Native checkpoints,
 replay assets, other bands and earlier references are withheld. Notes are excluded from
 ordinary reveal payloads and available via an explicit notes request. All thumbnail,
 export, replay and blob endpoints must check the same current projection; knowing a hash
@@ -82,17 +87,18 @@ record. This crate neither changes nor replaces `.pcraft` compatibility.
 
 | Bound | Schema-1 value / rationale |
 |---|---|
-| Players / chains | 2–3 during a game; one member allowed only in lobby |
-| Animation | 1–4 rotations; 2 by product default; up to 12 frames per chain / 36 assignments |
-| Corpse | Exactly 3 rounds; 2 players intentionally repeat head/legs author |
+| Players / chains | 2–8 during a game; one member allowed only in lobby |
+| Animation | 1–4 rotations; 2 by product default; up to 32 frames per chain / 256 assignments |
+| Corpse | Exactly 3 rounds; 2 players intentionally repeat head/legs author; 3–8 yield 3 distinct authors |
 | Request | 256 KiB before JSON allocation; transport must enforce during streaming |
-| Stored room snapshot | 4 MiB; tested at 36 submissions × 256 references; K2 paginates large reveal responses |
-| Asset / project manifest | 64 MiB per object; 256 unique refs; 512 MiB total referenced bytes |
+| Stored room snapshot | 12 MiB; tested at 256 submissions × 256 references; K2 paginates large reveal responses |
+| Asset / project manifest | 64 MiB per object (8 MiB per Animation guide); 256 unique refs; 512 MiB total referenced bytes |
+| Kicked members / blocked invites | At most 256 kicked participants per room; at most 128 public invitation IDs per kicked member |
 | Image | Side at most 8192; 16,777,216 pixels; decoded bytes at most 512 MiB with checked runtime bytes/pixel |
 | Names / notes / missing reason | 96 / 1024 / 256 UTF-8 bytes |
 | Replay | 1,000,000 events; relative duration at most 7 days; 64 unique dependencies per event |
 | Round timer / transfer grace | At most 1 hour / 30 seconds; untimed is the product default |
-| Memory harness | 64 queued requests; 4096 retained receipts; 512 MiB asset bytes; at most 9216 objects and 3 grants/object |
+| Memory harness | 64 queued requests; 4096 retained receipts; 512 MiB asset bytes; at most `256 * 256` objects and 8 grants/object |
 
 These are bounded operational choices for finite party contracts, not edits to the product
 baseline or world limits. K1 must add streaming checkpoint/replay storage and tested quotas;

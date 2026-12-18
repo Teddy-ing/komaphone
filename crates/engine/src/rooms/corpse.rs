@@ -21,7 +21,7 @@ pub const HEIGHT: u32 = BAND_HEIGHT * 3;
 pub enum SeamReference {
     Blank,
     Missing,
-    Image(AssetRef),
+    Image { asset: AssetRef, source_height: Option<u32> },
 }
 
 /// Return only the derivative granted to the current assignment. In particular this
@@ -37,9 +37,14 @@ pub fn seam_reference(room: &RoomView, actor: ParticipantId) -> Result<SeamRefer
     match (&assigned.reference, assigned.assignment.id.round) {
         (None, 0) => Ok(SeamReference::Blank),
         (Some(Reference::Missing), 1 | 2) => Ok(SeamReference::Missing),
-        (Some(Reference::Seam { image, width: WIDTH, height: SEAM_HEIGHT }), 1 | 2) => {
+        (Some(Reference::Seam { image, width: WIDTH, height: SEAM_HEIGHT, source_height }), 1 | 2) => {
             image.validate().map_err(|e| invalid(e.to_string()))?;
-            Ok(SeamReference::Image(*image))
+            if let Some(h) = source_height
+                && !(MIN_BAND_HEIGHT..=MAX_BAND_HEIGHT).contains(h)
+            {
+                return Err(invalid(format!("Previous creature segment height must be {MIN_BAND_HEIGHT}–{MAX_BAND_HEIGHT} px")));
+            }
+            Ok(SeamReference::Image { asset: *image, source_height: *source_height })
         }
         _ => Err(invalid("The service did not provide a valid 1024 × 24 joining strip")),
     }
@@ -85,7 +90,7 @@ pub fn reveal_chain(room: &RoomView, chain: u8) -> Result<CorpseChain> {
         return Err(invalid("Creatures are available only after the game is revealed"));
     }
     let players = room.members.len();
-    if !(2..=3).contains(&players) || usize::from(chain) >= players || room.reveal.len() > 9 {
+    if !(2..=photocraft_party::MAX_PLAYERS).contains(&players) || usize::from(chain) >= players || room.reveal.len() > photocraft_party::MAX_PLAYERS * 3 {
         return Err(invalid("Invalid creature roster or chain"));
     }
     let mut parts: [Option<CorpsePart>; 3] = [None, None, None];
@@ -489,7 +494,7 @@ mod tests {
 
     #[test]
     fn two_and_three_player_reveals_sort_parts_and_keep_repeat_authorship() {
-        for players in [2, 3] {
+        for players in 2..=(photocraft_party::MAX_PLAYERS as u8) {
             let mut room = room(players);
             room.reveal.reverse();
             for chain in 0..players {
@@ -528,13 +533,15 @@ mod tests {
         room.assignment = Some(AssignmentView {
             assignment: assignment(0, 1, 2),
             submitted: false,
-            reference: Some(Reference::Seam { image: asset(1), width: WIDTH, height: SEAM_HEIGHT }),
+            reference: Some(Reference::Seam { image: asset(1), width: WIDTH, height: SEAM_HEIGHT, source_height: Some(768) }),
         });
-        assert_eq!(seam_reference(&room, actor(1)).unwrap(), SeamReference::Image(asset(1)));
+        assert_eq!(seam_reference(&room, actor(1)).unwrap(), SeamReference::Image { asset: asset(1), source_height: Some(768) });
         assert!(seam_reference(&room, actor(0)).is_err());
-        room.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: WIDTH, height: BAND_HEIGHT });
+        room.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: WIDTH, height: SEAM_HEIGHT, source_height: Some(9999) });
         assert!(seam_reference(&room, actor(1)).is_err());
-        room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(1), note: "Hidden".into() });
+        room.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: WIDTH, height: BAND_HEIGHT, source_height: None });
+        assert!(seam_reference(&room, actor(1)).is_err());
+        room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(1), note: "Hidden".into(), guide: None });
         assert!(seam_reference(&room, actor(1)).is_err());
         room.assignment.as_mut().unwrap().reference = Some(Reference::Missing);
         assert_eq!(seam_reference(&room, actor(1)).unwrap(), SeamReference::Missing);

@@ -406,3 +406,48 @@ fn untouched_blank_detection_and_head_checkpoint_dedup_prefer_deepest_history() 
     // Prevent unused warning on `edited`.
     edited.title.clear();
 }
+
+#[test]
+fn assignment_guides_round_trip_verify_digest_and_clean_up_on_delete_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drafts.sqlite3");
+    let mut store = Store::open(&path, StoreOptions::default()).unwrap();
+
+    let first = request(SampleType::U8);
+    let second = request(SampleType::U8);
+    store.save(&first).unwrap();
+    store.save(&second).unwrap();
+
+    assert_eq!(store.load_guide(first.project).unwrap(), None);
+
+    let payload = b"\x89PNG\r\n\x1a\nfake-guide-bytes".to_vec();
+    store.save_guide(first.project, &payload).unwrap();
+    store.save_guide(second.project, &payload).unwrap();
+    assert_eq!(store.load_guide(first.project).unwrap(), Some(payload.clone()));
+
+    // Empty bytes delete only the targeted guide row.
+    store.save_guide(first.project, &[]).unwrap();
+    assert_eq!(store.load_guide(first.project).unwrap(), None);
+    assert_eq!(store.load_guide(second.project).unwrap(), Some(payload.clone()));
+
+    // Oversized guide is rejected without mutating stored row.
+    let oversized = vec![1u8; photocraft_party::MAX_GUIDE_BYTES as usize + 1];
+    assert!(store.save_guide(second.project, &oversized).is_err());
+    assert_eq!(store.load_guide(second.project).unwrap(), Some(payload));
+
+    // Reopen retains existing guide row; tampered digest fails as Corrupt.
+    drop(store);
+    let mut reopened = Store::open(&path, StoreOptions::default()).unwrap();
+    assert!(reopened.load_guide(second.project).unwrap().is_some());
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("UPDATE assignment_guides SET body=X'deadbeef' WHERE project=?1", [second.project.as_str()]).unwrap();
+    }
+    assert!(reopened.load_guide(second.project).is_err());
+
+    // delete_projects cleans up assignment_guides alongside the project.
+    assert!(reopened.delete_project(second.project).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let remaining: i64 = db.query_row("SELECT count(*) FROM assignment_guides", [], |r| r.get(0)).unwrap();
+    assert_eq!(remaining, 0);
+}

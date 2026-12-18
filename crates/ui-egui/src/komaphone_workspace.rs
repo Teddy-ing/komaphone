@@ -250,6 +250,7 @@ const HEADER_ONLY_CONTROL_IDS: &[&str] = &[
 fn forget_studio_and_presets(app: &PhotocraftApp, ctx: &egui::Context) {
     crate::komaphone_studio::forget_all_studio_controls(ctx);
     crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
+    forget_rects(ctx, ["studio.guide.row", "studio.guide.visible"]);
 }
 
 fn forget_all_drawing_controls(app: &PhotocraftApp, ctx: &egui::Context) {
@@ -755,16 +756,19 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let tokens = Tokens::get(ui.ctx());
+    let guide_editing = app.session.animation_guide_editing();
     ui.horizontal(|ui| {
         ui.strong(tl!("Layers"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let menu_btn = crate::widgets::panel_menu_button(ui);
+            let menu_btn = ui.add_enabled_ui(!guide_editing, crate::widgets::panel_menu_button).inner;
             remember(ui, "layers.menu", &menu_btn);
-            egui::Popup::menu(&menu_btn).show(|ui| {
-                crate::widgets::style_spectrum_popup_menu(ui);
-                ui.set_min_width(190.0);
-                panels::layer_row_ui::panel_menu(app, ui);
-            });
+            if !guide_editing {
+                egui::Popup::menu(&menu_btn).show(|ui| {
+                    crate::widgets::style_spectrum_popup_menu(ui);
+                    ui.set_min_width(190.0);
+                    panels::layer_row_ui::panel_menu(app, ui);
+                });
+            }
         });
     });
     if let Some(reason) = app.session.room_active_edit_refusal() {
@@ -774,10 +778,86 @@ pub(crate) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
     }
     if app.session.active().is_none() {
+        forget_rects(ui.ctx(), ["studio.guide.row", "studio.guide.visible"]);
         ui.label(RichText::new("Create or reopen a drawing to begin.").color(tokens.text_dim));
         return;
     }
+    if app.session.animation_guide_eligible() || app.session.animation_guide_editing() {
+        let editing = app.session.animation_guide_editing();
+        let visible = app.session.animation_guide_visible();
+        let row_w = ui.available_width().max(1.0);
+        let (row_rect, row_resp) = ui.allocate_exact_size(egui::vec2(row_w, 26.0), Sense::click());
+        let (fill, border, text_color) = if editing {
+            crate::komaphone_game_view::guide_surface_colors(&tokens, tokens.card, 0.16)
+        } else if row_resp.hovered() {
+            (tokens.hover, tokens.card_border, tokens.text)
+        } else {
+            (tokens.field, tokens.card_border, tokens.text)
+        };
+        if ui.is_rect_visible(row_rect) {
+            ui.painter().rect(row_rect, egui::CornerRadius::same(4), fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        }
+        let mut toggle_visible = false;
+        let mut eye_clicked = false;
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(row_rect.shrink2(egui::vec2(4.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        child.spacing_mut().item_spacing.x = 6.0;
+        let (eye_rect, eye_resp) = child.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+        let eye_tint = if visible { text_color } else { tokens.text_dim };
+        crate::icons::paint(&child, eye_rect, if visible { "eye" } else { "eye-off" }, 13.5, eye_tint);
+        let eye_resp = eye_resp.on_hover_text("Show/hide outgoing Guide layer");
+        eye_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, visible, "Show/hide outgoing Guide layer"));
+        remember(&child, "studio.guide.visible", &eye_resp);
+        if eye_resp.clicked() {
+            toggle_visible = true;
+            eye_clicked = true;
+        }
+        child.add(egui::Label::new(RichText::new("Guide").strong().size(12.0).color(text_color)).selectable(false));
+        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let chip_galley = ui.painter().layout_no_wrap("GUIDE".to_owned(), egui::FontId::proportional(9.5), tokens.text);
+            let chip_size = egui::vec2(chip_galley.size().x + 8.0, 16.0);
+            let (chip_rect, _) = ui.allocate_exact_size(chip_size, Sense::hover());
+            if ui.is_rect_visible(chip_rect) {
+                ui.painter().rect(chip_rect, egui::CornerRadius::same(3), tokens.card, egui::Stroke::new(1.0, tokens.warning), egui::StrokeKind::Inside);
+                ui.painter().galley(chip_rect.center() - chip_galley.size() * 0.5, chip_galley, tokens.text);
+            }
+        });
+        let row_resp = row_resp.on_hover_text("Outgoing handoff guide — not exported or submitted");
+        row_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, editing, "Guide"));
+        remember(ui, "studio.guide.row", &row_resp);
+        if toggle_visible {
+            if let Err(err) = app.run("komaphone.animation.setGuideVisible", json!({"visible": !visible})) {
+                app.ui.status = err;
+            }
+        } else if row_resp.clicked()
+            && !eye_clicked
+            && let Err(err) = app.run("komaphone.animation.setGuideMode", json!({}))
+        {
+            app.ui.status = err;
+        }
+        if app.session.animation_guide_editing() {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("Switch back to art to edit layers").small().color(tokens.text_dim)).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Return to art").clicked()
+                        && let Err(err) = app.run("komaphone.animation.setGuideMode", json!({"enabled": false}))
+                    {
+                        app.ui.status = err;
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+    } else {
+        forget_rects(ui.ctx(), ["studio.guide.row", "studio.guide.visible"]);
+    }
     ui.scope(|ui| {
+        if app.session.animation_guide_editing() {
+            ui.disable();
+        }
         // Match PhotoCraft's dock body spacing so layer rows, Blend/Opacity/Fill and the footer
         // lay out identically in both Pro and Studio themes.
         ui.spacing_mut().item_spacing.y = if tokens.pro { 0.0 } else { 6.0 };

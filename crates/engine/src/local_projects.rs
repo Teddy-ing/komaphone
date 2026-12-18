@@ -61,6 +61,8 @@ pub struct LocalProjects {
     failed_bytes: usize,
     writing: bool,
     #[cfg(not(target_arch = "wasm32"))]
+    in_flight_guide_saves: usize,
+    #[cfg(not(target_arch = "wasm32"))]
     worker: Option<native::Worker>,
 }
 
@@ -225,6 +227,19 @@ impl Session {
         self.local_projects.loading = true;
         Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_save_local_guide(&mut self, project: ProjectId, revision: u64, png: Vec<u8>) -> Result<bool> {
+        let worker = self.local_projects.worker.as_ref().ok_or_else(|| EngineError::Other("Local storage is unavailable".into()))?;
+        match worker.try_send(native::Request::SaveGuide { project, revision, png }) {
+            Ok(()) => {
+                self.local_projects.in_flight_guide_saves = self.local_projects.in_flight_guide_saves.saturating_add(1);
+                Ok(true)
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(false),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(EngineError::Other("Local storage worker disconnected; retry".into())),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_assigned_submission(&mut self, request: crate::rooms::drafts::PrepareRequest) -> Result<()> {
         if self.local_projects.preparing_room {
@@ -445,6 +460,7 @@ impl Session {
                 state.error = None;
             }
         }
+        self.clear_animation_guide_save_failure();
         self.poll_local_projects();
         self.list_local_projects()
     }
@@ -465,12 +481,17 @@ impl Session {
             let active_work = self.local_projects.pending.is_some()
                 || self.local_projects.loading
                 || self.local_projects.writing
+                || self.local_projects.in_flight_guide_saves > 0
                 || self.local_projects.pruning
                 || !self.local_projects.prune_queue.is_empty()
-                || self.local_replay.peek_unblocked(&blocked).is_some();
+                || self.local_replay.peek_unblocked(&blocked).is_some()
+                || self.animation_guide_has_active_save();
             if !active_work {
                 if let Some(error) = self.local_projects.failed.keys().find_map(|doc| self.local_projects.states.get(doc).and_then(|state| state.error.clone()))
                 {
+                    return Err(EngineError::Other(error));
+                }
+                if let Some(error) = self.animation_guide_save_error() {
                     return Err(EngineError::Other(error));
                 }
                 return Ok(());

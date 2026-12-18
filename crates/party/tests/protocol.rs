@@ -1,7 +1,9 @@
 //! Untrusted wire decoding and high-entropy credential shape, independently exercised.
 use photocraft_party::{
     Error, MAX_MESSAGE_BYTES, RequestId,
-    protocol::{CHUNK_BYTES, MIN_STORED_PROTOCOL_VERSION, Operation, PROTOCOL_VERSION, RpcRequest, RpcResponse, validate_secret},
+    protocol::{
+        CHUNK_BYTES, MAX_LEGACY_ARRAY_UPLOAD_VERSION, MIN_STORED_PROTOCOL_VERSION, Operation, PROTOCOL_VERSION, RpcRequest, RpcResponse, validate_secret,
+    },
 };
 use serde_json::json;
 
@@ -15,17 +17,18 @@ fn wire() -> serde_json::Value {
 
 #[test]
 fn protocol_requires_exact_known_version_and_fields() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
     assert_eq!(MIN_STORED_PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_LEGACY_ARRAY_UPLOAD_VERSION, 2);
     let mut value = wire();
     assert!(RpcRequest::decode(&serde_json::to_vec(&value).unwrap()).is_ok());
-    // Legacy v1/v2 clients and future unknown protocol versions receive explicit Version errors.
-    for incompatible in [0u16, 1, 2, PROTOCOL_VERSION + 1] {
+    // Legacy v1/v2/v3 clients and future unknown protocol versions receive explicit Version errors.
+    for incompatible in [0u16, 1, 2, 3, PROTOCOL_VERSION + 1] {
         value["protocol_version"] = json!(incompatible);
         assert!(matches!(RpcRequest::decode(&serde_json::to_vec(&value).unwrap()), Err(Error::Version(v)) if v == incompatible));
     }
-    // Stored client outbox entries written under v1/v2 remain decodable locally while 0/future versions fail.
-    for stored in [1u16, 2, PROTOCOL_VERSION] {
+    // Stored client outbox entries written under v1/v2/v3 remain decodable locally while 0/future versions fail.
+    for stored in [1u16, 2, 3, PROTOCOL_VERSION] {
         value["protocol_version"] = json!(stored);
         let decoded = RpcRequest::decode_stored(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(decoded.protocol_version, stored);
@@ -134,23 +137,25 @@ fn decode_stored_reads_legacy_v1_v2_upload_arrays_while_wire_v3_requires_base64(
         assert!(matches!(decoded.operation, Operation::Upload { ref bytes, .. } if bytes == &png_header));
     }
 
-    // Wire v3 MUST NOT accept a raw integer array on either decode() or decode_stored().
-    let v3_array_json = json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "request_id": "11111111111111111111111111111111",
-        "operation": {
-            "kind": "upload",
-            "room": "22222222222222222222222222222222",
-            "hash": "3".repeat(64),
-            "total": 4,
-            "offset": 0,
-            "bytes": [137, 80, 78, 71],
-            "finish": true
-        }
-    });
-    let v3_array_raw = serde_json::to_vec(&v3_array_json).unwrap();
-    assert!(RpcRequest::decode(&v3_array_raw).is_err());
-    assert!(RpcRequest::decode_stored(&v3_array_raw).is_err());
+    // Wire v3 and v4 MUST NOT accept a raw integer array on either decode() or decode_stored().
+    for version in [3u16, PROTOCOL_VERSION] {
+        let array_json = json!({
+            "protocol_version": version,
+            "request_id": "11111111111111111111111111111111",
+            "operation": {
+                "kind": "upload",
+                "room": "22222222222222222222222222222222",
+                "hash": "3".repeat(64),
+                "total": 4,
+                "offset": 0,
+                "bytes": [137, 80, 78, 71],
+                "finish": true
+            }
+        });
+        let array_raw = serde_json::to_vec(&array_json).unwrap();
+        assert!(RpcRequest::decode(&array_raw).is_err(), "v{version} wire decode must reject raw array");
+        assert!(RpcRequest::decode_stored(&array_raw).is_err(), "v{version} decode_stored must reject raw array");
+    }
 
     // Legacy v1/v2 Upload row exceeding CHUNK_BYTES is rejected.
     let oversized_legacy = json!({
@@ -182,6 +187,8 @@ fn stored_compatibility_matrix_across_all_protocol_versions() {
         ("poll", json!({"kind": "poll", "room": room_id, "after_revision": 0})),
         ("create", json!({"kind": "create", "mode": serde_json::to_value(photocraft_party::Mode::Animation { rotations: 1 }).unwrap(), "timer_ms": null})),
         ("join", json!({"kind": "join", "room": room_id, "invitation": "5".repeat(64)})),
+        ("revoke_invite", json!({"kind": "revoke_invite", "room": room_id, "invitation_id": request_id})),
+        ("apply_kick", json!({"kind": "apply", "room": room_id, "expected_revision": 1, "action": {"kind": "kick", "participant": project_id}})),
         ("disconnect", json!({"kind": "disconnect", "room": room_id})),
         ("fetch", json!({"kind": "fetch", "room": room_id, "hash": hash, "offset": 0})),
         (
@@ -246,7 +253,7 @@ fn stored_compatibility_matrix_across_all_protocol_versions() {
                 assert!(matches!(
                     stored.operation,
                     Operation::Apply { ref action, .. }
-                        if matches!(**action, photocraft_party::room::Action::Submit { ref submission, .. } if submission.extent.is_none())
+                        if matches!(**action, photocraft_party::room::Action::Submit { ref submission, .. } if submission.extent.is_none() && submission.guide.is_none())
                 ));
             }
 
@@ -267,8 +274,8 @@ fn legacy_upload_arrays_and_out_of_range_versions_matrix() {
     let hash = "4".repeat(64);
     let sample_payload = b"KOMA_STORED_MATRIX_BYTES".to_vec();
 
-    // Legacy v1/v2 integer-array Upload decode_stored works while v3 and wire decode reject it.
-    for version in MIN_STORED_PROTOCOL_VERSION..PROTOCOL_VERSION {
+    // Legacy v1/v2 integer-array Upload decode_stored works while v3/v4 and wire decode reject it.
+    for version in MIN_STORED_PROTOCOL_VERSION..=MAX_LEGACY_ARRAY_UPLOAD_VERSION {
         let raw = serde_json::to_vec(&json!({
             "protocol_version": version,
             "request_id": request_id,
@@ -287,6 +294,24 @@ fn legacy_upload_arrays_and_out_of_range_versions_matrix() {
         assert_eq!(stored.protocol_version, version);
         assert!(matches!(stored.operation, Operation::Upload { ref bytes, .. } if bytes == &sample_payload));
         assert!(RpcRequest::decode(&raw).is_err());
+    }
+    for version in (MAX_LEGACY_ARRAY_UPLOAD_VERSION + 1)..=PROTOCOL_VERSION {
+        let raw = serde_json::to_vec(&json!({
+            "protocol_version": version,
+            "request_id": request_id,
+            "operation": {
+                "kind": "upload",
+                "room": room_id,
+                "hash": hash,
+                "total": sample_payload.len(),
+                "offset": 0,
+                "bytes": sample_payload,
+                "finish": true
+            }
+        }))
+        .unwrap();
+        assert!(RpcRequest::decode(&raw).is_err());
+        assert!(RpcRequest::decode_stored(&raw).is_err());
     }
 
     for out_of_range in [0u16, PROTOCOL_VERSION + 1, u16::MAX] {

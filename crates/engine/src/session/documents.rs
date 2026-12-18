@@ -58,6 +58,7 @@ impl Session {
             self.active = Some(index);
             self.note_active_change();
             self.sync_tools_mask_target();
+            self.sync_animation_guide_focus();
             true
         } else {
             false
@@ -134,7 +135,10 @@ impl Session {
     /// Identity-dependent callers must read the admitted document at the returned index.
     pub fn add_document(&mut self, mut doc: Document, path: Option<String>) -> usize {
         // Persisted IDs can overlap the allocator, so check every replacement too.
-        while self.docs.iter().any(|st| st.doc.id == doc.id) || self.local_projects.owns_document(doc.id) {
+        while self.docs.iter().any(|st| st.doc.id == doc.id)
+            || self.local_projects.owns_document(doc.id)
+            || self.animation_guide.as_ref().is_some_and(|g| g.doc.doc.id == doc.id)
+        {
             doc.id = photocraft_doc::DocId::fresh();
         }
         self.open_document_order.push(doc.id);
@@ -146,6 +150,7 @@ impl Session {
         let i = self.docs.len() - 1;
         self.active = Some(i);
         self.note_active_change();
+        self.sync_animation_guide_focus();
         if let Err(error) = self.capture_local_replay_baseline() {
             self.local_projects.error = Some(error.to_string());
         }
@@ -203,6 +208,7 @@ impl Session {
             })
         };
         self.note_active_change();
+        self.sync_animation_guide_focus();
         self.prune_closed_local_project(d.doc.id);
         Some(d)
     }

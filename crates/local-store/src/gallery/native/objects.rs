@@ -6,14 +6,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::super::{DraftPreference, GalleryInfo, GalleryKind, MAX_GALLERY_ENTRIES, MAX_STORED_OBJECTS};
-use super::{CHUNK_BYTES, MAX_METADATA_BYTES, StoredEntry, digest, invalid, json_bytes, sql, valid_timestamp};
+use super::{CHUNK_BYTES, MAX_GALLERY_NOTES_BYTES, MAX_METADATA_BYTES, StoredEntry, digest, invalid, json_bytes, sql, valid_timestamp};
 use crate::{Error, Result};
 
 pub(super) fn validate_info(info: &GalleryInfo) -> Result<()> {
     photocraft_party::validate_label(&info.title, 96, false).map_err(invalid)?;
     valid_timestamp(&info.created_at)?;
     valid_timestamp(&info.updated_at)?;
-    if info.authors.len() > 3
+    if info.authors.len() > photocraft_party::MAX_PLAYERS
         || info.bytes > MAX_GALLERY_BYTES
         || info.imported_from == Some(info.id)
         || !(1..=24).contains(&info.fps)
@@ -79,18 +79,22 @@ pub(super) fn write_preference(db: &Connection, preference: &DraftPreference) ->
 
 fn read_notes(db: &Connection, id: ProjectId) -> Result<Vec<(AssignmentId, String)>> {
     let record: Option<(Vec<u8>, String)> = db
-        .query_row("SELECT substr(body,1,131073),substr(hash,1,65) FROM gallery_notes WHERE entry=?1", [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row(
+            "SELECT substr(body,1,?2),substr(hash,1,65) FROM gallery_notes WHERE entry=?1",
+            params![id.as_str(), (MAX_GALLERY_NOTES_BYTES + 1) as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
         .map_err(sql)?;
     let Some((bytes, hash)) = record else { return Ok(Vec::new()) };
-    if bytes.len() > 128 * 1024 || digest(&bytes) != hash {
+    if bytes.len() > MAX_GALLERY_NOTES_BYTES || digest(&bytes) != hash {
         return Err(Error::Corrupt("gallery notes checksum".into()));
     }
     serde_json::from_slice(&bytes).map_err(invalid)
 }
 
 pub(super) fn write_notes(db: &Connection, id: ProjectId, notes: &[(AssignmentId, String)]) -> Result<()> {
-    let bytes = json_bytes(&notes, 128 * 1024)?;
+    let bytes = json_bytes(&notes, MAX_GALLERY_NOTES_BYTES)?;
     db.execute(
         "INSERT INTO gallery_notes(entry,body,hash) VALUES(?1,?2,?3) ON CONFLICT(entry) DO UPDATE SET body=excluded.body,hash=excluded.hash",
         params![id.as_str(), bytes, digest(&bytes)],

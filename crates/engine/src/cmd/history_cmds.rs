@@ -232,11 +232,11 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
 
 /// `history.undo` / `history.redo` enable predicates, matching `edit.undo` / `edit.redo`.
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
-    s.active().filter(|d| d.history.can_undo()).map(|_| ()).ok_or_else(|| "nothing to undo".into())
+    s.active_or_guide_doc().filter(|d| d.history.can_undo()).map(|_| ()).ok_or_else(|| "nothing to undo".into())
 }
 
 fn can_redo(s: &Session) -> std::result::Result<(), String> {
-    s.active().filter(|d| d.history.can_redo()).map(|_| ()).ok_or_else(|| "nothing to redo".into())
+    s.active_or_guide_doc().filter(|d| d.history.can_redo()).map(|_| ()).ok_or_else(|| "nothing to redo".into())
 }
 
 pub fn specs() -> Vec<CommandSpec> {

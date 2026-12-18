@@ -21,6 +21,8 @@ pub enum Error {
     Limit(&'static str),
     #[error("membership or ownership does not permit this operation")]
     Unauthorized,
+    #[error("you were removed from this room by the host")]
+    Kicked,
     #[error("revision or immutable content conflict; retain the local variant")]
     Conflict,
     #[error("operation is not permitted in this phase")]

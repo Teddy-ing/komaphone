@@ -88,11 +88,11 @@ pub(crate) fn is_mask_target(p: &Value) -> bool {
 }
 
 pub(super) fn can_undo(s: &Session) -> std::result::Result<(), String> {
-    s.active().filter(|d| d.history.can_undo()).map(|_| ()).ok_or_else(|| "nothing to undo".into())
+    s.active_or_guide_doc().filter(|d| d.history.can_undo()).map(|_| ()).ok_or_else(|| "nothing to undo".into())
 }
 
 pub(super) fn can_redo(s: &Session) -> std::result::Result<(), String> {
-    s.active().filter(|d| d.history.can_redo()).map(|_| ()).ok_or_else(|| "nothing to redo".into())
+    s.active_or_guide_doc().filter(|d| d.history.can_redo()).map(|_| ()).ok_or_else(|| "nothing to redo".into())
 }
 
 pub(super) fn has_selection(s: &Session) -> std::result::Result<(), String> {

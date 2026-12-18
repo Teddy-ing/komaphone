@@ -1,9 +1,9 @@
 //! Public boundary tests: untrusted JSON is bounded before semantic validation.
 use photocraft_party::{
-    AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, Error, EventEnvelope, EventId, GameId, ImageExtent, MAX_ASSET_BYTES, MAX_ASSETS,
-    MAX_DEPENDENCIES, MAX_IMAGE_SIDE, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_NOTE_BYTES, MAX_PROJECT_BYTES, MAX_REPLAY_EVENTS, MAX_REPLAY_MS, Mode,
-    Participant, ParticipantId, ProjectId, ProjectRecord, ReplayId, ReplayRef, ReplayStep, RequestId, RoomId, SCHEMA_VERSION, Submission, SubmissionId,
-    decode_bounded, validate_assets,
+    AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, Error, EventEnvelope, EventId, GameId, ImageExtent, MAX_ANIMATION_ROUNDS,
+    MAX_ASSET_BYTES, MAX_ASSETS, MAX_ASSIGNMENTS, MAX_DEPENDENCIES, MAX_GUIDE_BYTES, MAX_IMAGE_SIDE, MAX_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_NOTE_BYTES,
+    MAX_PLAYERS, MAX_PROJECT_BYTES, MAX_REPLAY_EVENTS, MAX_REPLAY_MS, MAX_ROTATIONS, Mode, Participant, ParticipantId, ProjectId, ProjectRecord, ReplayId,
+    ReplayRef, ReplayStep, RequestId, RoomId, SCHEMA_VERSION, Submission, SubmissionId, decode_bounded, validate_assets,
 };
 use serde_json::{Value, json};
 
@@ -55,6 +55,7 @@ fn submission() -> Submission {
         note: "Follow the blue line".into(),
         seam: Some(asset(9, 4096)),
         extent: None,
+        guide: None,
     }
 }
 
@@ -110,14 +111,18 @@ fn identifiers_use_wire_context_and_reject_hash_id_width_confusion() {
 }
 
 #[test]
-fn mode_round_counts_cover_two_three_players_and_all_rotations() {
-    for players in [2, 3] {
-        for rotations in 1..=4 {
+fn mode_round_counts_cover_supported_players_and_all_rotations() {
+    assert_eq!(MAX_PLAYERS, 8);
+    assert_eq!(MAX_ROTATIONS, 4);
+    assert_eq!(MAX_ANIMATION_ROUNDS, 32);
+    assert_eq!(MAX_ASSIGNMENTS, 256);
+    for players in 2..=MAX_PLAYERS {
+        for rotations in 1..=MAX_ROTATIONS {
             assert_eq!(Mode::Animation { rotations }.rounds(players).unwrap(), rotations * players as u8);
         }
         assert_eq!(Mode::ExquisiteCorpse.rounds(players).unwrap(), 3);
     }
-    for players in [0, 1, 4, usize::MAX] {
+    for players in [0, 1, MAX_PLAYERS + 1, usize::MAX] {
         assert!(Mode::Animation { rotations: 2 }.rounds(players).is_err());
         assert!(Mode::ExquisiteCorpse.rounds(players).is_err());
     }
@@ -137,8 +142,8 @@ fn mode_round_counts_cover_two_three_players_and_all_rotations() {
 #[test]
 fn assignment_coordinates_are_bounded_before_game_specific_ownership() {
     let game = GameId::new(&id(1)).unwrap();
-    assert!(AssignmentId { game, chain: 2, round: 11 }.validate().is_ok());
-    for (chain, round) in [(3, 0), (0, 12), (u8::MAX, u8::MAX)] {
+    assert!(AssignmentId { game, chain: MAX_PLAYERS as u8 - 1, round: MAX_ANIMATION_ROUNDS - 1 }.validate().is_ok());
+    for (chain, round) in [(MAX_PLAYERS as u8, 0), (0, MAX_ANIMATION_ROUNDS), (u8::MAX, u8::MAX)] {
         assert!(AssignmentId { game, chain, round }.validate().is_err());
     }
     assert!(serde_json::from_value::<AssignmentId>(json!({"game": game, "chain": -1, "round": 0})).is_err());
@@ -301,6 +306,47 @@ fn seam_reference_cannot_alias_the_full_final_or_baseline_checkpoint() {
     }
     value.seam = None;
     value.validate().unwrap();
+}
+
+#[test]
+fn guide_asset_is_optional_bounded_and_outside_submission_assets() {
+    let mut base = submission();
+    base.seam = None;
+    base.assets.retain(|a| a.hash != asset(9, 4096).hash);
+    base.replay.manifest = Some(asset(11, 512));
+    base.assets.push(asset(11, 512));
+    base.validate().unwrap();
+    let encoded_none = serde_json::to_string(&base).unwrap();
+    assert!(!encoded_none.contains("\"guide\""));
+    let decoded_none: Submission = serde_json::from_str(&encoded_none).unwrap();
+    assert_eq!(decoded_none.guide, None);
+
+    let mut valid = base.clone();
+    valid.guide = Some(asset(99, MAX_GUIDE_BYTES));
+    valid.validate().unwrap();
+    let decoded_some: Submission = decode_bounded(&serde_json::to_vec(&valid).unwrap()).unwrap();
+    assert_eq!(decoded_some.guide, valid.guide);
+
+    for bad_bytes in [0, MAX_GUIDE_BYTES + 1, MAX_ASSET_BYTES] {
+        let mut over = base.clone();
+        over.guide = Some(asset(99, bad_bytes));
+        assert_eq!(over.validate(), Err(Error::Limit("guide asset bytes")));
+    }
+
+    let mut with_seam = submission();
+    for dup in [with_seam.image, with_seam.checkpoint.asset, with_seam.replay.baseline.asset, with_seam.seam.unwrap()] {
+        let mut bad = with_seam.clone();
+        bad.guide = Some(dup);
+        assert_eq!(bad.validate(), Err(Error::Invalid("guide must be a separate asset outside submission assets")));
+    }
+    let mut dup_manifest = base.clone();
+    dup_manifest.guide = dup_manifest.replay.manifest;
+    assert_eq!(dup_manifest.validate(), Err(Error::Invalid("guide must be a separate asset outside submission assets")));
+
+    let extra = asset(88, 128);
+    with_seam.assets.push(extra);
+    with_seam.guide = Some(extra);
+    assert_eq!(with_seam.validate(), Err(Error::Invalid("guide must be a separate asset outside submission assets")));
 }
 
 #[test]

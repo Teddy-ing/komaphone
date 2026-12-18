@@ -1,8 +1,8 @@
 //! Deterministic in-memory test transport/storage. NOT authentication, a disk store, or a
 //! deployed service. A successful response here proves transaction ordering, not durability.
 use crate::contracts::{
-    AssetHash, AssetRef, AssignmentId, MAX_ASSET_BYTES, MAX_ASSETS, MAX_MESSAGE_BYTES, MAX_PROJECT_BYTES, ParticipantId, RequestId, Submission, decode_bounded,
-    validate_version,
+    AssetHash, AssetRef, AssignmentId, MAX_ASSET_BYTES, MAX_ASSETS, MAX_ASSIGNMENTS, MAX_MESSAGE_BYTES, MAX_PLAYERS, MAX_PROJECT_BYTES, ParticipantId,
+    RequestId, Submission, decode_bounded, validate_version,
 };
 use crate::room::{Action, ApplyOutcome, Room};
 use crate::{Error, Result};
@@ -49,14 +49,14 @@ impl MemoryAssets {
         let asset = AssetRef { hash, bytes: bytes.len() as u64 };
         asset.validate()?;
         let grant = (authenticated_actor, hash);
-        if !self.upload_grants.contains(&grant) && self.upload_grants.len() >= MAX_ASSETS * 36 * 3 {
+        if !self.upload_grants.contains(&grant) && self.upload_grants.len() >= MAX_ASSETS * MAX_ASSIGNMENTS * MAX_PLAYERS {
             return Err(Error::Limit("upload grants"));
         }
         if self.objects.contains_key(&hash) {
             self.upload_grants.insert(grant);
             return Ok(asset);
         }
-        if self.objects.len() >= MAX_ASSETS * 36 {
+        if self.objects.len() >= MAX_ASSETS * MAX_ASSIGNMENTS {
             return Err(Error::Limit("stored assets"));
         }
         let next = self.bytes.checked_add(asset.bytes).ok_or(Error::Limit("asset store"))?;
@@ -75,7 +75,7 @@ impl MemoryAssets {
         if let Some(previous) = self.seams.get(&assignment) {
             return if *previous == asset { Ok(()) } else { Err(Error::Conflict) };
         }
-        if self.seams.len() >= 36 {
+        if self.seams.len() >= MAX_ASSIGNMENTS {
             return Err(Error::Limit("seam fixtures"));
         }
         self.seams.insert(assignment, asset);
@@ -101,11 +101,17 @@ impl MemoryAssets {
         {
             return Err(Error::Unauthorized);
         }
+        if let Some(guide) = submission.guide {
+            self.require(guide)?;
+            if !self.upload_grants.contains(&(submission.author, guide.hash)) {
+                return Err(Error::Unauthorized);
+            }
+        }
         Ok(())
     }
     pub fn fetch<'a>(&'a self, room: &Room, actor: ParticipantId, hash: AssetHash) -> Result<&'a [u8]> {
         if !room.can_fetch(actor, hash) {
-            return Err(Error::Unauthorized);
+            return Err(if room.is_kicked(actor) { Error::Kicked } else { Error::Unauthorized });
         }
         self.objects.get(&hash).map(Vec::as_slice).ok_or(Error::Invalid("missing asset"))
     }

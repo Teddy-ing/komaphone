@@ -155,6 +155,7 @@ fn public_fault(code: &str) -> (&'static str, &'static str) {
     match code {
         "presence_stream" => ("presence_stream", "The transient presence stream changed; reconnect the preview stream"),
         "session" => ("session", "Application sign-in has expired or been revoked; reconnect to continue syncing saved artwork"),
+        "kicked" => ("kicked", "You were removed by the host"),
         "unauthorized" => ("unauthorized", "Pairing or room membership does not permit this action"),
         "layer_locked" => ("layer_locked", "That layer is locked; unlock it or choose another layer to continue"),
         "conflict" => ("conflict", "The room changed or this submission conflicts; retained local work is unchanged"),
@@ -185,6 +186,15 @@ mod presence_fault_tests {
         assert!(message.to_ascii_lowercase().contains("layer is locked"));
         assert_ne!(super::public_fault("conflict").0, code);
         assert_ne!(super::public_fault("invalid").0, code);
+    }
+
+    #[test]
+    fn kicked_fault_keeps_its_distinct_redacted_code() {
+        let (code, message) = super::public_fault("kicked");
+        assert_eq!(code, "kicked");
+        assert_eq!(message, "You were removed by the host");
+        assert_ne!(super::public_fault("unauthorized").0, code);
+        assert_ne!(super::public_fault("session").0, code);
     }
 }
 
@@ -350,7 +360,7 @@ mod gzip_and_fault_tests {
         // Small compressed payload that expands well past party MAX_RESPONSE_BYTES (~4.25 MiB).
         let party_bomb_raw = vec![b' '; MAX_RESPONSE_BYTES + 4096];
         let party_bomb_gz = gzip_bytes(&party_bomb_raw);
-        assert!(party_bomb_gz.len() < 64 * 1024);
+        assert!(party_bomb_gz.len() < 256 * 1024 && party_bomb_gz.len() * 16 < party_bomb_raw.len());
         let (endpoint, server) = serve_once("200 OK", &[("Content-Encoding", "gzip")], party_bomb_gz);
         let req_party = RpcRequest {
             protocol_version: photocraft_party::protocol::PROTOCOL_VERSION,

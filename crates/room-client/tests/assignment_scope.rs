@@ -133,16 +133,16 @@ fn a_waiting_profile_cannot_acquire_assignment_scope_from_a_malformed_projection
 }
 
 #[test]
-fn projection_scope_rejects_a_thirteenth_distinct_project_and_new_game_resets_it() {
+fn projection_scope_rejects_past_max_animation_rounds_and_new_game_resets_it() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut store, _) = setup(&directory.path().join("rooms.sqlite3"), Mode::Animation { rotations: 4 }, 3);
-    // The maximum schedule is three players × four rotations = twelve own frames.
-    for index in 1..12 {
+    let (mut store, _) = setup(&directory.path().join("rooms.sqlite3"), Mode::Animation { rotations: 4 }, 8);
+    let max_rounds = photocraft_party::MAX_ANIMATION_ROUNDS;
+    for index in 1..max_rounds {
         store.update_poll(next_projection(&store, index)).unwrap();
     }
     let expected = store.status().game_drafts;
-    assert_eq!(expected.as_ref().unwrap().projects.len(), 12);
-    assert!(store.update_poll(next_projection(&store, 12)).is_err());
+    assert_eq!(expected.as_ref().unwrap().projects.len(), usize::from(max_rounds));
+    assert!(store.update_poll(next_projection(&store, max_rounds)).is_err());
     assert_eq!(store.status().game_drafts, expected);
     let mut fresh = next_projection(&store, 0);
     fresh.assignment.as_mut().unwrap().assignment.id.game = GameId::new(&"5".repeat(32)).unwrap();

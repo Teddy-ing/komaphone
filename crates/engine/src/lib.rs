@@ -263,6 +263,10 @@ pub struct Session {
     /// Scoped opt-in set only by `komaphone.corpse.setSegmentHeight` so generic canvas/image
     /// resize commands remain blocked during active Exquisite Corpse assignments.
     corpse_height_resize_active: bool,
+    /// Optional Animation handoff Guide sidecar document, boxed off the stack (`HIC-10`).
+    pub(crate) animation_guide: Option<Box<rooms::guide::AnimationGuide>>,
+    /// True only while `GuideSwapGuard` temporarily swapped `animation_guide.doc` into `docs[active]`.
+    pub(crate) guide_swap_active: bool,
     /// Edit › Preferences, keyboard shortcuts, menu and toolbar customisation (see `prefs`).
     pub prefs: prefs::PrefsStore,
     /// Release checks use an injected platform transport; no network I/O in the engine.

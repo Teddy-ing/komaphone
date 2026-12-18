@@ -194,11 +194,11 @@ fn probe_oversized_serde_b64_and_16mib_gzip_zip_bomb_rejected_cleanly() {
 }
 
 #[test]
-fn probe_sqlite_v1_and_v2_upload_integer_array_rows_open_decode_and_upgrade_to_v3() {
+fn probe_sqlite_v1_v2_and_v3_upload_rows_open_decode_and_upgrade_to_current() {
     let png_bytes = vec![137_u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
     let asset_hash = AssetHash::new(&format!("{:x}", Sha256::digest(&png_bytes))).unwrap();
 
-    for stored_proto in [1_u16, 2_u16] {
+    for stored_proto in [1_u16, 2_u16, 3_u16] {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("rooms.sqlite3");
         let creds = MemCredentials::default();
@@ -215,19 +215,37 @@ fn probe_sqlite_v1_and_v2_upload_integer_array_rows_open_decode_and_upgrade_to_v
         drop(store);
 
         let upload_req_id = RequestId::new(&hex(100 + u128::from(stored_proto))).unwrap();
-        let legacy_upload = serde_json::json!({
-            "protocol_version": stored_proto,
-            "request_id": upload_req_id.as_str(),
-            "operation": {
-                "kind": "upload",
-                "room": room_id.as_str(),
-                "hash": asset_hash.as_str(),
-                "total": png_bytes.len(),
-                "offset": 0,
-                "bytes": png_bytes,
-                "finish": true
-            }
-        });
+        let legacy_upload = if stored_proto <= 2 {
+            serde_json::json!({
+                "protocol_version": stored_proto,
+                "request_id": upload_req_id.as_str(),
+                "operation": {
+                    "kind": "upload",
+                    "room": room_id.as_str(),
+                    "hash": asset_hash.as_str(),
+                    "total": png_bytes.len(),
+                    "offset": 0,
+                    "bytes": png_bytes,
+                    "finish": true
+                }
+            })
+        } else {
+            let mut val = serde_json::to_value(&RpcRequest {
+                protocol_version: stored_proto,
+                request_id: upload_req_id,
+                operation: Operation::Upload {
+                    room: room_id,
+                    hash: asset_hash,
+                    total: png_bytes.len() as u64,
+                    offset: 0,
+                    bytes: png_bytes.clone(),
+                    finish: true,
+                },
+            })
+            .unwrap();
+            val["protocol_version"] = serde_json::json!(stored_proto);
+            val
+        };
         let legacy_body = serde_json::to_vec(&legacy_upload).unwrap();
         let legacy_digest = format!("{:x}", Sha256::digest(&legacy_body));
 

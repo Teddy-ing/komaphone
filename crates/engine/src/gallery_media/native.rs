@@ -13,8 +13,9 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_PIXELS: u64 = 16_777_216;
-const MAX_SEQUENCE_PIXELS: u64 = 32 * 1024 * 1024;
+const MAX_SEQUENCE_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_FRAMES: usize = 36;
+const _: () = assert!(MAX_FRAMES >= photocraft_party::MAX_ANIMATION_ROUNDS as usize);
 
 fn error(message: impl Into<String>) -> EngineError {
     EngineError::Other(message.into())
@@ -154,6 +155,7 @@ fn artifact(bundle: &GalleryBundle, chain: u8, frame: u8) -> Result<Option<Repla
         note: String::new(),
         seam: None,
         extent: *extent,
+        guide: None,
     };
     let Some(manifest) = replay.manifest else {
         return Ok(None);
@@ -564,7 +566,7 @@ pub fn gif_bytes_with(bundle: &GalleryBundle, chain: u8, options: AnimationOptio
         let image = output_frame(bundle, chain, index)?;
         pixels = pixels.saturating_add(u64::from(image.width) * u64::from(image.height));
         if pixels > MAX_SEQUENCE_PIXELS {
-            return Err(error("GIF export exceeds the 32 megapixel animation budget; use PNG frames or an archive"));
+            return Err(error("GIF export exceeds the 64 megapixel animation budget; use PNG frames or an archive"));
         }
         if dimensions.is_some_and(|size| size != (image.width, image.height)) {
             return Err(error("Animation frames have different dimensions"));

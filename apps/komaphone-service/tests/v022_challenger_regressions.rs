@@ -257,6 +257,7 @@ fn run_party_game_and_archive(store: &mut Store) -> (RoomId, GameId) {
                 note: "probe1 note".into(),
                 seam: None,
                 extent: Some(ImageExtent { width, height }),
+                guide: None,
             };
             do_action(store, actor, RoomAction::Submit { epoch: view.epoch, submission });
         }

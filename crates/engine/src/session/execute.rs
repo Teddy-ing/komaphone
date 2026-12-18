@@ -35,6 +35,10 @@ impl Session {
     /// `paint.cloneStamp` / `paint.historyBrush` it was drawn for. Refused for the Healing Brush
     /// (it blends on release) and when the brush, layer or clone source changed during the stroke.
     pub fn offer_live_retouch(&mut self, live: retouch_cmds::LiveRetouch) -> Result<()> {
+        if self.animation_guide_editing() {
+            self.live_commit = None;
+            return Err(EngineError::Other(crate::rooms::guide::BLOCKED_MSG.into()));
+        }
         let commit = live.into_commit(self)?;
         self.live_commit = Some(commit);
         Ok(())
@@ -46,6 +50,9 @@ impl Session {
     pub fn offer_live_dab(&mut self, live: retouch_cmds::LiveDab) -> Result<()> {
         // A refused offer withdraws the previous one too.
         self.live_commit = None;
+        if self.animation_guide_editing() {
+            return Err(EngineError::Other(crate::rooms::guide::BLOCKED_MSG.into()));
+        }
         let commit = live.into_commit(self)?;
         self.live_commit = Some(commit);
         Ok(())
@@ -65,6 +72,17 @@ impl Session {
     /// for the group nesting limit (a test holds the two together). For others it checks only what they share.
     pub fn precheck(&mut self, id: &str, params: &Value) -> Result<()> {
         let spec = crate::commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        if self.animation_guide_editing() {
+            match crate::rooms::guide::classify_command(id, spec.journal) {
+                crate::rooms::guide::GuideRoute::Block => {
+                    return Err(EngineError::Other(crate::rooms::guide::BLOCKED_MSG.into()));
+                }
+                crate::rooms::guide::GuideRoute::Swap => {
+                    return self.with_guide_swapped(|s| s.precheck(id, params)).ok_or_else(|| EngineError::Other("Guide layer is unavailable".into()))?;
+                }
+                crate::rooms::guide::GuideRoute::PassThrough => {}
+            }
+        }
         if !(params.is_object() || params.is_null()) {
             return Err(EngineError::BadParams { cmd: id.to_string(), msg: "params must be a JSON object".into() });
         }
@@ -132,6 +150,9 @@ impl Session {
     /// [`Self::disabled_reason`] for a call with `params`.
     pub fn disabled_reason_with(&self, id: &str, params: &Value) -> Option<String> {
         let Some(s) = commands::find(id) else { return Some(EngineError::UnknownCommand(id.into()).to_string()) };
+        if let Some(reason) = self.guide_disabled_reason(id, s.journal) {
+            return reason;
+        }
         self.precondition(s, &channel_cmds::inject_target(self, id, params.clone())).err().or_else(|| self.job_conflict(id, s.journal))
     }
 
@@ -262,6 +283,7 @@ impl Session {
         self.check_local_replay_capacity()?;
         let canvas_policy = self.room_canvas_policy();
         let corpse_height_resize_active = self.corpse_height_resize_active;
+        let guide_swap_active = self.guide_swap_active;
         if record {
             crate::actions_cmds::before_action_edit(self);
         }
@@ -288,6 +310,9 @@ impl Session {
         let mut doc = (*before).clone();
         let mut active = st.active_layer;
         let r = f(&mut doc, &mut active)?;
+        if guide_swap_active && doc.size != (photocraft_doc::Size { width: photocraft_party::ANIMATION_WIDTH, height: photocraft_party::ANIMATION_HEIGHT }) {
+            return Err(EngineError::Other("Animation guide layer stays 1536 × 1024 pixels.".into()));
+        }
         match canvas_policy {
             Some(crate::local_projects::RoomCanvasPolicy::Fixed(size)) if doc.size != size => {
                 return Err(EngineError::Other("This party assignment has a fixed canvas size. Transform layers within the assigned frame or band.".into()));

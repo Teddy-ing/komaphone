@@ -345,6 +345,8 @@ pub(crate) struct LiveStroke {
     pub(super) damage: Vec<DRect>,
     /// Drag points rendered so far.
     fed: usize,
+    /// True when targeting the Animation guide sidecar document rather than `docs[idx]`.
+    pub(super) is_guide: bool,
 }
 
 impl LiveStroke {
@@ -392,10 +394,30 @@ impl CommittedStroke {
     }
 }
 
-/// The live stroke on document `idx`, while it is current.
+/// The live stroke on document `idx`, while it is current (excludes Animation guide sidecar strokes).
 pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke> {
     let st = app.session.documents().get(idx)?;
-    app.live_stroke.as_ref().filter(|l| app.drag.is_some() && l.doc == st.doc.id && l.revision == st.revision)
+    app.live_stroke.as_ref().filter(|l| !l.is_guide && app.drag.is_some() && l.doc == st.doc.id && l.revision == st.revision)
+}
+
+/// Active live stroke targeting the Animation guide sidecar document, with its display key and
+/// accumulated damage since `prev_key` (`0` = the whole stroke so far).
+pub(crate) fn guide_live_stroke_update(app: &PhotocraftApp, prev_key: u64) -> Option<(photocraft_doc::DocId, u64, Option<DRect>, &photocraft_doc::Document)> {
+    if !app.session.animation_guide_editing() || app.drag.is_none() {
+        return None;
+    }
+    let guide = app.session.animation_guide_doc()?;
+    let l = app.live_stroke.as_ref().filter(|l| l.is_guide && l.doc == guide.doc.id && l.revision == guide.revision)?;
+    Some((l.doc, l.display_key(), l.since(prev_key), l.stroke.doc()))
+}
+
+/// Drop an active guide-sidecar live stroke if the session exited guide editing mode mid-drag.
+pub(crate) fn clear_stale_guide_live_stroke(app: &mut PhotocraftApp) {
+    if app.live_stroke.as_ref().is_some_and(|l| l.is_guide) && !app.session.animation_guide_editing() {
+        app.live_stroke = None;
+        app.drag = None;
+        app.session.clear_live_stroke();
+    }
 }
 
 /// `paint.stroke` params for a Brush/Eraser drag (shared by the live preview and the commit). The
@@ -458,8 +480,26 @@ pub(crate) fn stroke_command(app: &PhotocraftApp, tool: Tool) -> &'static str {
     if tool == Tool::Pencil || crate::eraser_ui::pencil_mode(app, tool) || crate::eraser_ui::block_mode(app, tool) { "paint.pencil" } else { "paint.stroke" }
 }
 
-pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
+pub(super) fn begin_live_stroke(app: &mut PhotocraftApp) -> Option<LiveStroke> {
     static STROKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if app.session.animation_guide_editing() {
+        let (doc_id, revision) = {
+            let guide = app.session.animation_guide_doc()?;
+            (guide.doc.id, guide.revision)
+        };
+        let (cmd, params, fed) = {
+            let d = app.drag.as_ref()?;
+            if !matches!(d.tool, Tool::Brush | Tool::Pencil | Tool::Eraser) || is_color_smudge_stroke(app, d.tool, d.erase, d.clear) {
+                return None;
+            }
+            (stroke_command(app, d.tool), stroke_params(app, d, &app.stylus.stroke_points(&d.points)), d.points.len())
+        };
+        let live = app.session.begin_guide_live_stroke(cmd, &params).ok()?;
+        let stroke = EngineStroke::Brush(Box::new(live));
+        let n = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xff_ffff;
+        let damage = vec![stroke.bounds()];
+        return Some(LiveStroke { stroke, doc: doc_id, revision, key: (1 << 44) | (n << 20), damage, fed, preview_failed: false, is_guide: true });
+    }
     let st = app.session.active()?;
     let d = app.drag.as_ref()?;
     let stroke = if is_color_smudge_stroke(app, d.tool, d.erase, d.clear) {
@@ -512,6 +552,7 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
         damage,
         fed: if d.tool == Tool::MixerBrush { 1 } else { d.points.len() },
         preview_failed: false,
+        is_guide: false,
     })
 }
 
@@ -790,8 +831,8 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
             }
         }
     }
-    let LiveStroke { stroke, doc, key, damage, .. } = l;
-    let before = app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| st.doc.clone());
+    let LiveStroke { stroke, doc, key, damage, is_guide, .. } = l;
+    let before = if is_guide { None } else { app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| st.doc.clone()) };
     if let EngineStroke::Brush(stroke) = stroke
         && app.session.offer_live_stroke(*stroke).is_err()
     {
@@ -802,6 +843,11 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
     app.perf.stage.stroke_ms += crate::gpu_canvas::now_ms() - started;
     app.session.clear_live_stroke();
     let Ok(r) = result else { return };
+    if is_guide {
+        // Guide strokes render through the dedicated overlay texture keyed by guide revision,
+        // never through the art document's `CommittedStroke` cache.
+        return;
+    }
     let after = app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| (st.revision, st.doc.clone()));
     if r.get("fromLive").and_then(serde_json::Value::as_bool) == Some(true)
         && let Some((revision, after)) = after
@@ -830,6 +876,9 @@ pub(super) fn snap_aliased_tip(app: &PhotocraftApp, tool: Tool, x: f64, y: f64) 
 /// "mask" when the Layers panel targets (or the canvas shows) the active layer's mask, or the layer
 /// is an adjustment layer with one (it has no pixels: #4298), else "pixels".
 pub fn paint_target(app: &PhotocraftApp) -> serde_json::Value {
+    if app.session.animation_guide_editing() {
+        return json!("pixels");
+    }
     use photocraft_engine::channel_cmds::ChannelTarget;
     let Some(st) = app.session.active() else { return json!("pixels") };
     // A targeted alpha channel (Channels panel) or Quick Mask mode wins over the layer.

@@ -79,15 +79,12 @@ const VIEWER_CONTROL_IDS: [&str; 2] = ["gallery.viewer.back", "gallery.viewer.pr
 
 const CORPSE_PART_CONTROL_IDS: [&str; 4] = ["gallery.corpse.part.full", "gallery.corpse.part.0", "gallery.corpse.part.1", "gallery.corpse.part.2"];
 
-const DETAIL_CONTROL_IDS: [&str; 37] = [
+const DETAIL_CONTROL_IDS: &[&str] = &[
     "gallery.preview",
     "gallery.enlarge",
     "gallery.source",
     "gallery.name",
     "gallery.rename",
-    "gallery.chain.0",
-    "gallery.chain.1",
-    "gallery.chain.2",
     "gallery.finishedMode",
     "gallery.replayMode",
     "gallery.animationPlay",
@@ -411,6 +408,13 @@ fn forget_corpse_part_controls(ctx: &egui::Context) {
     forget_rects(ctx, CORPSE_PART_CONTROL_IDS);
 }
 
+fn forget_detail_controls(ctx: &egui::Context) {
+    forget_rects(ctx, DETAIL_CONTROL_IDS.iter().copied());
+    for i in 0..photocraft_engine::party::MAX_PLAYERS {
+        forget_rect(ctx, &format!("gallery.chain.{i}"));
+    }
+}
+
 /// Reset transient Gallery viewer state and forget stale control hit-rects whenever Gallery is
 /// not actively visible (e.g. switching to Home, Solo Drawing, Party Game, or Shared Canvases).
 pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -423,7 +427,7 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     forget_grid_controls(app, ctx);
     forget_viewer_controls(ctx);
     forget_corpse_part_controls(ctx);
-    forget_rects(ctx, DETAIL_CONTROL_IDS);
+    forget_detail_controls(ctx);
     forget_storage_controls(ctx);
     close_world_pickers(ctx);
     ctx.data_mut(|data| {
@@ -1571,7 +1575,7 @@ fn detail(app: &mut PhotocraftApp, ui: &mut egui::Ui, inner_h: f32, tokens: &Tok
     let Some(manifest) = app.session.gallery.active.clone() else {
         close_world_pickers(ui.ctx());
         forget_corpse_part_controls(ui.ctx());
-        forget_rects(ui.ctx(), DETAIL_CONTROL_IDS);
+        forget_detail_controls(ui.ctx());
         detail_empty_state(app, ui, inner_h, tokens);
         return;
     };
@@ -1965,7 +1969,7 @@ fn mode_and_chain_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, kind: DetailKi
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
         ui.spacing_mut().button_padding = vec2(5.0, 2.0);
-        if kind.chains > 1 || kind.is_game {
+        let shown_chains = if kind.chains > 1 || kind.is_game {
             for chain in 0..kind.chains {
                 let label = format!("{} {}", if kind.creature { "Creature" } else { "Animation" }, chain + 1);
                 let active = usize::from(app.ui.gallery.chain) == chain;
@@ -1981,6 +1985,12 @@ fn mode_and_chain_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, kind: DetailKi
                     app.ui.gallery.corpse_part = None;
                 }
             }
+            kind.chains
+        } else {
+            0
+        };
+        for stale in shown_chains..photocraft_engine::party::MAX_PLAYERS {
+            forget_rect(ui.ctx(), &format!("gallery.chain.{stale}"));
         }
         let finished_label = if kind.creature {
             "Full creature"

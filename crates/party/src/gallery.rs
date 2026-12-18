@@ -9,7 +9,7 @@ use crate::room::{Phase, RevealedEntry, RoomView};
 use crate::{AssetHash, AssetRef, Error, GameId, Participant, ParticipantId, ProjectId, Result};
 
 pub const GALLERY_SCHEMA: u16 = 1;
-pub const MAX_GALLERY_OBJECTS: usize = 16_384;
+pub const MAX_GALLERY_OBJECTS: usize = 65_536;
 pub const MAX_GALLERY_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_GALLERY_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
@@ -135,7 +135,7 @@ impl GalleryManifest {
         if !(1..=24).contains(&self.fps) {
             return Err(Error::Invalid("gallery frame rate"));
         }
-        if self.notes.len() > 36 || self.notes.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>().len() != self.notes.len() {
+        if self.notes.len() > crate::MAX_ASSIGNMENTS || self.notes.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>().len() != self.notes.len() {
             return Err(Error::Limit("gallery notes"));
         }
         for (id, note) in &self.notes {
@@ -147,7 +147,11 @@ impl GalleryManifest {
         }
         if let Some(source) = &self.provenance {
             validate_authors(&source.authors)?;
-            if source.source_entry == self.id || source.source_revision == 0 || source.chain >= 3 || source.frame.is_some_and(|frame| frame >= 12) {
+            if source.source_entry == self.id
+                || source.source_revision == 0
+                || usize::from(source.chain) >= crate::MAX_PLAYERS
+                || source.frame.is_some_and(|frame| frame >= crate::MAX_ANIMATION_ROUNDS)
+            {
                 return Err(Error::Invalid("remix provenance"));
             }
         }
@@ -165,7 +169,7 @@ impl GalleryManifest {
                 let game = self.game().ok_or(Error::Invalid("empty gallery game"))?;
                 let mut assignments = BTreeSet::new();
                 let mut projects = BTreeSet::new();
-                let mut chain_heights = [0u32; 3];
+                let mut chain_heights = [0u32; crate::MAX_PLAYERS];
                 for entry in &room.reveal {
                     let extent = entry.resolved_extent(room.mode)?;
                     let assignment = match entry {
@@ -267,7 +271,7 @@ impl GalleryManifest {
 }
 
 fn validate_authors(authors: &[Participant]) -> Result<()> {
-    if authors.len() > 3 || authors.iter().map(|author| author.id).collect::<BTreeSet<_>>().len() != authors.len() {
+    if authors.len() > crate::MAX_PLAYERS || authors.iter().map(|author| author.id).collect::<BTreeSet<_>>().len() != authors.len() {
         return Err(Error::Limit("gallery authors"));
     }
     for author in authors {
@@ -341,6 +345,7 @@ impl GalleryBundle {
                             note: String::new(),
                             seam: None,
                             extent: *extent,
+                            guide: None,
                         };
                         let replay = ReplayArtifact::decode(self.object(manifest)?, &submission)?;
                         self.validate_replay_objects(&replay)?;

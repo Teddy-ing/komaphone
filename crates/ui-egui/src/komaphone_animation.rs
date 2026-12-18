@@ -3,9 +3,17 @@
 use crate::{canvas::ViewXform, theme::Tokens};
 use egui::{TextureId, Vec2};
 use photocraft_engine::party::room::{Reference, RevealedEntry, RoomView};
-use photocraft_engine::party::{AssetHash, GameId, ParticipantId};
+use photocraft_engine::party::{GameId, MAX_ANIMATION_ROUNDS, MAX_PLAYERS, ParticipantId};
 use photocraft_engine::rooms::animation::{previous_reference, reveal_chain};
 use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_guide_opacity() -> f32 {
+    0.45
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,6 +21,10 @@ pub struct AnimationUi {
     pub reference_visible: bool,
     pub onion_skin: bool,
     pub onion_opacity: f32,
+    #[serde(default = "default_true")]
+    pub guide_overlay: bool,
+    #[serde(default = "default_guide_opacity")]
+    pub guide_opacity: f32,
     pub chain: u8,
     pub frame: usize,
     pub playing: bool,
@@ -32,6 +44,8 @@ impl Default for AnimationUi {
             reference_visible: true,
             onion_skin: false,
             onion_opacity: 0.3,
+            guide_overlay: true,
+            guide_opacity: default_guide_opacity(),
             chain: 0,
             frame: 0,
             playing: false,
@@ -48,6 +62,7 @@ impl Default for AnimationUi {
 impl AnimationUi {
     fn sanitize(&mut self) {
         self.onion_opacity = if self.onion_opacity.is_finite() { self.onion_opacity.clamp(0.0, 1.0) } else { 0.3 };
+        self.guide_opacity = if self.guide_opacity.is_finite() { self.guide_opacity.clamp(0.0, 1.0) } else { default_guide_opacity() };
         self.fps = self.fps.clamp(1, 24);
     }
 
@@ -55,7 +70,7 @@ impl AnimationUi {
     /// first paint establishes a fresh clock instead of skipping unseen frames.
     pub fn advance(&mut self, now: f64, frame_count: usize) {
         self.sanitize();
-        if frame_count == 0 || frame_count > 12 || !now.is_finite() {
+        if frame_count == 0 || frame_count > usize::from(MAX_ANIMATION_ROUNDS) || !now.is_finite() {
             self.playing = false;
             self.clock = None;
             self.fraction = 0.0;
@@ -110,6 +125,17 @@ fn picture(ui: &mut egui::Ui, texture: (TextureId, Vec2), max_height: f32) {
     ui.add(egui::Image::new((id, size * scale)));
 }
 
+fn labeled_opacity_slider(ui: &mut egui::Ui, label: &str, value: &mut f32) -> egui::Response {
+    let label_resp = ui.label(label);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 52.0).clamp(64.0, 180.0);
+        let slider = ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(false)).labelled_by(label_resp.id);
+        let _spin = ui.add(egui::DragValue::new(value).range(0.0..=1.0).speed(0.01).max_decimals(2)).labelled_by(label_resp.id);
+        slider
+    })
+    .inner
+}
+
 /// Renders the previous frame beside the editable canvas when hosted in a side
 /// panel. Returns an explicit copy request for the engine command seam.
 pub fn reference(
@@ -118,18 +144,21 @@ pub fn reference(
     room: &RoomView,
     actor: ParticipantId,
     texture: Option<(TextureId, Vec2)>,
+    incoming_guide: Option<(TextureId, Vec2)>,
     can_copy: bool,
 ) -> bool {
     state.sanitize();
     let reference = match previous_reference(room, actor) {
         Ok(reference) => reference,
         Err(error) => {
+            crate::komaphone_workspace::forget_rects(ui.ctx(), ["komaphone.animation.guideOverlay", "komaphone.animation.guideOpacity"]);
             ui.label(error.to_string());
             return false;
         }
     };
     ui.strong("Previous frame");
-    let Some((_, note)) = reference else {
+    let Some((_, note, guide_ref)) = reference else {
+        crate::komaphone_workspace::forget_rects(ui.ctx(), ["komaphone.animation.guideOverlay", "komaphone.animation.guideOpacity"]);
         if matches!(room.assignment.as_ref().and_then(|a| a.reference.as_ref()), Some(Reference::Missing)) {
             ui.label("The previous frame is missing. Continue with your own idea.");
         } else {
@@ -149,33 +178,54 @@ pub fn reference(
     let onion = ui.checkbox(&mut state.onion_skin, "Onion skin on canvas");
     control_rect(ui, "komaphone.animation.onion", &onion);
     if state.onion_skin {
-        let response = ui.add(egui::Slider::new(&mut state.onion_opacity, 0.0..=1.0).text("Reference opacity"));
+        let response = labeled_opacity_slider(ui, "Onion skin opacity", &mut state.onion_opacity);
         control_rect(ui, "komaphone.animation.onionOpacity", &response);
     }
     let copy = ui.add_enabled(can_copy && texture.is_some(), egui::Button::new("Copy previous frame"));
     control_rect(ui, "komaphone.animation.copyPrevious", &copy);
     copy.clone().on_hover_text("Add an independent editable copy as a new layer. The accepted previous frame stays unchanged.");
+    ui.separator();
+    ui.strong("Guide from previous artist");
+    if guide_ref.is_some() {
+        let guide_toggle = ui.checkbox(&mut state.guide_overlay, "Show guide overlay");
+        control_rect(ui, "komaphone.animation.guideOverlay", &guide_toggle);
+        if state.guide_overlay {
+            let response = labeled_opacity_slider(ui, "Guide opacity", &mut state.guide_opacity);
+            control_rect(ui, "komaphone.animation.guideOpacity", &response);
+            if incoming_guide.is_none() {
+                ui.weak("Loading guide…");
+            }
+        } else {
+            crate::komaphone_workspace::forget_rect(ui.ctx(), "komaphone.animation.guideOpacity");
+        }
+    } else {
+        crate::komaphone_workspace::forget_rects(ui.ctx(), ["komaphone.animation.guideOverlay", "komaphone.animation.guideOpacity"]);
+        ui.weak("No guide attached");
+    }
     if !note.is_empty() {
         ui.separator();
         ui.strong("Note from the previous artist");
-        ui.label(note);
+        ui.add(egui::Label::new(note).wrap());
     }
-    ui.weak("The reference and note stay outside your drawing.");
+    ui.add(egui::Label::new(egui::RichText::new("The reference, guide, and note stay outside your drawing.").weak()).wrap());
     copy.clicked()
 }
 
-fn onion_corners(xf: &ViewXform) -> [egui::Pos2; 4] {
+pub(crate) fn onion_corners(xf: &ViewXform) -> [egui::Pos2; 4] {
     [xf.to_screen(0.0, 0.0), xf.to_screen(1536.0, 0.0), xf.to_screen(1536.0, 1024.0), xf.to_screen(0.0, 1024.0)]
 }
 
-/// Paint-only overlay follows the exact document transform, including flipped or
-/// rotated views and pixel aspect. It never creates editable document data.
-pub fn onion_overlay(painter: &egui::Painter, state: &AnimationUi, xf: &ViewXform, texture: TextureId) {
+/// Paint-only full-frame overlay following the exact document transform, including
+/// flipped or rotated views and pixel aspect. Never creates editable document data.
+pub fn frame_overlay(painter: &egui::Painter, xf: &ViewXform, texture: TextureId, opacity: f32) {
     let corners = onion_corners(xf);
-    if !state.onion_skin || !state.onion_opacity.is_finite() || !corners.iter().all(|corner| corner.is_finite()) {
+    if !opacity.is_finite() || !corners.iter().all(|corner| corner.is_finite()) {
         return;
     }
-    let opacity = state.onion_opacity.clamp(0.0, 1.0);
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
     let mut mesh = egui::Mesh::with_texture(texture);
     for (pos, uv) in corners.into_iter().zip([egui::pos2(0.0, 0.0), egui::pos2(1.0, 0.0), egui::pos2(1.0, 1.0), egui::pos2(0.0, 1.0)]) {
         mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: egui::Color32::WHITE.gamma_multiply(opacity) });
@@ -185,10 +235,19 @@ pub fn onion_overlay(painter: &egui::Painter, state: &AnimationUi, xf: &ViewXfor
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Paint-only overlay follows the exact document transform, including flipped or
+/// rotated views and pixel aspect. It never creates editable document data.
+pub fn onion_overlay(painter: &egui::Painter, state: &AnimationUi, xf: &ViewXform, texture: TextureId) {
+    if !state.onion_skin {
+        return;
+    }
+    frame_overlay(painter, xf, texture, state.onion_opacity);
+}
+
 /// Reveals the finished frames of each chain with author order and independent
 /// playback controls. Returns whether the viewer explicitly enabled metadata notes;
 /// the caller may issue the separately authorized notes request when needed.
-pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut texture: impl FnMut(AssetHash) -> Option<(TextureId, Vec2)>) -> bool {
+pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, media: &mut photocraft_engine::rooms::media::RoomMedia) -> bool {
     state.sanitize();
     let game = room.reveal.first().map(|entry| match entry {
         RevealedEntry::Artwork { assignment, .. } | RevealedEntry::Missing { assignment, .. } => assignment.id.game,
@@ -206,8 +265,8 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
     let tokens = Tokens::get(ui.ctx());
     let row_right = ui.max_rect().right();
     let chain_row = ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (chain, member) in room.members.iter().enumerate().take(3) {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for (chain, member) in room.members.iter().enumerate().take(MAX_PLAYERS) {
             let selected = usize::from(state.chain) == chain;
             let response = ui.add(
                 egui::Button::new(egui::RichText::new(format!("{}’s chain", member.participant.display_name)).size(12.0).color(if selected {
@@ -229,6 +288,9 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
         }
         ui.cursor().left()
     });
+    for stale in room.members.len()..MAX_PLAYERS {
+        crate::komaphone_workspace::forget_rect(ui.ctx(), &format!("komaphone.animation.chain.{stale}"));
+    }
     let entries = match reveal_chain(room, state.chain) {
         Ok(entries) => entries,
         Err(error) => {
@@ -237,14 +299,10 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
             return false;
         }
     };
-    let frames: Vec<_> = entries
-        .iter()
-        .map(|entry| match entry {
-            RevealedEntry::Artwork { image, .. } => texture(image.hash),
-            RevealedEntry::Missing { .. } => None,
-        })
-        .collect();
-    let ready = entries.iter().zip(&frames).all(|(entry, frame)| matches!(entry, RevealedEntry::Missing { .. }) || frame.is_some());
+    let ready = entries.iter().all(|entry| match entry {
+        RevealedEntry::Artwork { image, .. } => media.has_image(image.hash) || crate::komaphone_game_view::texture(ui.ctx(), image.hash).is_some(),
+        RevealedEntry::Missing { .. } => true,
+    });
     if !ready {
         state.pause();
     }
@@ -263,11 +321,12 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
         let right_min_x = (chain_row.inner + 12.0).min(row_right);
         let right_rect =
             egui::Rect::from_min_max(egui::pos2(right_min_x, chain_row.response.rect.top()), egui::pos2(row_right, chain_row.response.rect.bottom()));
-        if right_rect.width() >= 140.0 {
+        if chain_row.response.rect.height() <= 34.0 && right_rect.width() >= 140.0 {
             ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                 ui.label(egui::RichText::new(caption).size(12.5).color(tokens.text_dim));
             });
         } else {
+            ui.add_space(2.0);
             ui.label(egui::RichText::new(caption).size(12.5).color(tokens.text_dim));
         }
     }
@@ -290,8 +349,8 @@ pub fn reveal(ui: &mut egui::Ui, state: &mut AnimationUi, room: &RoomView, mut t
 
     if let Some(entry) = entries.get(state.frame) {
         match entry {
-            RevealedEntry::Artwork { .. } => {
-                if let Some((id, size)) = frames.get(state.frame).copied().flatten() {
+            RevealedEntry::Artwork { image, .. } => {
+                if let Some((id, size)) = crate::komaphone_game_view::texture_or_decode(media, ui.ctx(), image.hash) {
                     if size.x > 0.0 && size.y > 0.0 && size.is_finite() && inner.width() > 2.0 && inner.height() > 2.0 {
                         let scale = (inner.width() / size.x).min(inner.height() / size.y).min(1.0);
                         let art_rect = egui::Rect::from_center_size(inner.center(), size * scale);
@@ -428,9 +487,22 @@ mod tests {
 
     #[test]
     fn malformed_state_and_empty_or_excessive_chains_are_bounded() {
-        let mut state = AnimationUi { frame: usize::MAX, fps: 0, playing: true, onion_opacity: f32::NAN, ..Default::default() };
+        let mut state = AnimationUi { frame: usize::MAX, fps: 0, playing: true, onion_opacity: f32::NAN, guide_opacity: f32::INFINITY, ..Default::default() };
         state.advance(1.0, 3);
-        assert_eq!((state.frame, state.fps, state.onion_opacity), (2, 1, 0.3));
+        assert_eq!((state.frame, state.fps, state.onion_opacity, state.guide_opacity), (2, 1, 0.3, 0.45));
+        assert!(AnimationUi::default().guide_overlay);
+        // Up to MAX_ANIMATION_ROUNDS (32) frames play normally; 33 stops.
+        state.pause();
+        state.frame = 0;
+        state.fps = 10;
+        state.playing = true;
+        state.advance(10.0, usize::from(MAX_ANIMATION_ROUNDS));
+        state.advance(10.5, usize::from(MAX_ANIMATION_ROUNDS));
+        assert!(state.playing);
+        assert_eq!(state.frame, 5);
+        state.advance(11.0, usize::from(MAX_ANIMATION_ROUNDS) + 1);
+        assert!(!state.playing);
+        state.playing = true;
         state.advance(f64::NAN, 3);
         assert!(!state.playing);
         state.advance(2.0, 0);

@@ -123,7 +123,12 @@ fn new_corpse_party_session(submitted: bool) -> (Session, tempfile::TempDir) {
         assignment: Some(AssignmentView {
             assignment: Assignment { id: AssignmentId { game: game_id, chain: 0, round: 1 }, player: alice.id, project },
             submitted,
-            reference: Some(Reference::Seam { image: AssetRef { hash: AssetHash::new(&"33".repeat(32)).unwrap(), bytes: 64 }, width: 1024, height: 24 }),
+            reference: Some(Reference::Seam {
+                image: AssetRef { hash: AssetHash::new(&"33".repeat(32)).unwrap(), bytes: 64 },
+                width: 1024,
+                height: 24,
+                source_height: None,
+            }),
         }),
         reveal: vec![],
     });

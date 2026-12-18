@@ -164,6 +164,7 @@ async fn submission(client: &Client, room: RoomId, index: u16, mode: Mode) -> Su
         note: format!("private note {index}"),
         seam,
         extent: Some(photocraft_party::ImageExtent { width, height }),
+        guide: None,
     }
 }
 
@@ -212,15 +213,17 @@ async fn full_two_and_three_player_games_keep_each_handoff_private_and_survive_r
                     let payload = serde_json::to_string(&view).unwrap();
                     if let Some(previous) = previous {
                         let permitted = match assignment.reference.as_ref().unwrap() {
-                            Reference::Animation { image, note } => {
+                            Reference::Animation { image, note, guide } => {
                                 assert!(matches!(mode, Mode::Animation { .. }));
                                 assert_eq!(*image, previous.image);
                                 assert_eq!(note, &previous.note);
+                                assert_eq!(*guide, None);
                                 *image
                             }
-                            Reference::Seam { image, width, height } => {
+                            Reference::Seam { image, width, height, source_height } => {
                                 assert_eq!(mode, Mode::ExquisiteCorpse);
                                 assert_eq!((*width, *height), (1024, 24));
+                                assert_eq!(*source_height, Some(512));
                                 assert_eq!(Some(*image), previous.seam);
                                 assert!(!payload.contains(&previous.note));
                                 client.rejected(Operation::Fetch { room, hash: previous.image.hash, offset: 0 }, StatusCode::FORBIDDEN).await;
@@ -349,9 +352,10 @@ async fn variable_height_corpse_http_two_and_three_players_with_disconnect_retry
                 let assigned = view.assignment.as_ref().unwrap();
                 let chain = assigned.assignment.id.chain;
                 if round > 0 {
-                    let Some(Reference::Seam { image: seam_ref, width: 1024, height: 24 }) = assigned.reference else {
+                    let Some(Reference::Seam { image: seam_ref, width: 1024, height: 24, source_height }) = assigned.reference else {
                         panic!("missing seam reference");
                     };
+                    assert_eq!(source_height, Some(expected_heights[&(chain, (round - 1) as u8)]));
                     let seam_bytes = fetch(client, room, seam_ref).await;
                     let decoded = image::load_from_memory(&seam_bytes).unwrap().into_rgba8();
                     assert_eq!(decoded.dimensions(), (1024, 24));
@@ -400,6 +404,7 @@ async fn variable_height_corpse_http_two_and_three_players_with_disconnect_retry
                     note: String::new(),
                     seam: Some(seam_asset),
                     extent: Some(ImageExtent { width: 1024, height: h }),
+                    guide: None,
                 };
                 submissions.push(sub);
             }

@@ -45,6 +45,7 @@ const DRAWING_CONTROL_IDS: &[&str] = &[
 const HOME_CONTROL_IDS: &[&str] = &[
     "home.gallery",
     "home.banner.signIn",
+    "home.removed.dismiss",
     "home.quickJoin.input",
     "home.quickJoin.submit",
     "home.room",
@@ -191,6 +192,7 @@ fn body(app: &mut PhotocraftApp, ui: &mut Ui, viewport_h: f32, tokens: &Tokens) 
             ui.spacing_mut().item_spacing.y = 0.0;
 
             signed_out_banner(app, ui, content_w, tokens);
+            removed_notice_banner(app, ui, content_w, tokens);
             hero_heading(ui, content_w, tall, tokens);
             if app.session.rooms.status.room.is_none() {
                 ui.add_space(if tall { 10.0 } else { 8.0 });
@@ -244,6 +246,43 @@ fn signed_out_banner(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, tokens: &
             });
         });
     ui.add_space(14.0);
+}
+
+fn removed_notice_banner(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, tokens: &Tokens) {
+    let Some(message) = app.session.rooms.status.removed_notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
+        forget_rect(ui.ctx(), "home.removed.dismiss");
+        return;
+    };
+    let mut dismissed = false;
+    egui::Frame::NONE
+        .fill(tokens.card)
+        .stroke(Stroke::new(1.0, tokens.danger))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width((width - 24.0).max(1.0));
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, tokens.danger);
+                ui.add_space(2.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let dismiss = secondary_button(ui, "Dismiss", tokens).on_hover_text("Dismiss removal notice");
+                    remember(ui, "home.removed.dismiss", &dismiss);
+                    if dismiss.clicked() {
+                        dismissed = true;
+                    }
+                    let text_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(vec2(text_w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&message).size(12.5).color(tokens.text)).truncate()).on_hover_text(&message);
+                    });
+                });
+            });
+        });
+    if dismissed && let Err(error) = app.run("komaphone.room.dismissRemoved", json!({})) {
+        app.ui.status = error;
+        app.ui.status_error = true;
+    }
+    ui.add_space(12.0);
 }
 
 fn hero_heading(ui: &mut Ui, content_w: f32, tall: bool, tokens: &Tokens) {
@@ -367,7 +406,8 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
                 forget_rect(ui.ctx(), "home.party.start");
                 party_in_room_actions(app, ui, inner_w, room.phase == Phase::Archived, tokens);
             } else {
-                card_heading(ui, "Party Game", "2–3 Players", None, tokens);
+                let players_badge = format!("2–{} Players", photocraft_engine::party::MAX_PLAYERS);
+                card_heading(ui, "Party Game", &players_badge, None, tokens);
                 ui.add_space(4.0);
                 card_subtitle(ui, inner_w, "Animation & Exquisite Corpse with friends.", tokens);
                 ui.add_space(10.0);
@@ -1785,5 +1825,22 @@ mod tests {
         out.textures_delta.clear();
         assert!(control_rect(&ctx, "home.party.open").is_some());
         assert!(control_rect(&ctx, "home.party.leave").is_some());
+    }
+
+    #[test]
+    fn home_removed_notice_renders_and_forgets_when_cleared() {
+        let mut app = PhotocraftApp::new(Session::new(), Default::default());
+        app.ui.komaphone.enabled = true;
+        configure_signed_in(&mut app, "Alex");
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let size = vec2(1280.0, 720.0);
+        run_home_frame(&mut app, &ctx, size, vec![]);
+        let dismiss = control_rect(&ctx, "home.removed.dismiss").expect("home removed dismiss rect");
+        assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(dismiss));
+        app.session.rooms.status.removed_notice = None;
+        run_home_frame(&mut app, &ctx, size, vec![]);
+        assert!(control_rect(&ctx, "home.removed.dismiss").is_none());
     }
 }

@@ -133,9 +133,13 @@ impl Store {
             _ => authenticated.ok_or(DomainError::Unauthorized)?,
         };
         let digest = digest(&request_bytes);
+        // `Operation::Upload` is excluded from `receipts` because `assets::upload` enforces
+        // strict byte-for-byte idempotency on `UNIQUE(room, actor, hash)`; storing one receipt
+        // per 32 KiB chunk would exhaust `MAX_RECEIPTS` during large 8-player games.
         let durable = !matches!(
             request.operation,
             Operation::Poll { .. }
+                | Operation::Upload { .. }
                 | Operation::Fetch { .. }
                 | Operation::Notes { .. }
                 | Operation::History { .. }
@@ -174,6 +178,13 @@ impl Store {
         } else {
             None
         };
+        let kicked_target = if let Operation::Apply { room, action, .. } = &request.operation
+            && let Action::Kick { participant } = action.as_ref()
+        {
+            Some((*room, *participant))
+        } else {
+            None
+        };
         tx.cache_flush()?;
         observe(SaveStage::BeforeCommit);
         tx.commit()?;
@@ -185,6 +196,11 @@ impl Store {
             }
             self.ws_hub.notify_room_revision(room_id, rev, ep);
         } else if let RpcResponse::Room { view, outcome } = &response {
+            if let Some((room_id, target)) = kicked_target {
+                self.ws_hub.invalidate_room_member(room_id, target, view.revision, view.epoch);
+                self.ws_hub.kick_room_member_with_reason(room_id, target, view.epoch, "kicked");
+                self.heartbeats.remove(&(room_id, target));
+            }
             self.ws_hub.cache_room(view);
             if matches!(request.operation, Operation::Join { .. }) || outcome.is_some_and(|o| !o.duplicate) {
                 self.ws_hub.notify_room_revision(view.id, view.revision, view.epoch);
@@ -559,7 +575,7 @@ fn dispatch(tx: &Transaction<'_>, actor: &Participant, request: &RpcRequest, now
         Operation::Fetch { room, hash, offset } => {
             let domain = load_room(tx, *room)?;
             if !domain.can_fetch(actor.id, *hash) {
-                return Err(DomainError::Unauthorized.into());
+                return Err(if domain.is_kicked(actor.id) { DomainError::Kicked } else { DomainError::Unauthorized }.into());
             }
             assets::fetch(tx, *room, *hash, *offset)
         }
@@ -581,7 +597,7 @@ fn invite(tx: &Transaction<'_>, actor: ParticipantId, id: RequestId, room: RoomI
     let (secret, duration, uses) = value;
     moderator(&load_room(tx, room)?, actor)?;
     validate_secret(secret)?;
-    if !(1000..=24 * 60 * 60 * 1000).contains(&duration) || !(1..=2).contains(&uses) {
+    if !(1000..=24 * 60 * 60 * 1000).contains(&duration) || !(1..=(photocraft_party::MAX_PLAYERS as u8 - 1)).contains(&uses) {
         return Err(DomainError::Invalid("invitation bounds").into());
     }
     let count: u64 = tx.query_row("SELECT count(*) FROM invitations WHERE room=?1", [room.as_str()], |r| read_u64(r, 0))?;
@@ -612,6 +628,10 @@ fn join(tx: &Transaction<'_>, actor: &Participant, id: RoomId, secret: &str, now
     if revoked || remaining == 0 || now >= expiry {
         return Err(DomainError::Unauthorized.into());
     }
+    let invite_id = RequestId::new(&invite).map_err(|_| Error::Storage)?;
+    if room.is_invite_blocked_for(actor.id, invite_id) {
+        return Err(DomainError::Kicked.into());
+    }
     let outcome = room.apply(actor.id, room.revision(), now, Action::Join { participant: actor.clone() })?;
     tx.execute("UPDATE invitations SET remaining=remaining-1 WHERE id=?1", [invite])?;
     save_room(tx, &room)?;
@@ -622,15 +642,28 @@ fn apply(tx: &Transaction<'_>, actor: ParticipantId, id: RoomId, expected: u64, 
         return Err(DomainError::Unauthorized.into());
     }
     let mut room = load_room(tx, id)?;
+    if room.is_kicked(actor) {
+        return Err(DomainError::Kicked.into());
+    }
     if let Action::Start { game, projects } = action {
         check_archived_ids(tx, id, *game, projects)?;
     }
     let before = room.clone();
     let outcome = room.apply(actor, expected, now, action.clone())?;
-    if !outcome.duplicate
-        && let Action::Submit { submission, .. } = action
-    {
-        assets::validate_submission(tx, &before, submission)?;
+    if !outcome.duplicate {
+        match action {
+            Action::Submit { submission, .. } => assets::validate_submission(tx, &before, submission)?,
+            Action::Kick { participant } => {
+                let live_ids = active_invitation_ids(tx, id, now)?;
+                room.prune_kicked_invites(&live_ids);
+                room.record_kicked_invites(*participant, &live_ids)?;
+            }
+            Action::NextGame => {
+                let live_ids = active_invitation_ids(tx, id, now)?;
+                room.prune_kicked_invites(&live_ids);
+            }
+            _ => {}
+        }
     }
     if matches!(action, Action::NextGame) {
         let count: u64 = tx.query_row("SELECT count(*) FROM archives WHERE room=?1", [id.as_str()], |r| read_u64(r, 0))?;
@@ -647,6 +680,18 @@ fn apply(tx: &Transaction<'_>, actor: ParticipantId, id: RoomId, expected: u64, 
         return Ok(RpcResponse::Disconnected);
     }
     room_response(&room, actor, Some(outcome))
+}
+fn active_invitation_ids(tx: &Transaction<'_>, room: RoomId, now: u64) -> Result<Vec<RequestId>> {
+    let mut query = tx.prepare("SELECT substr(id,1,33) FROM invitations WHERE room=?1 AND revoked=0 AND remaining>0 AND expires>?2 ORDER BY id LIMIT 129")?;
+    let rows = query.query_map(params![room.as_str(), sql_int(now)?], |r| r.get::<_, String>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        if ids.len() >= photocraft_party::MAX_BLOCKED_INVITES_PER_MEMBER {
+            return Err(DomainError::Limit("invitations").into());
+        }
+        ids.push(RequestId::new(&row?).map_err(|_| Error::Storage)?);
+    }
+    Ok(ids)
 }
 fn check_archived_ids(tx: &Transaction<'_>, id: RoomId, game: photocraft_party::GameId, projects: &[photocraft_party::ProjectId]) -> Result<()> {
     use photocraft_party::room::RevealedEntry;

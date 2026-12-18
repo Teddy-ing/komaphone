@@ -13,6 +13,8 @@ pub const MAX_MEDIA_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_MEDIA_DURATION_MS: u64 = 600_000;
 pub const MAX_MEDIA_AUTHORS: usize = 128;
+/// Must match `photocraft_party::MAX_PLAYERS` (`photocraft-scene` does not depend on `photocraft-party`).
+pub const MAX_GALLERY_CHAIN: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetHash([u8; 64]);
@@ -134,7 +136,7 @@ impl Provenance {
             }
         }
         if let MediaSource::Gallery { chain, frame, .. } = &self.source
-            && (*chain >= 3 || frame.is_some_and(|n| usize::from(n) >= MAX_MEDIA_FRAMES))
+            && (*chain >= MAX_GALLERY_CHAIN || frame.is_some_and(|n| usize::from(n) >= MAX_MEDIA_FRAMES))
         {
             return Err(Error::Invalid("gallery source chain or still frame"));
         }
@@ -222,4 +224,25 @@ pub struct SharedMedia {
     pub visible: bool,
     pub created_revision: u64,
     pub changed_revision: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_provenance_accepts_chains_below_max_gallery_chain_only() {
+        assert_eq!(MAX_GALLERY_CHAIN, 8);
+        let id = "00000000000000000000000000000001";
+        let make = |chain| Provenance {
+            source: MediaSource::Gallery { entry: SourceId::new(id).unwrap(), room: None, game: None, chain, frame: Some(0) },
+            source_revision: 1,
+            artifact_hash: AssetHash::new(&"a".repeat(64)).unwrap(),
+            authors: vec![Credit { profile: OwnerId::new(id).unwrap(), label: "Artist".into() }],
+        };
+        for chain in 0..MAX_GALLERY_CHAIN {
+            assert!(make(chain).validate().is_ok(), "chain {chain} should be valid");
+        }
+        assert!(make(MAX_GALLERY_CHAIN).validate().is_err());
+    }
 }

@@ -463,6 +463,7 @@ fn transfer_freeze_is_prepended_once_and_survives_client_restart() {
         note: String::new(),
         seam: None,
         extent: None,
+        guide: None,
     };
     store.update_poll(view.clone()).unwrap();
     let pin = photocraft_room_client::FreezePin { room: view.id, epoch: view.epoch, assignment: assigned.id, project: assigned.project, revision: 2 };

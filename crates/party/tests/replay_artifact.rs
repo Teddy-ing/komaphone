@@ -53,6 +53,7 @@ fn fixture() -> (ReplayArtifact, Submission) {
         note: String::new(),
         seam: None,
         extent: None,
+        guide: None,
     };
     (artifact, submission)
 }

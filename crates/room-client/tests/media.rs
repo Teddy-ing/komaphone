@@ -69,7 +69,7 @@ fn reveal(round: u8, image: AssetRef) -> RevealedEntry {
 #[test]
 fn active_corpse_requests_only_its_locked_derivative_never_reveal_or_replay_assets() {
     let mut view = view(Mode::ExquisiteCorpse);
-    view.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24 });
+    view.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24, source_height: None });
     view.reveal = vec![reveal(0, asset(10)), reveal(1, asset(11))];
     assert_eq!(media::images(&view, actor(1)), vec![asset(1)]);
     view.phase = Phase::Transfer;
@@ -82,32 +82,32 @@ fn active_corpse_requests_only_its_locked_derivative_never_reveal_or_replay_asse
 fn crossed_mode_full_segment_wrong_strip_and_stale_assignment_are_never_requested() {
     let mut corpse = view(Mode::ExquisiteCorpse);
     for reference in [
-        Reference::Animation { image: asset(1), note: "full hidden segment".into() },
-        Reference::Seam { image: asset(1), width: 1024, height: 512 },
-        Reference::Seam { image: asset(1), width: 1023, height: 24 },
+        Reference::Animation { image: asset(1), note: "full hidden segment".into(), guide: None },
+        Reference::Seam { image: asset(1), width: 1024, height: 512, source_height: None },
+        Reference::Seam { image: asset(1), width: 1023, height: 24, source_height: None },
     ] {
         corpse.assignment.as_mut().unwrap().reference = Some(reference);
         assert!(media::images(&corpse, actor(1)).is_empty());
     }
-    corpse.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24 });
+    corpse.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24, source_height: None });
     corpse.assignment.as_mut().unwrap().assignment.id.round = 0;
     assert!(media::images(&corpse, actor(1)).is_empty());
     corpse.round = 0;
     assert!(media::images(&corpse, actor(1)).is_empty(), "A first round has no predecessor");
     let mut animation = view(Mode::Animation { rotations: 1 });
-    animation.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24 });
+    animation.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24, source_height: None });
     assert!(media::images(&animation, actor(1)).is_empty());
 }
 
 #[test]
 fn animation_receives_only_the_current_previous_frame_and_no_note_as_image() {
     let mut view = view(Mode::Animation { rotations: 2 });
-    view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: "Move the dot left".into() });
+    view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: "Move the dot left".into(), guide: None });
     assert_eq!(media::images(&view, actor(1)), vec![asset(2)]);
     view.assignment.as_mut().unwrap().reference = Some(Reference::Missing);
     assert!(media::images(&view, actor(1)).is_empty());
     view.phase = Phase::Lobby;
-    view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: String::new() });
+    view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: String::new(), guide: None });
     assert!(media::images(&view, actor(1)).is_empty());
 }
 
@@ -115,7 +115,7 @@ fn animation_receives_only_the_current_previous_frame_and_no_note_as_image() {
 fn reveal_unlocks_only_final_images_and_deduplicates_without_fetching_native_assets() {
     let mut view = view(Mode::Animation { rotations: 2 });
     view.phase = Phase::Reveal;
-    view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: "Old".into() });
+    view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: "Old".into(), guide: None });
     view.reveal = vec![reveal(0, asset(10)), reveal(1, asset(11)), reveal(2, asset(10))];
     assert_eq!(media::images(&view, actor(1)), vec![asset(10), asset(11)]);
     view.phase = Phase::Archived;
@@ -127,7 +127,7 @@ fn reveal_unlocks_only_final_images_and_deduplicates_without_fetching_native_ass
 fn zero_and_oversized_images_are_rejected_before_any_download_allocation() {
     let mut view = view(Mode::Animation { rotations: 2 });
     for bytes in [0, media::MAX_IMAGE_BYTES + 1, u64::MAX] {
-        view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: AssetRef { bytes, ..asset(2) }, note: String::new() });
+        view.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: AssetRef { bytes, ..asset(2) }, note: String::new(), guide: None });
         assert!(media::images(&view, actor(1)).is_empty());
     }
 }
@@ -143,11 +143,38 @@ fn malformed_reveal_never_promotes_foreign_games_authors_or_assignment_coordinat
             match variant {
                 0 => assignment.id.game = GameId::new(&format!("{:032x}", 9)).unwrap(),
                 1 => assignment.player = actor(3),
-                2 => assignment.id.chain = 9,
-                3 => assignment.id.round = 12,
+                2 => assignment.id.chain = photocraft_party::MAX_PLAYERS as u8 + 1,
+                3 => assignment.id.round = photocraft_party::MAX_ANIMATION_ROUNDS,
                 _ => assignment.id = assigned(0).id,
             }
         }
         assert!(media::images(&view, actor(1)).is_empty(), "Malformed reveal variant {variant}");
+    }
+}
+
+#[test]
+fn animation_guide_and_corpse_source_height_validation_in_media_images() {
+    let mut anim = view(Mode::Animation { rotations: 2 });
+    anim.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: String::new(), guide: Some(asset(3)) });
+    assert_eq!(media::images(&anim, actor(1)), vec![asset(2), asset(3)]);
+
+    // Oversized or zero-byte guide is skipped without blocking image.
+    for bad in [0, photocraft_party::MAX_GUIDE_BYTES + 1] {
+        anim.assignment.as_mut().unwrap().reference =
+            Some(Reference::Animation { image: asset(2), note: String::new(), guide: Some(AssetRef { bytes: bad, ..asset(3) }) });
+        assert_eq!(media::images(&anim, actor(1)), vec![asset(2)]);
+    }
+
+    // In Reveal, incoming assignment guide is NOT requested.
+    anim.phase = Phase::Reveal;
+    anim.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(2), note: String::new(), guide: Some(asset(3)) });
+    assert!(media::images(&anim, actor(1)).is_empty());
+
+    let mut corpse = view(Mode::ExquisiteCorpse);
+    corpse.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24, source_height: Some(768) });
+    assert_eq!(media::images(&corpse, actor(1)), vec![asset(1)]);
+    for bad_h in [0, 127, 2049] {
+        corpse.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24, source_height: Some(bad_h) });
+        assert!(media::images(&corpse, actor(1)).is_empty(), "accepted invalid source_height {bad_h}");
     }
 }

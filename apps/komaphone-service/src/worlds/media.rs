@@ -80,8 +80,8 @@ fn validate_source(stored: &StoredSource) -> Result<()> {
         MediaSource::Gallery { entry: source.room, room: Some(source.room), game: Some(source.game), chain: source.chain, frame: source.frame };
     let artifact = digest(&serde_json::to_vec(&(source, provenance.source_revision, &prepared.frames, prepared.looping, &provenance.authors))?);
     if !(1..=24).contains(&source.fps)
-        || source.chain >= 3
-        || source.frame.is_some_and(|n| n >= 12)
+        || source.chain >= photocraft_party::MAX_PLAYERS as u8
+        || source.frame.is_some_and(|n| n >= u16::from(photocraft_party::MAX_ANIMATION_ROUNDS))
         || provenance.source != expected_source
         || provenance.artifact_hash.as_str() != artifact
         || (source.frame.is_some() && (prepared.frames.len() != 1 || prepared.looping))

@@ -1,5 +1,5 @@
 //! Local party presentation commands share authorization with the native UI.
-use crate::cmd::komaphone_params::fields;
+use crate::cmd::komaphone_params::{empty, fields};
 use crate::commands::{CommandSpec, always};
 use crate::{EngineError, Result, Session};
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ fn copy(session: &mut Session, params: &Value) -> Result<Value> {
     fields(params, &[], "game")?;
     let room = session.rooms.status.room.as_ref().ok_or_else(|| EngineError::Other("No room".into()))?;
     let actor = session.rooms.status.profile.as_ref().ok_or_else(|| EngineError::Other("No profile".into()))?.id;
-    let (asset, _) = crate::rooms::animation::previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
+    let (asset, _, _) = crate::rooms::animation::previous_reference(room, actor)?.ok_or_else(|| EngineError::Other("No previous frame".into()))?;
     let bytes = session.rooms.media.png(asset.hash).ok_or_else(|| EngineError::Other("The previous frame is still loading; retry when visible".into()))?;
     let layer = crate::rooms::animation::copy_previous_frame(session, &bytes)?;
     Ok(json!({"layer":layer.0}))
@@ -113,6 +113,27 @@ fn notes(session: &mut Session, params: &Value) -> Result<Value> {
         Err(EngineError::Other("Private rooms require the native app".into()))
     }
 }
+fn set_guide_mode(session: &mut Session, params: &Value) -> Result<Value> {
+    fields(params, &["enabled"], "game")?;
+    let enabled = match params.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err(EngineError::Other("enabled must be true or false".into())),
+    };
+    let editing = session.set_animation_guide_mode(enabled)?;
+    Ok(json!({"editing": editing, "visible": session.animation_guide_visible()}))
+}
+fn set_guide_visible(session: &mut Session, params: &Value) -> Result<Value> {
+    fields(params, &["visible"], "game")?;
+    let visible = params.get("visible").and_then(Value::as_bool).ok_or_else(|| EngineError::Other("visible must be true or false".into()))?;
+    let visible = session.set_animation_guide_visible(visible)?;
+    Ok(json!({"visible": visible, "editing": session.animation_guide_editing()}))
+}
+fn clear_guide(session: &mut Session, params: &Value) -> Result<Value> {
+    empty(params, "game")?;
+    let cleared = session.clear_animation_guide()?;
+    Ok(json!({"cleared": cleared}))
+}
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -124,6 +145,58 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: crate::rooms::animation::can_copy_previous,
             run: copy,
             journal: true,
+        },
+        CommandSpec {
+            id: "komaphone.animation.setGuideMode",
+            label: "Toggle Animation guide layer editing",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"enabled":bool?}"#,
+            enabled: |s| {
+                if s.animation_guide_editing() || s.animation_guide_eligible() {
+                    Ok(())
+                } else if s.animation_guide_is_final_round() {
+                    Err("Guide layer is unavailable on the final Animation round".into())
+                } else {
+                    Err("Guide layer is available during an active Animation drawing round".into())
+                }
+            },
+            run: set_guide_mode,
+            journal: false,
+        },
+        CommandSpec {
+            id: "komaphone.animation.setGuideVisible",
+            label: "Show or hide Animation guide layer",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"visible":bool}"#,
+            enabled: |s| {
+                if s.animation_guide_doc().is_some() || s.animation_guide_eligible() {
+                    Ok(())
+                } else {
+                    Err("Guide layer is available during an active Animation drawing round".into())
+                }
+            },
+            run: set_guide_visible,
+            journal: false,
+        },
+        CommandSpec {
+            id: "komaphone.animation.clearGuide",
+            label: "Clear Animation guide layer",
+            menu: &[],
+            shortcut: None,
+            params: "{}",
+            enabled: |s| {
+                if s.animation_guide_eligible() && s.animation_guide_has_content() {
+                    Ok(())
+                } else if !s.animation_guide_eligible() {
+                    Err("Guide layer is available during an active Animation drawing round".into())
+                } else {
+                    Err("Guide layer is already empty".into())
+                }
+            },
+            run: clear_guide,
+            journal: false,
         },
         CommandSpec {
             id: "komaphone.corpse.setSegmentHeight",
@@ -186,7 +259,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .map(|(room, actor)| photocraft_room_client::media::images(room, actor.id))
                     .unwrap_or_default();
                 Ok(
-                    json!({"allowed":allowed,"cached":session.rooms.media.images.keys().collect::<Vec<_>>(),"error":session.rooms.media.error,"notes":session.rooms.media.notes}),
+                    json!({"allowed":allowed,"cached":session.rooms.media.cached_hashes().collect::<Vec<_>>(),"error":session.rooms.media.error,"notes":session.rooms.media.notes}),
                 )
             },
         },

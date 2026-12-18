@@ -1,6 +1,6 @@
 //! Stable room commands shared by native UI and control automation. None enters Actions,
 //! the drawing journal or replay: invitation capabilities must never be recorded there.
-use crate::cmd::komaphone_params::{fields, text, u64_range};
+use crate::cmd::komaphone_params::{empty, fields, text, u64_range};
 use crate::commands::{CommandSpec, always};
 use crate::{EngineError, Result, Session};
 use photocraft_party::room::{Action, Phase, RoomView};
@@ -158,7 +158,9 @@ fn invite(session: &mut Session, params: &Value) -> Result<Value> {
     fields(params, &["expires_in_ms", "uses"], "room")?;
     let expires_in_ms =
         u64_range(params, "expires_in_ms", 1_000..=86_400_000, false, "Invitation lifetime must be 1 second through 24 hours")?.unwrap_or(3_600_000);
-    let uses = u64_range(params, "uses", 1..=2, false, "Invitation must allow one or two friends")?.unwrap_or(2) as u8;
+    let max_uses = photocraft_party::MAX_PLAYERS.saturating_sub(1) as u64;
+    let err_msg = format!("Invitation must allow 1 to {max_uses} friends");
+    let uses = u64_range(params, "uses", 1..=max_uses, false, &err_msg)?.unwrap_or(max_uses) as u8;
     #[cfg(not(target_arch = "wasm32"))]
     {
         request(session, photocraft_room_client::ClientCommand::Invite { expires_in_ms, uses })
@@ -267,7 +269,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec("komaphone.room.connect", "Connect to private service", r#"{"endpoint":string,"display_name":string}"#, connect),
         spec("komaphone.room.create", "Create private room", r#"{"mode":{"kind":"animation","rotations":2},"timer_ms":null}"#, create),
         spec("komaphone.room.join", "Join private room", r#"{"room":id,"invitation":secret}"#, join),
-        spec("komaphone.room.invite", "Create invitation", r#"{"expires_in_ms":3600000,"uses":2}"#, invite),
+        spec("komaphone.room.invite", "Create invitation", r#"{"expires_in_ms":3600000,"uses":7}"#, invite),
         spec("komaphone.room.invitation", "Copy private invitation", "{}", invitation),
         spec("komaphone.room.revoke", "Revoke invitation", r#"{"invitation_id":id}"#, revoke),
         spec("komaphone.room.start", "Start game", "{}", start),
@@ -311,6 +313,20 @@ pub fn specs() -> Vec<CommandSpec> {
             let participant = ParticipantId::new(text(p, "participant", 32)?).map_err(|e| EngineError::Other(e.to_string()))?;
             action(s, Action::Skip { participant, reason: text(p, "reason", 256)?.into() })
         }),
+        spec("komaphone.room.kick", "Remove player from room", r#"{"participant":id}"#, |s, p| {
+            fields(p, &["participant"], "room")?;
+            let participant = ParticipantId::new(text(p, "participant", 32)?).map_err(|e| EngineError::Other(e.to_string()))?;
+            if s.rooms.status.profile.as_ref().map(|profile| profile.id) == Some(participant) {
+                return Err(EngineError::Other("You cannot remove yourself; use Leave room instead".into()));
+            }
+            if let Some(view) = s.rooms.status.room.as_ref()
+                && view.phase != Phase::Lobby
+                && view.members.iter().any(|m| m.participant.id == participant)
+            {
+                return Err(EngineError::Other("Only waiting participants can be removed during an active game".into()));
+            }
+            action(s, Action::Kick { participant })
+        }),
         spec("komaphone.room.end", "End incomplete game", r#"{"reason":string}"#, |s, p| {
             fields(p, &["reason"], "room")?;
             action(s, Action::End { reason: text(p, "reason", 256)?.into() })
@@ -322,6 +338,18 @@ pub fn specs() -> Vec<CommandSpec> {
             fields(p, &[], "room")?;
             s.rooms.clear_submission_error();
             Ok(json!({"cleared":true}))
+        }),
+        spec("komaphone.room.dismissRemoved", "Dismiss removal notice", "{}", |s, p| {
+            empty(p, "room")?;
+            let had_notice = s.rooms.status.removed_notice.take().is_some();
+            if s.rooms.status.notice.as_deref() == Some("You were removed by the host") {
+                s.rooms.status.notice = None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if s.rooms.available() && had_notice {
+                let _ = s.room_request(photocraft_room_client::ClientCommand::DismissRemovedNotice)?;
+            }
+            Ok(json!({"cleared":had_notice}))
         }),
     ];
     specs.push(CommandSpec {
@@ -340,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
     });
     for command in &mut specs {
         command.enabled = match command.id {
-            "komaphone.room.status" => always,
+            "komaphone.room.status" | "komaphone.room.dismissRemoved" => always,
             "komaphone.room.dismissError" => |s| {
                 if s.rooms.submission_error().is_some() { Ok(()) } else { Err("No submission notice to dismiss".into()) }
             },
@@ -350,8 +378,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "komaphone.room.start" => |s| {
                 lobby_host(s)?;
                 let room = moderator(s)?;
-                if room.members.len() < 2 || room.members.iter().any(|m| !m.ready || !m.connected) {
-                    return Err("Two or three connected players must be ready".into());
+                if !(2..=photocraft_party::MAX_PLAYERS).contains(&room.members.len()) || room.members.iter().any(|m| !m.ready || !m.connected) {
+                    return Err(format!("2–{} connected players must be ready", photocraft_party::MAX_PLAYERS));
                 }
                 Ok(())
             },
@@ -387,6 +415,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 let room = member(s)?;
                 if room.members.iter().any(|m| m.participant.id == room.moderator && m.connected) {
                     return Err("The moderator is still connected".into());
+                }
+                Ok(())
+            },
+            "komaphone.room.kick" => |s| {
+                let room = moderator(s)?;
+                let actor = s.rooms.status.profile.as_ref().map(|p| p.id);
+                if !room.members.iter().any(|m| Some(m.participant.id) == actor && m.connected) {
+                    return Err("Only a connected moderator can remove players".into());
+                }
+                let has_target = if room.phase == Phase::Lobby {
+                    room.members.iter().any(|m| Some(m.participant.id) != actor) || !room.waiting.is_empty()
+                } else {
+                    !room.waiting.is_empty()
+                };
+                if !has_target {
+                    return Err(if room.phase == Phase::Lobby {
+                        "No other participant to remove".into()
+                    } else {
+                        "Only waiting participants can be removed during an active game".into()
+                    });
                 }
                 Ok(())
             },
@@ -426,5 +474,93 @@ mod tests {
         assert!(session.journal.is_empty());
         assert_eq!(session.execute("komaphone.room.status", json!({})).unwrap()["available"], false);
         assert!(!serde_json::to_string(&session.rooms.status).unwrap().contains(&"b".repeat(64)));
+    }
+
+    #[test]
+    fn max_gallery_chain_matches_party_max_players() {
+        assert_eq!(usize::from(photocraft_scene::shared::media::MAX_GALLERY_CHAIN), photocraft_party::MAX_PLAYERS);
+    }
+
+    #[test]
+    fn kick_dismiss_removed_and_invite_uses_enforce_batch6_rules() {
+        use photocraft_party::room::{MemberView, RoomView};
+        use photocraft_party::{DeviceId, Participant};
+
+        let person = |n: u8| Participant {
+            id: ParticipantId::new(&format!("{n:032x}")).unwrap(),
+            device: DeviceId::new(&format!("{:032x}", n + 100)).unwrap(),
+            display_name: format!("Player {n}"),
+        };
+        let host = person(1);
+        let guest = person(2);
+        let waiter = person(3);
+
+        let mut session = Session::new();
+        // dismissRemoved is a safe no-op even when unconfigured or without a notice.
+        assert_eq!(session.execute("komaphone.room.dismissRemoved", json!({})).unwrap()["cleared"], false);
+        assert!(session.execute("komaphone.room.dismissRemoved", json!({"extra": 1})).is_err());
+
+        session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        session.rooms.status.notice = Some("You were removed by the host".into());
+        assert_eq!(session.execute("komaphone.room.dismissRemoved", json!({})).unwrap()["cleared"], true);
+        assert!(session.rooms.status.removed_notice.is_none());
+        assert!(session.rooms.status.notice.is_none());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            session.enable_rooms(dir.path().join("rooms.sqlite3"), Default::default()).unwrap();
+            session.rooms.status.paired = true;
+            session.rooms.status.connected = true;
+            session.rooms.status.profile = Some(host.clone());
+            session.rooms.status.room = Some(RoomView {
+                id: RoomId::new(&"1".repeat(32)).unwrap(),
+                revision: 1,
+                epoch: 0,
+                phase: Phase::Lobby,
+                round: 0,
+                mode: Mode::ExquisiteCorpse,
+                timer_ms: None,
+                moderator: host.id,
+                members: vec![MemberView { participant: host.clone(), connected: true, ready: false }],
+                waiting: vec![],
+                paused: None,
+                deadline_ms: None,
+                assignment: None,
+                reveal: vec![],
+            });
+            // Solo host cannot kick anyone.
+            assert!(!session.is_enabled("komaphone.room.kick"));
+            // Invite allows up to MAX_PLAYERS - 1 (7), rejects 8 and 0.
+            assert!(session.execute("komaphone.room.invite", json!({"uses": 8})).is_err());
+            assert!(session.execute("komaphone.room.invite", json!({"uses": 0})).is_err());
+
+            // Add guest -> kick enabled; self-kick rejected; bad params rejected.
+            session.rooms.status.room.as_mut().unwrap().members.push(MemberView { participant: guest.clone(), connected: true, ready: false });
+            assert!(session.is_enabled("komaphone.room.kick"));
+            assert!(session.execute("komaphone.room.kick", json!({"participant": host.id.as_str()})).is_err());
+            assert!(session.execute("komaphone.room.kick", json!({"participant": "not-hex"})).is_err());
+            assert!(session.execute("komaphone.room.kick", json!({})).is_err());
+
+            // Non-host cannot kick.
+            session.rooms.status.profile = Some(guest.clone());
+            assert!(!session.is_enabled("komaphone.room.kick"));
+            session.rooms.status.profile = Some(host.clone());
+
+            // Disconnected host cannot kick.
+            session.rooms.status.room.as_mut().unwrap().members[0].connected = false;
+            assert!(!session.is_enabled("komaphone.room.kick"));
+            session.rooms.status.room.as_mut().unwrap().members[0].connected = true;
+
+            // Mid-round: disabled without waiting users, enabled when a waiting user is present.
+            session.rooms.status.room.as_mut().unwrap().phase = Phase::Drawing;
+            assert!(!session.is_enabled("komaphone.room.kick"));
+            session.rooms.status.room.as_mut().unwrap().waiting.push(MemberView { participant: waiter.clone(), connected: true, ready: false });
+            assert!(session.is_enabled("komaphone.room.kick"));
+            // Valid kick queues cleanly (and does not enter journal).
+            session.rooms.status.room.as_mut().unwrap().phase = Phase::Lobby;
+            assert_eq!(session.execute("komaphone.room.kick", json!({"participant": guest.id.as_str()})).unwrap()["queued"], true);
+            assert!(session.journal.is_empty());
+        }
     }
 }

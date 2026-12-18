@@ -7,6 +7,7 @@ pub mod animation;
 pub mod corpse;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drafts;
+pub(crate) mod guide;
 pub mod media;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,7 +184,14 @@ impl Session {
                     }
                 }
                 Some(Ok(photocraft_room_client::ClientEvent::Status { handled_sequence, status })) => {
+                    let previous_room = self.rooms.status.room.as_ref().map(|r| r.id);
                     let changed = self.rooms.accept_status(handled_sequence, *status);
+                    if previous_room.is_some() && self.rooms.status.room.is_none() && self.gallery.remote_room == previous_room {
+                        self.gallery.remote.clear();
+                        self.gallery.remote_room = None;
+                        self.gallery.remote_cursor = None;
+                    }
+                    self.sync_animation_guide_after_room_change();
                     if changed
                         && self.worlds.available()
                         && let Some(worker) = &self.rooms.worker
@@ -202,7 +210,7 @@ impl Session {
                 Some(Ok(photocraft_room_client::ClientEvent::Image { room, asset, bytes })) => {
                     if let Err(error) = self.rooms.media.accept(&self.rooms.status, room, asset, bytes) {
                         self.rooms.media.error = Some(error.to_string());
-                    } else if self.rooms.media.images.contains_key(&asset.hash)
+                    } else if self.rooms.media.has_image(asset.hash)
                         && let Some(worker) = &self.rooms.worker
                     {
                         let _ = worker.send(photocraft_room_client::ClientCommand::ImageAck { room, hash: asset.hash });
@@ -306,8 +314,10 @@ impl Session {
             self.rooms.status.invitation_id = None;
             self.rooms.status.error = None;
             self.rooms.status.notice = None;
+            self.rooms.status.removed_notice = None;
             self.rooms.submission_sending = None;
             self.rooms.clear_submission_error();
+            self.sync_animation_guide_after_room_change();
             if let Err(error) = self.world_access(None) {
                 self.worlds.error = Some(error.to_string());
             }

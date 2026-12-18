@@ -4,14 +4,15 @@
 use crate::komaphone_workspace::{editing_in_progress, forget_rect, forget_rects, local_save_label, open_workroom, remember};
 use crate::{
     PhotocraftApp,
-    theme::{Tokens, mix_color},
+    theme::{Tokens, contrast_ratio, mix_color},
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextFormat, TextureHandle,
     TextureId, Ui, Vec2, pos2, vec2,
 };
+use photocraft_engine::doc::DocId;
 use photocraft_engine::party::room::{PauseReason, Phase, Reference, RevealedEntry, RoomView};
-use photocraft_engine::party::{AssetHash, Mode};
+use photocraft_engine::party::{ANIMATION_HEIGHT, ANIMATION_WIDTH, AssetHash, Mode};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -22,18 +23,28 @@ const CONTROL_HEIGHT: f32 = 26.0;
 const ROUND_CUE_DURATION_SECS: f64 = 1.8;
 const ROUND_CUE_FADE_SECS: f64 = 0.4;
 const MAX_PARTY_CHIPS: usize = 3;
+const MAX_GPU_PARTY_TEXTURES: usize = 36;
 const CORPSE_HEIGHT_PRESETS: [(u32, &str, &str); 3] =
     [(256, "256", "corpse.preset.256"), (512, "512", "corpse.preset.512"), (1024, "1024", "corpse.preset.1024")];
 
 const BANNER_ONLY_CONTROL_IDS: &[&str] =
-    &["party.backToRoom", "party.banner.onion", "party.refDrawer.toggle", "corpse.preset.256", "corpse.preset.512", "corpse.preset.1024"];
+    &["party.backToRoom", "party.banner.onion", "party.banner.guide", "party.refDrawer.toggle", "corpse.preset.256", "corpse.preset.512", "corpse.preset.1024"];
 
 const CORPSE_PRESET_IDS: &[&str] = &["corpse.preset.256", "corpse.preset.512", "corpse.preset.1024"];
+
+const TOP_NOTICE_CONTROL_IDS: &[&str] = &["corpse.prevHeight.match", "corpse.prevHeight.dismiss", "party.guide.exit"];
+
+const OUTGOING_GUIDE_DRAWER_IDS: &[&str] = &["party.drawer.guide.toggle", "party.drawer.guide.visible", "komaphone.animation.clearGuide"];
 
 const DRAWER_CONTROL_IDS: &[&str] = &[
     "komaphone.animation.reference",
     "komaphone.animation.onionOpacity",
     "komaphone.animation.copyPrevious",
+    "komaphone.animation.guideOverlay",
+    "komaphone.animation.guideOpacity",
+    "party.drawer.guide.toggle",
+    "party.drawer.guide.visible",
+    "komaphone.animation.clearGuide",
     "komaphone.room.note",
     "corpse.height.input",
     "corpse.height.apply",
@@ -46,21 +57,106 @@ const DRAWER_CONTROL_IDS: &[&str] = &[
 const PARTY_CONTROL_IDS: &[&str] = &[
     "party.backToRoom",
     "party.banner.onion",
+    "party.banner.guide",
+    "party.guide.exit",
     "party.refDrawer.toggle",
     "party.refDrawer.close",
     "party.waiting.room",
     "corpse.preset.256",
     "corpse.preset.512",
     "corpse.preset.1024",
+    "corpse.prevHeight.match",
+    "corpse.prevHeight.dismiss",
     "komaphone.animation.onion",
     "komaphone.room.submit",
     "komaphone.room.openDraft",
 ];
 
 #[derive(Clone, Default)]
-struct Textures(BTreeMap<AssetHash, TextureHandle>);
+struct Textures {
+    entries: BTreeMap<AssetHash, (TextureHandle, u64)>,
+    tick: u64,
+}
+
+impl Textures {
+    fn touch(&mut self, hash: AssetHash) -> Option<(TextureId, Vec2)> {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let (handle, stamp) = self.entries.get_mut(&hash)?;
+        *stamp = tick;
+        Some((handle.id(), handle.size_vec2()))
+    }
+
+    fn insert(&mut self, hash: AssetHash, handle: TextureHandle) {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        self.entries.insert(hash, (handle, tick));
+        while self.entries.len() > MAX_GPU_PARTY_TEXTURES {
+            let Some(oldest) = self.entries.iter().filter(|(h, _)| **h != hash).min_by_key(|(_, (_, s))| *s).map(|(h, _)| *h) else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GuideTextureCache {
+    doc_id: DocId,
+    revision: Option<u64>,
+    live_key: u64,
+    texture: TextureHandle,
+}
+
+fn guide_texture_key() -> egui::Id {
+    egui::Id::unique("komaphone-guide-texture")
+}
+
+fn clear_guide_texture(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove::<GuideTextureCache>(guide_texture_key());
+    });
+}
+
+pub(crate) fn guide_surface_colors(tokens: &Tokens, base: Color32, mix_ratio: f32) -> (Color32, Color32, Color32) {
+    let fill = mix_color(base, tokens.warning, mix_ratio);
+    let fg = if contrast_ratio(tokens.text, fill) >= 4.5 {
+        tokens.text
+    } else if contrast_ratio(Color32::BLACK, fill) >= contrast_ratio(Color32::WHITE, fill) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    (fill, tokens.warning, fg)
+}
 
 pub fn sync(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    crate::canvas::clear_stale_guide_live_stroke(app);
+    if !app.ui.rooms.open {
+        app.ui.rooms.pending_kick = None;
+    }
+    let can_show_party = app.ui.komaphone.enabled && !app.ui.world.open && !app.ui.canvas.open && !app.ui.gallery.open && !app.ui.komaphone.home_open;
+    let in_party_view = can_show_party && (is_active_party_drawing(app) || has_reveal(app) || app.ui.rooms.open);
+    let has_removed = app.session.rooms.status.removed_notice.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if has_removed {
+        if !app.ui.rooms.handled_removed_notice
+            && app.session.rooms.status.room.is_none()
+            && can_show_party
+            && (app.ui.rooms.was_in_party_view || in_party_view)
+        {
+            app.ui.rooms.open = true;
+            app.ui.rooms.view_reveal = false;
+            app.ui.rooms.ref_drawer_open = false;
+            app.ui.rooms.handled_removed_notice = true;
+            app.ui.rooms.was_in_party_view = false;
+        } else if !can_show_party && app.session.rooms.status.room.is_none() {
+            app.ui.rooms.was_in_party_view = false;
+        }
+    } else {
+        app.ui.rooms.handled_removed_notice = false;
+        app.ui.rooms.was_in_party_view = app.session.rooms.status.room.is_some() && in_party_view;
+    }
+
     app.session.rooms.media.reconcile(&app.session.rooms.status);
     let reveal_game = app.session.rooms.status.room.as_ref().and_then(|room| room.reveal.first()).map(|entry| match entry {
         RevealedEntry::Artwork { assignment, .. } | RevealedEntry::Missing { assignment, .. } => assignment.id.game,
@@ -78,27 +174,51 @@ pub fn sync(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     let key = egui::Id::unique("komaphone-party-textures");
     let mut textures = ctx.data_mut(|data| data.remove_temp::<Textures>(key)).unwrap_or_default();
-    textures.0.retain(|hash, _| app.session.rooms.media.images.contains_key(hash));
+    textures.entries.retain(|hash, _| app.session.rooms.media.has_image(*hash));
     for (hash, image) in &app.session.rooms.media.images {
-        textures.0.entry(*hash).or_insert_with(|| {
-            ctx.load_texture(
+        if !textures.entries.contains_key(hash) {
+            let handle = ctx.load_texture(
                 format!("party-{}", hash.as_str()),
                 egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba),
                 egui::TextureOptions::LINEAR,
-            )
-        });
+            );
+            textures.insert(*hash, handle);
+        }
     }
     ctx.data_mut(|data| data.insert_temp(key, textures));
 }
 
 pub(crate) fn texture(ctx: &egui::Context, hash: AssetHash) -> Option<(TextureId, Vec2)> {
-    ctx.data(|data| data.get_temp::<Textures>(egui::Id::unique("komaphone-party-textures")))
-        .and_then(|textures| textures.0.get(&hash).map(|texture| (texture.id(), texture.size_vec2())))
+    let key = egui::Id::unique("komaphone-party-textures");
+    ctx.data_mut(|data| {
+        let mut textures = data.remove_temp::<Textures>(key)?;
+        let result = textures.touch(hash);
+        data.insert_temp(key, textures);
+        result
+    })
+}
+
+pub(crate) fn texture_or_decode(media: &mut photocraft_engine::rooms::media::RoomMedia, ctx: &egui::Context, hash: AssetHash) -> Option<(TextureId, Vec2)> {
+    if let Some(hit) = texture(ctx, hash) {
+        return Some(hit);
+    }
+    let image = media.decoded_image(hash)?;
+    let handle = ctx.load_texture(
+        format!("party-{}", hash.as_str()),
+        egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba),
+        egui::TextureOptions::LINEAR,
+    );
+    let result = (handle.id(), handle.size_vec2());
+    let key = egui::Id::unique("komaphone-party-textures");
+    let mut textures = ctx.data_mut(|data| data.remove_temp::<Textures>(key)).unwrap_or_default();
+    textures.insert(hash, handle);
+    ctx.data_mut(|data| data.insert_temp(key, textures));
+    Some(result)
 }
 
 pub fn cached_hashes(ctx: &egui::Context) -> Vec<AssetHash> {
     ctx.data(|data| data.get_temp::<Textures>(egui::Id::unique("komaphone-party-textures")))
-        .map(|textures| textures.0.keys().copied().collect())
+        .map(|textures| textures.entries.keys().copied().collect())
         .unwrap_or_default()
 }
 
@@ -315,7 +435,7 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
                 40.0
             };
 
-            // Left zone: Room back button, round badge, honest 2-3 player chips.
+            // Left zone: Room back button, round badge, self-first player chips with +N overflow.
             let left_end = ui
                 .horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 5.0 };
@@ -330,9 +450,33 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
                     }
                     paint_vline(ui, &tokens);
                     round_badge(ui, &tokens, &room);
-                    for member in room.members.iter().take(MAX_PARTY_CHIPS) {
+                    let mut ordered: Vec<_> = room.members.iter().filter(|m| Some(m.participant.id) == actor).collect();
+                    ordered.extend(room.members.iter().filter(|m| Some(m.participant.id) != actor));
+                    let max_visible = if compact && ordered.len() > MAX_PARTY_CHIPS { 2 } else { MAX_PARTY_CHIPS };
+                    for member in ordered.iter().take(max_visible) {
                         let is_you = Some(member.participant.id) == actor;
                         player_chip(ui, &tokens, &member.participant.display_name, is_you, member.connected, assignment.submitted, max_name_w);
+                    }
+                    let overflow = ordered.len().saturating_sub(max_visible);
+                    if overflow > 0 {
+                        let tooltip = ordered
+                            .iter()
+                            .map(|m| {
+                                let name = if Some(m.participant.id) == actor { "You" } else { m.participant.display_name.as_str() };
+                                let state = if m.connected { "Online" } else { "Offline" };
+                                format!("{name} · {state}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let label = format!("+{overflow}");
+                        let galley = ui.painter().layout_no_wrap(label, FontId::proportional(11.0), tokens.text_dim);
+                        let size = vec2(galley.size().x + 12.0, 22.0);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+                        if ui.is_rect_visible(rect) {
+                            ui.painter().rect(rect, CornerRadius::same(CHIP_RADIUS), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+                            ui.painter().galley(rect.center() - galley.size() * 0.5, galley, tokens.text_dim);
+                        }
+                        resp.on_hover_text(tooltip);
                     }
                     ui.cursor().left()
                 })
@@ -347,17 +491,24 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
             let right_start = right_ui.cursor().right();
 
             // Center zone: mode-contextual quick controls + optional countdown/pause pill.
+            let guide_label = if !compact {
+                "Reference / Guide"
+            } else if usable_w >= 1080.0 {
+                "Draw Guide"
+            } else {
+                "Guide"
+            };
             let min_center_x = (left_end + 8.0).min(right_start);
             let max_center_x = (right_start - 8.0).max(min_center_x);
             let avail_center_w = max_center_x - min_center_x;
-            let est_center_w = estimate_center_width(ui, &room, timer_pill.as_ref().map(|pill| pill.text.as_str()));
+            let est_center_w = estimate_center_width(ui, &room, guide_label, timer_pill.as_ref().map(|pill| pill.text.as_str()));
             let desired_left = (full.center().x - est_center_w * 0.5).clamp(min_center_x, (max_center_x - est_center_w).max(min_center_x));
             let center_rect = Rect::from_min_max(pos2(desired_left, full.top()), pos2((desired_left + avail_center_w).min(max_center_x), full.bottom()));
             let mut center_ui = ui.new_child(egui::UiBuilder::new().max_rect(center_rect).layout(Layout::left_to_right(Align::Center)));
             center_ui.shrink_clip_rect(center_rect);
             center_ui.spacing_mut().item_spacing.x = 4.0;
             center_ui.spacing_mut().button_padding = vec2(6.0, 3.0);
-            banner_center_controls(app, &mut center_ui, &tokens, &room, assignment.submitted, timer_pill.as_ref());
+            banner_center_controls(app, &mut center_ui, &tokens, &room, assignment.submitted, guide_label, timer_pill.as_ref());
             let actual_center_right = center_ui.cursor().left().min(max_center_x);
 
             // Draggable empty titlebar spacers (never overlapping interactive controls).
@@ -394,17 +545,30 @@ pub fn party_banner(app: &mut PhotocraftApp, ui: &mut Ui) {
         });
 }
 
-fn banner_center_controls(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens, room: &RoomView, submitted: bool, timer_pill: Option<&StatusPill>) {
+fn banner_center_controls(
+    app: &mut PhotocraftApp,
+    ui: &mut Ui,
+    tokens: &Tokens,
+    room: &RoomView,
+    submitted: bool,
+    guide_label: &str,
+    timer_pill: Option<&StatusPill>,
+) {
     match room.mode {
         Mode::Animation { .. } => {
             forget_rects(ui.ctx(), CORPSE_PRESET_IDS.iter().copied());
-            let has_prev = matches!(room.assignment.as_ref().and_then(|a| a.reference.as_ref()), Some(Reference::Animation { .. }));
+            let (has_prev, has_incoming_guide) = match room.assignment.as_ref().and_then(|a| a.reference.as_ref()) {
+                Some(Reference::Animation { guide, .. }) => (true, guide.is_some()),
+                _ => (false, false),
+            };
             let onion_tip = if has_prev {
                 "Toggle previous-frame onion skin overlay on the canvas"
             } else {
                 "Toggle previous-frame onion skin overlay (shown once a previous frame exists)"
             };
-            let onion = compact_toggle_button(ui, tokens, "Onion Skin", app.ui.rooms.animation.onion_skin, true, true).on_hover_text(onion_tip);
+            let onion =
+                compact_toggle_button(ui, tokens, "Onion Skin", app.ui.rooms.animation.onion_skin, true, Some(app.ui.rooms.animation.onion_skin), false)
+                    .on_hover_text(onion_tip);
             remember(ui, "party.banner.onion", &onion);
             if !app.ui.rooms.ref_drawer_open {
                 remember(ui, "komaphone.animation.onion", &onion);
@@ -413,15 +577,38 @@ fn banner_center_controls(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens,
                 app.ui.rooms.animation.onion_skin = !app.ui.rooms.animation.onion_skin;
             }
             ui.add_space(2.0);
-            let drawer = compact_toggle_button(ui, tokens, "Prev Frame", app.ui.rooms.ref_drawer_open, true, false)
-                .on_hover_text("Show or hide the previous submitted frame and handoff note drawer");
+            let drawer_tip = if has_incoming_guide {
+                "Show or hide the previous frame, incoming handoff guide, and note drawer"
+            } else {
+                "Show or hide the previous submitted frame and handoff note drawer"
+            };
+            let drawer = compact_toggle_button(ui, tokens, "Prev Frame", app.ui.rooms.ref_drawer_open, true, has_incoming_guide.then_some(true), false)
+                .on_hover_text(drawer_tip);
             remember(ui, "party.refDrawer.toggle", &drawer);
             if drawer.clicked() {
                 app.ui.rooms.ref_drawer_open = !app.ui.rooms.ref_drawer_open;
             }
+            ui.add_space(2.0);
+            let editing_guide = app.session.animation_guide_editing();
+            let final_round = app.session.animation_guide_is_final_round();
+            let guide_enabled = !submitted && !final_round && app.session.is_enabled("komaphone.animation.setGuideMode");
+            let guide_tip = if final_round {
+                "Final round — no next player to receive a guide"
+            } else if editing_guide {
+                "Drawing on the outgoing Guide layer (click to return to your artwork)"
+            } else {
+                "Draw an optional handoff guide for the next player (excluded from submission & exports)"
+            };
+            let guide_btn = compact_toggle_button(ui, tokens, guide_label, editing_guide, guide_enabled, Some(editing_guide), true)
+                .on_hover_text(guide_tip)
+                .on_disabled_hover_text(guide_tip);
+            remember(ui, "party.banner.guide", &guide_btn);
+            if guide_btn.clicked() && guide_enabled {
+                run(app, "komaphone.animation.setGuideMode", json!({}));
+            }
         }
         Mode::ExquisiteCorpse => {
-            forget_rects(ui.ctx(), ["party.banner.onion", "komaphone.animation.onion"]);
+            forget_rects(ui.ctx(), ["party.banner.onion", "party.banner.guide", "komaphone.animation.onion"]);
             let current_height = app.session.active().map_or(photocraft_engine::rooms::corpse::BAND_HEIGHT, |d| d.doc.size.height);
             let disabled_reason = app.session.disabled_reason("komaphone.corpse.setSegmentHeight");
             let enabled = disabled_reason.is_none() && !submitted;
@@ -430,8 +617,9 @@ fn banner_center_controls(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens,
             for (target, label, control_id) in CORPSE_HEIGHT_PRESETS {
                 let selected = current_height == target;
                 let tip = disabled_reason.as_deref().unwrap_or(default_tip);
-                let resp =
-                    compact_toggle_button(ui, tokens, label, selected, enabled, false).on_hover_text(format!("{tip}: {target} px")).on_disabled_hover_text(tip);
+                let resp = compact_toggle_button(ui, tokens, label, selected, enabled, None, false)
+                    .on_hover_text(format!("{tip}: {target} px"))
+                    .on_disabled_hover_text(tip);
                 remember(ui, control_id, &resp);
                 if resp.clicked() && enabled && !selected {
                     chosen = Some(target);
@@ -441,7 +629,7 @@ fn banner_center_controls(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens,
                 apply_corpse_preset(app, target);
             }
             ui.add_space(2.0);
-            let drawer = compact_toggle_button(ui, tokens, "Part & Height", app.ui.rooms.ref_drawer_open, true, false)
+            let drawer = compact_toggle_button(ui, tokens, "Part & Height", app.ui.rooms.ref_drawer_open, true, None, false)
                 .on_hover_text("Show or hide the Exquisite Corpse part tracker and height controls");
             remember(ui, "party.refDrawer.toggle", &drawer);
             if drawer.clicked() {
@@ -540,10 +728,12 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
     // The Party Room owns the assignment/note controls while it is open. Avoid
     // duplicate controls behind it (and an automation rectangle for a covered button).
     if app.ui.rooms.open {
+        forget_rects(ui.ctx(), TOP_NOTICE_CONTROL_IDS.iter().copied());
         return;
     }
     if !is_assigned(app) {
         forget_drawer_controls(ui.ctx());
+        forget_rects(ui.ctx(), TOP_NOTICE_CONTROL_IDS.iter().copied());
         if let Some((round, assignment_id)) = app
             .session
             .rooms
@@ -588,12 +778,105 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
     }
     let Some(room) = app.session.rooms.status.room.clone() else {
         forget_drawer_controls(ui.ctx());
+        forget_rects(ui.ctx(), TOP_NOTICE_CONTROL_IDS.iter().copied());
         return;
     };
     if !matches!(room.phase, Phase::Drawing | Phase::Transfer) {
         forget_drawer_controls(ui.ctx());
+        forget_rects(ui.ctx(), TOP_NOTICE_CONTROL_IDS.iter().copied());
         return;
     }
+    let tokens = Tokens::get(ui.ctx());
+    let submitted = room.assignment.as_ref().is_some_and(|assignment| assignment.submitted);
+    let current_height = app.session.active().map_or(photocraft_engine::rooms::corpse::BAND_HEIGHT, |d| d.doc.size.height);
+    let prev_height_notice = room.assignment.as_ref().filter(|a| room.mode == Mode::ExquisiteCorpse && !a.submitted).and_then(|a| {
+        if app.ui.rooms.corpse_view.dismissed_prev_height == Some(a.assignment.id) {
+            return None;
+        }
+        match a.reference.as_ref() {
+            Some(Reference::Seam { source_height: Some(h), .. })
+                if (photocraft_engine::rooms::corpse::MIN_BAND_HEIGHT..=photocraft_engine::rooms::corpse::MAX_BAND_HEIGHT).contains(h)
+                    && *h != photocraft_engine::rooms::corpse::BAND_HEIGHT
+                    && current_height != *h =>
+            {
+                Some((a.assignment.id, *h))
+            }
+            _ => None,
+        }
+    });
+    if let Some((assignment_id, target_h)) = prev_height_notice {
+        let mut match_clicked = false;
+        let mut dismiss_clicked = false;
+        let can_resize = app.session.is_enabled("komaphone.corpse.setSegmentHeight");
+        egui::Panel::top("komaphone-corpse-prev-height").frame(egui::Frame::NONE.fill(tokens.card).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
+            let full = ui.max_rect();
+            ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, tokens.accent_border));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.5, tokens.accent);
+                ui.label(RichText::new(format!("Previous player changed their height to {target_h} px")).strong().size(12.5).color(tokens.text));
+                let match_btn = ui.add_enabled(can_resize, matte_primary_button(&tokens, &format!("Match {target_h} px"), can_resize));
+                remember(ui, "corpse.prevHeight.match", &match_btn);
+                if match_btn.clicked() && can_resize {
+                    match_clicked = true;
+                }
+                let dismiss_btn = ui.add(matte_secondary_button(&tokens, "Dismiss"));
+                remember(ui, "corpse.prevHeight.dismiss", &dismiss_btn);
+                if dismiss_btn.clicked() {
+                    dismiss_clicked = true;
+                }
+            });
+        });
+        if match_clicked {
+            apply_corpse_preset(app, target_h);
+        }
+        if dismiss_clicked {
+            app.ui.rooms.corpse_view.dismissed_prev_height = Some(assignment_id);
+        }
+    } else {
+        forget_rects(ui.ctx(), ["corpse.prevHeight.match", "corpse.prevHeight.dismiss"]);
+    }
+
+    if matches!(room.mode, Mode::Animation { .. }) && app.session.animation_guide_editing() {
+        let (fill, border, fg) = guide_surface_colors(&tokens, tokens.card, 0.16);
+        let mut exit_clicked = false;
+        egui::Panel::top("komaphone-guide-mode-banner").frame(egui::Frame::NONE.fill(fill).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
+            let full = ui.max_rect();
+            ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.5, border));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.5, border);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let exit_btn = ui.add(matte_secondary_button(&tokens, "Return to art"));
+                    remember(ui, "party.guide.exit", &exit_btn);
+                    if exit_btn.clicked() {
+                        exit_clicked = true;
+                    }
+                    let text_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(vec2(text_w, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Drawing on Guide layer — visible to the next player only; excluded from submission, exports & replay")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(fg),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text("Drawing on Guide layer — visible to the next player only; excluded from submission, exports & replay");
+                    });
+                });
+            });
+        });
+        if exit_clicked {
+            run(app, "komaphone.animation.setGuideMode", json!({"enabled": false}));
+        }
+    } else {
+        forget_rect(ui.ctx(), "party.guide.exit");
+    }
+
     // Always surface pending crop confirmation or submission errors.
     if app.ui.rooms.corpse_view.pending_crop_height.is_some() || app.session.rooms.submission_error().is_some() {
         app.ui.rooms.ref_drawer_open = true;
@@ -603,12 +886,10 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
         return;
     }
 
-    let tokens = Tokens::get(ui.ctx());
     let title = match room.mode {
         Mode::Animation { .. } => "Prev Frame",
         Mode::ExquisiteCorpse => "Part & Height",
     };
-    let submitted = room.assignment.as_ref().is_some_and(|assignment| assignment.submitted);
     egui::Panel::left("komaphone-reference-panel")
         .resizable(true)
         .default_size(210.0)
@@ -632,20 +913,70 @@ pub fn reference_panel(app: &mut PhotocraftApp, ui: &mut Ui) {
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt("komaphone-reference-scroll").show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("komaphone-reference-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width((outer.width() - 24.0).max(120.0));
                 if let Some(actor) = app.session.rooms.status.profile.as_ref().map(|profile| profile.id) {
                     match room.mode {
                         Mode::Animation { .. } => {
-                            let previous = match room.assignment.as_ref().and_then(|assignment| assignment.reference.as_ref()) {
-                                Some(Reference::Animation { image, .. }) => texture(ui.ctx(), image.hash),
-                                _ => None,
+                            let (previous, incoming_guide) = match room.assignment.as_ref().and_then(|assignment| assignment.reference.as_ref()) {
+                                Some(Reference::Animation { image, guide, .. }) => {
+                                    let prev = texture_or_decode(&mut app.session.rooms.media, ui.ctx(), image.hash);
+                                    let inc = guide.as_ref().and_then(|g| texture_or_decode(&mut app.session.rooms.media, ui.ctx(), g.hash));
+                                    (prev, inc)
+                                }
+                                _ => (None, None),
                             };
                             let enabled = app.session.is_enabled("komaphone.animation.copyPrevious");
-                            if crate::komaphone_animation::reference(ui, &mut app.ui.rooms.animation, &room, actor, previous, enabled) {
+                            if crate::komaphone_animation::reference(ui, &mut app.ui.rooms.animation, &room, actor, previous, incoming_guide, enabled) {
                                 run(app, "komaphone.animation.copyPrevious", json!({}));
+                            }
+                            if !submitted {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.strong("Outgoing guide");
+                                if app.session.animation_guide_is_final_round() {
+                                    forget_rects(ui.ctx(), OUTGOING_GUIDE_DRAWER_IDS.iter().copied());
+                                    ui.weak("Final round — no next player to receive a guide.");
+                                } else {
+                                    let has_content = app.session.animation_guide_has_content();
+                                    let editing = app.session.animation_guide_editing();
+                                    let mut visible = app.session.animation_guide_visible();
+                                    ui.weak(if has_content { "Has strokes" } else { "Blank" });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                        let toggle_label = if editing { "Return to art" } else { "Draw Guide" };
+                                        let toggle_enabled = app.session.is_enabled("komaphone.animation.setGuideMode");
+                                        let toggle_btn = ui.add_enabled(toggle_enabled, matte_secondary_button(&tokens, toggle_label));
+                                        remember(ui, "party.drawer.guide.toggle", &toggle_btn);
+                                        if toggle_btn.clicked() && toggle_enabled {
+                                            run(app, "komaphone.animation.setGuideMode", json!({}));
+                                        }
+                                        let clear_enabled = app.session.is_enabled("komaphone.animation.clearGuide");
+                                        let clear_btn = ui.add_enabled(clear_enabled, matte_secondary_button(&tokens, "Clear"));
+                                        remember(ui, "komaphone.animation.clearGuide", &clear_btn);
+                                        if clear_btn.clicked() && clear_enabled {
+                                            run(app, "komaphone.animation.clearGuide", json!({}));
+                                        }
+                                    });
+                                    let vis_enabled = app.session.is_enabled("komaphone.animation.setGuideVisible");
+                                    let vis_cb = ui.add_enabled(vis_enabled, egui::Checkbox::new(&mut visible, "Show while drawing"));
+                                    remember(ui, "party.drawer.guide.visible", &vis_cb);
+                                    if vis_cb.changed() && vis_enabled {
+                                        run(app, "komaphone.animation.setGuideVisible", json!({"visible": visible}));
+                                    }
+                                }
+                            } else {
+                                forget_rects(ui.ctx(), OUTGOING_GUIDE_DRAWER_IDS.iter().copied());
                             }
                         }
                         Mode::ExquisiteCorpse => {
+                            forget_rects(
+                                ui.ctx(),
+                                OUTGOING_GUIDE_DRAWER_IDS
+                                    .iter()
+                                    .chain(["komaphone.animation.guideOverlay", "komaphone.animation.guideOpacity"].iter())
+                                    .copied(),
+                            );
                             corpse_part_tracker(ui, &tokens, room.round, submitted);
                             ui.add_space(4.0);
                             let current_height = app.session.active().map_or(photocraft_engine::rooms::corpse::BAND_HEIGHT, |d| d.doc.size.height);
@@ -790,6 +1121,7 @@ pub fn waiting_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .constrain_to(safe_bounds)
         .movable(false)
         .show(ctx, |ui| {
+            let max_scroll_h = (safe_bounds.height() - 160.0).max(100.0);
             card_frame.show(ui, |ui| {
                 ui.set_min_width(300.0);
                 ui.set_max_width(420.0);
@@ -803,85 +1135,87 @@ pub fn waiting_overlay(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 ui.label(RichText::new("Your drawing is locked in for this round. Waiting for the next phase.").color(tokens.text_dim));
 
                 ui.add_space(12.0);
-                egui::Frame::NONE
-                    .fill(tokens.field)
-                    .stroke(Stroke::new(1.0, tokens.field_border))
-                    .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width().max(1.0));
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        for member in &room.members {
-                            let is_you = Some(member.participant.id) == actor;
-                            ui.horizontal(|ui| {
-                                let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                                if is_you {
-                                    ui.painter().circle_filled(dot_rect.center(), 4.0, emerald);
-                                    ui.label(RichText::new("You · Submitted").strong().color(tokens.text));
-                                    if !member.connected {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(RichText::new("Offline").small().color(tokens.text_dim));
-                                        });
-                                    }
-                                } else {
-                                    // MemberView only exposes connected/ready — never fabricate peer submitted flags.
-                                    let dot_color = if member.connected { emerald } else { tokens.warning };
-                                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                                    ui.add(egui::Label::new(RichText::new(&member.participant.display_name).color(tokens.text)).truncate());
-                                    if member.participant.id == room.moderator {
-                                        ui.label(RichText::new("Host").small().color(tokens.text_dim));
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let status = if member.connected { "Online" } else { "Disconnected" };
-                                        ui.label(RichText::new(status).small().color(tokens.text_dim));
-                                    });
-                                }
-                            });
-                        }
-                    });
-
-                if let Some(reason) = room.paused {
-                    ui.add_space(10.0);
+                egui::ScrollArea::vertical().id_salt("komaphone-waiting-scroll").max_height(max_scroll_h).auto_shrink([true, true]).show(ui, |ui| {
                     egui::Frame::NONE
                         .fill(tokens.field)
-                        .stroke(Stroke::new(1.0, tokens.warning))
+                        .stroke(Stroke::new(1.0, tokens.field_border))
                         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width().max(1.0));
-                            ui.horizontal(|ui| {
-                                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                ui.painter().circle_filled(dot_rect.center(), 3.5, tokens.warning);
-                                ui.label(RichText::new(pause_reason_text(reason)).color(tokens.text));
-                            });
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for member in &room.members {
+                                let is_you = Some(member.participant.id) == actor;
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                                    if is_you {
+                                        ui.painter().circle_filled(dot_rect.center(), 4.0, emerald);
+                                        ui.label(RichText::new("You · Submitted").strong().color(tokens.text));
+                                        if !member.connected {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(RichText::new("Offline").small().color(tokens.text_dim));
+                                            });
+                                        }
+                                    } else {
+                                        // MemberView only exposes connected/ready — never fabricate peer submitted flags.
+                                        let dot_color = if member.connected { emerald } else { tokens.warning };
+                                        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+                                        ui.add(egui::Label::new(RichText::new(&member.participant.display_name).color(tokens.text)).truncate());
+                                        if member.participant.id == room.moderator {
+                                            ui.label(RichText::new("Host").small().color(tokens.text_dim));
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let status = if member.connected { "Online" } else { "Disconnected" };
+                                            ui.label(RichText::new(status).small().color(tokens.text_dim));
+                                        });
+                                    }
+                                });
+                            }
                         });
-                }
 
-                if moderator {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        if room.paused.is_some() {
-                            matte_cmd_button(app, ui, &tokens, "Resume", "komaphone.room.resume", json!({}));
-                        } else {
-                            matte_cmd_button(app, ui, &tokens, "Pause", "komaphone.room.pause", json!({}));
-                        }
-                        matte_cmd_button(app, ui, &tokens, "End and keep incomplete game", "komaphone.room.end", json!({"reason": "Host ended the game"}));
-                    });
-                    for member in room.members.iter().filter(|member| !member.connected) {
-                        ui.add_space(4.0);
-                        matte_cmd_button(
-                            app,
-                            ui,
-                            &tokens,
-                            &format!("Skip {} with placeholder", member.participant.display_name),
-                            "komaphone.room.skip",
-                            json!({"participant": member.participant.id, "reason": "Host skipped disconnected participant"}),
-                        );
+                    if let Some(reason) = room.paused {
+                        ui.add_space(10.0);
+                        egui::Frame::NONE
+                            .fill(tokens.field)
+                            .stroke(Stroke::new(1.0, tokens.warning))
+                            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width().max(1.0));
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_rect.center(), 3.5, tokens.warning);
+                                    ui.label(RichText::new(pause_reason_text(reason)).color(tokens.text));
+                                });
+                            });
                     }
-                }
+
+                    if moderator {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if room.paused.is_some() {
+                                matte_cmd_button(app, ui, &tokens, "Resume", "komaphone.room.resume", json!({}));
+                            } else {
+                                matte_cmd_button(app, ui, &tokens, "Pause", "komaphone.room.pause", json!({}));
+                            }
+                            matte_cmd_button(app, ui, &tokens, "End and keep incomplete game", "komaphone.room.end", json!({"reason": "Host ended the game"}));
+                        });
+                        for member in room.members.iter().filter(|member| !member.connected) {
+                            ui.add_space(4.0);
+                            matte_cmd_button(
+                                app,
+                                ui,
+                                &tokens,
+                                &format!("Skip {} with placeholder", member.participant.display_name),
+                                "komaphone.room.skip",
+                                json!({"participant": member.participant.id, "reason": "Host skipped disconnected participant"}),
+                            );
+                        }
+                    }
+                });
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -968,33 +1302,132 @@ pub fn note_editor(app: &mut PhotocraftApp, ui: &mut Ui, room: &RoomView) {
     ui.weak(if saved { "Note saved locally · excluded from artwork" } else { "Saving note locally…" });
 }
 
-pub fn overlay(app: &PhotocraftApp, painter: &egui::Painter, xf: &crate::canvas::ViewXform, hover_pos: Option<Pos2>) {
+fn outgoing_guide_texture(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<TextureId> {
+    let existing = ctx.data_mut(|data| {
+        let prev = data.get_temp::<GuideTextureCache>(guide_texture_key());
+        data.remove::<GuideTextureCache>(guide_texture_key());
+        prev
+    });
+    let prev_key = existing.as_ref().map_or(0, |c| c.live_key);
+    let next = if let Some((doc_id, key, dirty, live_doc)) = crate::canvas::guide_live_stroke_update(app, prev_key) {
+        let can_partial = dirty.is_some()
+            && existing
+                .as_ref()
+                .is_some_and(|c| c.doc_id == doc_id && c.live_key != 0 && c.texture.size() == [ANIMATION_WIDTH as usize, ANIMATION_HEIGHT as usize]);
+        if can_partial {
+            if let Some(mut cache) = existing {
+                if let Some(dirty_rect) = dirty {
+                    let bounds = photocraft_geom::Rect::new(0, 0, ANIMATION_WIDTH as i32, ANIMATION_HEIGHT as i32);
+                    let r = dirty_rect.intersect(&bounds);
+                    if !r.is_empty() {
+                        let rendered = photocraft_compose::render(live_doc, r).to_rgba8();
+                        let img = egui::ColorImage::from_rgba_unmultiplied([rendered.width as usize, rendered.height as usize], &rendered.pixels);
+                        cache.texture.set_partial([r.x0 as usize, r.y0 as usize], img, egui::TextureOptions::LINEAR);
+                    }
+                }
+                cache.live_key = key;
+                Some(cache)
+            } else {
+                None
+            }
+        } else {
+            let rendered = photocraft_compose::flatten(live_doc).to_rgba8();
+            let img = egui::ColorImage::from_rgba_unmultiplied([rendered.width as usize, rendered.height as usize], &rendered.pixels);
+            let texture = match existing {
+                Some(mut c) if c.texture.size() == img.size => {
+                    c.texture.set(img, egui::TextureOptions::LINEAR);
+                    c.texture
+                }
+                _ => ctx.load_texture("komaphone-outgoing-guide", img, egui::TextureOptions::LINEAR),
+            };
+            Some(GuideTextureCache { doc_id, revision: None, live_key: key, texture })
+        }
+    } else if let (Some(rev), Some(doc_id)) = (app.session.animation_guide_revision(), app.session.animation_guide_doc().map(|d| d.doc.id)) {
+        if let Some(cache) = existing.as_ref().filter(|c| c.doc_id == doc_id && c.revision == Some(rev) && c.live_key == 0) {
+            Some(cache.clone())
+        } else if let Some((w, h, rgba)) = app.session.animation_guide_rgba8() {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let texture = match existing {
+                Some(mut c) if c.texture.size() == img.size => {
+                    c.texture.set(img, egui::TextureOptions::LINEAR);
+                    c.texture
+                }
+                _ => ctx.load_texture("komaphone-outgoing-guide", img, egui::TextureOptions::LINEAR),
+            };
+            Some(GuideTextureCache { doc_id, revision: Some(rev), live_key: 0, texture })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let id = next.as_ref().map(|c| c.texture.id());
+    if let Some(cache) = next {
+        ctx.data_mut(|data| data.insert_temp(guide_texture_key(), cache));
+    }
+    id
+}
+
+pub fn overlay(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &crate::canvas::ViewXform, hover_pos: Option<Pos2>) {
+    crate::canvas::clear_stale_guide_live_stroke(app);
     if !is_assigned(app) {
         forget_rect(painter.ctx(), "corpse.height.handle");
+        clear_guide_texture(painter.ctx());
         return;
     }
-    let Some(room) = app.session.rooms.status.room.as_ref() else {
+    let Some((mode, phase, reference)) =
+        app.session.rooms.status.room.as_ref().map(|room| (room.mode, room.phase, room.assignment.as_ref().and_then(|a| a.reference.clone())))
+    else {
         forget_rect(painter.ctx(), "corpse.height.handle");
+        clear_guide_texture(painter.ctx());
         return;
     };
-    if !matches!(room.phase, Phase::Drawing | Phase::Transfer) {
+    if !matches!(phase, Phase::Drawing | Phase::Transfer) {
         forget_rect(painter.ctx(), "corpse.height.handle");
+        clear_guide_texture(painter.ctx());
         return;
     }
-    match room.assignment.as_ref().and_then(|a| a.reference.as_ref()) {
-        Some(Reference::Animation { image, .. }) => {
-            if let Some((texture, _)) = texture(painter.ctx(), image.hash) {
-                crate::komaphone_animation::onion_overlay(painter, &app.ui.rooms.animation, xf, texture)
+    match reference.as_ref() {
+        Some(Reference::Animation { image, guide, .. }) => {
+            if let Some((tex, _)) = texture_or_decode(&mut app.session.rooms.media, painter.ctx(), image.hash) {
+                crate::komaphone_animation::onion_overlay(painter, &app.ui.rooms.animation, xf, tex);
+            }
+            if app.ui.rooms.animation.guide_overlay
+                && let Some(guide_ref) = guide.as_ref()
+                && let Some((tex, _)) = texture_or_decode(&mut app.session.rooms.media, painter.ctx(), guide_ref.hash)
+            {
+                crate::komaphone_animation::frame_overlay(painter, xf, tex, app.ui.rooms.animation.guide_opacity);
             }
         }
         Some(Reference::Seam { image, .. }) => {
-            if let Some((texture, _)) = texture(painter.ctx(), image.hash) {
-                crate::komaphone_corpse::seam_overlay(painter, xf, texture)
+            if let Some((tex, _)) = texture_or_decode(&mut app.session.rooms.media, painter.ctx(), image.hash) {
+                crate::komaphone_corpse::seam_overlay(painter, xf, tex);
             }
         }
         _ => {}
     }
-    if room.mode == Mode::ExquisiteCorpse
+    let editing_guide = matches!(mode, Mode::Animation { .. }) && app.session.animation_guide_editing();
+    let show_guide = matches!(mode, Mode::Animation { .. }) && (editing_guide || app.session.animation_guide_visible());
+    if show_guide {
+        if let Some(tex) = outgoing_guide_texture(app, painter.ctx()) {
+            crate::komaphone_animation::frame_overlay(painter, xf, tex, if editing_guide { 1.0 } else { 0.85 });
+        }
+        if editing_guide {
+            let corners = crate::komaphone_animation::onion_corners(xf);
+            if corners.iter().all(|c| c.is_finite()) {
+                let tokens = Tokens::get(painter.ctx());
+                painter.add(egui::Shape::closed_line(corners.to_vec(), Stroke::new(2.0, tokens.warning)));
+                let galley = painter.layout_no_wrap("GUIDE".to_owned(), FontId::proportional(10.5), tokens.text);
+                let pill_pos = corners[0] + vec2(6.0, 6.0);
+                let pill_rect = Rect::from_min_size(pill_pos, galley.size() + vec2(10.0, 4.0));
+                painter.rect(pill_rect, CornerRadius::same(CHIP_RADIUS), tokens.card, Stroke::new(1.2, tokens.warning), StrokeKind::Inside);
+                painter.galley(pill_rect.center() - galley.size() * 0.5, galley, tokens.text);
+            }
+        }
+    } else {
+        clear_guide_texture(painter.ctx());
+    }
+    if mode == Mode::ExquisiteCorpse
         && let Some(doc) = app.session.active()
     {
         let enabled = app.session.is_enabled("komaphone.corpse.setSegmentHeight");
@@ -1211,13 +1644,19 @@ fn player_chip(ui: &mut Ui, tokens: &Tokens, display_name: &str, is_you: bool, c
     resp.on_hover_text(tooltip);
 }
 
-fn compact_toggle_button(ui: &mut Ui, tokens: &Tokens, label: &str, active: bool, enabled: bool, show_dot: bool) -> Response {
+fn compact_toggle_button(ui: &mut Ui, tokens: &Tokens, label: &str, active: bool, enabled: bool, dot: Option<bool>, warning_tone: bool) -> Response {
     let pad_x = 7.0;
-    let dot_extra = if show_dot { 10.0 } else { 0.0 };
+    let dot_extra = if dot.is_some() { 10.0 } else { 0.0 };
+    let (active_fill, active_border, active_text, active_dot) = if warning_tone {
+        let (fill, border, fg) = guide_surface_colors(tokens, tokens.chrome, 0.22);
+        (fill, border, fg, tokens.warning)
+    } else {
+        (tokens.accent_soft, tokens.accent_border, tokens.accent_soft_text_pair(tokens.chrome).0, tokens.accent)
+    };
     let text_color = if !enabled {
         tokens.text_dim
     } else if active {
-        tokens.accent_soft_text_pair(tokens.chrome).0
+        active_text
     } else {
         tokens.text
     };
@@ -1230,19 +1669,25 @@ fn compact_toggle_button(ui: &mut Ui, tokens: &Tokens, label: &str, active: bool
         } else if resp.is_pointer_button_down_on() {
             tokens.pressed
         } else if active {
-            tokens.accent_soft
+            active_fill
         } else if resp.hovered() {
             tokens.hover
         } else {
             tokens.field
         };
-        let border = if (active && enabled) || resp.has_focus() { tokens.accent_border } else { tokens.field_border };
+        let border = if active && enabled {
+            active_border
+        } else if resp.has_focus() {
+            tokens.accent_border
+        } else {
+            tokens.field_border
+        };
         ui.painter().rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
         let mut cursor_x = rect.left() + pad_x;
-        if show_dot {
+        if let Some(filled) = dot {
             let dot_c = pos2(cursor_x + 3.0, rect.center().y);
-            if active {
-                ui.painter().circle_filled(dot_c, 3.0, tokens.accent);
+            if filled && enabled {
+                ui.painter().circle_filled(dot_c, 3.0, active_dot);
             } else {
                 ui.painter().circle_stroke(dot_c, 2.8, Stroke::new(1.1, tokens.text_dim));
             }
@@ -1275,11 +1720,15 @@ fn paint_status_pill(ui: &mut Ui, tokens: &Tokens, pill: &StatusPill) {
     resp.on_hover_text(pill.tooltip);
 }
 
-fn estimate_center_width(ui: &Ui, room: &RoomView, timer_text: Option<&str>) -> f32 {
+fn estimate_center_width(ui: &Ui, room: &RoomView, guide_label: &str, timer_text: Option<&str>) -> f32 {
     let measure = |label: &str, font: FontId, extra: f32| ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE).size().x + extra;
     let prop = FontId::proportional(11.5);
     let mut width = match room.mode {
-        Mode::Animation { .. } => measure("Onion Skin", prop.clone(), 24.0) + 6.0 + measure("Prev Frame", prop, 14.0),
+        Mode::Animation { .. } => {
+            let has_incoming_guide = matches!(room.assignment.as_ref().and_then(|a| a.reference.as_ref()), Some(Reference::Animation { guide: Some(_), .. }));
+            let prev_extra = if has_incoming_guide { 24.0 } else { 14.0 };
+            measure("Onion Skin", prop.clone(), 24.0) + 6.0 + measure("Prev Frame", prop.clone(), prev_extra) + 6.0 + measure(guide_label, prop, 24.0)
+        }
         Mode::ExquisiteCorpse => {
             let presets: f32 = CORPSE_HEIGHT_PRESETS.iter().map(|(_, label, _)| measure(label, prop.clone(), 14.0)).sum();
             presets + 8.0 + 6.0 + measure("Part & Height", prop, 14.0)
@@ -1926,7 +2375,482 @@ mod tests {
             let (badge_fill, badge_ink) = submitted_badge_colors(&tokens);
             let badge_ratio = contrast(badge_ink, badge_fill);
             assert!(badge_ratio >= 4.5, "{kind:?} Submitted badge contrast {badge_ratio:.2} < 4.5");
+            for (label, base, mix_ratio) in [("guide banner pill", tokens.chrome, 0.22), ("guide warning bar", tokens.card, 0.16)] {
+                let (fill, _, fg) = guide_surface_colors(&tokens, base, mix_ratio);
+                let g_ratio = contrast(fg, fill);
+                assert!(g_ratio >= 4.5, "{kind:?} {label} contrast {g_ratio:.2} < 4.5");
+            }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn party_banner_fits_1280x720_with_eight_players_and_guide_toggle() {
+        let names = [
+            "PlayerOneLongNameX",
+            "PlayerTwoLongNameX",
+            "PlayerThreeLongNam",
+            "PlayerFourLongName",
+            "PlayerFiveLongName",
+            "ArtistSelfLongName",
+            "PlayerSevenLongNam",
+            "PlayerEightLongNam",
+        ];
+        let members: Vec<MemberView> =
+            names.iter().enumerate().map(|(i, name)| MemberView { participant: make_participant(i as u8, name), connected: i != 2, ready: true }).collect();
+        let actor = members[5].participant.clone();
+        let a1 = make_assignment(1, actor.id, 61);
+        let prev_asset = photocraft_engine::party::AssetRef { hash: AssetHash::new(&"11".repeat(32)).unwrap(), bytes: 128 };
+        let guide_asset = photocraft_engine::party::AssetRef { hash: AssetHash::new(&"22".repeat(32)).unwrap(), bytes: 128 };
+        let mut room = make_room(
+            Mode::Animation { rotations: 4 },
+            Phase::Drawing,
+            1,
+            members,
+            Some(AssignmentView {
+                assignment: a1.clone(),
+                submitted: false,
+                reference: Some(Reference::Animation { image: prev_asset, note: "Go right".into(), guide: Some(guide_asset) }),
+            }),
+        );
+        room.deadline_ms = Some(current_unix_ms().unwrap_or(0).saturating_add(25_000));
+        let (_dir, mut app) = setup_native_party_app(room, actor);
+        app.custom_titlebar = true;
+        app.session.open_room_draft().unwrap();
+        app.session.flush_local_projects(std::time::Duration::from_secs(20)).unwrap();
+        app.ui.rooms.pending_submit = Some(a1.id);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let caption_left_edge = 1280.0 - crate::titlebar::BUTTON_WIDTH * 3.0 - 8.0;
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                party_banner(&mut app, ui);
+            });
+            last_shapes = out.shapes;
+            out.textures_delta.clear();
+        }
+        let ids = ["party.backToRoom", "party.banner.onion", "party.refDrawer.toggle", "party.banner.guide", "komaphone.room.submit", "account.pill"];
+        let rects: Vec<(&str, Rect)> =
+            ids.iter().map(|id| (*id, crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing rect {id}")))).collect();
+        for (id, rect) in &rects {
+            assert!(rect.width() > 20.0, "{id} too narrow: {rect:?}");
+            assert!(rect.top() >= 0.0 && rect.bottom() <= BANNER_HEIGHT, "{id} outside 44px bar: {rect:?}");
+            assert!(rect.left() >= 0.0 && rect.right() <= caption_left_edge, "{id} overlaps captions ({caption_left_edge}): {rect:?}");
+        }
+        for pair in rects.windows(2) {
+            let (la, ra) = pair[0];
+            let (lb, rb) = pair[1];
+            assert!(ra.right() <= rb.left() + 0.01, "overlap between {la} ({ra:?}) and {lb} ({rb:?})");
+        }
+        let texts = collect_shape_texts(&last_shapes);
+        assert!(texts.iter().any(|t| t == "You"), "self-first You chip missing: {texts:?}");
+        assert!(texts.iter().any(|t| t == "+6"), "expected +6 overflow chip for 8 players: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Draw Guide"), "expected Draw Guide pill at 1280x720: {texts:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn corpse_prev_height_notice_match_dismiss_and_reset() {
+        let alice = make_participant(0, "Alice");
+        let bob = make_participant(1, "Bob");
+        let a1 = make_assignment(1, alice.id, 71);
+        let seam = photocraft_engine::party::AssetRef { hash: AssetHash::new(&"33".repeat(32)).unwrap(), bytes: 64 };
+        let room = make_room(
+            Mode::ExquisiteCorpse,
+            Phase::Drawing,
+            1,
+            vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
+            Some(AssignmentView {
+                assignment: a1.clone(),
+                submitted: false,
+                reference: Some(Reference::Seam { image: seam, width: 1024, height: 24, source_height: Some(768) }),
+            }),
+        );
+        let (_dir, mut app) = setup_native_party_app(room, alice.clone());
+        app.session.open_room_draft().unwrap();
+        app.session.flush_local_projects(std::time::Duration::from_secs(20)).unwrap();
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let run_panel = |app: &mut PhotocraftApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                reference_panel(app, ui);
+            });
+            out.textures_delta.clear();
+            collect_shape_texts(&out.shapes)
+        };
+        let texts = run_panel(&mut app, vec![]);
+        assert!(texts.iter().any(|t| t == "Previous player changed their height to 768 px"), "missing notice: {texts:?}");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.prevHeight.match").is_some());
+        let dismiss_pos = crate::komaphone_workspace::control_rect(&ctx, "corpse.prevHeight.dismiss").unwrap().center();
+        run_panel(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(dismiss_pos),
+                egui::Event::PointerButton { pos: dismiss_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: dismiss_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        assert_eq!(app.ui.rooms.corpse_view.dismissed_prev_height, Some(a1.id));
+        run_panel(&mut app, vec![]);
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.prevHeight.match").is_none());
+
+        // New assignment ID resets notice visibility.
+        let mut a2 = a1;
+        a2.id.round = 2;
+        {
+            let r = app.session.rooms.status.room.as_mut().unwrap();
+            r.round = 2;
+            r.assignment.as_mut().unwrap().assignment = a2;
+        }
+        let texts = run_panel(&mut app, vec![]);
+        assert!(texts.iter().any(|t| t == "Previous player changed their height to 768 px"));
+        let match_pos = crate::komaphone_workspace::control_rect(&ctx, "corpse.prevHeight.match").unwrap().center();
+        run_panel(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(match_pos),
+                egui::Event::PointerButton { pos: match_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: match_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        );
+        assert_eq!(app.session.active().unwrap().doc.size.height, 768);
+        run_panel(&mut app, vec![]);
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "corpse.prevHeight.match").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn kicked_from_active_party_view_auto_opens_lobby_once_and_preserves_world() {
+        let alice = make_participant(0, "Alice");
+        let bob = make_participant(1, "Bob");
+        let a0 = make_assignment(0, alice.id, 81);
+        let room = make_room(
+            Mode::Animation { rotations: 1 },
+            Phase::Drawing,
+            0,
+            vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
+            Some(AssignmentView { assignment: a0, submitted: false, reference: None }),
+        );
+        let (_dir, mut app) = setup_native_party_app(room.clone(), alice);
+        app.ui.komaphone.enabled = true;
+        app.session.open_room_draft().unwrap();
+        app.session.flush_local_projects(std::time::Duration::from_secs(20)).unwrap();
+        let ctx = egui::Context::default();
+        app.ui.rooms.open = false;
+        app.ui.rooms.ref_drawer_open = true;
+        sync(&mut app, &ctx);
+        assert!(app.ui.rooms.was_in_party_view);
+
+        // Kicked while in party drawing -> auto-opens Lobby once.
+        app.session.rooms.status.room = None;
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        sync(&mut app, &ctx);
+        assert!(app.ui.rooms.open);
+        assert!(!app.ui.rooms.ref_drawer_open);
+        assert!(!app.ui.rooms.view_reveal);
+        assert!(app.ui.rooms.handled_removed_notice);
+
+        // User closes Lobby without dismissing -> does not reopen on next sync.
+        app.ui.rooms.open = false;
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.open);
+
+        // While inside a Shared Canvas (world.open = true), kick does not hijack the view.
+        app.session.rooms.status.removed_notice = None;
+        app.session.rooms.status.room = Some(room.clone());
+        app.ui.world.open = true;
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.was_in_party_view);
+        app.session.rooms.status.room = None;
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.open);
+
+        // On Home (with party doc still active behind it), kick does not force Lobby open.
+        app.ui.world.open = false;
+        app.ui.komaphone.home_open = true;
+        app.session.rooms.status.removed_notice = None;
+        app.session.rooms.status.room = Some(room.clone());
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.was_in_party_view);
+        app.session.rooms.status.room = None;
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.open);
+        assert!(app.ui.komaphone.home_open);
+
+        // Same-frame transition from Party to Gallery/World as kick lands must neither set
+        // rooms.open = true nor hijack the user later when leaving Gallery.
+        app.ui.komaphone.home_open = false;
+        app.session.rooms.status.removed_notice = None;
+        app.session.rooms.status.room = Some(room);
+        sync(&mut app, &ctx);
+        assert!(app.ui.rooms.was_in_party_view);
+        app.ui.gallery.open = true;
+        app.session.rooms.status.room = None;
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.open);
+        assert!(!app.ui.rooms.was_in_party_view);
+        app.ui.gallery.open = false;
+        sync(&mut app, &ctx);
+        assert!(!app.ui.rooms.open);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn waiting_overlay_scrolls_within_safe_bounds_for_eight_players() {
+        let members: Vec<MemberView> =
+            (0..8).map(|i| MemberView { participant: make_participant(i, &format!("LongPlayerName{i}")), connected: i == 0, ready: true }).collect();
+        let actor = members[0].participant.clone();
+        let a0 = make_assignment(0, actor.id, 83);
+        let mut room =
+            make_room(Mode::Animation { rotations: 2 }, Phase::Drawing, 0, members, Some(AssignmentView { assignment: a0, submitted: false, reference: None }));
+        room.paused = Some(PauseReason::Disconnected);
+        let (_dir, mut app) = setup_native_party_app(room, actor);
+        app.custom_titlebar = true;
+        app.session.open_room_draft().unwrap();
+        app.session.flush_local_projects(std::time::Duration::from_secs(20)).unwrap();
+        app.session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap().submitted = true;
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                party_banner(&mut app, ui);
+                waiting_overlay(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let banner_h = crate::titlebar::bar_height(&app, &ctx, BANNER_HEIGHT);
+        let area_rect = ctx.memory(|m| m.area_rect(egui::Id::unique("komaphone-waiting-overlay"))).expect("waiting overlay rect");
+        assert!(area_rect.top() >= banner_h + 7.5, "waiting overlay overlaps banner: {area_rect:?} (banner_h={banner_h})");
+        assert!(area_rect.bottom() <= screen.bottom() + 0.5, "waiting overlay overflows viewport: {area_rect:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn animation_guide_ui_final_round_and_live_stroke_routing() {
+        let alice = make_participant(0, "Alice");
+        let bob = make_participant(1, "Bob");
+        let a0 = make_assignment(0, alice.id, 91);
+        let room = make_room(
+            Mode::Animation { rotations: 1 },
+            Phase::Drawing,
+            0,
+            vec![MemberView { participant: alice.clone(), connected: true, ready: true }, MemberView { participant: bob, connected: true, ready: true }],
+            Some(AssignmentView { assignment: a0, submitted: false, reference: None }),
+        );
+        let (_dir, mut app) = setup_native_party_app(room, alice);
+        app.session.open_room_draft().unwrap();
+        app.session.flush_local_projects(std::time::Duration::from_secs(20)).unwrap();
+        assert!(app.session.animation_guide_eligible());
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| crate::komaphone_workspace::layers(&mut app, ui));
+        })
+        .textures_delta
+        .clear();
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "studio.guide.row").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "studio.guide.visible").is_some());
+
+        // Add a non-Background layer so layer controls would be active unless disabled in guide mode.
+        app.session.execute("layer.new.layer", json!({})).unwrap();
+        let art_rev = app.session.active().unwrap().revision;
+
+        app.run("komaphone.animation.setGuideMode", json!({"enabled": true})).unwrap();
+        assert!(app.session.animation_guide_editing());
+        app.ui.rooms.ref_drawer_open = true;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            reference_panel(&mut app, ui);
+        })
+        .textures_delta
+        .clear();
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "party.guide.exit").is_some());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "party.drawer.guide.toggle").is_some());
+
+        // Painting while in guide mode leaves the art document revision untouched and populates the guide.
+        app.session.execute("paint.stroke", json!({"points": [[100, 100], [300, 200]], "size": 16, "color": [0.9, 0.2, 0.2, 1.0], "seed": 3})).unwrap();
+        assert_eq!(app.session.active().unwrap().revision, art_rev);
+        assert!(app.session.animation_guide_has_content());
+
+        // LiveStroke::since returning None (mismatched cached live_key) must fall through to a
+        // full flatten upload instead of skipping and overwriting cache.live_key.
+        app.ui.tool = crate::Tool::Brush;
+        crate::canvas::tool_event(&mut app, crate::canvas::ToolEvent::Down { x: 240.0, y: 240.0, pressure: 1.0 }, egui::Modifiers::default());
+        let (_, key1, _, _) = crate::canvas::guide_live_stroke_update(&app, 0).expect("active guide live stroke");
+        let _ = outgoing_guide_texture(&mut app, &ctx).expect("initial guide texture");
+        let stale_key = key1.wrapping_add(10_000);
+        assert!(crate::canvas::guide_live_stroke_update(&app, stale_key).expect("still active").2.is_none());
+        ctx.data_mut(|data| {
+            let mut cache = data.get_temp::<GuideTextureCache>(guide_texture_key()).expect("cached texture");
+            cache.live_key = stale_key;
+            data.insert_temp(guide_texture_key(), cache);
+        });
+        ctx.tex_manager().write().take_delta().clear();
+        let tex_id = outgoing_guide_texture(&mut app, &ctx).expect("re-flattened guide texture");
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let full_upload = delta
+            .set
+            .iter()
+            .filter(|(id, _)| **id == tex_id)
+            .flat_map(|(_, ds)| ds.iter())
+            .any(|d| d.pos.is_none() && d.image.size() == [ANIMATION_WIDTH as usize, ANIMATION_HEIGHT as usize]);
+        delta.clear();
+        assert!(full_upload, "expected full-frame flatten upload when LiveStroke::since returns None");
+        crate::canvas::tool_event(&mut app, crate::canvas::ToolEvent::Up { x: 240.0, y: 240.0 }, egui::Modifiers::default());
+        let art_rev_after_stroke = app.session.active().unwrap().revision;
+        assert_eq!(art_rev_after_stroke, art_rev);
+
+        // layers.menu and panels::layers body stay disabled while editing the Guide.
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| crate::komaphone_workspace::layers(&mut app, ui));
+        });
+        out.textures_delta.clear();
+        let guide_row_bottom = crate::komaphone_workspace::control_rect(&ctx, "studio.guide.row").unwrap().bottom();
+        let menu_center = crate::komaphone_workspace::control_rect(&ctx, "layers.menu").unwrap().center();
+        let mut click_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(menu_center),
+                    egui::Event::PointerButton { pos: menu_center, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                    egui::Event::PointerButton { pos: menu_center, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| crate::komaphone_workspace::layers(&mut app, ui));
+            },
+        );
+        click_out.textures_delta.clear();
+        assert!(!egui::Popup::is_any_open(&ctx), "layers.menu must not open while editing guide");
+        let update = out.platform_output.accesskit_update.expect("accesskit update enabled");
+        let mut saw_disabled_body = false;
+        for (_, node) in update.nodes {
+            if let Some(bounds) = node.bounds()
+                && bounds.y0 > f64::from(guide_row_bottom) + 32.0
+                && matches!(node.role(), egui::accesskit::Role::Button | egui::accesskit::Role::ComboBox | egui::accesskit::Role::SpinButton)
+            {
+                assert!(node.is_disabled(), "layers body widget `{:?}` must be disabled during guide editing", node.label());
+                saw_disabled_body = true;
+            }
+        }
+        assert!(saw_disabled_body, "expected at least one disabled layers body widget below Guide row");
+
+        app.run("komaphone.animation.clearGuide", json!({})).unwrap();
+        assert!(!app.session.animation_guide_has_content());
+
+        // Final round disables guide UI.
+        app.run("komaphone.animation.setGuideMode", json!({"enabled": false})).unwrap();
+        {
+            let r = app.session.rooms.status.room.as_mut().unwrap();
+            r.round = 1;
+            r.assignment.as_mut().unwrap().assignment.id.round = 1;
+        }
+        assert!(app.session.animation_guide_is_final_round());
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            reference_panel(&mut app, ui);
+            egui::CentralPanel::default().show(ui, |ui| crate::komaphone_workspace::layers(&mut app, ui));
+        });
+        let texts = collect_shape_texts(&out.shapes);
+        out.textures_delta.clear();
+        assert!(texts.iter().any(|t| t == "Final round — no next player to receive a guide."), "missing final round note: {texts:?}");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "studio.guide.row").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn room_media_lru_evicted_frame_lazily_redecodes() {
+        use std::io::Write;
+        fn png_chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        fn solid_rgba_png(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let mut row = Vec::with_capacity(1 + (w as usize) * 4);
+            row.push(0);
+            for _ in 0..w {
+                row.extend_from_slice(&px);
+            }
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            for _ in 0..h {
+                enc.write_all(&row).unwrap();
+            }
+            let idat = enc.finish().unwrap();
+            let mut out = Vec::from(*b"\x89PNG\r\n\x1a\n");
+            png_chunk(b"IHDR", &ihdr, &mut out);
+            png_chunk(b"IDAT", &idat, &mut out);
+            png_chunk(b"IEND", &[], &mut out);
+            out
+        }
+
+        let members: Vec<MemberView> =
+            (0..8).map(|i| MemberView { participant: make_participant(i, &format!("P{i}")), connected: true, ready: true }).collect();
+        let actor = members[0].participant.clone();
+        let mut room = make_room(Mode::Animation { rotations: 1 }, Phase::Reveal, 7, members.clone(), None);
+        let game = photocraft_engine::party::GameId::new(&"d".repeat(32)).unwrap();
+        let png = std::sync::Arc::new(solid_rgba_png(ANIMATION_WIDTH, ANIMATION_HEIGHT, [40, 120, 200, 255]));
+        let mut assets = Vec::new();
+        for idx in 0..38u16 {
+            let chain = (idx / 8) as u8;
+            let round = (idx % 8) as u8;
+            let player = members[usize::from((chain + round) % 8)].participant.id;
+            let project = photocraft_engine::party::ProjectId::new(&format!("{:032x}", 500 + idx)).unwrap();
+            let asset = photocraft_engine::party::AssetRef { hash: AssetHash::new(&format!("{:064x}", 1000 + idx)).unwrap(), bytes: png.len() as u64 };
+            let ckpt = photocraft_engine::party::CheckpointRef { id: photocraft_engine::party::CheckpointId::new(project.as_str()).unwrap(), asset };
+            room.reveal.push(RevealedEntry::Artwork {
+                replay: Box::new(photocraft_engine::party::ReplayRef {
+                    id: photocraft_engine::party::ReplayId::new(project.as_str()).unwrap(),
+                    manifest: None,
+                    baseline: ckpt,
+                    end_event: None,
+                    event_count: 0,
+                    duration_ms: 0,
+                }),
+                assignment: photocraft_engine::party::room::Assignment { id: photocraft_engine::party::AssignmentId { game, chain, round }, player, project },
+                revision: 1,
+                image: asset,
+                checkpoint: ckpt,
+                assets: vec![asset],
+                extent: Some(photocraft_engine::party::ImageExtent { width: ANIMATION_WIDTH, height: ANIMATION_HEIGHT }),
+            });
+            assets.push(asset);
+        }
+        let room_id = room.id;
+        let (_dir, mut app) = setup_native_party_app(room, actor);
+        for asset in &assets {
+            app.session.rooms.media.accept(&app.session.rooms.status, room_id, *asset, std::sync::Arc::clone(&png)).unwrap();
+        }
+        assert!(app.session.rooms.media.images.len() <= 32, "expected RoomMedia decoded LRU eviction, got {}", app.session.rooms.media.images.len());
+        let evicted = assets.iter().map(|a| a.hash).find(|h| !app.session.rooms.media.images.contains_key(h)).expect("at least one frame evicted");
+        assert!(app.session.rooms.media.has_image(evicted));
+
+        let ctx = egui::Context::default();
+        sync(&mut app, &ctx);
+        assert!(cached_hashes(&ctx).len() <= MAX_GPU_PARTY_TEXTURES);
+        let (_, size) = texture_or_decode(&mut app.session.rooms.media, &ctx, evicted).expect("evicted frame must lazily re-decode");
+        assert_eq!(size, vec2(ANIMATION_WIDTH as f32, ANIMATION_HEIGHT as f32));
+        assert!(cached_hashes(&ctx).len() <= MAX_GPU_PARTY_TEXTURES);
     }
 }
 

@@ -1,7 +1,7 @@
 //! K2 lifecycle regressions, independent of the service and UI implementation.
 use photocraft_party::{
-    AssetHash, AssetRef, CheckpointId, CheckpointRef, DeviceId, Error, GameId, MAX_TIMER_MS, Mode, Participant, ParticipantId, ProjectId, ReplayId, ReplayRef,
-    RoomId, Submission, SubmissionId,
+    AssetHash, AssetRef, CheckpointId, CheckpointRef, DeviceId, Error, GameId, MAX_BLOCKED_INVITES_PER_MEMBER, MAX_KICKED_MEMBERS, MAX_MESSAGE_BYTES,
+    MAX_PLAYERS, MAX_TIMER_MS, Mode, Participant, ParticipantId, ProjectId, ReplayId, ReplayRef, RequestId, RoomId, Submission, SubmissionId,
     room::{Action, PauseReason, Phase, Room},
 };
 
@@ -40,7 +40,7 @@ fn submission(room: &Room, author: ParticipantId) -> Submission {
     let asset = |n| AssetRef { hash: AssetHash::new(&format!("{n:064x}")).unwrap(), bytes: 4 };
     let checkpoint = CheckpointRef { id: CheckpointId::new(&format!("{:032x}", 50)).unwrap(), asset: asset(1) };
     Submission {
-        id: SubmissionId::new(&format!("{:032x}", 60 + u16::from(assignment.id.round) * 3 + u16::from(assignment.id.chain))).unwrap(),
+        id: SubmissionId::new(&format!("{:032x}", 60 + u16::from(assignment.id.round) * MAX_PLAYERS as u16 + u16::from(assignment.id.chain))).unwrap(),
         assignment: assignment.id,
         author,
         project: assignment.project,
@@ -59,6 +59,7 @@ fn submission(room: &Room, author: ParticipantId) -> Submission {
         note: "Private prior frame note".into(),
         seam: None,
         extent: None,
+        guide: None,
     }
 }
 
@@ -186,16 +187,22 @@ fn lobby_host_leave_transfers_role_and_last_member_room_is_recoverable() {
 fn waiting_leave_frees_slot_without_changing_frozen_roster() {
     let (mut room, host, _) = lobby();
     start(&mut room, host.id, 200);
-    let waiting = participant(3);
-    apply(&mut room, waiting.id, Action::Join { participant: waiting.clone() });
-    let fourth = participant(4);
-    assert_eq!(room.apply(fourth.id, room.revision(), 0, Action::Join { participant: fourth.clone() }), Err(Error::Limit("players")));
-    apply(&mut room, waiting.id, Action::Leave);
-    assert_eq!(room.view(waiting.id), Err(Error::Unauthorized));
-    apply(&mut room, fourth.id, Action::Join { participant: fourth.clone() });
+    let mut waiting = Vec::new();
+    for n in 3..=(MAX_PLAYERS as u16) {
+        let p = participant(n);
+        apply(&mut room, p.id, Action::Join { participant: p.clone() });
+        waiting.push(p);
+    }
+    let overflow = participant(MAX_PLAYERS as u16 + 1);
+    assert_eq!(room.apply(overflow.id, room.revision(), 0, Action::Join { participant: overflow.clone() }), Err(Error::Limit("players")));
+    let departing = waiting.remove(0);
+    apply(&mut room, departing.id, Action::Leave);
+    assert_eq!(room.view(departing.id), Err(Error::Unauthorized));
+    apply(&mut room, overflow.id, Action::Join { participant: overflow.clone() });
     let view = room.view(host.id).unwrap();
     assert_eq!(view.members.len(), 2);
-    assert_eq!(view.waiting[0].participant.id, fourth.id);
+    assert_eq!(view.waiting.len(), MAX_PLAYERS - 2);
+    assert_eq!(view.waiting.last().unwrap().participant.id, overflow.id);
 }
 
 #[test]
@@ -285,4 +292,145 @@ fn simultaneous_freeze_manifests_preserve_exact_payload_and_metadata_cas() {
     assert_eq!(room.view(host.id).unwrap().round, 1);
     assert_eq!(room.phase(), Phase::Drawing);
     assert_eq!(Room::from_snapshot(&room.snapshot_bytes().unwrap()).unwrap(), room);
+}
+
+fn req_id(n: u64) -> RequestId {
+    RequestId::new(&format!("{n:032x}")).unwrap()
+}
+
+#[test]
+fn kick_enforces_moderator_guards_and_lobby_removal() {
+    let (mut room, host, guest) = lobby();
+    let outsider = participant(99);
+    let snap: serde_json::Value = serde_json::from_slice(&room.snapshot_bytes().unwrap()).unwrap();
+    assert!(!serde_json::to_string(&snap).unwrap().contains("\"kicked\""));
+    assert_eq!(room.view(outsider.id), Err(Error::Unauthorized));
+
+    // Non-host, self-kick, disconnected host, and unknown targets are rejected transactionally.
+    assert_eq!(room.apply(guest.id, room.revision(), 0, Action::Kick { participant: host.id }), Err(Error::Unauthorized));
+    assert_eq!(room.apply(host.id, room.revision(), 0, Action::Kick { participant: host.id }), Err(Error::Invalid("cannot kick yourself")));
+    assert_eq!(room.apply(host.id, room.revision(), 0, Action::Kick { participant: outsider.id }), Err(Error::Unauthorized));
+    room.set_connected(host.id, false, 0).unwrap();
+    assert_eq!(room.apply(host.id, room.revision(), 0, Action::Kick { participant: guest.id }), Err(Error::Unauthorized));
+    room.set_connected(host.id, true, 0).unwrap();
+
+    // Disconnected lobby member can be kicked by the connected host.
+    room.set_connected(guest.id, false, 0).unwrap();
+    let rev_before = room.revision();
+    apply(&mut room, host.id, Action::Kick { participant: guest.id });
+    assert_eq!(room.revision(), rev_before + 1);
+    assert!(room.is_kicked(guest.id));
+    assert!(!room.is_kicked(outsider.id));
+    assert_eq!(room.view(host.id).unwrap().members.len(), 1);
+    assert_eq!(room.view(guest.id), Err(Error::Kicked));
+    assert_eq!(room.notes(guest.id), Err(Error::Kicked));
+    assert_eq!(room.apply(guest.id, room.revision(), 0, Action::Ready { ready: true }), Err(Error::Kicked));
+    assert_eq!(room.set_connected(guest.id, true, 0), Err(Error::Kicked));
+    assert!(!room.can_fetch(guest.id, AssetHash::new(&"1".repeat(64)).unwrap()));
+    assert_eq!(room.apply(host.id, room.revision(), 0, Action::Kick { participant: guest.id }), Err(Error::Conflict));
+}
+
+#[test]
+fn kick_invite_blocking_prune_and_phase_rules() {
+    let (mut room, host, guest) = lobby();
+    let outsider = participant(99);
+    apply(&mut room, host.id, Action::Kick { participant: guest.id });
+
+    // Recording blocked invite IDs deduplicates, does not bump revision, and enforces bounds.
+    let (inv1, inv2, inv3) = (req_id(10), req_id(20), req_id(30));
+    assert_eq!(room.record_kicked_invites(outsider.id, &[inv1]), Err(Error::Invalid("participant is not kicked")));
+    let rev_after_kick = room.revision();
+    room.record_kicked_invites(guest.id, &[inv1, inv2, inv1]).unwrap();
+    assert_eq!(room.revision(), rev_after_kick);
+    assert!(room.is_invite_blocked_for(guest.id, inv1) && room.is_invite_blocked_for(guest.id, inv2));
+    assert!(!room.is_invite_blocked_for(guest.id, inv3) && !room.is_invite_blocked_for(outsider.id, inv1));
+    let too_many: Vec<_> = (1..=(MAX_BLOCKED_INVITES_PER_MEMBER as u64 + 1)).map(|n| req_id(1000 + n)).collect();
+    let snap_before_limit = room.snapshot_bytes().unwrap();
+    assert_eq!(room.record_kicked_invites(guest.id, &too_many), Err(Error::Limit("blocked invitations")));
+    assert_eq!(room.snapshot_bytes().unwrap(), snap_before_limit);
+
+    // Pruning drops expired/revoked invite IDs while preserving `is_kicked` status.
+    room.prune_kicked_invites(&[inv2]);
+    assert!(!room.is_invite_blocked_for(guest.id, inv1) && room.is_invite_blocked_for(guest.id, inv2));
+    room.prune_kicked_invites(&[]);
+    assert!(!room.is_invite_blocked_for(guest.id, inv2) && room.is_kicked(guest.id));
+    assert_eq!(room.view(guest.id), Err(Error::Kicked));
+
+    // Non-empty `kicked` round-trips across snapshot and restart; fresh Join clears it.
+    room.record_kicked_invites(guest.id, &[inv1]).unwrap();
+    let mut restored = Room::from_snapshot(&room.snapshot_bytes().unwrap()).unwrap();
+    assert_eq!(restored, room);
+    restored.restart(50).unwrap();
+    assert!(restored.is_kicked(guest.id) && restored.is_invite_blocked_for(guest.id, inv1));
+    apply(&mut room, guest.id, Action::Join { participant: guest.clone() });
+    assert!(!room.is_kicked(guest.id) && !room.is_invite_blocked_for(guest.id, inv1));
+    assert!(room.view(guest.id).is_ok());
+
+    // Mid-round & Archived: active member fails with Phase; waiting member succeeds; NextGame keeps `kicked`.
+    let waiter = participant(3);
+    start(&mut room, host.id, 200);
+    apply(&mut room, waiter.id, Action::Join { participant: waiter.clone() });
+    assert_eq!(room.apply(waiter.id, room.revision(), 0, Action::Kick { participant: guest.id }), Err(Error::Phase));
+    assert_eq!(room.apply(host.id, room.revision(), 0, Action::Kick { participant: guest.id }), Err(Error::Phase));
+    let before_assignments = room.view(guest.id).unwrap().assignment;
+    apply(&mut room, host.id, Action::Kick { participant: waiter.id });
+    assert!(room.view(host.id).unwrap().waiting.is_empty());
+    assert_eq!(room.view(guest.id).unwrap().assignment, before_assignments);
+    assert_eq!(room.view(waiter.id), Err(Error::Kicked));
+
+    apply(&mut room, host.id, Action::End { reason: "Done".into() });
+    assert_eq!(room.apply(host.id, room.revision(), 0, Action::Kick { participant: guest.id }), Err(Error::Phase));
+    apply(&mut room, host.id, Action::NextGame);
+    assert!(room.is_kicked(waiter.id));
+    apply(&mut room, host.id, Action::Kick { participant: guest.id });
+    assert!(room.is_kicked(guest.id));
+}
+
+#[test]
+fn validate_state_rejects_corrupt_kicked_snapshots_and_restart_is_byte_identical_when_empty() {
+    let (room, host, guest) = lobby();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&room.snapshot_bytes().unwrap()).unwrap();
+    assert!(legacy.get("kicked").is_none());
+    let mut restarted = Room::from_snapshot(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    restarted.restart(123).unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&restarted.snapshot_bytes().unwrap()).unwrap();
+    assert!(after.get("kicked").is_none());
+    let mut expected = legacy.clone();
+    expected["revision"] = serde_json::json!(expected["revision"].as_u64().unwrap() + 1);
+    expected["last_now_ms"] = serde_json::json!(123);
+    for m in expected["members"].as_array_mut().unwrap() {
+        m["connected"] = serde_json::json!(false);
+    }
+    assert_eq!(after, expected);
+
+    // Overlaps active member or moderator.
+    for id in [host.id, guest.id] {
+        let mut bad = legacy.clone();
+        bad["kicked"] = serde_json::json!([{"participant": id}]);
+        assert!(Room::from_snapshot(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    // Duplicate kicked participant.
+    let kicked = participant(50).id;
+    let mut dup = legacy.clone();
+    dup["kicked"] = serde_json::json!([{"participant": kicked}, {"participant": kicked}]);
+    assert_eq!(Room::from_snapshot(&serde_json::to_vec(&dup).unwrap()), Err(Error::Conflict));
+    // Duplicate blocked invite.
+    let inv = req_id(7);
+    let mut dup_inv = legacy.clone();
+    dup_inv["kicked"] = serde_json::json!([{"participant": kicked, "blocked_invites": [inv, inv]}]);
+    assert_eq!(Room::from_snapshot(&serde_json::to_vec(&dup_inv).unwrap()), Err(Error::Conflict));
+    // Too many blocked invites.
+    let over_inv: Vec<_> = (1..=(MAX_BLOCKED_INVITES_PER_MEMBER as u64 + 1)).map(req_id).collect();
+    let mut bad_inv = legacy.clone();
+    bad_inv["kicked"] = serde_json::json!([{"participant": kicked, "blocked_invites": over_inv}]);
+    assert_eq!(Room::from_snapshot(&serde_json::to_vec(&bad_inv).unwrap()), Err(Error::Limit("blocked invitations")));
+    // Too many kicked members.
+    let over_kicked: Vec<_> = (1..=(MAX_KICKED_MEMBERS as u16 + 1)).map(|n| serde_json::json!({"participant": participant(1000 + n).id})).collect();
+    legacy["kicked"] = serde_json::json!(over_kicked);
+    assert_eq!(Room::from_snapshot(&serde_json::to_vec(&legacy).unwrap()), Err(Error::Limit("kicked members")));
+
+    // Max 8-player × 4-rotation Start payload fits well under MAX_MESSAGE_BYTES.
+    let projects: Vec<_> = (0..256).map(|n| ProjectId::new(&format!("{:032x}", 1 + n)).unwrap()).collect();
+    let start_json = serde_json::to_vec(&Action::Start { game: GameId::new(&format!("{:032x}", 1)).unwrap(), projects }).unwrap();
+    assert!(start_json.len() < MAX_MESSAGE_BYTES);
 }

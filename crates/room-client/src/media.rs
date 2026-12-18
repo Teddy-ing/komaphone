@@ -29,13 +29,24 @@ pub fn images(view: &RoomView, actor: ParticipantId) -> Vec<AssetRef> {
         && let Some(assignment) =
             view.assignment.as_ref().filter(|a| a.assignment.player == actor && a.assignment.id.round == view.round && assignment_valid(&a.assignment))
     {
-        let image = match (&view.mode, &assignment.reference, view.round) {
-            (Mode::Animation { .. }, Some(Reference::Animation { image, .. }), 1..) => Some(*image),
-            (Mode::ExquisiteCorpse, Some(Reference::Seam { image, width: 1024, height: 24 }), 1 | 2) => Some(*image),
-            _ => None,
-        };
-        if let Some(image) = image.filter(valid_image) {
-            images.push(image);
+        match (&view.mode, &assignment.reference, view.round) {
+            (Mode::Animation { .. }, Some(Reference::Animation { image, guide, .. }), 1..) => {
+                if valid_image(image) {
+                    images.push(*image);
+                }
+                if let Some(guide) = guide.filter(|g| g.bytes > 0 && g.bytes <= photocraft_party::MAX_GUIDE_BYTES && valid_image(g))
+                    && !images.contains(&guide)
+                {
+                    images.push(guide);
+                }
+            }
+            (Mode::ExquisiteCorpse, Some(Reference::Seam { image, width: 1024, height: 24, source_height }), 1 | 2)
+                if source_height.is_none_or(|h| (photocraft_party::CORPSE_MIN_BAND_HEIGHT..=photocraft_party::CORPSE_MAX_BAND_HEIGHT).contains(&h))
+                    && valid_image(image) =>
+            {
+                images.push(*image);
+            }
+            _ => {}
         }
     }
     if matches!(view.phase, Phase::Reveal | Phase::Archived) {

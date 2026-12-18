@@ -20,6 +20,7 @@ pub(crate) struct PrepareRequest {
     pub mode: Mode,
     pub note: String,
     pub freeze: bool,
+    pub allow_guide: bool,
 }
 pub(crate) const MAX_PARTY_REPLAY_STEPS: usize = 36;
 pub(crate) const MAX_PARTY_REPLAY_PACK_BYTES: u64 = 4 * 1024 * 1024;
@@ -52,6 +53,7 @@ impl Session {
         let epoch = room.epoch;
         let room_id = room.id;
         let mode = room.mode;
+        let allow_guide = matches!(mode, Mode::Animation { .. }) && mode.rounds(room.members.len()).is_ok_and(|rounds| id.round.saturating_add(1) < rounds);
         let pin = self
             .rooms
             .status
@@ -61,11 +63,20 @@ impl Session {
             .cloned();
         if let Some(pin) = pin {
             let note = self.rooms.status.note_draft.as_ref().filter(|draft| draft.assignment == id).map(|draft| draft.note.clone()).unwrap_or_default();
-            let request = PrepareRequest { assignment: id, author, project, revision: pin.revision, mode, note, freeze: true };
-            self.local_projects.frozen_assignment = Some(id);
+            if allow_guide {
+                if let Err(error) = self.exit_and_flush_animation_guide_for(project, false) {
+                    self.rooms.set_submission_error(error.to_string());
+                    return;
+                }
+            } else {
+                self.exit_animation_guide_editing();
+            }
+            let request = PrepareRequest { assignment: id, author, project, revision: pin.revision, mode, note, freeze: true, allow_guide };
             if let Err(error) = self.prepare_assigned_submission(request) {
                 self.rooms.set_submission_error(error.to_string());
+                return;
             }
+            self.local_projects.frozen_assignment = Some(id);
             return;
         }
         let revision = self
@@ -103,6 +114,7 @@ impl Session {
             }
             // A retry always uses the first committed deadline pin and deterministic IDs.
             self.local_projects.frozen_assignment = None;
+            self.clear_animation_guide_save_failure();
             self.freeze_room_deadline();
             return if self.rooms.busy() || self.local_projects.preparing_room {
                 Ok(())
@@ -110,19 +122,31 @@ impl Session {
                 Err(EngineError::Other("No saved assigned revision is available to freeze; preserve the local draft".into()))
             };
         }
+        let assignment_id = assignment.assignment.id;
+        let project = assignment.assignment.project;
+        let mode = room.mode;
+        let freeze = room.phase == Phase::Transfer;
+        let allow_guide =
+            matches!(mode, Mode::Animation { .. }) && mode.rounds(room.members.len()).is_ok_and(|rounds| assignment_id.round.saturating_add(1) < rounds);
         let document = self.active().ok_or_else(|| EngineError::Other("Open your assigned drawing".into()))?;
         let local = self.local_projects.status(document.doc.id);
-        if local.project != Some(assignment.assignment.project) || !self.local_document_saved(document.doc.id) {
+        if local.project != Some(project) || !self.local_document_saved(document.doc.id) {
             return Err(EngineError::Other("Open the assigned drawing and wait for Saved locally before submitting".into()));
         }
+        if allow_guide {
+            self.exit_and_flush_animation_guide_for(project, true)?;
+        } else {
+            self.exit_animation_guide_editing();
+        }
         self.prepare_assigned_submission(PrepareRequest {
-            assignment: assignment.assignment.id,
+            assignment: assignment_id,
             author,
-            project: assignment.assignment.project,
+            project,
             revision: local.local_revision,
-            mode: room.mode,
+            mode,
             note,
-            freeze: room.phase == Phase::Transfer,
+            freeze,
+            allow_guide,
         })
     }
 }
@@ -272,7 +296,12 @@ fn upload_chunk_ops(bytes_len: usize) -> usize {
     bytes_len.div_ceil(photocraft_party::protocol::CHUNK_BYTES)
 }
 
-fn check_submission_limits(objects: &BTreeMap<AssetHash, Vec<u8>>, submission_json_bytes: usize, freeze: bool) -> std::result::Result<(), String> {
+fn check_submission_limits(
+    objects: &BTreeMap<AssetHash, Vec<u8>>,
+    guide_bytes: Option<&[u8]>,
+    submission_json_bytes: usize,
+    freeze: bool,
+) -> std::result::Result<(), String> {
     if objects.is_empty() || objects.len() > photocraft_party::MAX_ASSETS {
         return Err("Submission exceeds the 256-object limit; your saved local draft is preserved.".into());
     }
@@ -283,7 +312,7 @@ fn check_submission_limits(objects: &BTreeMap<AssetHash, Vec<u8>>, submission_js
     let mut ops_total = usize::from(freeze).saturating_add(1);
     let apply_count = u64::from(freeze).saturating_add(1);
     let mut outbox_json_total = apply_count.saturating_mul((submission_json_bytes.saturating_add(RPC_APPLY_ENVELOPE_OVERHEAD)) as u64);
-    for bytes in objects.values() {
+    for bytes in objects.values().map(Vec::as_slice).chain(guide_bytes) {
         let len = bytes.len() as u64;
         if len == 0 || len > photocraft_party::MAX_ASSET_BYTES {
             return Err(
@@ -515,7 +544,27 @@ pub(crate) fn prepare(store: &Store, request: &PrepareRequest) -> std::result::R
         None
     };
 
-    // 2. Verify the mandatory final drawing payload (endpoints + rendered PNG/seam + transfer overhead)
+    let guide_payload: Option<(AssetRef, Vec<u8>)> = if request.allow_guide && matches!(request.mode, Mode::Animation { .. }) {
+        if let Some(raw_guide) = store.load_guide(request.project).map_err(|e| e.to_string())? {
+            let rgba = super::guide::decode_canonical_guide_rgba8(&raw_guide)?;
+            if super::guide::rgba_has_alpha(&rgba) {
+                let canonical = png(photocraft_party::ANIMATION_WIDTH, photocraft_party::ANIMATION_HEIGHT, &rgba)?;
+                if canonical.len() as u64 > photocraft_party::MAX_GUIDE_BYTES {
+                    return Err("Animation guide exceeds the 8 MiB limit; simplify or clear the guide and retry.".into());
+                }
+                let guide_ref = AssetRef { hash: AssetHash::new(&hash(&canonical)).map_err(|e| e.to_string())?, bytes: canonical.len() as u64 };
+                Some((guide_ref, canonical))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Verify the mandatory final drawing payload (endpoints + rendered PNG/seam/guide + transfer overhead)
     // fits within all limits BEFORE loading or flattening any intermediate replay checkpoints.
     let mut mandatory_objects = BTreeMap::new();
     let _ = add(&mut mandatory_objects, baseline_bytes.clone())?;
@@ -524,15 +573,23 @@ pub(crate) fn prepare(store: &Store, request: &PrepareRequest) -> std::result::R
     if let Some(seam) = &seam_bytes {
         let _ = add(&mut mandatory_objects, seam.clone())?;
     }
+    let guide_slice = guide_payload.as_ref().map(|(_, bytes)| bytes.as_slice());
     let apply_count = u64::from(request.freeze).saturating_add(1);
     let est_submission_json = 4096usize.saturating_add(request.note.len());
-    check_submission_limits(&mandatory_objects, est_submission_json, request.freeze)?;
+    check_submission_limits(&mandatory_objects, guide_slice, est_submission_json, request.freeze)?;
     let mandatory_budget = MandatoryBudget {
-        raw_bytes: mandatory_objects.values().map(|b| b.len() as u64).fold(0u64, u64::saturating_add),
-        chunk_ops: mandatory_objects.values().map(|b| upload_chunk_ops(b.len())).fold(usize::from(request.freeze).saturating_add(1), usize::saturating_add),
+        raw_bytes: mandatory_objects.values().map(Vec::as_slice).chain(guide_slice).map(|b| b.len() as u64).fold(0u64, u64::saturating_add),
+        chunk_ops: mandatory_objects
+            .values()
+            .map(Vec::as_slice)
+            .chain(guide_slice)
+            .map(|b| upload_chunk_ops(b.len()))
+            .fold(usize::from(request.freeze).saturating_add(1), usize::saturating_add),
         outbox_json_bytes: mandatory_objects
             .values()
-            .map(|b| upload_transfer_json_bytes(b))
+            .map(Vec::as_slice)
+            .chain(guide_slice)
+            .map(upload_transfer_json_bytes)
             .fold(apply_count.saturating_mul((est_submission_json.saturating_add(RPC_APPLY_ENVELOPE_OVERHEAD)) as u64), u64::saturating_add),
         asset_count: mandatory_objects.len(),
     };
@@ -617,6 +674,16 @@ pub(crate) fn prepare(store: &Store, request: &PrepareRequest) -> std::result::R
         None => None,
     };
 
+    let (guide, guide_upload) = match guide_payload {
+        Some((guide_ref, bytes)) => {
+            if objects.contains_key(&guide_ref.hash) {
+                return Err("Animation guide matches an existing submission artifact; modify or clear the guide layer and retry.".into());
+            }
+            (Some(guide_ref), Some(bytes))
+        }
+        None => (None, None),
+    };
+
     let submission = Submission {
         id: SubmissionId::new(&short_hash(
             format!(
@@ -641,12 +708,17 @@ pub(crate) fn prepare(store: &Store, request: &PrepareRequest) -> std::result::R
         note: request.note.clone(),
         seam,
         extent: Some(photocraft_party::ImageExtent { width, height }),
+        guide,
     };
     submission.validate().map_err(|e| e.to_string())?;
     artifact.validate(&submission).map_err(|e| e.to_string())?;
     let submission_json_bytes = serde_json::to_vec(&submission).map_err(|e| e.to_string())?.len();
-    check_submission_limits(&objects, submission_json_bytes, request.freeze)?;
-    Ok(Prepared { submission, assets: objects.into_values().collect(), local_revision: request.revision, freeze: request.freeze })
+    check_submission_limits(&objects, guide_upload.as_deref(), submission_json_bytes, request.freeze)?;
+    let mut upload_assets: Vec<Vec<u8>> = objects.into_values().collect();
+    if let Some(bytes) = guide_upload {
+        upload_assets.push(bytes);
+    }
+    Ok(Prepared { submission, assets: upload_assets, local_revision: request.revision, freeze: request.freeze })
 }
 
 #[cfg(test)]
@@ -679,6 +751,7 @@ mod tests {
                 mode: Mode::ExquisiteCorpse,
                 note: String::new(),
                 freeze: false,
+                allow_guide: false,
             };
             let prepared = prepare(&store, &request).unwrap();
             for asset in [prepared.submission.image, prepared.submission.seam.unwrap()] {
@@ -726,6 +799,7 @@ mod tests {
             mode: Mode::ExquisiteCorpse,
             note: String::new(),
             freeze: false,
+            allow_guide: false,
         };
         let prepared = prepare(&store, &req).unwrap();
         assert_eq!(prepared.local_revision, 270);
@@ -790,6 +864,7 @@ mod tests {
             mode: Mode::ExquisiteCorpse,
             note: "metadata only".into(),
             freeze: false,
+            allow_guide: false,
         };
         let package = prepare(&store, &req).unwrap();
         let manifest = package.submission.replay.manifest.unwrap();

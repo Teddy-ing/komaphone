@@ -138,6 +138,7 @@ impl Outbox {
             status.reveal_position = None;
             status.game_drafts = None;
             status.submission_project = None;
+            status.removed_notice = None;
         }
         status
     }

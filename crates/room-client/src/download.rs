@@ -149,7 +149,7 @@ pub(crate) fn notes(store: &Outbox, transport: &Transport) -> Result<ClientEvent
         operation: Operation::Notes { room: room.id },
     };
     match transport.call(status.endpoint.as_deref().ok_or(Error::Unavailable)?, &store.credential()?, &request)? {
-        RpcResponse::Notes { notes } if notes.len() <= 36 => {
+        RpcResponse::Notes { notes } if notes.len() <= photocraft_party::MAX_ASSIGNMENTS => {
             for (assignment, note) in &notes {
                 photocraft_party::validate_label(note, photocraft_party::MAX_NOTE_BYTES, true).map_err(|e| Error::Invalid(e.to_string()))?;
                 if !room.reveal.iter().any(|entry| match entry {

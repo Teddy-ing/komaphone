@@ -3,14 +3,20 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u16 = 1;
-pub const MAX_PLAYERS: usize = 3;
+pub const MAX_PLAYERS: usize = 8;
+pub const MAX_ROTATIONS: u8 = 4;
+pub const MAX_ANIMATION_ROUNDS: u8 = MAX_ROTATIONS * MAX_PLAYERS as u8;
+pub const MAX_ASSIGNMENTS: usize = MAX_PLAYERS * MAX_ANIMATION_ROUNDS as usize;
 pub const MAX_MESSAGE_BYTES: usize = 262_144;
-pub const MAX_ROOM_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ROOM_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_NOTE_BYTES: usize = 1024;
 pub const MAX_NAME_BYTES: usize = 96;
 pub const MAX_ASSETS: usize = 256;
 pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_GUIDE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_PROJECT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_KICKED_MEMBERS: usize = 256;
+pub const MAX_BLOCKED_INVITES_PER_MEMBER: usize = 128;
 pub const MAX_REPLAY_EVENTS: u64 = 1_000_000;
 pub const MAX_REPLAY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const MAX_DEPENDENCIES: usize = 64;
@@ -89,7 +95,7 @@ pub struct AssignmentId {
 }
 impl AssignmentId {
     pub fn validate(&self) -> Result<()> {
-        if self.chain >= 3 || self.round >= 12 {
+        if usize::from(self.chain) >= MAX_PLAYERS || self.round >= MAX_ANIMATION_ROUNDS {
             return Err(Error::Invalid("assignment coordinates"));
         }
         Ok(())
@@ -104,7 +110,7 @@ pub enum Mode {
 }
 impl Mode {
     pub fn validate(&self) -> Result<()> {
-        if matches!(self, Self::Animation { rotations } if !(1..=4).contains(rotations)) {
+        if matches!(self, Self::Animation { rotations } if !(1..=MAX_ROTATIONS).contains(rotations)) {
             return Err(Error::Invalid("rotations (1..4)"));
         }
         Ok(())
@@ -112,10 +118,11 @@ impl Mode {
     pub fn rounds(&self, players: usize) -> Result<u8> {
         self.validate()?;
         if !(2..=MAX_PLAYERS).contains(&players) {
-            return Err(Error::Invalid("player count (2..3)"));
+            return Err(Error::Invalid("player count (2..=8)"));
         }
+        let count = u8::try_from(players).map_err(|_| Error::Invalid("player count (2..=8)"))?;
         match self {
-            Self::Animation { rotations } => Ok(*rotations * players as u8),
+            Self::Animation { rotations } => rotations.checked_mul(count).ok_or(Error::Limit("rounds")),
             Self::ExquisiteCorpse => Ok(3),
         }
     }
@@ -260,6 +267,10 @@ pub struct Submission {
     /// to the mode's default extent (`1536 × 1024` for Animation, `1024 × 512` for Exquisite Corpse).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent: Option<ImageExtent>,
+    /// Optional handoff guide overlay for Animation rounds. Stored outside `assets` so it is never
+    /// baked into canonical frames, replay packages, reveals, or gallery bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<AssetRef>,
 }
 impl Submission {
     pub fn resolved_extent(&self, mode: Mode) -> Result<ImageExtent> {
@@ -292,6 +303,20 @@ impl Submission {
         if self.seam.is_some_and(|seam| seam.hash == self.image.hash || seam.hash == self.checkpoint.asset.hash || seam.hash == self.replay.baseline.asset.hash)
         {
             return Err(Error::Invalid("seam must be a separate derived asset"));
+        }
+        if let Some(guide) = self.guide {
+            if guide.bytes == 0 || guide.bytes > MAX_GUIDE_BYTES {
+                return Err(Error::Limit("guide asset bytes"));
+            }
+            if guide.hash == self.image.hash
+                || guide.hash == self.checkpoint.asset.hash
+                || guide.hash == self.replay.baseline.asset.hash
+                || self.replay.manifest.is_some_and(|manifest| guide.hash == manifest.hash)
+                || self.seam.is_some_and(|seam| guide.hash == seam.hash)
+                || self.assets.iter().any(|asset| asset.hash == guide.hash)
+            {
+                return Err(Error::Invalid("guide must be a separate asset outside submission assets"));
+            }
         }
         Ok(())
     }

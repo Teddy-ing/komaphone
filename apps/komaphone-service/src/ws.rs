@@ -955,8 +955,14 @@ impl WsHub {
         guard.kick_connection_ids(ids, KickSignal { canvas: None, room: None, reason: "revoked".into() });
     }
 
-    /// Synchronously kick a party room member from WS subscriptions on `room`.
+    /// Synchronously kick a party room member from WS subscriptions on `room` with reason `"revoked"`.
     pub fn kick_room_member(&self, room: photocraft_party::RoomId, participant: photocraft_party::ParticipantId, new_epoch: u64) {
+        self.kick_room_member_with_reason(room, participant, new_epoch, "revoked");
+    }
+
+    /// Synchronously kick a party room member from WS subscriptions on `room` with an explicit reason
+    /// (e.g. `"revoked"` on leave, `"kicked"` on host removal).
+    pub fn kick_room_member_with_reason(&self, room: photocraft_party::RoomId, participant: photocraft_party::ParticipantId, new_epoch: u64, reason: &str) {
         let _ = new_epoch;
         let (Ok(room_id), Ok(owner)) = (RoomId::new(room.as_str()), OwnerId::new(participant.as_str())) else {
             return;
@@ -970,7 +976,7 @@ impl WsHub {
             .get(&room_id)
             .map(|set| set.iter().copied().filter(|id| guard.connections.get(id).is_some_and(|c| c.profile == owner)).collect())
             .unwrap_or_default();
-        guard.kick_connection_ids(ids, KickSignal { canvas: None, room: Some(room_id), reason: "revoked".into() });
+        guard.kick_connection_ids(ids, KickSignal { canvas: None, room: Some(room_id), reason: reason.to_owned() });
     }
 
     /// Synchronously kick every WS connection and clear all in-memory caches (e.g. restore quarantine).
@@ -1231,9 +1237,10 @@ async fn handle_client_bytes(
                 outbound.push_durable(WsServerFrame::SubscribedRoom { room, epoch: room_epoch, revision });
                 true
             }
-            Err(_) => {
+            Err(err) => {
                 hub.unsubscribe_room(conn_id, room);
-                send_kick_and_close(socket, None, Some(room), "revoked").await;
+                let reason = if matches!(err, Error::Domain(photocraft_party::Error::Kicked)) { "kicked" } else { "revoked" };
+                send_kick_and_close(socket, None, Some(room), reason).await;
                 false
             }
         },

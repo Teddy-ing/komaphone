@@ -77,6 +77,7 @@ pub enum ClientCommand {
     Disconnect,
     Retry,
     RetainRejected,
+    DismissRemovedNotice,
     PinFreeze(FreezePin),
     SaveNote(crate::NoteDraft),
     SaveReveal(crate::RevealPosition),
@@ -573,7 +574,28 @@ fn run(
                                 })
                             }
                         }
-                        ClientCommand::Notes => crate::download::notes(&store, &transport).map(|event| pending_notes = Some(event)),
+                        ClientCommand::Notes => match crate::download::notes(&store, &transport) {
+                            Ok(event) => {
+                                pending_notes = Some(event);
+                                Ok(())
+                            }
+                            Err(Error::Rejected { ref code, .. }) if code == "kicked" => {
+                                if let Some(room) = store.status().room.map(|r| r.id) {
+                                    match store.complete_removed_from_room(room) {
+                                        Ok(true) => {
+                                            downloads = crate::download::Downloads::default();
+                                            room_ws.clear(false);
+                                            Ok(())
+                                        }
+                                        Ok(false) => Err(Error::Rejected { code: "kicked".into(), message: "You were removed by the host".into() }),
+                                        Err(error) => Err(error),
+                                    }
+                                } else {
+                                    Err(Error::Rejected { code: "kicked".into(), message: "You were removed by the host".into() })
+                                }
+                            }
+                            Err(error) => Err(error),
+                        },
                         ClientCommand::History { room, after_revision } => {
                             crate::gallery_download::history(&store, &transport, room, after_revision).map(|event| pending_notes = Some(event))
                         }
@@ -600,7 +622,9 @@ fn run(
                             result
                         }
                         command => {
-                            if auth_fence.paused() && !matches!(command, ClientCommand::Disconnect | ClientCommand::CancelDownload) {
+                            if auth_fence.paused()
+                                && !matches!(command, ClientCommand::Disconnect | ClientCommand::CancelDownload | ClientCommand::DismissRemovedNotice)
+                            {
                                 Err(Error::Invalid("Account network work is paused; sign in or reconnect explicitly".into()))
                             } else {
                                 handle(&mut store, command)
@@ -641,7 +665,17 @@ fn run(
         if pending_media.is_empty() {
             let (media_tx, media_rx) = mpsc::sync_channel(8);
             if let Err(error) = downloads.step(&store, &transport, &media_tx) {
-                let _ = events.try_send(ClientEvent::MediaError(error.to_string()));
+                if matches!(&error, Error::Rejected { code, .. } if code == "kicked")
+                    && let Some(room) = store.status().room.map(|r| r.id)
+                    && store.complete_removed_from_room(room).unwrap_or(false)
+                {
+                    downloads = crate::download::Downloads::default();
+                    room_ws.clear(false);
+                    pending_media.retain(|ev| !matches!(ev, ClientEvent::Image { .. } | ClientEvent::Notes { .. }));
+                    publish(&store, &events, handled_sequence);
+                } else {
+                    let _ = events.try_send(ClientEvent::MediaError(error.to_string()));
+                }
             }
             if auth_fence.allowed(events.ticket) {
                 gallery.step(&store, &transport, &media_tx);
@@ -763,6 +797,7 @@ fn publish(store: &Outbox, events: &RoomEvents, handled_sequence: u64) {
         status.reveal_position = None;
         status.game_drafts = None;
         status.submission_project = None;
+        status.removed_notice = None;
     }
     let _ = events.try_send(ClientEvent::Status { handled_sequence, status: Box::new(status) });
 }

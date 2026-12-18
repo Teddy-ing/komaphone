@@ -102,6 +102,8 @@ impl Store {
         if header.user_version == 0 {
             initialize(&mut db)?;
         }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS assignment_guides(project TEXT PRIMARY KEY, body BLOB NOT NULL, digest TEXT NOT NULL);")
+            .map_err(sql_error)?;
         photocraft_sqlite::apply_quota(&db, header.page_size, options.quota_bytes, true).map_err(sqlite_error)?;
         let mut writer = PcraftWriter::new();
         writer.set_compressed_cache_budget(64 * 1024 * 1024);
@@ -302,6 +304,55 @@ impl Store {
         Ok(result)
     }
 
+    /// Save an optional Animation handoff guide PNG sidecar for `project`, keyed outside
+    /// art revisions so guides never enter gallery bundles or replay checkpoints.
+    /// Passing empty bytes removes any existing guide row.
+    pub fn save_guide(&mut self, project: ProjectId, png_bytes: &[u8]) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
+        if png_bytes.is_empty() {
+            tx.execute("DELETE FROM assignment_guides WHERE project=?1", [project.as_str()]).map_err(sql_error)?;
+            return tx.commit().map_err(sql_error);
+        }
+        if png_bytes.len() as u64 > photocraft_party::MAX_GUIDE_BYTES {
+            return Err(Error::Invalid(format!("guide image exceeds {} bytes", photocraft_party::MAX_GUIDE_BYTES)));
+        }
+        let checksum = hash(png_bytes);
+        tx.execute(
+            "INSERT INTO assignment_guides(project, body, digest) VALUES(?1, ?2, ?3)
+             ON CONFLICT(project) DO UPDATE SET body=excluded.body, digest=excluded.digest",
+            params![project.as_str(), png_bytes, checksum],
+        )
+        .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)
+    }
+
+    /// Load and verify the Animation handoff guide PNG sidecar for `project`, if present.
+    pub fn load_guide(&self, project: ProjectId) -> Result<Option<Vec<u8>>> {
+        let limit = photocraft_party::MAX_GUIDE_BYTES.saturating_add(1) as i64;
+        let raw: Option<(i64, Vec<u8>, i64, String)> = self
+            .db
+            .query_row(
+                "SELECT length(body), substr(body, 1, ?2), length(digest), substr(digest, 1, 65)
+                 FROM assignment_guides WHERE project=?1",
+                params![project.as_str(), limit],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some((length, body, digest_len, checksum)) = raw else {
+            return Ok(None);
+        };
+        if length <= 0
+            || length > photocraft_party::MAX_GUIDE_BYTES as i64
+            || usize::try_from(length).ok() != Some(body.len())
+            || digest_len != 64
+            || hash(&body) != checksum
+        {
+            return Err(Error::Corrupt("assignment guide checksum or size failed; preserve this database for recovery".into()));
+        }
+        Ok(Some(body))
+    }
+
     /// Permanently delete a draft and garbage-collect objects/chunks no longer referenced
     /// by any remaining project. Shared immutable chunks of other projects remain untouched.
     pub fn delete_project(&mut self, project: ProjectId) -> Result<bool> {
@@ -316,6 +367,7 @@ impl Store {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
         let mut removed = 0usize;
         for project in projects {
+            tx.execute("DELETE FROM assignment_guides WHERE project=?1", [project.as_str()]).map_err(sql_error)?;
             tx.execute("DELETE FROM revisions WHERE project=?1", [project.as_str()]).map_err(sql_error)?;
             let rows = tx.execute("DELETE FROM projects WHERE id=?1", [project.as_str()]).map_err(sql_error)?;
             removed = removed.saturating_add(rows);

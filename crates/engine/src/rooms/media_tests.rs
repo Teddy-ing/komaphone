@@ -141,3 +141,135 @@ fn membership_or_phase_loss_clears_loaded_notes_and_rejects_queued_responses() {
         assert!(!media.notes_loaded(room.id, room.epoch));
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lru_decoded_cache_handles_over_42_animation_frames_and_lazily_redecodes() {
+    use image::ImageEncoder;
+    use photocraft_party::room::{Assignment, AssignmentView, MemberView, Reference, RevealedEntry, RoomView};
+    use photocraft_party::{
+        ANIMATION_HEIGHT, ANIMATION_WIDTH, AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, Mode, Participant, ParticipantId,
+        ProjectId, ReplayId, ReplayRef,
+    };
+    use sha2::{Digest, Sha256};
+
+    let players = 8u8;
+    let rotations = 1u8; // 8 chains × 8 rounds = 64 frames (> 42 frames at 6 MiB = 384 MiB RGBA8)
+    let rounds = 8u8;
+    let person = |i: u8| Participant {
+        id: ParticipantId::new(&format!("{:032x}", i + 1)).unwrap(),
+        device: DeviceId::new(&format!("{:032x}", i + 101)).unwrap(),
+        display_name: format!("P{i}"),
+    };
+    let members: Vec<_> = (0..players).map(|i| MemberView { participant: person(i), connected: true, ready: true }).collect();
+    let mut reveal = Vec::new();
+    let mut blobs: Vec<(AssetRef, Arc<Vec<u8>>)> = Vec::new();
+    let mut pixels = vec![0u8; (ANIMATION_WIDTH * ANIMATION_HEIGHT * 4) as usize];
+    let frame_count = 44usize; // 44 × 6 MiB = 264 MiB > 192 MiB decoded cap & > 256 MiB old cap
+    for idx in 0..frame_count {
+        let chain = (idx / usize::from(rounds)) as u8;
+        let round = (idx % usize::from(rounds)) as u8;
+        let r = (idx * 5) as u8;
+        for px in pixels.as_chunks_mut::<4>().0.iter_mut() {
+            px.copy_from_slice(&[r, 20, 40, 255]);
+        }
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(&mut encoded, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub)
+            .write_image(&pixels, ANIMATION_WIDTH, ANIMATION_HEIGHT, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let hash = AssetHash::new(&format!("{:x}", Sha256::digest(&encoded))).unwrap();
+        let asset = AssetRef { hash, bytes: encoded.len() as u64 };
+        let cp = CheckpointRef { id: CheckpointId::new(&format!("{:032x}", idx + 10)).unwrap(), asset };
+        reveal.push(RevealedEntry::Artwork {
+            assignment: Assignment {
+                id: AssignmentId { game: game(9), chain, round },
+                player: person((chain + round) % players).id,
+                project: ProjectId::new(&format!("{:032x}", idx + 500)).unwrap(),
+            },
+            revision: 1,
+            image: asset,
+            checkpoint: cp,
+            replay: Box::new(ReplayRef {
+                id: ReplayId::new(&format!("{:032x}", idx + 900)).unwrap(),
+                manifest: None,
+                baseline: cp,
+                end_event: None,
+                event_count: 0,
+                duration_ms: 0,
+            }),
+            assets: vec![asset],
+            extent: None,
+        });
+        blobs.push((asset, Arc::new(encoded)));
+    }
+    let room_id = RoomId::new(&"7".repeat(32)).unwrap();
+    let st = photocraft_room_client::ClientStatus {
+        profile: Some(person(0)),
+        room: Some(RoomView {
+            id: room_id,
+            revision: 10,
+            epoch: 2,
+            phase: Phase::Reveal,
+            round: rounds - 1,
+            mode: Mode::Animation { rotations },
+            timer_ms: None,
+            moderator: person(0).id,
+            members: members.clone(),
+            waiting: vec![],
+            paused: None,
+            deadline_ms: None,
+            assignment: None,
+            reveal,
+        }),
+        ..Default::default()
+    };
+    let mut media = RoomMedia::default();
+    for (asset, bytes) in &blobs {
+        media.accept(&st, room_id, *asset, Arc::clone(bytes)).unwrap();
+    }
+    let decoded_bytes: usize = media.images.values().map(|img| img.rgba.len()).sum();
+    assert!(decoded_bytes <= MAX_DECODED_IMAGE_BYTES);
+    assert!(media.images.len() < frame_count, "expected LRU eviction of decoded frames");
+    for (asset, _) in &blobs {
+        assert!(media.has_image(asset.hash), "compressed PNG must remain retained");
+    }
+    // Re-decode the earliest (evicted) frame lazily and confirm exact pixel value.
+    let first = blobs[0].0.hash;
+    assert!(!media.images.contains_key(&first));
+    let redecoded = media.decoded_image(first).expect("lazy re-decode should succeed");
+    assert_eq!((redecoded.width, redecoded.height), (ANIMATION_WIDTH, ANIMATION_HEIGHT));
+    assert_eq!(&redecoded.rgba[..4], &[0, 20, 40, 255]);
+    assert!(media.images.contains_key(&first));
+
+    // Also confirm incoming Animation guide PNG (1536×1024 RGBA8) is accepted alongside previous frame.
+    let draw_st = photocraft_room_client::ClientStatus {
+        profile: Some(person(1)),
+        room: Some(RoomView {
+            id: room_id,
+            revision: 11,
+            epoch: 3,
+            phase: Phase::Drawing,
+            round: 1,
+            mode: Mode::Animation { rotations: 1 },
+            timer_ms: None,
+            moderator: person(0).id,
+            members,
+            waiting: vec![],
+            paused: None,
+            deadline_ms: None,
+            assignment: Some(AssignmentView {
+                assignment: Assignment {
+                    id: AssignmentId { game: game(10), chain: 0, round: 1 },
+                    player: person(1).id,
+                    project: ProjectId::new(&format!("{:032x}", 9999)).unwrap(),
+                },
+                submitted: false,
+                reference: Some(Reference::Animation { image: blobs[0].0, note: String::new(), guide: Some(blobs[1].0) }),
+            }),
+            reveal: vec![],
+        }),
+        ..Default::default()
+    };
+    media.accept(&draw_st, room_id, blobs[1].0, Arc::clone(&blobs[1].1)).unwrap();
+    assert!(media.decoded_image(blobs[1].0.hash).is_some());
+}

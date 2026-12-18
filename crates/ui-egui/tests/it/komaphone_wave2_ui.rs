@@ -17,9 +17,9 @@ use photocraft_engine::party::{
     AssetHash, AssetRef, AssignmentId, CheckpointId, CheckpointRef, DeviceId, GameId, ImageExtent, Mode, Participant, ParticipantId, ProjectId, ReplayId,
     ReplayRef, RequestId, RoomId,
 };
-use photocraft_engine::rooms::RevealPosition;
 use photocraft_engine::rooms::corpse::{BAND_HEIGHT, SEAM_HEIGHT, WIDTH as CORPSE_WIDTH};
 use photocraft_engine::rooms::media::RoomImage;
+use photocraft_engine::rooms::{NoteDraft, RevealPosition};
 use photocraft_ui_egui::komaphone_account::PostSignInTarget;
 use photocraft_ui_egui::komaphone_corpse::CorpseHeightDrag;
 use photocraft_ui_egui::theme::ThemeKind;
@@ -512,7 +512,8 @@ fn setup_active_corpse_round(
     let chain = ((players + actor_idx - (usize::from(round) % players)) % players) as u8;
     let assignment = make_assignment(game, chain, round, actor.id, 500 + u16::from(round));
     let seam_asset = make_asset(201, 2048);
-    let reference = if seam.is_some() { Some(Reference::Seam { image: seam_asset, width: CORPSE_WIDTH, height: SEAM_HEIGHT }) } else { None };
+    let reference =
+        if seam.is_some() { Some(Reference::Seam { image: seam_asset, width: CORPSE_WIDTH, height: SEAM_HEIGHT, source_height: None }) } else { None };
     let mut room = make_room(
         "b",
         Mode::ExquisiteCorpse,
@@ -622,11 +623,12 @@ fn assert_in_room_lobby_and_exit(harness: &mut Wave2Harness, size: Vec2, maya: P
     harness.state_mut().session.rooms.status.room = Some(room);
     harness.run_steps(4);
 
-    let in_room_ids = ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "komaphone.room.revoke", "komaphone.room.leave"];
+    let in_room_ids = ["komaphone.room.ready", "komaphone.room.start", "komaphone.room.invite", "komaphone.room.leave"];
     for id in in_room_ids {
         require_rect(&harness.ctx, size, id);
     }
     assert_no_pairwise_overlap(&harness.ctx, size, &in_room_ids);
+    assert!(komaphone_workspace::control_rect(&harness.ctx, "komaphone.room.revoke").is_none(), "komaphone.room.revoke must be removed");
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.join.link").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.join.linkSubmit").is_none());
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.copyId").is_none(), "rooms.copyId must be removed");
@@ -636,10 +638,11 @@ fn assert_in_room_lobby_and_exit(harness: &mut Wave2Harness, size: Vec2, maya: P
     assert!(komaphone_workspace::control_rect(&harness.ctx, "rooms.invite.copyLink").is_none());
 
     let texts = collect_shape_texts(&harness.output().shapes);
-    for expected in ["Maya", "Alex", "Host", "Ready", "Not ready", "2/3", "Create private invitation", "Revoke invitation"] {
+    let expected_count = format!("2/{}", photocraft_engine::party::MAX_PLAYERS);
+    for expected in ["Maya", "Alex", "Host", "Ready", "Not ready", expected_count.as_str(), "Create private invitation"] {
         assert!(texts.iter().any(|t| t == expected), "missing `{expected}` in lobby: {texts:?}");
     }
-    for removed in ["Copy invitation", "Copy room ID"] {
+    for removed in ["Copy invitation", "Copy room ID", "Revoke invitation"] {
         assert!(!texts.iter().any(|t| t == removed), "removed lobby button `{removed}` still present: {texts:?}");
     }
     assert!(texts.iter().any(|t| t.contains("Invite links expire after one hour")), "missing simplified expiry caption: {texts:?}");
@@ -1471,6 +1474,281 @@ fn wave2_visual_screenshots_when_dir_requested() {
         let bands_clone = bands.clone();
         render_wave2_screenshot(&out_dir, &format!("reveal-corpse-{tag}.png"), size, true, true, move |app| {
             populate_corpse_reveal_room([BAND_HEIGHT, BAND_HEIGHT, BAND_HEIGHT], Some(&bands_clone), app, 3);
+        });
+    }
+}
+
+fn make_eight_members() -> Vec<MemberView> {
+    let names = ["Maya", "Alex", "Sam", "Nora", "Devon", "Priya", "Luca", "Hana"];
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| MemberView { participant: make_participant(i as u8, name), connected: i != 4, ready: i % 2 == 1 || i == 0 })
+        .collect()
+}
+
+fn make_anim_frame_image(bg: (u8, u8, u8), circle_x: f32, accent: (u8, u8, u8)) -> Arc<RoomImage> {
+    let w = photocraft_engine::party::ANIMATION_WIDTH;
+    let h = photocraft_engine::party::ANIMATION_HEIGHT;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let dx = (fx - circle_x) * 1.5;
+            let dy = fy - 0.52;
+            let d = (dx * dx + dy * dy).sqrt();
+            let mut rgb = bg;
+            if x % 96 == 0 || y % 96 == 0 {
+                rgb = (rgb.0.saturating_sub(8), rgb.1.saturating_sub(8), rgb.2.saturating_sub(8));
+            }
+            if d < 0.16 {
+                rgb = if d > 0.14 { (32, 36, 44) } else { accent };
+            }
+            let idx = ((y * w + x) * 4) as usize;
+            rgba[idx] = rgb.0;
+            rgba[idx + 1] = rgb.1;
+            rgba[idx + 2] = rgb.2;
+            rgba[idx + 3] = 255;
+        }
+    }
+    Arc::new(RoomImage { width: w, height: h, rgba })
+}
+
+fn make_incoming_guide_image() -> Arc<RoomImage> {
+    let w = photocraft_engine::party::ANIMATION_WIDTH;
+    let h = photocraft_engine::party::ANIMATION_HEIGHT;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            // Dashed blue motion arc across the middle of the frame (transparent elsewhere).
+            let arc_y = 0.52 - (0.16 * ((fx - 0.25) / 0.5 * std::f32::consts::PI).sin());
+            if (0.25..=0.75).contains(&fx) && (fy - arc_y).abs() < 0.008 && ((x / 20) % 2 == 0) {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx] = 44;
+                rgba[idx + 1] = 148;
+                rgba[idx + 2] = 240;
+                rgba[idx + 3] = 235;
+            }
+        }
+    }
+    Arc::new(RoomImage { width: w, height: h, rgba })
+}
+
+#[test]
+fn batch6_visual_screenshots() {
+    let Ok(dir) = std::env::var("KOMAPHONE_BATCH6_SCREENSHOT_DIR") else {
+        return;
+    };
+    let _gpu = photocraft_testkit::gpu_lock();
+    let out_dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&out_dir).expect("create Batch 6 screenshot output dir");
+    let size = vec2(1280.0, 720.0);
+
+    let bands = make_corpse_bands();
+    let seam = make_seam_strip_from_head(&bands[0]);
+
+    // 1. 8-player Lobby (host view) with inline 2-step kick confirmation open on Alex.
+    {
+        let (mut harness, _tmp) = build_harness(size, true, true, true, |app| {
+            let members = make_eight_members();
+            let host = members[0].participant.clone();
+            let target = members[1].participant.id;
+            let room = make_room("a", Mode::Animation { rotations: 2 }, Phase::Lobby, 0, members, None);
+            let room_id = room.id;
+            set_signed_in_profile(app, host, true);
+            app.session.rooms.status.invitation_id = Some(RequestId::new(&"9".repeat(32)).expect("invite id"));
+            app.session.rooms.status.room = Some(room);
+            app.ui.rooms.open = true;
+            app.ui.komaphone.home_open = false;
+            app.ui.rooms.pending_kick_room = Some(room_id);
+            app.ui.rooms.pending_kick = Some(target);
+        });
+        harness.run_steps(10);
+        harness.render().expect("render 01").save(out_dir.join("01-lobby-8p-host-1280x720.png")).expect("save 01");
+    }
+
+    // 2. 1-player Lobby with single collapsed open-slot row ("up to 7 more friends can join").
+    render_wave2_screenshot(&out_dir, "02-lobby-1p-open-slot-1280x720.png", size, true, true, |app| {
+        let maya = make_participant(0, "Maya");
+        let room = make_room(
+            "a",
+            Mode::Animation { rotations: 2 },
+            Phase::Lobby,
+            0,
+            vec![MemberView { participant: maya.clone(), connected: true, ready: false }],
+            None,
+        );
+        set_signed_in_profile(app, maya, true);
+        app.session.rooms.status.room = Some(room);
+        app.ui.rooms.open = true;
+        app.ui.komaphone.home_open = false;
+    });
+
+    // 3. Lobby Create/Join with persistent kicked notice banner.
+    render_wave2_screenshot(&out_dir, "03-lobby-kicked-banner-1280x720.png", size, true, true, |app| {
+        set_signed_in_profile(app, make_participant(1, "Alex"), true);
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        app.session.rooms.status.notice = Some("You were removed by the host".into());
+        app.ui.rooms.open = true;
+        app.ui.komaphone.home_open = false;
+    });
+
+    // 4. Home Hub with persistent kicked notice banner and "2–8 Players" badge.
+    render_wave2_screenshot(&out_dir, "04-home-kicked-banner-1280x720.png", size, true, true, |app| {
+        set_signed_in_profile(app, make_participant(1, "Alex"), true);
+        app.session.rooms.status.removed_notice = Some("You were removed by the host".into());
+        app.ui.rooms.open = false;
+        app.ui.komaphone.home_open = true;
+    });
+
+    // 5. Exquisite Corpse active round with previous-player height-change notice (768 px).
+    {
+        let seam_clone = Arc::clone(&seam);
+        render_wave2_screenshot(&out_dir, "05-corpse-prev-height-notice-1280x720.png", size, true, true, move |app| {
+            let members = make_eight_members();
+            let maya = members[0].participant.clone();
+            setup_active_corpse_round(app, members, maya, false, None, Some(seam_clone));
+            if let Some(Reference::Seam { source_height, .. }) =
+                app.session.rooms.status.room.as_mut().and_then(|r| r.assignment.as_mut()).and_then(|a| a.reference.as_mut())
+            {
+                *source_height = Some(768);
+            }
+            paint_sample_torso_sketch(app);
+            app.ui.rooms.ref_drawer_open = false;
+        });
+    }
+
+    // 6. Animation Guide editing mode (8 players, Draw Guide active, warning banner, incoming guide + drawer, pinned Layers row).
+    {
+        let prev_img = make_anim_frame_image((242, 238, 230), 0.36, (220, 108, 72));
+        let inc_guide = make_incoming_guide_image();
+        let (mut harness, _tmp) = build_harness(size, true, true, true, move |app| {
+            let members = make_eight_members();
+            let actor = members[0].participant.clone();
+            let game = GameId::new(&"8".repeat(32)).expect("game id");
+            let assignment = make_assignment(game, 7, 1, actor.id, 601);
+            let prev_asset = make_asset(301, 4096);
+            let guide_asset = make_asset(302, 2048);
+            let mut room = make_room(
+                "d",
+                Mode::Animation { rotations: 2 },
+                Phase::Drawing,
+                1,
+                members,
+                Some(AssignmentView {
+                    assignment: assignment.clone(),
+                    submitted: false,
+                    reference: Some(Reference::Animation { image: prev_asset, note: "Bounce the ball along the blue arc!".into(), guide: Some(guide_asset) }),
+                }),
+            );
+            room.deadline_ms = Some(current_unix_ms().saturating_add(142_000));
+            set_signed_in_profile(app, actor, true);
+            app.session.rooms.status.note_draft = Some(NoteDraft { assignment: assignment.id, note: String::new() });
+            app.session.rooms.status.room = Some(room);
+            app.session.rooms.media.reconcile(&app.session.rooms.status);
+            app.session.rooms.media.images.insert(prev_asset.hash, prev_img);
+            app.session.rooms.media.images.insert(guide_asset.hash, inc_guide);
+            app.ui.rooms.auto_opened_assignment = Some(assignment.id);
+            app.ui.rooms.round_cue = None;
+            app.ui.rooms.open = false;
+            app.ui.rooms.ref_drawer_open = true;
+            app.ui.rooms.animation.onion_skin = true;
+            app.ui.rooms.animation.onion_opacity = 0.28;
+            app.ui.rooms.animation.guide_overlay = true;
+            app.ui.rooms.animation.guide_opacity = 0.85;
+            app.session.open_room_draft().expect("open animation draft");
+            app.session.flush_local_projects(Duration::from_secs(20)).expect("flush draft");
+            let _ = app.session.execute(
+                "paint.stroke",
+                json!({"points": [[680, 420], [740, 380], [800, 420], [740, 460], [680, 420]], "size": 24, "color": [0.18, 0.26, 0.44, 1.0], "seed": 21}),
+            );
+            app.session.execute("komaphone.animation.setGuideMode", json!({"enabled": true})).expect("enter guide mode");
+            let _ = app
+                .session
+                .execute("paint.stroke", json!({"points": [[820, 420], [980, 480], [1120, 560]], "size": 14, "color": [0.92, 0.56, 0.12, 0.95], "seed": 22}));
+            let _ = app
+                .session
+                .execute("paint.stroke", json!({"points": [[1080, 520], [1120, 560], [1070, 575]], "size": 14, "color": [0.92, 0.56, 0.12, 0.95], "seed": 23}));
+        });
+        harness.run_steps(10);
+        assert!(harness.state().session.rooms.status.room.is_some(), "06 lost synthetic room state");
+        assert!(harness.state().session.animation_guide_editing(), "06 must stay in guide editing mode");
+        require_rect(&harness.ctx, size, "party.banner.guide");
+        require_rect(&harness.ctx, size, "party.guide.exit");
+        require_rect(&harness.ctx, size, "studio.guide.row");
+        harness.render().expect("render 06").save(out_dir.join("06-animation-guide-editing-1280x720.png")).expect("save 06");
+    }
+
+    // 7. 8-player Animation Reveal with wrapped chain chips & clean caption placement.
+    {
+        let frame0 = make_anim_frame_image((240, 242, 246), 0.34, (72, 136, 212));
+        let frame1 = make_anim_frame_image((244, 240, 234), 0.56, (218, 114, 72));
+        let (mut harness, _tmp) = build_harness(size, true, true, true, move |app| {
+            let members = make_eight_members();
+            let maya = members[0].participant.clone();
+            let game = GameId::new(&"9".repeat(32)).expect("game id");
+            let mut room = make_room("e", Mode::Animation { rotations: 2 }, Phase::Reveal, 15, members.clone(), None);
+            let a0 = make_asset(401, 4096);
+            let a1 = make_asset(402, 4096);
+            for chain in 0..8u8 {
+                for round in 0..16u8 {
+                    let player = members[usize::from((chain + round) % 8)].participant.id;
+                    let asgn = make_assignment(game, chain, round, player, 700 + u16::from(chain) * 16 + u16::from(round));
+                    let asset = if round % 2 == 0 { a0 } else { a1 };
+                    room.reveal.push(make_artwork_entry(asgn, asset, photocraft_engine::party::ANIMATION_WIDTH, photocraft_engine::party::ANIMATION_HEIGHT));
+                }
+            }
+            set_signed_in_profile(app, maya, true);
+            app.session.rooms.status.reveal_position = Some(RevealPosition { game, chain: 2, frame: 1, fps: 6, looping: true, visible_parts: 1 });
+            app.session.rooms.status.room = Some(room);
+            app.session.rooms.media.reconcile(&app.session.rooms.status);
+            app.session.rooms.media.images.insert(a0.hash, frame0);
+            app.session.rooms.media.images.insert(a1.hash, frame1);
+            app.ui.rooms.open = false;
+            app.ui.rooms.view_reveal = true;
+            app.ui.rooms.announced_reveal = Some(game);
+            app.ui.rooms.restored_reveal = Some(game);
+            app.ui.rooms.animation.game = Some(game);
+            app.ui.rooms.animation.chain = 2;
+            app.ui.rooms.animation.frame = 1;
+        });
+        harness.run_steps(10);
+        assert!(komaphone_game_view::has_reveal(harness.state()), "07 must show Animation reveal");
+        require_rect(&harness.ctx, size, "komaphone.animation.chain.7");
+        harness.render().expect("render 07").save(out_dir.join("07-animation-reveal-8p-1280x720.png")).expect("save 07");
+    }
+
+    // 8. 8-player Exquisite Corpse Reveal with Creature 1..8 on dedicated row.
+    {
+        let bands_clone = bands.clone();
+        render_wave2_screenshot(&out_dir, "08-corpse-reveal-8p-1280x720.png", size, true, true, move |app| {
+            let members = make_eight_members();
+            let maya = members[0].participant.clone();
+            let game = GameId::new(&"f".repeat(32)).expect("game id");
+            let mut room = make_room("f", Mode::ExquisiteCorpse, Phase::Reveal, 2, members.clone(), None);
+            let assets = [make_asset(501, 4096), make_asset(502, 4096), make_asset(503, 4096)];
+            for chain in 0..8u8 {
+                for round in 0..3u8 {
+                    let player = members[usize::from((chain + round) % 8)].participant.id;
+                    let asgn = make_assignment(game, chain, round, player, 900 + u16::from(chain) * 8 + u16::from(round));
+                    room.reveal.push(make_artwork_entry(asgn, assets[usize::from(round)], CORPSE_WIDTH, BAND_HEIGHT));
+                }
+            }
+            set_signed_in_profile(app, maya, true);
+            app.session.rooms.status.reveal_position = Some(RevealPosition { game, chain: 4, frame: 0, fps: 6, looping: true, visible_parts: 3 });
+            app.session.rooms.status.room = Some(room);
+            app.session.rooms.media.reconcile(&app.session.rooms.status);
+            for (asset, img) in assets.iter().zip(bands_clone.iter()) {
+                app.session.rooms.media.images.insert(asset.hash, Arc::clone(img));
+            }
+            app.ui.rooms.open = false;
+            app.ui.rooms.view_reveal = true;
+            app.ui.rooms.announced_reveal = Some(game);
+            app.ui.rooms.corpse_view.visible_parts = 3;
+            app.ui.rooms.corpse_view.chain = 4;
         });
     }
 }

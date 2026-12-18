@@ -4,6 +4,9 @@ use super::{Arc, DocState, Document, LayerId, LayerTarget, Session, channel_cmds
 impl Session {
     /// Undo a document step or restore Clear History's rows and source without editing pixels.
     pub fn undo(&mut self) -> bool {
+        if self.animation_guide_editing() {
+            return self.with_guide_swapped(Session::undo).unwrap_or(false);
+        }
         if self.check_local_replay_capacity().is_err() {
             return false;
         }
@@ -62,6 +65,9 @@ impl Session {
 
     /// Restore the next document state and its selection/visibility bookkeeping through the ordinary history path.
     pub fn redo(&mut self) -> bool {
+        if self.animation_guide_editing() {
+            return self.with_guide_swapped(Session::redo).unwrap_or(false);
+        }
         if self.check_local_replay_capacity().is_err() {
             return false;
         }

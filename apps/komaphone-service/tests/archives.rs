@@ -145,6 +145,7 @@ impl Fixture {
             note: "metadata outside artwork".into(),
             seam: None,
             extent: None,
+            guide: None,
         };
         self.action(1, Action::Submit { epoch: current.epoch, submission: submitted.clone() });
         submitted

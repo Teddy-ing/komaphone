@@ -325,6 +325,27 @@ fn handle_eyedropper_event(app: &mut PhotocraftApp, tool: Tool, ev: ToolEvent, m
     true
 }
 
+fn is_guide_paint_tool(app: &PhotocraftApp, tool: Tool) -> bool {
+    app.session.animation_guide_editing()
+        && (matches!(tool, Tool::Brush | Tool::Pencil | Tool::Eraser | Tool::PaintBucket) || crate::komaphone_studio::is_raster_line_tool(app, tool))
+}
+
+fn intercepts_down_target(app: &mut PhotocraftApp, tool: Tool, x: f64, y: f64, pressure: f32, mods: egui::Modifiers) -> bool {
+    let sets_source = matches!(tool, Tool::CloneStamp | Tool::Healing) && mods.alt;
+    if sets_source || is_guide_paint_tool(app, tool) {
+        return false;
+    }
+    // Painting on or moving a hidden layer is refused at the press, as in Photoshop (#571).
+    if let Some(why) = hidden_target(app, tool) {
+        app.ui.status = why.into();
+        app.ui.status_error = true;
+        return true;
+    }
+    // Painting a type, shape, Smart Object or fill layer asks to rasterize it first
+    // (⌥-click with the Clone Stamp or Healing Brush only sets the source).
+    crate::rasterize_prompt::intercept(app, tool, x, y, pressure)
+}
+
 /// Tool state machine. Shared by mouse input and automation.
 pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) {
     if consumes_cancelled_vector_event(app, ev) {
@@ -336,11 +357,14 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
     if handle_eyedropper_event(app, tool, ev, mods) {
         return;
     }
+    let guide_paint_tool = is_guide_paint_tool(app, tool);
     // A locked layer (the Background without a selection, say): no drag, and Photoshop's message
     // once the pointer moves (a click says nothing). ⌘ with a selection tool here (#896); the Move
     // tool below, once Auto-Select has picked the layer.
     match ev {
-        ToolEvent::Down { x, y, .. } if tool != Tool::Move && app.ui.transform.is_none() && crate::move_lock::blocked(app, tool, [x, y], mods) => {
+        ToolEvent::Down { x, y, .. }
+            if !guide_paint_tool && tool != Tool::Move && app.ui.transform.is_none() && crate::move_lock::blocked(app, tool, [x, y], mods) =>
+        {
             app.move_blocked = true;
             return;
         }
@@ -361,16 +385,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
 
     match ev {
         ToolEvent::Down { x, y, pressure } => {
-            // Painting a type, shape, Smart Object or fill layer asks to rasterize it first
-            // (⌥-click with the Clone Stamp or Healing Brush only sets the source).
-            let sets_source = matches!(tool, Tool::CloneStamp | Tool::Healing) && mods.alt;
-            // Painting on or moving a hidden layer is refused at the press, as in Photoshop (#571).
-            if !sets_source && let Some(why) = hidden_target(app, tool) {
-                app.ui.status = why.into();
-                app.ui.status_error = true;
-                return;
-            }
-            if !sets_source && crate::rasterize_prompt::intercept(app, tool, x, y, pressure) {
+            if intercepts_down_target(app, tool, x, y, pressure, mods) {
                 return;
             }
             // ⌘ with a selection tool is the Move tool for the drag: outside the selection (or
@@ -496,7 +511,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
             let (x, y) = snap_aliased_tip(app, tool, x, y);
             // ⇧-click connects to the last endpoint, including its pen pressure (#2827), so
             // the renderer interpolates size and opacity across the segment.
-            let active = app.session.active().map(|st| st.doc.id);
+            let active = if app.session.animation_guide_editing() { app.session.animation_guide_doc() } else { app.session.active() }.map(|st| st.doc.id);
             let from = app.last_stroke_end.filter(|(doc, _)| mods.shift && crate::stroke_constraint::connects(tool) && Some(*doc) == active).map(|(_, p)| {
                 let (sx, sy) = snap_aliased_tip(app, tool, p[0], p[1]);
                 [sx, sy, p[2]]

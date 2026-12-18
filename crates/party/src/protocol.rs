@@ -6,8 +6,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MIN_STORED_PROTOCOL_VERSION: u16 = 1;
+pub const MAX_LEGACY_ARRAY_UPLOAD_VERSION: u16 = 2;
 pub const CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = MAX_ROOM_SNAPSHOT_BYTES + MAX_MESSAGE_BYTES;
 
@@ -41,7 +42,7 @@ impl RpcRequest {
             }
             Err(original_err) => {
                 if let Ok(legacy) = decode_bounded::<LegacyUploadRequest>(bytes) {
-                    if !(MIN_STORED_PROTOCOL_VERSION..PROTOCOL_VERSION).contains(&legacy.protocol_version) {
+                    if !(MIN_STORED_PROTOCOL_VERSION..=MAX_LEGACY_ARRAY_UPLOAD_VERSION).contains(&legacy.protocol_version) {
                         return Err(Error::Version(legacy.protocol_version));
                     }
                     let LegacyUploadOperation::Upload { room, hash, total, offset, bytes, finish } = legacy.operation;

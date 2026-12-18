@@ -268,6 +268,7 @@ impl Fixture {
             note: "private note never rendered or copied into provenance".into(),
             seam,
             extent: Some(photocraft_party::ImageExtent { width, height }),
+            guide: None,
         };
         self.action(actor, RoomAction::Submit { epoch: view.epoch, submission });
     }
@@ -574,6 +575,7 @@ fn variable_height_corpse_remix_assembles_exact_summed_dimensions_and_single_par
                 note: String::new(),
                 seam: Some(seam),
                 extent: Some(photocraft_party::ImageExtent { width: 1024, height }),
+                guide: None,
             };
             f.action(actor, RoomAction::Submit { epoch: view.epoch, submission });
         }

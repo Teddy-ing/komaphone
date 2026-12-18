@@ -120,7 +120,7 @@ fn omitted_room_controls_expire_after_the_next_render() {
 #[test]
 fn authorization_change_purges_engine_and_egui_texture_caches_before_next_paint() {
     let mut room = view(Mode::ExquisiteCorpse, Phase::Drawing);
-    room.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24 });
+    room.assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(1), width: 1024, height: 24, source_height: None });
     let mut app = app(room);
     let ctx = egui::Context::default();
     app.session.rooms.media.reconcile(&app.session.rooms.status);
@@ -130,7 +130,8 @@ fn authorization_change_purges_engine_and_egui_texture_caches_before_next_paint(
     sync(&mut app, &ctx);
     assert_eq!(cached_hashes(&ctx), vec![asset(1).hash]);
     assert_eq!(app.session.rooms.media.images.keys().copied().collect::<Vec<_>>(), vec![asset(1).hash]);
-    app.session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap().reference = Some(Reference::Seam { image: asset(2), width: 1024, height: 24 });
+    app.session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap().reference =
+        Some(Reference::Seam { image: asset(2), width: 1024, height: 24, source_height: None });
     app.session.rooms.media.images.insert(asset(2).hash, image);
     sync(&mut app, &ctx);
     assert_eq!(cached_hashes(&ctx), vec![asset(2).hash]);

@@ -763,6 +763,7 @@ fn fault(error: Error) -> Response {
         Error::PresenceStream => (StatusCode::CONFLICT, "presence_stream"),
         Error::LayerLocked => (StatusCode::CONFLICT, "layer_locked"),
         Error::Domain(DomainError::Unauthorized) => (StatusCode::FORBIDDEN, "unauthorized"),
+        Error::Domain(DomainError::Kicked) => (StatusCode::FORBIDDEN, "kicked"),
         Error::Domain(DomainError::Conflict) => (StatusCode::CONFLICT, "conflict"),
         Error::Domain(DomainError::Phase) => (StatusCode::CONFLICT, "phase"),
         Error::Domain(DomainError::Version(_)) | Error::Schema => (StatusCode::UPGRADE_REQUIRED, "version"),

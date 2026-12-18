@@ -27,7 +27,7 @@ pub(crate) fn finish_gesture(app: &mut PhotocraftApp, d: Drag) {
     }
     // Where the next ⇧-click line starts.
     if crate::stroke_constraint::connects(d.tool)
-        && let Some(st) = app.session.active()
+        && let Some(st) = if app.session.animation_guide_editing() { app.session.animation_guide_doc() } else { app.session.active() }
     {
         app.last_stroke_end = Some((st.doc.id, end));
     }

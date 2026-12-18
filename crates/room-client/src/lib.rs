@@ -18,6 +18,8 @@ pub struct ClientStatus {
     pub blocked: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_notice: Option<String>,
     pub invitation_id: Option<RequestId>,
     pub paired: bool,
     pub polling: bool,
@@ -67,8 +69,9 @@ pub struct GameDrafts {
 impl ClientStatus {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn remember_game_draft(&mut self) -> Result<()> {
+        let max_drawings = usize::from(photocraft_party::MAX_ANIMATION_ROUNDS);
         if self.game_drafts.as_ref().is_some_and(|drafts| {
-            drafts.projects.len() > 12 || drafts.projects.iter().collect::<std::collections::BTreeSet<_>>().len() != drafts.projects.len()
+            drafts.projects.len() > max_drawings || drafts.projects.iter().collect::<std::collections::BTreeSet<_>>().len() != drafts.projects.len()
         }) {
             return Err(Error::Invalid("Invalid saved assignment scope; preserve the client database".into()));
         }
@@ -90,8 +93,8 @@ impl ClientStatus {
         if let Some(drafts) = &mut self.game_drafts
             && !drafts.projects.contains(&assignment.assignment.project)
         {
-            if drafts.projects.len() >= 12 {
-                return Err(Error::Invalid("A game cannot assign more than twelve drawings per player".into()));
+            if drafts.projects.len() >= max_drawings {
+                return Err(Error::Invalid(format!("A game cannot assign more than {max_drawings} drawings per player")));
             }
             drafts.projects.push(assignment.assignment.project);
         }

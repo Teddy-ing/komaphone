@@ -83,7 +83,7 @@ fn session(root: &std::path::Path, bytes: &[u8]) -> Session {
     session.enable_local_projects(root.join("drafts.sqlite3"), Default::default()).unwrap();
     session.flush_local_projects(Duration::from_secs(20)).unwrap();
     let mut room = view(2, 2);
-    room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(bytes), note: "Keep the moon moving".into() });
+    room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(bytes), note: "Keep the moon moving".into(), guide: None });
     session.rooms.status.room = Some(room);
     session.rooms.status.profile = Some(person(0));
     session.open_room_draft().unwrap();
@@ -151,7 +151,7 @@ fn wrong_asset_or_dimensions_and_forbidden_assignment_never_change_document() {
     assert!(copy_previous_frame(&mut session, b"wrong image").is_err());
     let wrong_size = png(2, 2);
     session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap().reference =
-        Some(Reference::Animation { image: asset(&wrong_size), note: String::new() });
+        Some(Reference::Animation { image: asset(&wrong_size), note: String::new(), guide: None });
     assert!(copy_previous_frame(&mut session, &wrong_size).is_err());
     assert_eq!(*session.active().unwrap().doc, *before);
     session.rooms.status.room.as_mut().unwrap().phase = Phase::Transfer;
@@ -172,13 +172,13 @@ fn references_require_current_authorized_animation_assignment() {
     assert!(previous_reference(&room, actor).unwrap().is_none());
     room.assignment.as_mut().unwrap().reference = Some(Reference::Missing);
     assert!(previous_reference(&room, actor).unwrap().is_none());
-    room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(b"fixture"), note: "Note".into() });
+    room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(b"fixture"), note: "Note".into(), guide: None });
     assert_eq!(previous_reference(&room, actor).unwrap().unwrap().1, "Note");
     assert!(previous_reference(&room, person(1).id).is_err());
     room.assignment.as_mut().unwrap().reference =
-        Some(Reference::Animation { image: asset(b"fixture"), note: "x".repeat(photocraft_party::MAX_NOTE_BYTES + 1) });
+        Some(Reference::Animation { image: asset(b"fixture"), note: "x".repeat(photocraft_party::MAX_NOTE_BYTES + 1), guide: None });
     assert!(previous_reference(&room, actor).is_err());
-    room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(b"fixture"), note: "Note".into() });
+    room.assignment.as_mut().unwrap().reference = Some(Reference::Animation { image: asset(b"fixture"), note: "Note".into(), guide: None });
     room.assignment.as_mut().unwrap().assignment.id.round = 0;
     assert!(previous_reference(&room, actor).is_err());
     room.assignment.as_mut().unwrap().assignment.id.round = 1;
@@ -191,7 +191,7 @@ fn references_require_current_authorized_animation_assignment() {
 
 #[test]
 fn complete_chains_sort_cyclic_authors_and_keep_explicit_missing_slots() {
-    for players in [2, 3] {
+    for players in 2..=(photocraft_party::MAX_PLAYERS as u8) {
         for rotations in 1..=4 {
             let mut room = view(players, rotations);
             room.phase = Phase::Archived;
@@ -203,7 +203,7 @@ fn complete_chains_sort_cyclic_authors_and_keep_explicit_missing_slots() {
                         assignment: Assignment {
                             id: AssignmentId { game, chain, round },
                             player: person((chain + round) % players).id,
-                            project: ProjectId::new(&format!("{:032x}", 300 + u16::from(round) * 3 + u16::from(chain))).unwrap(),
+                            project: ProjectId::new(&format!("{:032x}", 300 + u16::from(round) * u16::from(players) + u16::from(chain))).unwrap(),
                         },
                         reason: "Participant skipped".into(),
                     });
@@ -221,4 +221,30 @@ fn complete_chains_sort_cyclic_authors_and_keep_explicit_missing_slots() {
             assert!(reveal_chain(&room, 0).is_err());
         }
     }
+}
+
+#[test]
+fn copy_previous_frame_ignores_incoming_guide_and_copies_only_image() {
+    let root = tempfile::tempdir().unwrap();
+    let frame_bytes = png_color(1536, 1024, [120, 40, 200, 255]);
+    let guide_bytes = png_color(1536, 1024, [10, 250, 20, 128]);
+    let mut session = session(root.path(), &frame_bytes);
+    session.rooms.status.room.as_mut().unwrap().assignment.as_mut().unwrap().reference =
+        Some(Reference::Animation { image: asset(&frame_bytes), note: "Use guide".into(), guide: Some(asset(&guide_bytes)) });
+    let room = session.rooms.status.room.as_ref().unwrap();
+    let actor = person(0).id;
+    let (img_ref, note, guide_ref) = previous_reference(room, actor).unwrap().unwrap();
+    assert_eq!(*img_ref, asset(&frame_bytes));
+    assert_eq!(note, "Use guide");
+    assert_eq!(guide_ref.copied(), Some(asset(&guide_bytes)));
+
+    // Attempting to pass guide bytes to copy_previous_frame is rejected by digest check.
+    assert!(copy_previous_frame(&mut session, &guide_bytes).is_err());
+    // Passing frame bytes succeeds and does not include guide pixels.
+    let layer_id = copy_previous_frame(&mut session, &frame_bytes).unwrap();
+    let LayerContent::Raster(surface) = &session.active().unwrap().doc.layer(layer_id).unwrap().content else { panic!("raster") };
+    let px = surface.pixel(10, 10);
+    assert!((px[0] - 120.0 / 255.0).abs() < 0.01);
+    assert!((px[1] - 40.0 / 255.0).abs() < 0.01);
+    assert!((px[2] - 200.0 / 255.0).abs() < 0.01);
 }
