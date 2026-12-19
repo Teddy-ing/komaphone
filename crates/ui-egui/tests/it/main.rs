@@ -27,6 +27,7 @@ mod eyedropper_ring;
 mod full_res_preview;
 mod gpu_device_loss;
 mod komaphone_batch4_ui;
+mod komaphone_batch7_8_ui;
 mod komaphone_latency;
 mod komaphone_rooms;
 mod komaphone_wave1_ui;

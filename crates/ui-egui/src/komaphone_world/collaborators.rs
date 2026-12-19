@@ -4,7 +4,7 @@
 //! Kept isolated from `render.rs` so collaborator overlay styling and state never bloat or
 //! conflict with the tile/stroke renderer.
 use super::{Camera, CanvasId, PhotocraftApp, Rect, Tokens, Viewport, hud, panels, reviewing, scene};
-use crate::theme::contrast_ratio;
+use crate::theme::{contrast_ratio, mix_color};
 use egui::{Color32, FontId, Vec2, vec2};
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use egui::{Pos2, pos2};
@@ -125,9 +125,48 @@ fn short_peer_name(full_name: &str) -> String {
     }
 }
 
-/// Ensure a peer-activity dot maintains >= 3.0 UI contrast against its row background.
+/// Ensure a peer-activity dot maintains >= 3.0 UI contrast against its row background while
+/// preserving its avatar hue and saturation. On dark backgrounds `raw` is first scaled toward full
+/// HSV value (exact hue & saturation) before tinting toward `WHITE`; on light backgrounds it is
+/// darkened toward `BLACK`. Only falls back to `fallback` if no non-endpoint step reaches `3.0`.
 pub(super) fn peer_dot_color(raw: Color32, bg: Color32, fallback: Color32) -> Color32 {
-    if contrast_ratio(raw, bg) >= 3.0 { raw } else { fallback }
+    const MIN_CONTRAST: f32 = 3.0;
+    const STEPS: u8 = 24;
+    if contrast_ratio(raw, bg) >= MIN_CONTRAST {
+        return raw;
+    }
+    let lift = contrast_ratio(Color32::WHITE, bg) >= contrast_ratio(Color32::BLACK, bg);
+    if lift {
+        let [r, g, b, _] = raw.to_srgba_unmultiplied();
+        let peak = r.max(g).max(b);
+        let base = if peak > 0 && peak < 255 {
+            let scale = |c: u8| -> u8 { ((u16::from(c) * 255 + u16::from(peak) / 2) / u16::from(peak)).min(255) as u8 };
+            let vivid = Color32::from_rgb(scale(r), scale(g), scale(b));
+            for step in 1..=STEPS {
+                let candidate = mix_color(raw, vivid, f32::from(step) / f32::from(STEPS));
+                if contrast_ratio(candidate, bg) >= MIN_CONTRAST {
+                    return candidate;
+                }
+            }
+            vivid
+        } else {
+            raw
+        };
+        for step in 1..STEPS {
+            let candidate = mix_color(base, Color32::WHITE, f32::from(step) / f32::from(STEPS));
+            if contrast_ratio(candidate, bg) >= MIN_CONTRAST {
+                return candidate;
+            }
+        }
+    } else {
+        for step in 1..STEPS {
+            let candidate = mix_color(raw, Color32::BLACK, f32::from(step) / f32::from(STEPS));
+            if contrast_ratio(candidate, bg) >= MIN_CONTRAST {
+                return candidate;
+            }
+        }
+    }
+    fallback
 }
 
 fn peer_indicator_color(profile: OwnerId, tokens: &Tokens) -> Color32 {
@@ -354,5 +393,59 @@ pub(super) fn paint_peer_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painte
 
     if let Some(rem) = min_away_remaining {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(rem.clamp(0.05, PEER_AWAY_GRACE_SECS)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ThemeKind, composite_over};
+    use std::collections::BTreeSet;
+
+    fn sample_avatar_palette() -> Vec<Color32> {
+        let mut seen = Vec::new();
+        for n in 1u128..=256 {
+            let id = OwnerId::new(&format!("{n:032x}")).expect("owner id");
+            let c = hud::avatar_color(id);
+            if !seen.contains(&c) {
+                seen.push(c);
+                if seen.len() == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen.len(), 6, "expected all 6 PEER_AVATAR_PALETTE entries");
+        seen
+    }
+
+    #[test]
+    fn peer_dot_color_preserves_distinct_non_monochrome_hues_across_themes() {
+        let palette = sample_avatar_palette();
+        for kind in ThemeKind::ALL {
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, kind);
+            let tokens = Tokens::get(&ctx);
+            let surfaces = [
+                ("dock", tokens.dock),
+                ("accent_soft_over_dock", composite_over(tokens.accent_soft, tokens.dock)),
+                ("card", tokens.card),
+                ("accent_soft_over_card", composite_over(tokens.accent_soft, tokens.card)),
+            ];
+            for (surface, bg) in surfaces {
+                let mut resolved = BTreeSet::new();
+                for (idx, &raw) in palette.iter().enumerate() {
+                    let dot = peer_dot_color(raw, bg, tokens.text);
+                    let ratio = contrast_ratio(dot, bg);
+                    assert!(ratio >= 3.0, "{kind:?} {surface} palette[{idx}] {raw:?} -> {dot:?} contrast {ratio:.2} < 3.0 against {bg:?}");
+                    let chroma = dot.r().max(dot.g()).max(dot.b()) - dot.r().min(dot.g()).min(dot.b());
+                    assert!(chroma > 0, "{kind:?} {surface} palette[{idx}] {raw:?} collapsed to monochrome {dot:?} against {bg:?}");
+                    assert!(resolved.insert([dot.r(), dot.g(), dot.b()]), "{kind:?} {surface} palette[{idx}] collided at {dot:?} against {bg:?}");
+                }
+                assert_eq!(resolved.len(), 6);
+            }
+        }
+        // Fallback still applies safely when contrast cannot be reached and `peak == 0` never panics.
+        let black_on_dark = peer_dot_color(Color32::BLACK, Color32::from_rgb(30, 30, 30), Color32::WHITE);
+        assert!(contrast_ratio(black_on_dark, Color32::from_rgb(30, 30, 30)) >= 3.0);
     }
 }
