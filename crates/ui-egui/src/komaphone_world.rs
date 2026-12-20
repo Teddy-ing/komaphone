@@ -391,9 +391,9 @@ impl Default for WorldUi {
             share_modal_open: false,
             tool: WorldTool::Brush,
             fill_tolerance: 32,
-            fill_expand: 1,
+            fill_expand: 0,
             fill_anti_alias: true,
-            fill_all_layers: true,
+            fill_all_layers: false,
             line: WorldLineOptions::default(),
             shape: WorldShapeOptions::default(),
             tools: Default::default(),
@@ -559,18 +559,36 @@ fn remembered_view_prefs(app: &PhotocraftApp) -> Value {
     if !app.ui.world.show_peer_labels {
         map.insert("worldShowPeerLabels".into(), Value::Bool(false));
     }
+    if app.ui.world.fill_tolerance != 32 {
+        map.insert("worldFillTolerance".into(), Value::from(app.ui.world.fill_tolerance));
+    }
+    if app.ui.world.fill_expand != 0 {
+        map.insert("worldFillExpand".into(), Value::from(app.ui.world.fill_expand.min(2)));
+    }
+    if !app.ui.world.fill_anti_alias {
+        map.insert("worldFillAntiAlias".into(), Value::Bool(false));
+    }
+    if app.ui.world.fill_all_layers {
+        map.insert("worldFillAllLayers".into(), Value::Bool(true));
+    }
     crate::komaphone_presets::write_to_view_prefs(&app.ui.komaphone.dock, &app.ui.komaphone.quick_wheel, &mut map);
     if map.is_empty() { Value::Null } else { Value::Object(map) }
 }
 
 /// Persist local Komaphone view preferences (shared-canvas sidebar collapse, peer name labels,
-/// stacked dock splits, recent colors, preset favorites/tags, and per-preset overrides) once the
-/// pointer is released. Never synced to the server or other users.
+/// paint-bucket fill options, stacked dock splits, recent colors, preset favorites/tags, and
+/// per-preset overrides) once the pointer is released. Never synced to the server or other users.
 pub(crate) fn persist_view_prefs(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_down()) {
         return;
     }
-    let sig = app.ui.komaphone.dock.persistence_sig(app.ui.world.sidebar_collapsed, app.ui.world.show_peer_labels, &app.ui.komaphone.quick_wheel.recent_colors);
+    let fill_opts = (app.ui.world.fill_tolerance, app.ui.world.fill_expand.min(2), app.ui.world.fill_anti_alias, app.ui.world.fill_all_layers);
+    let sig = app.ui.komaphone.dock.persistence_sig(
+        app.ui.world.sidebar_collapsed,
+        app.ui.world.show_peer_labels,
+        fill_opts,
+        &app.ui.komaphone.quick_wheel.recent_colors,
+    );
     if app.ui.komaphone.dock.last_saved_sig == Some(sig) {
         return;
     }
@@ -595,6 +613,18 @@ pub(crate) fn restore_view_prefs(app: &mut PhotocraftApp) {
     }
     if let Some(show_labels) = saved.get("worldShowPeerLabels").and_then(Value::as_bool) {
         app.ui.world.show_peer_labels = show_labels;
+    }
+    if let Some(tol) = saved.get("worldFillTolerance").and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok()) {
+        app.ui.world.fill_tolerance = tol;
+    }
+    if let Some(exp) = saved.get("worldFillExpand").and_then(Value::as_u64).filter(|&v| v <= 2) {
+        app.ui.world.fill_expand = exp as u8;
+    }
+    if let Some(aa) = saved.get("worldFillAntiAlias").and_then(Value::as_bool) {
+        app.ui.world.fill_anti_alias = aa;
+    }
+    if let Some(all_layers) = saved.get("worldFillAllLayers").and_then(Value::as_bool) {
+        app.ui.world.fill_all_layers = all_layers;
     }
     if saved.is_object() {
         crate::komaphone_presets::restore_from_view_prefs(&saved, &mut app.ui.komaphone.dock, &mut app.ui.komaphone.quick_wheel);

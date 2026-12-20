@@ -59,6 +59,9 @@ pub(super) fn run_plan_items(
                         layer,
                         rendered_objects,
                     )?;
+                    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Ok(false);
+                    }
                 }
             }
             PlanItem::PreviewStroke(pidx) => {
@@ -73,6 +76,9 @@ pub(super) fn run_plan_items(
                         layer,
                         rendered_objects,
                     )?;
+                    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Ok(false);
+                    }
                 }
             }
             PlanItem::DirectMedia(id) => {
@@ -91,7 +97,7 @@ pub(super) fn run_plan_items(
             }
         }
     }
-    Ok(true)
+    Ok(!params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
 }
 
 #[allow(clippy::too_many_arguments)]

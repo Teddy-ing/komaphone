@@ -57,14 +57,20 @@ fn dropdown_with<T: PartialEq + Clone>(
     let wheel = wheel && ui.is_enabled();
     let (mut over_list, mut wheeled, mut keyed) = (false, false, false);
     // A wheel step scrolls the open list to the new value: at once over the list, the next frame
-    // after a step over the button.
+    // after a step over the button. Also detect closed -> open transitions so reopening a scrolled
+    // popup immediately reveals the currently active item (`TBF-02`).
     let reveal_id = wheel_id.with("reveal");
+    let open_id = ui.make_persistent_id(id).with("was-open");
+    let was_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let mut is_open = false;
     let mut reveal = wheel && ui.data_mut(|d| d.remove_temp::<bool>(reveal_id)).unwrap_or(false);
     // The list opens on the press: press, drag onto an option and release to choose it (#2735).
     let (press, close) = crate::press_menu::PressCombo::before(ui, id);
     let texts: Vec<String> = options.iter().map(|(_, l)| shown(l)).collect();
     let response =
         craft_ui::ComboBox::from_id_salt(id).selected_text(label).width(width).height(420.0).icon(chevron_icon).close_behavior(close).show_ui(ui, |ui| {
+            is_open = true;
+            let just_opened = !was_open;
             fit_widest_option(ui, texts.iter().map(|l| l.as_str()));
             // A typed letter jumps to the next option starting with it, ↩ closes the list (#1481).
             let labels: Vec<&str> = texts.iter().map(|l| l.as_str()).collect();
@@ -88,8 +94,14 @@ fn dropdown_with<T: PartialEq + Clone>(
             let mut nearest: Option<(f32, &T)> = None;
             for ((v, _), text) in options.iter().zip(texts.iter()) {
                 let item = ui.selectable_label(v == current, text.as_str());
-                if reveal && v == current {
-                    item.scroll_to_me(None);
+                if v == current {
+                    let clip = ui.clip_rect();
+                    let out_of_view = item.rect.top() < clip.top() - 0.5 || item.rect.bottom() > clip.bottom() + 0.5;
+                    if just_opened && out_of_view {
+                        ui.scroll_to_rect_animation(item.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                    } else if reveal {
+                        item.scroll_to_me(None);
+                    }
                 }
                 if item.hovered() {
                     hovered = Some(v.clone());
@@ -111,6 +123,9 @@ fn dropdown_with<T: PartialEq + Clone>(
                 hovered = nearest.map(|(_, v)| v.clone());
             }
         });
+    if !ui.ctx().will_discard() {
+        ui.data_mut(|d| d.insert_temp(open_id, is_open));
+    }
     // A scrubby caption drawn just before the dropdown names it; otherwise its own name does.
     let response = match take_label_scrub_name(ui, response.response.rect) {
         Some(label) => response.response.labelled_by(label),
@@ -293,4 +308,137 @@ pub fn dropdown_with_tooltips<T: PartialEq + Clone>(ui: &mut Ui, id: &str, name:
         response.on_hover_text(tl!(tip));
     }
     changed
+}
+
+#[cfg(test)]
+mod tbf02_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+
+    #[test]
+    fn tbf02_reopening_scrolled_dropdown_scrolls_active_item_back_into_view() {
+        let ctx = egui::Context::default();
+        crate::PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::ALL[0]);
+        let options: Vec<(usize, &str)> = vec![
+            (0, "Normal"),
+            (1, "Dissolve"),
+            (2, "Darken"),
+            (3, "Multiply"),
+            (4, "Color Burn"),
+            (5, "Linear Burn"),
+            (6, "Darker Color"),
+            (7, "Lighten"),
+            (8, "Screen"),
+            (9, "Color Dodge"),
+            (10, "Linear Dodge (Add)"),
+            (11, "Lighter Color"),
+            (12, "Overlay"),
+            (13, "Soft Light"),
+            (14, "Hard Light"),
+            (15, "Vivid Light"),
+            (16, "Linear Light"),
+            (17, "Pin Light"),
+            (18, "Hard Mix"),
+            (19, "Difference"),
+            (20, "Exclusion"),
+            (21, "Subtract"),
+            (22, "Divide"),
+            (23, "Hue"),
+            (24, "Saturation"),
+            (25, "Color"),
+            (26, "Luminosity"),
+        ];
+        let mut current = 0usize;
+        let mut btn_rect = Rect::NOTHING;
+
+        let run = |cur: &mut usize, btn_rect: &mut Rect, events: Vec<Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 520.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let before = ui.cursor().min;
+                    let _ = dropdown(ui, "tbf02-blend-mode", "Mode", cur, &options, 120.0);
+                    *btn_rect = Rect::from_min_size(before, vec2(120.0, 24.0));
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let click_at = |cur: &mut usize, btn_rect: &mut Rect, pos: Pos2| {
+            let _ = run(cur, btn_rect, vec![Event::PointerMoved(pos)]);
+            let _ = run(
+                cur,
+                btn_rect,
+                vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            );
+            let _ = run(
+                cur,
+                btn_rect,
+                vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+            );
+            let _ = run(cur, btn_rect, vec![]);
+        };
+        let label_visible_in_popup = |out: &egui::FullOutput, label: &str, btn_bottom: f32| -> bool {
+            fn scan(clip: Rect, shape: &egui::Shape, label: &str, btn_bottom: f32, found: &mut bool) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let r = Rect::from_min_size(t.pos, t.galley.size());
+                        if r.top() >= btn_bottom && r.top() >= clip.top() - 1.0 && r.bottom() <= clip.bottom() + 1.0 {
+                            *found = true;
+                        }
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| scan(clip, s, label, btn_bottom, found)),
+                    _ => {}
+                }
+            }
+            let mut found = false;
+            for cs in &out.shapes {
+                scan(cs.clip_rect, &cs.shape, label, btn_bottom, &mut found);
+            }
+            found
+        };
+
+        // 1. Render closed, then click button to open popup.
+        let _ = run(&mut current, &mut btn_rect, vec![]);
+        let click_pos = btn_rect.center();
+        click_at(&mut current, &mut btn_rect, click_pos);
+        let out_open = run(&mut current, &mut btn_rect, vec![]);
+        assert!(label_visible_in_popup(&out_open, "Normal", btn_rect.bottom()), "Normal should be visible when popup first opens");
+
+        // 2. Scroll the open popup all the way down to Luminosity while index 0 ("Normal") remains selected.
+        let popup_pt = egui::pos2(btn_rect.left() + 40.0, btn_rect.bottom() + 80.0);
+        for _ in 0..10 {
+            let _ = run(
+                &mut current,
+                &mut btn_rect,
+                vec![
+                    Event::PointerMoved(popup_pt),
+                    Event::MouseWheel {
+                        source: egui::MouseWheelSource::Unknown,
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -300.0),
+                        modifiers: Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    },
+                ],
+            );
+        }
+        let out_scrolled = run(&mut current, &mut btn_rect, vec![]);
+        assert_eq!(current, 0, "scrolling must keep Normal selected");
+        assert!(!label_visible_in_popup(&out_scrolled, "Normal", btn_rect.bottom()), "Normal should be scrolled out of view after scrolling to Luminosity");
+        assert!(label_visible_in_popup(&out_scrolled, "Luminosity", btn_rect.bottom()), "Luminosity should be visible at bottom of scrolled popup");
+
+        // 3. Close the popup by clicking outside it.
+        let outside = egui::pos2(380.0, 500.0);
+        click_at(&mut current, &mut btn_rect, outside);
+        let out_closed = run(&mut current, &mut btn_rect, vec![]);
+        assert!(!label_visible_in_popup(&out_closed, "Luminosity", btn_rect.bottom()), "popup must be closed after clicking outside");
+
+        // 4. Reopen the popup: "Normal" must be scrolled back into the visible popup viewport!
+        click_at(&mut current, &mut btn_rect, click_pos);
+        let out_reopened = run(&mut current, &mut btn_rect, vec![]);
+        assert!(
+            label_visible_in_popup(&out_reopened, "Normal", btn_rect.bottom()),
+            "reopening scrolled dropdown must scroll selected 'Normal' item back into the visible popup viewport"
+        );
+    }
 }

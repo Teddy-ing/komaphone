@@ -30,8 +30,8 @@ pub struct FloodFillOptions {
     pub tolerance: u8,
     /// Smooth partial coverage along boundary transition pixels.
     pub anti_alias: bool,
-    /// Morphological dilation radius in pixels (`0..=2`, default `1`) so fills tuck
-    /// cleanly under antialiased lineart without leaving white halos.
+    /// Morphological dilation radius in pixels (`0..=2`; default `0` for active-layer fills,
+    /// `1` when sampling all layers so fills tuck cleanly under separate-layer lineart).
     pub expand: u8,
     /// Sample all locally visible layers instead of only the active layer.
     pub sample_all_layers: bool,
@@ -52,7 +52,7 @@ impl FloodFillOptions {
 
 impl Default for FloodFillOptions {
     fn default() -> Self {
-        Self::for_sample_mode(true)
+        Self::for_sample_mode(false)
     }
 }
 
@@ -545,8 +545,8 @@ mod tests {
         let defaults = FloodFillOptions::default();
         assert_eq!(defaults.tolerance, 32);
         assert!(defaults.anti_alias);
-        assert_eq!(defaults.expand, 1);
-        assert!(defaults.sample_all_layers);
+        assert_eq!(defaults.expand, 0);
+        assert!(!defaults.sample_all_layers);
 
         // 1. Default tolerance (32) accepts per-channel diff <= 32 and stops at diff == 33.
         let w = 11u32;

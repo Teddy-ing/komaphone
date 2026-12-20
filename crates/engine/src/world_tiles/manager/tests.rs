@@ -881,3 +881,140 @@ fn failed_decode_hashes_quarantine_is_bounded_and_cleared_on_purge_scope() {
     mgr.purge_scope();
     assert!(mgr.failed_decode_hashes.is_empty(), "purge_scope must clear failed_decode_hashes quarantine");
 }
+
+#[test]
+fn trl05_register_media_frame_bumps_patch_assets_gen_and_evicts_pending_tiles() {
+    let world = WorldState::new(cid(), owner(0), "TRL05-MediaEvict".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl05.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    let seq = mgr.edit_seq();
+    let lvg = mgr.layers_vis_gen();
+    let tile_pending = TileKey::new(94, 0, 0).unwrap();
+    let tile_complete = TileKey::new(94, 1, 0).unwrap();
+    mgr.insert_cpu_tile(
+        tile_pending,
+        CachedCpuTile {
+            rgba8: Arc::new(vec![255u8; TILE_RGBA_BYTES]),
+            validated_seq: seq,
+            layers_vis_gen: lvg,
+            pending_assets: 1,
+            device_layers: 0,
+            rendered_objects: 0,
+        },
+    );
+    mgr.insert_cpu_tile(
+        tile_complete,
+        CachedCpuTile {
+            rgba8: Arc::new(vec![255u8; TILE_RGBA_BYTES]),
+            validated_seq: seq,
+            layers_vis_gen: lvg,
+            pending_assets: 0,
+            device_layers: 0,
+            rendered_objects: 0,
+        },
+    );
+    mgr.insert_dynamic_tile(
+        tile_pending,
+        CachedDynamicTile { rgba8: Arc::new(vec![255u8; TILE_RGBA_BYTES]), validated_seq: seq, dynamic_sig: 42, request_gen: 1, pending_assets: 1 },
+    );
+
+    let gen_before = mgr.patch_assets_gen();
+    let h = AssetHash::new(&format!("{:064x}", 501u128)).unwrap();
+    mgr.register_media_frame(h, Arc::new(RgbaFrame { width: 1, height: 1, rgba: vec![255, 0, 0, 255] }));
+
+    assert_eq!(mgr.patch_assets_gen(), gen_before + 1, "register_media_frame must bump patch_assets_gen");
+    assert!(mgr.get_any_cpu_tile(tile_pending).is_none(), "pending_assets > 0 CPU tile must be evicted on register_media_frame");
+    assert!(mgr.get_valid_dynamic_tile(tile_pending, 42).is_none(), "pending_assets > 0 dynamic tile must be evicted on register_media_frame");
+    assert!(mgr.get_any_cpu_tile(tile_complete).is_some(), "complete pending_assets == 0 CPU tile must stay cached");
+}
+
+#[test]
+fn trl09_compute_overview_tiles_pins_3x2_lod97_wide_pan_outside_root() {
+    let world = WorldState::new(cid(), owner(0), "TRL09-WidePan".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl09.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    // 0.50x 1606x988 viewport -> world span 3212x1976 centered at (5696, 4096) in depth-0 px:
+    // x in [4090, 7302] -> LOD 97 (span 2048) tx in 1..=3 (3 tiles); y in [3108, 5084] -> ty in 1..=2 (2 tiles).
+    let unit = photocraft_scene::coordinates::local_unit(0).unwrap();
+    let center = photocraft_scene::Point { x: photocraft_scene::Wide(5696_i128 * unit), y: photocraft_scene::Wide(4096_i128 * unit) };
+    let view = Viewport { camera: photocraft_scene::coordinates::target(cid(), center, 0, 0.5).unwrap(), width: 1606, height: 988 };
+    let rect = viewport_world_rect(&view).unwrap();
+    let (rx0, rx1, ry0, ry1) = tile_bounds_for_rect(rect, MAX_TILE_LOD);
+    assert_eq!((rx1 - rx0 + 1, ry1 - ry0 + 1), (3, 2), "test viewport must span exactly 3x2 LOD 97 tiles");
+    assert!(rx0 > 0 && ry0 > 0, "test viewport must lie outside [-2048, +2048]^2 root quadrants");
+
+    let ov = mgr.compute_overview_tiles(&view, 95);
+    assert!(ov.len() <= OVERVIEW_PIN_CAP_DESKTOP, "must stay within OVERVIEW_PIN_CAP_DESKTOP (16)");
+    for ty in ry0..=ry1 {
+        for tx in rx0..=rx1 {
+            assert!(ov.contains(&TileKey { lod: MAX_TILE_LOD, tx, ty }), "covering LOD 97 tile ({tx},{ty}) must be pinned");
+        }
+    }
+    let neighbor_ring_pinned = ov
+        .iter()
+        .any(|t| t.lod == MAX_TILE_LOD && (t.tx < rx0 || t.tx > rx1 || t.ty < ry0 || t.ty > ry1) && !(t.tx >= -1 && t.tx <= 0 && t.ty >= -1 && t.ty <= 0));
+    assert!(neighbor_ring_pinned, "±1 neighbor ring around covering LOD 97 footprint should receive remaining pin slots");
+}
+
+#[test]
+fn s02a_set_scope_retains_asset_stores_on_same_canvas_review_toggle_and_purges_on_switch() {
+    let canvas_a = CanvasId::new(&hex(601)).unwrap();
+    let canvas_b = CanvasId::new(&hex(602)).unwrap();
+    let world_a = WorldState::new(canvas_a, owner(0), "CanvasA".into()).unwrap();
+    let world_b = WorldState::new(canvas_b, owner(0), "CanvasB".into()).unwrap();
+    let idx_a = Arc::new(WorldSceneIndex::new(&world_a).unwrap());
+    let idx_b = Arc::new(WorldSceneIndex::new(&world_b).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    let live_a = ScopeKey::new(1, "https://s02a.invalid", owner(0).as_str(), dev(0).as_str(), canvas_a, None);
+    let review_a = ScopeKey::new(1, "https://s02a.invalid", owner(0).as_str(), dev(0).as_str(), canvas_a, Some(5));
+    mgr.set_scope(live_a.clone(), Arc::clone(&idx_a));
+
+    let media_hash = AssetHash::new(&format!("{:064x}", 610u128)).unwrap();
+    let patch_hash = AssetHash::new(&format!("{:064x}", 611u128)).unwrap();
+    let seed_assets = |m: &mut WorldTileManager| {
+        m.register_media_frame(media_hash, Arc::new(RgbaFrame { width: 1, height: 1, rgba: vec![1, 2, 3, 255] }));
+        m.register_patch_asset(
+            patch_hash,
+            PatchAssetRole::Rgba8,
+            DecodedPatchAsset::Rgba(Arc::new(RgbaFrame { width: 1, height: 1, rgba: vec![4, 5, 6, 255] })),
+        );
+    };
+    seed_assets(&mut mgr);
+    let sg_live = mgr.scope_gen();
+
+    // 1. Live -> Review on identical (activation, account_hash, canvas) retains media/patch stores while bumping scope_gen.
+    mgr.set_scope(review_a, Arc::clone(&idx_a));
+    assert_ne!(mgr.scope_gen(), sg_live, "Live -> Review must still bump scope_gen");
+    assert!(mgr.has_media_frame(&media_hash), "media_store must be retained on same-scope Review toggle");
+    assert!(mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "patch_store must be retained on same-scope Review toggle");
+
+    // 2. Review -> Live on identical (activation, account_hash, canvas) retains media/patch stores.
+    mgr.set_scope(live_a, Arc::clone(&idx_a));
+    assert!(mgr.has_media_frame(&media_hash));
+    assert!(mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
+
+    // 3. Canvas change purges both stores.
+    let live_b = ScopeKey::new(1, "https://s02a.invalid", owner(0).as_str(), dev(0).as_str(), canvas_b, None);
+    mgr.set_scope(live_b, Arc::clone(&idx_b));
+    assert!(!mgr.has_media_frame(&media_hash), "canvas change must purge media_store");
+    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "canvas change must purge patch_store");
+
+    // 4. Account change purges both stores.
+    seed_assets(&mut mgr);
+    let live_b_other_acct = ScopeKey::new(1, "https://s02a.invalid", owner(1).as_str(), dev(1).as_str(), canvas_b, None);
+    mgr.set_scope(live_b_other_acct, Arc::clone(&idx_b));
+    assert!(!mgr.has_media_frame(&media_hash), "account change must purge media_store");
+    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "account change must purge patch_store");
+
+    // 5. Activation change purges both stores.
+    seed_assets(&mut mgr);
+    let live_b_other_act = ScopeKey::new(2, "https://s02a.invalid", owner(1).as_str(), dev(1).as_str(), canvas_b, None);
+    mgr.set_scope(live_b_other_act, idx_b);
+    assert!(!mgr.has_media_frame(&media_hash), "activation change must purge media_store");
+    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "activation change must purge patch_store");
+}

@@ -483,3 +483,312 @@ fn split_cache_warm_probe_refreshes_lru_and_snapshot_avoids_toctou() {
     let oracle = compose_world_tile(&live_params, None, &mut |_| Ok(None)).unwrap();
     assert_eq!(out.rgba8, oracle.rgba8);
 }
+
+#[test]
+fn trl01_cancelled_mid_stroke_aborts_and_never_poisons_dynamic_split_cache() {
+    use photocraft_scene::shared::SourceId;
+    use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
+    use std::sync::atomic::AtomicBool;
+
+    let make_media = |id: u128, layer: u8, frame_hashes: &[u128]| -> Box<MediaPlacement> {
+        let mid = MediaId::new(&hex(id)).unwrap();
+        let frames = frame_hashes
+            .iter()
+            .map(|&fh| MediaFrame { hash: AssetHash::new(&format!("{fh:064x}")).unwrap(), byte_len: 16, width: 2, height: 2, duration_ms: 100 })
+            .collect();
+        Box::new(MediaPlacement {
+            id: mid,
+            canvas: cid(),
+            owner: owner(0),
+            layer,
+            anchor: RegionKey::default(),
+            offset: [10.0, 10.0],
+            width: 32.0,
+            height: 32.0,
+            frames,
+            looping: true,
+            provenance: Provenance {
+                source: MediaSource::Gallery { entry: SourceId::new(&hex(900 + id)).unwrap(), room: None, game: None, chain: 0, frame: None },
+                source_revision: 1,
+                artifact_hash: AssetHash::new(&format!("{:064x}", 1900 + id)).unwrap(),
+                authors: vec![Credit { profile: owner(0), label: "A0".into() }],
+            },
+        })
+    };
+    let solid_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: vec![255u8; 16] });
+    let tile = TileKey::new(94, 0, 0).unwrap();
+
+    // 1. run_plan_items (<32 items) + compose_layer_group_band: cancel flips after media item before brush stroke.
+    {
+        let mut world = WorldState::new(cid(), owner(0), "TRL01-GroupBand".into()).unwrap();
+        let trigger_hash = AssetHash::new(&format!("{:064x}", 101u128)).unwrap();
+        append(&mut world, 0, Edit::PlaceMedia { media: make_media(101, 0, &[101]) });
+        append(
+            &mut world,
+            0,
+            Edit::AddStroke { stroke: brush_stroke(102, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [80.0, 80.0]], 20.0) },
+        );
+        append(
+            &mut world,
+            0,
+            Edit::AddStroke { stroke: brush_stroke(103, 0, 1, [0.1, 0.1, 0.9, 1.0], false, BlendMode::Normal, vec![[15.0, 15.0], [85.0, 85.0]], 20.0) },
+        );
+        let idx = WorldSceneIndex::new(&world).unwrap();
+        let cancel = AtomicBool::new(false);
+        let params = TileComposeParams {
+            index: &idx,
+            tile,
+            scope_gen: 1,
+            validated_seq: 1,
+            elapsed_ms: 0,
+            hidden_layers: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: Some(&cancel),
+        };
+        let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
+        assert!(plan.layers[0].items.len() < CANCEL_STROKE_STRIDE);
+
+        // Direct run_plan_items check: cancel flips during step 0 media -> step 1 brush stroke returns Ok(None) -> Ok(false).
+        let mut buf = vec![[0.0f32; 4]; TILE_PIXELS];
+        let mut pending = BTreeSet::new();
+        let mut rendered = 0usize;
+        let mut work = 0u64;
+        let ok = run_plan_items(&params, &plan.layers[0].items, &mut buf, &mut pending, &mut rendered, &mut work, &mut |frame| {
+            if frame.hash == trigger_hash {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(Some(Arc::clone(&solid_frame)))
+        })
+        .unwrap();
+        assert!(!ok, "run_plan_items must abort with Ok(false) when cancel flips on a <32-item band");
+
+        // compose_layer_group_band must record 0 DynamicSplitCache insertions on cancel.
+        cancel.store(false, Ordering::Relaxed);
+        let mut cache = DynamicSplitCache::new(BAND_BYTES * 8);
+        let mut cache_ref = SplitCacheRef::Direct(&mut cache);
+        let mut stale = false;
+        let out = compose_layer_group_band(
+            &params,
+            &plan,
+            b"below-band-v1:",
+            &[0],
+            true,
+            &mut cache_ref,
+            false,
+            &mut stale,
+            &mut pending,
+            &mut rendered,
+            &mut work,
+            &mut |frame| {
+                if frame.hash == trigger_hash {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(Some(Arc::clone(&solid_frame)))
+            },
+        )
+        .unwrap();
+        assert!(out.is_empty(), "cancelled compose_layer_group_band must return empty buffer");
+        assert_eq!(cache.used_bytes(), 0, "cancelled compose_layer_group_band must never insert into DynamicSplitCache");
+    }
+
+    // 2. compose_single_layer_with_splits (prefix path): cancel flips mid-prefix -> 0 cache insertions.
+    {
+        let mut world = WorldState::new(cid(), owner(0), "TRL01-Prefix".into()).unwrap();
+        let trigger_hash = AssetHash::new(&format!("{:064x}", 201u128)).unwrap();
+        append(&mut world, 0, Edit::PlaceMedia { media: make_media(201, 0, &[201]) });
+        append(
+            &mut world,
+            0,
+            Edit::AddStroke { stroke: brush_stroke(202, 0, 0, [0.8, 0.2, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 20.0) },
+        );
+        let idx = WorldSceneIndex::new(&world).unwrap();
+        let cancel = AtomicBool::new(false);
+        let params = TileComposeParams {
+            index: &idx,
+            tile,
+            scope_gen: 1,
+            validated_seq: 1,
+            elapsed_ms: 0,
+            hidden_layers: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: Some(&cancel),
+        };
+        let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
+        let mut cache = DynamicSplitCache::new(BAND_BYTES * 8);
+        let mut cache_ref = SplitCacheRef::Direct(&mut cache);
+        let mut stale = false;
+        let mut pending = BTreeSet::new();
+        let mut rendered = 0usize;
+        let mut work = 0u64;
+        let out = compose_single_layer_with_splits(
+            &params,
+            0,
+            &plan.layers[0],
+            &mut cache_ref,
+            false,
+            &mut stale,
+            &mut pending,
+            &mut rendered,
+            &mut work,
+            &mut |frame| {
+                if frame.hash == trigger_hash {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(Some(Arc::clone(&solid_frame)))
+            },
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(cache.used_bytes(), 0, "cancelled prefix compose must never poison DynamicSplitCache");
+    }
+
+    // 3. run_suffix_with_associative_cache + anim_accepted: animated media followed by >= 8 static items
+    // (1 static media + 8 strokes, < 32 total) where cancel flips on the static media -> 0 cache insertions.
+    {
+        let mut world = WorldState::new(cid(), owner(0), "TRL01-Suffix".into()).unwrap();
+        let trigger_hash = AssetHash::new(&format!("{:064x}", 303u128)).unwrap();
+        append(&mut world, 0, Edit::PlaceMedia { media: make_media(301, 0, &[301, 302]) });
+        append(&mut world, 0, Edit::PlaceMedia { media: make_media(303, 0, &[303]) });
+        for i in 0u128..8 {
+            append(
+                &mut world,
+                0,
+                Edit::AddStroke {
+                    stroke: brush_stroke(310 + i, 0, 0, [0.2, 0.7, 0.2, 1.0], false, BlendMode::Normal, vec![[10.0 + i as f64, 10.0], [50.0, 50.0]], 12.0),
+                },
+            );
+        }
+        let idx = WorldSceneIndex::new(&world).unwrap();
+        let cancel = AtomicBool::new(false);
+        let params = TileComposeParams {
+            index: &idx,
+            tile,
+            scope_gen: 1,
+            validated_seq: 1,
+            elapsed_ms: 0,
+            hidden_layers: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: Some(&cancel),
+        };
+        let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
+        let mut cache = DynamicSplitCache::new(BAND_BYTES * 8);
+        let mut cache_ref = SplitCacheRef::Direct(&mut cache);
+        let mut stale = false;
+        let mut pending = BTreeSet::new();
+        let mut rendered = 0usize;
+        let mut work = 0u64;
+        let out = compose_single_layer_with_splits(
+            &params,
+            0,
+            &plan.layers[0],
+            &mut cache_ref,
+            false,
+            &mut stale,
+            &mut pending,
+            &mut rendered,
+            &mut work,
+            &mut |frame| {
+                if frame.hash == trigger_hash {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(Some(Arc::clone(&solid_frame)))
+            },
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(cache.used_bytes(), 0, "cancelled suffix/anim_accepted compose must never poison DynamicSplitCache");
+    }
+}
+
+#[test]
+fn trl08_compose_split_bands_caches_below_and_above_before_focus_layer_cancels() {
+    use super::split_cache::is_band_group_warm;
+    use photocraft_scene::shared::SourceId;
+    use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
+    use std::sync::atomic::AtomicBool;
+
+    let mut world = WorldState::new(cid(), owner(0), "TRL08-Order".into()).unwrap();
+    // Layer 0 (below), Layer 1 (focus, contains media that triggers cancel), Layer 2 (above).
+    append(
+        &mut world,
+        0,
+        Edit::AddStroke { stroke: brush_stroke(401, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 24.0) },
+    );
+    let focus_hash = AssetHash::new(&format!("{:064x}", 402u128)).unwrap();
+    let mid = MediaId::new(&hex(402)).unwrap();
+    append(
+        &mut world,
+        0,
+        Edit::PlaceMedia {
+            media: Box::new(MediaPlacement {
+                id: mid,
+                canvas: cid(),
+                owner: owner(0),
+                layer: 1,
+                anchor: RegionKey::default(),
+                offset: [10.0, 10.0],
+                width: 32.0,
+                height: 32.0,
+                frames: vec![MediaFrame { hash: focus_hash, byte_len: 16, width: 2, height: 2, duration_ms: 100 }],
+                looping: true,
+                provenance: Provenance {
+                    source: MediaSource::Gallery { entry: SourceId::new(&hex(9402)).unwrap(), room: None, game: None, chain: 0, frame: None },
+                    source_revision: 1,
+                    artifact_hash: AssetHash::new(&format!("{:064x}", 9402u128)).unwrap(),
+                    authors: vec![Credit { profile: owner(0), label: "A0".into() }],
+                },
+            }),
+        },
+    );
+    append(
+        &mut world,
+        0,
+        Edit::AddStroke { stroke: brush_stroke(403, 0, 2, [0.1, 0.1, 0.9, 1.0], false, BlendMode::Normal, vec![[20.0, 20.0], [70.0, 70.0]], 24.0) },
+    );
+
+    let idx = WorldSceneIndex::new(&world).unwrap();
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let cancel = AtomicBool::new(false);
+    let params = TileComposeParams {
+        index: &idx,
+        tile,
+        scope_gen: 1,
+        validated_seq: 1,
+        elapsed_ms: 0,
+        hidden_layers: 0,
+        previews: &[],
+        live_brush: None,
+        live_blend: None,
+        patch_assets: None,
+        allow_parallel_brush: false,
+        cancel: Some(&cancel),
+    };
+    let solid_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: vec![255u8; 16] });
+    let cache_mutex = std::sync::Mutex::new(DynamicSplitCache::new(BAND_BYTES * 8));
+
+    let ok = warm_dynamic_split_bands(&params, 1, &cache_mutex, &mut |frame| {
+        if frame.hash == focus_hash {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(Some(Arc::clone(&solid_frame)))
+    })
+    .unwrap();
+    assert!(!ok, "warm_dynamic_split_bands must report cancelled when focus layer cancels");
+
+    let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
+    let mut guard = cache_mutex.lock().unwrap();
+    assert!(is_band_group_warm(&params, &plan, b"below-band-v1:", &[0], &mut guard), "below-band-v1 must be cached before focus layer cancels");
+    assert!(is_band_group_warm(&params, &plan, b"above-band-v1:", &[2], &mut guard), "above-band-v1 must be cached before focus layer cancels");
+}

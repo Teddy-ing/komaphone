@@ -906,7 +906,7 @@ fn quiet_footer(app: &mut PhotocraftApp, ui: &mut Ui, rect: Rect, tokens: &Token
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let adv_btn = quiet_link_button(ui, "Advanced Editor", tokens).on_hover_text("Switch to the full PhotoCraft editor workspace");
+            let adv_btn = quiet_link_button(ui, "Advanced Editor", tokens).on_hover_text("Switch to the full Komaphone advanced editor workspace");
             remember(ui, "workspace.advanced", &adv_btn);
             if adv_btn.clicked() {
                 app.ui.komaphone.enabled = false;

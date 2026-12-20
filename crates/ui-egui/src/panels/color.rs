@@ -52,6 +52,12 @@ pub(super) fn color_field_height(avail: Option<f32>, width: f32) -> f32 {
     avail.filter(|a| a.is_finite()).map_or(120.0, |a| (a - reserve).clamp(0.0, 2000.0))
 }
 
+/// Temp flag set by `komaphone_dock` when hosting `color_field` alongside its own full-width
+/// `studio_hex_rgb_readout`, suppressing the duplicate narrow readout and reclaiming its height.
+pub(crate) fn color_field_suppress_readout_id() -> egui::Id {
+    egui::Id::unique("color-field-suppress-readout")
+}
+
 /// The colour the SV field draws for `hsva`, with what the field showed last (`hue`, `saturation`)
 /// filling in what the colour itself cannot carry: a grey has no hue of its own, and black has
 /// neither hue nor saturation — so a drag that bottoms out into black would otherwise round-trip
@@ -84,16 +90,18 @@ pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     // Photoshop's Color panel field fills the panel in every theme (#6000): take the height the
     // dock offers, less the hex/RGB readout (which folds onto a second line in a narrow dock) and
     // the theme's spacing between the rows. Without a dock, 120 pt.
-    let gaps = 2.0 * ui.spacing().item_spacing.y;
+    let suppress_readout = ui.data(|d| d.get_temp::<bool>(color_field_suppress_readout_id())).unwrap_or(false);
+    let gaps = if suppress_readout { 0.0 } else { 2.0 * ui.spacing().item_spacing.y };
     let fill = ui.data(|d| d.get_temp::<f32>(color_field_fill_id())).map(|a| a - gaps);
-    let h = color_field_height(fill, w);
+    let h = if suppress_readout { fill.filter(|a| a.is_finite()).map_or(120.0, |a| a.clamp(0.0, 2000.0)) } else { color_field_height(fill, w) };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (chips, _) = ui.allocate_exact_size(vec2(38.0, h), Sense::hover());
         field_chips(app, ui, chips);
         // Photoshop's ⚠ under the chips when the colour can't print, as in the slider modes
-        // (#8672); a compact field too short to hold it below the chips leaves it out.
-        if chips.height() >= 38.0 + 15.0 {
+        // (#8672); omitted in digital RGB Komaphone workspaces (`UDB-03`) or a compact field too
+        // short to hold it below the chips.
+        if !crate::komaphone_workspace::hides_blender_ui(app) && chips.height() >= 38.0 + 15.0 {
             let rgb = crate::color_panel_ui::active(app);
             crate::color_panel_ui::alerts(app, ui, chips, rgb, false);
         }
@@ -154,24 +162,26 @@ pub(crate) fn color_field(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.data_mut(|d| d.insert_temp(key, (hsva.h, hsva.s)));
         }
     });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let mut c = if bg_active { app.session.tools.background } else { app.session.tools.foreground };
-        if color_readout(ui, ui.scope_id().with(("color-field", bg_active)), &mut c) {
-            if bg_active {
-                app.session.tools.background = c;
-            } else {
-                app.session.tools.foreground = c;
-                crate::apply_color::foreground_changed(app, crate::apply_color::gesture(ui.ctx()));
+    if !suppress_readout {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut c = if bg_active { app.session.tools.background } else { app.session.tools.foreground };
+            if color_readout(ui, ui.scope_id().with(("color-field", bg_active)), &mut c) {
+                if bg_active {
+                    app.session.tools.background = c;
+                } else {
+                    app.session.tools.foreground = c;
+                    crate::apply_color::foreground_changed(app, crate::apply_color::gesture(ui.ctx()));
+                }
+                // Keep the hue for greys, so the field marker doesn't jump to red; the saturation with
+                // it, so a later black lands on the corner it was last dragged to (#3228).
+                let h = srgb_hsva(c);
+                if h.s >= 0.01 && h.v >= 0.01 {
+                    ui.data_mut(|d| d.insert_temp(key, (h.h, h.s)));
+                }
             }
-            // Keep the hue for greys, so the field marker doesn't jump to red; the saturation with
-            // it, so a later black lands on the corner it was last dragged to (#3228).
-            let h = srgb_hsva(c);
-            if h.s >= 0.01 && h.v >= 0.01 {
-                ui.data_mut(|d| d.insert_temp(key, (h.h, h.s)));
-            }
-        }
-    });
+        });
+    }
     crate::apply_color::track_focus(ui.ctx());
 }
 

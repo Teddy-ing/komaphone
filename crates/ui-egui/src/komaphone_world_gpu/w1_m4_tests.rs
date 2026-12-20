@@ -1073,3 +1073,298 @@ fn sync_overview_pins_retains_stale_lod97_during_active_edits() {
     gpu.sync_overview_pins(&mut mgr, sg, lvg, ag, 99, &mut uploads, &mut used);
     assert!(gpu.pinned_overview_tiles.contains(&root97), "stale LOD 97 overview tile must remain pinned during active edits");
 }
+
+#[test]
+fn trl02_stale_parent_draws_as_backdrop_with_partial_fresher_children_overlaid() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let canvas = CanvasId::new(&hex(951)).unwrap();
+    let author = OwnerId::new(&hex(952)).unwrap();
+    let device = DeviceId::new(&hex(953)).unwrap();
+    let world = WorldState::new(canvas, author, "TRL02".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl02.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
+    let view = Viewport { camera: coordinates::home(canvas), width: 512, height: 512 };
+    let sg = mgr.scope_gen();
+    let lvg = mgr.layers_vis_gen();
+
+    let parent = TileKey::new(94, 0, 0).unwrap();
+    let children = fallback_quads(parent, 93, 256);
+    assert_eq!(children.len(), 4, "LOD 94 parent must have 4 LOD 93 children");
+
+    let seq_old = mgr.edit_seq();
+    mgr.update_scene(Arc::clone(&idx), Some(&[parent.logical_rect()]));
+    let seq_new = mgr.edit_seq();
+    assert!(seq_new > seq_old);
+
+    // Stale parent at seq_old, and 3 of 4 strictly fresher valid children at seq_new (1 child missing).
+    let parent_layer = gpu.atlas.allocate(parent, false, SlotKind::Static, seq_old, sg, lvg, 1).unwrap();
+    let mut child_layers = Vec::new();
+    for &(ckey, _, _) in children.iter().take(3) {
+        let cl = gpu.atlas.allocate(ckey, false, SlotKind::Static, seq_new, sg, lvg, 1).unwrap();
+        child_layers.push((ckey, cl));
+    }
+    assert!(!has_fresher_fallback(&mgr, &gpu.atlas, parent, sg, lvg, seq_old), "missing 4th child keeps all-or-nothing has_fresher_fallback false");
+
+    let mut uploads = Vec::new();
+    let mut used = 0;
+    let mut budget = 64;
+    gpu.quads.clear();
+    let fb = gpu.present_cold_or_stale_tile(&mut mgr, parent, &view, sg, lvg, 15, false, &mut uploads, &mut used, &mut budget).unwrap();
+    assert!(fb.drew_any);
+    assert!(fb.fully_covered);
+    // 1 parent backdrop quad + 3 fresh child quads = 4 quads = 16 vertices.
+    assert_eq!(gpu.quads.vertex_count(), 16, "must draw stale parent backdrop plus all 3 fresh child overlays");
+    assert_eq!(gpu.atlas.peek_slot(parent, false).unwrap().1.last_frame, 15, "stale parent backdrop must be touched");
+    for &(ckey, _) in &child_layers {
+        assert_eq!(gpu.atlas.peek_slot(ckey, false).unwrap().1.last_frame, 15, "fresh child {ckey:?} must be overlaid on top");
+    }
+    // Verify draw order in vertex buffer: vertex 0 (quad 0) uses parent_layer; quads 1..4 use the 3 child layers.
+    let quad_layer = |q: usize| -> u32 {
+        let off = q * 4 * 20 + 16;
+        u32::from_le_bytes(gpu.quads.vertices[off..off + 4].try_into().unwrap())
+    };
+    assert_eq!(quad_layer(0), parent_layer, "stale parent must draw first as Layer-A backdrop");
+    let drawn_children: Vec<u32> = (1..4).map(quad_layer).collect();
+    for &(_, cl) in &child_layers {
+        assert!(drawn_children.contains(&cl), "fresh child layer {cl} must draw over backdrop");
+    }
+}
+
+#[test]
+fn trl04_provisional_dyn_at_equal_stale_seq_stays_preferred_and_clears_on_undo() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+    let canvas = CanvasId::new(&hex(961)).unwrap();
+    let author = OwnerId::new(&hex(962)).unwrap();
+    let device = DeviceId::new(&hex(963)).unwrap();
+    let world = WorldState::new(canvas, author, "TRL04".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl04.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let sg = mgr.scope_gen();
+    let lvg = mgr.layers_vis_gen();
+    let tile = TileKey::new(94, 0, 0).unwrap();
+
+    // Both stat_peek and provisional dyn_peek were stamped at seq0, then stroke commits -> edit_seq = seq1.
+    let seq0 = mgr.edit_seq();
+    mgr.update_scene(Arc::clone(&idx), Some(&[tile.logical_rect()]));
+    let seq1 = mgr.edit_seq();
+    assert!(seq1 > seq0);
+
+    let _stat_layer = gpu.atlas.allocate(tile, false, SlotKind::Static, seq0, sg, lvg, 1).unwrap();
+    let dyn_layer = gpu.atlas.allocate(tile, true, SlotKind::Dynamic, seq0, sg, lvg, 1).unwrap();
+    gpu.atlas.set_provisional(dyn_layer, true);
+    gpu.atlas.set_erase_provisional(dyn_layer, false);
+
+    let mut uploads = Vec::new();
+    let mut used = 0;
+    let mut budget = 64;
+    gpu.quads.clear();
+    let fb = gpu.present_cold_or_stale_tile(&mut mgr, tile, &view, sg, lvg, 10, false, &mut uploads, &mut used, &mut budget).unwrap();
+    assert!(fb.drew_any);
+    assert_eq!(
+        gpu.atlas.peek_slot(tile, true).unwrap().1.last_frame,
+        10,
+        "provisional dyn at equal stale seq0 (< edit_seq) must stay preferred over stale stat during Synced handoff"
+    );
+    assert_eq!(gpu.atlas.peek_slot(tile, false).unwrap().1.last_frame, 1);
+
+    // Clearing provisional dynamic slots (as triggered on is_live_undo_or_hide) evicts dyn so undo never resurrects it.
+    gpu.clear_provisional_dynamic_slots();
+    assert!(gpu.atlas.peek_slot(tile, true).is_none(), "clear_provisional_dynamic_slots must evict provisional dyn slot");
+    gpu.quads.clear();
+    let fb2 = gpu.present_cold_or_stale_tile(&mut mgr, tile, &view, sg, lvg, 20, false, &mut uploads, &mut used, &mut budget).unwrap();
+    assert!(fb2.drew_any);
+    assert_eq!(gpu.atlas.peek_slot(tile, false).unwrap().1.last_frame, 20, "after undo clear, stale stat must draw instead of evicted provisional dyn");
+}
+
+#[test]
+fn trl05_gpu_step_3b_does_not_overwrite_complete_slot_with_partial_cpu_tile() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+    let canvas = CanvasId::new(&hex(971)).unwrap();
+    let author = OwnerId::new(&hex(972)).unwrap();
+    let device = DeviceId::new(&hex(973)).unwrap();
+    let mut world = WorldState::new(canvas, author, "TRL05-GpuGuard".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 974, vec![[-80.0, 0.0], [80.0, 0.0]], 160.0, [0.95, 0.1, 0.1, 1.0]);
+    let _ = apply_op(&mut world, author, device, 975, Edit::AddStroke { stroke: red });
+    let renderer1 = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl05gpu.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer1.index()));
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Settle complete GPU tiles (`pending_assets == 0`) with the red stroke.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let lod = gpu.stats.target_lod;
+    let vis = visible_tiles(&view, lod, gpu.budget.max_visible_tiles).unwrap();
+    let tile = vis[0];
+    let before_meta = gpu.atlas.peek_slot(tile, false).expect("complete GPU static slot").1;
+    assert_eq!(before_meta.pending_assets, 0);
+
+    // 2. Add a RasterPatch whose asset blob is NOT registered yet so CPU tile composes with pending_assets > 0.
+    let missing_hash = AssetHash::new(&format!("{:064x}", 976u128)).unwrap();
+    let patch = photocraft_engine::scene::shared::RasterPatch {
+        id: photocraft_engine::scene::shared::PatchId::new(&hex(977)).unwrap(),
+        canvas,
+        owner: author,
+        layer: 0,
+        anchor: photocraft_engine::scene::RegionKey::default(),
+        offset: [-64.0, -64.0],
+        width: 128.0,
+        height: 128.0,
+        pixel_w: 32,
+        pixel_h: 32,
+        kind: photocraft_engine::scene::shared::PatchKind::Fill {
+            color: photocraft_engine::scene::Srgba { rgba: [0.0, 0.0, 1.0, 1.0] },
+            mask_asset: missing_hash,
+            mask_byte_len: 100,
+        },
+    };
+    let _ = apply_op(&mut world, author, device, 978, Edit::AddPatch { patch: Box::new(patch) });
+    let renderer2 = WorldRenderer::new(&world).unwrap();
+    mgr.update_scene(Arc::clone(renderer2.index()), None);
+
+    // Wait for CPU workers to populate the partial (`pending_assets > 0`) CPU tile, then present.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if mgr.get_valid_cpu_tile(tile).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let cpu = mgr.get_valid_cpu_tile(tile).expect("partial CPU tile ready");
+    assert!(cpu.pending_assets > 0, "expected partial CPU tile with missing patch blob");
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+
+    // GPU slot must STILL hold the previous complete (`pending_assets == 0`) render rather than overwriting with partial!
+    let after_meta = gpu.atlas.peek_slot(tile, false).expect("GPU slot preserved").1;
+    assert_eq!(after_meta.pending_assets, 0, "step 3b must NOT overwrite a pending_assets == 0 GPU slot with a pending_assets > 0 CPU tile");
+    assert!(gpu.stats.pending_assets > 0, "stats must still surface pending_assets > 0 for asset loading");
+}
+
+#[test]
+fn trl06_ew03_uses_prev_vis_gen_fallback_and_never_resurrects_g1_on_g2_to_g3() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let canvas = CanvasId::new(&hex(981)).unwrap();
+    let author = OwnerId::new(&hex(982)).unwrap();
+    let device = DeviceId::new(&hex(983)).unwrap();
+    let world = WorldState::new(canvas, author, "TRL06".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl06.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let sg = mgr.scope_gen();
+
+    let g1 = mgr.layers_vis_gen();
+    mgr.set_hidden_layers(1u8 << 0); // Hide Layer 1 -> G2
+    let g2 = mgr.layers_vis_gen();
+    mgr.set_hidden_layers((1u8 << 0) | (1u8 << 1)); // Hide Layer 2 -> G3
+    let g3 = mgr.layers_vis_gen();
+    assert_eq!(g2, g1 + 1);
+    assert_eq!(g3, g2 + 1);
+
+    let edge_tile = TileKey::new(94, 0, 0).unwrap();
+    let coarse_parent = fallback_quads(edge_tile, 95, 4)[0].0;
+    let seq = mgr.edit_seq();
+
+    // Simulate edge tile still stuck at G1 (contains already-hidden Layer 1), while coarse parent rendered at G2.
+    let g1_layer = gpu.atlas.allocate(edge_tile, false, SlotKind::Static, seq, sg, g1, 1).unwrap();
+    let g2_parent_layer = gpu.atlas.allocate(coarse_parent, false, SlotKind::CoarseFallback, seq, sg, g2, 1).unwrap();
+
+    let mut uploads = Vec::new();
+    let mut used = 0;
+    let mut budget = 64;
+    gpu.quads.clear();
+    let fb = gpu.present_cold_or_stale_tile(&mut mgr, edge_tile, &view, sg, g3, 25, true, &mut uploads, &mut used, &mut budget).unwrap();
+    assert!(fb.drew_any, "must draw G2 coarse fallback");
+    assert!(!fb.fully_covered);
+    assert_eq!(gpu.atlas.peek_slot(coarse_parent, false).unwrap().1.last_frame, 25, "G2 coarse fallback must be drawn");
+    assert_eq!(gpu.atlas.peek_slot(edge_tile, false).unwrap().1.last_frame, 1, "G1 tile containing already-hidden Layer 1 must NEVER be resurrected");
+    let drawn_layer = u32::from_le_bytes(gpu.quads.vertices[16..20].try_into().unwrap());
+    assert_eq!(drawn_layer, g2_parent_layer);
+    assert_ne!(drawn_layer, g1_layer);
+}
+
+#[test]
+fn trl08_gpu_prefetches_neighbors_under_higher_layer_and_preserves_warm_jobs_on_mouse_up() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let canvas = CanvasId::new(&hex(991)).unwrap();
+    let author = OwnerId::new(&hex(992)).unwrap();
+    let device = DeviceId::new(&hex(993)).unwrap();
+    let mut world = WorldState::new(canvas, author, "TRL08-Prefetch".into()).unwrap();
+
+    // Layer 1 (index 1, above Layer 0) has a wide stroke spanning tile (0, 0) AND cardinal neighbor (1, 0).
+    let mut upper = make_brush_stroke(canvas, author, 994, vec![[10.0, 20.0], [320.0, 20.0]], 20.0, [0.1, 0.2, 0.95, 1.0]);
+    upper.layer = 1;
+    let _ = apply_op(&mut world, author, device, 995, Edit::AddStroke { stroke: upper });
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://trl08gpu.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+
+    // Viewport centered at (256, 128) with width 512x256 so LOD 94 tiles (0, 0) and (1, 0) are both visible.
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(256 * unit), y: photocraft_engine::scene::Wide(128 * unit) };
+    let view = Viewport { camera: coordinates::target(canvas, center, 0, 1.0).unwrap(), width: 512, height: 256 };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Settle static tiles first.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Draw a live Normal stroke on Layer 0 confined strictly inside tile (0, 0).
+    let mut draft_stroke = make_brush_stroke(canvas, author, 996, vec![[30.0, 30.0], [80.0, 80.0]], 16.0, [0.95, 0.1, 0.1, 1.0]);
+    draft_stroke.layer = 0;
+    let preview = SharedStroke { stroke: draft_stroke.clone(), device, provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
+    let mut live_brush = LiveTileBrush::new(&draft_stroke, gpu.stats.target_lod).unwrap();
+
+    // First settle tile (0, 0)'s own urgent warm split bands.
+    for _ in 0..100 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, std::slice::from_ref(&preview), Some(&mut live_brush), &mut resolve, false).unwrap();
+        if gpu.stats.anim_pending_tiles == 0 && mgr.stats().dynamic_split_bytes > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    let bytes_with_active_only = mgr.stats().dynamic_split_bytes;
+    assert!(bytes_with_active_only > 0, "active tile (0,0) split bands must warm first");
+
+    // Present one live frame with warmed active tile (triggers prefetch for cardinal neighbor (1,0)),
+    // then IMMEDIATELY simulate pointer mouse-up (`previews = &[]`, `live_tile_brush = None`) and let
+    // the preserved queued WarmSplitBands job complete!
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, std::slice::from_ref(&preview), Some(&mut live_brush), &mut resolve, false).unwrap();
+    for _ in 0..100 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if mgr.stats().dynamic_split_bytes > bytes_with_active_only {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert!(
+        mgr.stats().dynamic_split_bytes > bytes_with_active_only,
+        "cardinal neighbor split prefetch must trigger for Layer 0 under Layer 1 and survive pointer mouse-up ({} vs {})",
+        mgr.stats().dynamic_split_bytes,
+        bytes_with_active_only
+    );
+}

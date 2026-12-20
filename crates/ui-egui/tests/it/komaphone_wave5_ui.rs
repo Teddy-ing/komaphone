@@ -751,15 +751,23 @@ fn setup_world_studio(app: &mut PhotocraftApp, tool: WorldTool, with_review: boo
         apply_world_op(&mut world, op, owner, dev, Edit::UpdateLayer { layer: idx as u8, name: lname.into(), opacity, locked, expected_revision: exp });
         op += 1;
     }
-    for (layer, pts, size, color) in [
+    let peer_alex = OwnerId::new(&hex32(0x1100)).expect("peer profile");
+    let peer_alex_dev = WorldDeviceId::new(&hex32(0x2100)).expect("peer device");
+    for (idx, (layer, pts, size, color)) in [
         (1u8, vec![[-340.0, -70.0], [340.0, -70.0]], 220.0, [0.46, 0.72, 0.94, 1.0]),
         (2, vec![[-340.0, 75.0], [-80.0, 20.0], [140.0, 55.0], [340.0, 30.0]], 140.0, [0.22, 0.62, 0.44, 1.0]),
         (3, vec![[-180.0, 55.0], [0.0, -95.0], [180.0, 55.0]], 44.0, [0.86, 0.36, 0.24, 1.0]),
         (4, vec![[-140.0, -15.0], [140.0, -15.0]], 22.0, [0.95, 0.78, 0.28, 1.0]),
         (5, vec![[-180.0, 55.0], [0.0, -95.0], [180.0, 55.0], [-180.0, 55.0]], 7.0, [0.14, 0.17, 0.24, 1.0]),
         (6, vec![[190.0, -110.0], [192.0, -110.0]], 68.0, [0.98, 0.88, 0.44, 1.0]),
-    ] {
-        apply_world_op(&mut world, op, owner, dev, Edit::AddStroke { stroke: make_world_stroke(cid, op, owner, layer, pts, size, color) });
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Attribute the last 3 strokes to collaborator Alex so `with_unseen` / `with_review` have
+        // genuine remote unseen edits for the top-bar `N new` badge (`S-01`).
+        let (author, device) = if idx >= 3 { (peer_alex, peer_alex_dev) } else { (owner, dev) };
+        apply_world_op(&mut world, op, author, device, Edit::AddStroke { stroke: make_world_stroke(cid, op, author, layer, pts, size, color) });
         op += 1;
     }
     let summary = CanvasSummary {

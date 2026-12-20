@@ -605,9 +605,34 @@ impl WorldTileManager {
         let Ok(rect) = viewport_world_rect(view) else {
             return out;
         };
-        // Always retain coarse root overview LODs (`95..=97`) when compact so rapid multi-octave
-        // zoom-out preserves a whole-canvas backdrop across arbitrary deep-zoom sessions.
-        for o_lod in [MAX_TILE_LOD.saturating_sub(2), MAX_TILE_LOD.saturating_sub(1), MAX_TILE_LOD] {
+        // Pin covering `LOD 97` tiles first (up to `cap`) so 0.50x wide-pan viewports outside
+        // `[-2048, +2048]^2` always retain their covering coarsest overview tiles instead of
+        // skipping past a hardcoded 2×2 cap.
+        let (rx0, rx1, ry0, ry1) = tile_bounds_for_rect(rect, MAX_TILE_LOD);
+        let rnx = rx1.saturating_sub(rx0).saturating_add(1);
+        let rny = ry1.saturating_sub(ry0).saturating_add(1);
+        if MAX_TILE_LOD >= target_lod && rnx > 0 && rny > 0 && rnx.saturating_mul(rny) <= cap as i128 {
+            for ty in ry0..=ry1 {
+                for tx in rx0..=rx1 {
+                    if out.len() >= cap {
+                        return out;
+                    }
+                    out.insert(TileKey { lod: MAX_TILE_LOD, tx, ty });
+                }
+            }
+        }
+        // Pin the 4 root `LOD 97` quadrants `(-1..=0, -1..=0)` within `cap`.
+        for ty in -1_i128..=0 {
+            for tx in -1_i128..=0 {
+                if out.len() >= cap {
+                    return out;
+                }
+                out.insert(TileKey { lod: MAX_TILE_LOD, tx, ty });
+            }
+        }
+        // Retain compact coarse overview LODs (`95..=96`) when compact (`<= 4` tiles) so rapid
+        // multi-octave zoom-out preserves intermediate overview backdrops without starving `LOD 97`.
+        for o_lod in [MAX_TILE_LOD.saturating_sub(2), MAX_TILE_LOD.saturating_sub(1)] {
             if out.len() >= cap {
                 break;
             }
@@ -629,20 +654,8 @@ impl WorldTileManager {
                 }
             }
         }
-        // Pin the 4 root `LOD 97` quadrants `(-1..=0, -1..=0)` and a compact `±1` neighbor ring
-        // around the current viewport's `LOD 97` footprint within `cap`.
-        for ty in -1_i128..=0 {
-            for tx in -1_i128..=0 {
-                if out.len() >= cap {
-                    return out;
-                }
-                out.insert(TileKey { lod: MAX_TILE_LOD, tx, ty });
-            }
-        }
-        let (rx0, rx1, ry0, ry1) = tile_bounds_for_rect(rect, MAX_TILE_LOD);
-        let rnx = rx1.saturating_sub(rx0).saturating_add(1);
-        let rny = ry1.saturating_sub(ry0).saturating_add(1);
-        if rnx > 0 && rny > 0 && rnx.saturating_mul(rny) <= 4 {
+        // Pin a compact `±1` neighbor ring around the current viewport's `LOD 97` footprint within `cap`.
+        if rnx > 0 && rny > 0 && rnx.saturating_mul(rny) <= cap as i128 {
             for ty in ry0.saturating_sub(1)..=ry1.saturating_add(1) {
                 for tx in rx0.saturating_sub(1)..=rx1.saturating_add(1) {
                     if out.len() >= cap {
@@ -788,9 +801,15 @@ impl WorldTileManager {
     }
 
     /// Hard purge on account, activation, canvas, or live-vs-review mode change (Codex Correction #4).
+    /// Retains decoded content-addressed `media_store` and `patch_store` ONLY when `(activation,
+    /// account_hash, canvas)` match identically and only `review_end` toggled (Live <-> Review).
     pub fn set_scope(&mut self, scope: ScopeKey, scene: Arc<WorldSceneIndex>) {
         if self.scope.as_ref() != Some(&scope) {
-            self.purge_scope();
+            let same_canvas_scope = self
+                .scope
+                .as_ref()
+                .is_some_and(|prev| prev.activation == scope.activation && prev.account_hash == scope.account_hash && prev.canvas == scope.canvas);
+            self.purge_scope_inner(!same_canvas_scope);
             self.scope = Some(scope);
             self.layers_fp = Some(scene.layers_fingerprint(self.hidden_layers));
             self.scene = Some(scene);
@@ -801,6 +820,10 @@ impl WorldTileManager {
 
     /// Immediately cancel all jobs and discard all cached tiles (called on account/canvas/activation switch).
     pub fn purge_scope(&mut self) {
+        self.purge_scope_inner(true);
+    }
+
+    fn purge_scope_inner(&mut self, clear_asset_stores: bool) {
         self.scope_gen.store(NEXT_SCOPE_GEN.fetch_add(1, Ordering::AcqRel), Ordering::Release);
         self.view_gen.fetch_add(1, Ordering::AcqRel);
         self.layers_vis_gen = self.layers_vis_gen.saturating_add(1);
@@ -809,11 +832,13 @@ impl WorldTileManager {
         {
             self.pool.set_layers_vis_gen(self.layers_vis_gen);
             self.pool.cancel_all();
-            self.pool.media_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            if clear_asset_stores {
+                self.pool.media_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            }
         }
         #[cfg(target_arch = "wasm32")]
-        {
+        if clear_asset_stores {
             self.media_wasm.clear();
             self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
@@ -920,7 +945,8 @@ impl WorldTileManager {
         })
     }
 
-    /// Register a decoded media frame so background tile workers can composite it lock-free.
+    /// Register a decoded media frame so background tile workers can composite it lock-free,
+    /// and invalidate any cached tiles that previously had pending assets.
     pub fn register_media_frame(&mut self, hash: AssetHash, frame: Arc<RgbaFrame>) {
         self.clear_decode_failure(&hash);
         #[cfg(not(target_arch = "wasm32"))]
@@ -929,6 +955,8 @@ impl WorldTileManager {
         }
         #[cfg(target_arch = "wasm32")]
         self.media_wasm.insert(hash, frame);
+        self.patch_assets_gen = self.patch_assets_gen.saturating_add(1);
+        self.evict_pending_tiles();
     }
 
     pub fn has_media_frame(&self, hash: &AssetHash) -> bool {

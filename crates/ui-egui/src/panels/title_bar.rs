@@ -43,12 +43,14 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             // Preferences › Interface › Show File Name In Title: with it off the bar keeps the
             // app name and the unsaved dot, since the tabs already name the file (#5037).
+            let komaphone = app.ui.komaphone.enabled || app.session.local_projects.available();
+            let app_name = if komaphone { "Komaphone" } else { "PhotoCraft" };
             let show_name = app.session.prefs().interface.show_file_name_in_title;
             let title = app
                 .session
                 .active()
-                .map(|d| format!("{}{}", if show_name { d.doc.name.as_str() } else { "PhotoCraft" }, if d.is_dirty() { "  •" } else { "" }))
-                .unwrap_or_else(|| "PhotoCraft".into());
+                .map(|d| format!("{}{}", if show_name { d.doc.name.as_str() } else { app_name }, if d.is_dirty() { "  •" } else { "" }))
+                .unwrap_or_else(|| app_name.into());
             // The menus and the far-end controls are laid out first; the title is centred in
             // whatever room is left between them (`free`, left to right: menus then controls, or
             // controls then menus in a right-to-left UI), shortened or dropped rather than drawn
@@ -64,7 +66,13 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 if !system {
                     let side = if t.pro { 18.0 } else { 20.0 };
                     let (mark, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-                    crate::brand::paint_mark(ui, mark);
+                    if komaphone {
+                        ui.painter().rect_filled(mark, egui::CornerRadius::same(4), t.primary_bg);
+                        let g = ui.painter().layout_no_wrap("K".into(), theme::semibold((side * 0.65).round()), t.primary_text);
+                        ui.painter().galley(egui::pos2(mark.center().x - g.size().x * 0.5, mark.center().y - g.size().y * 0.5), g, t.primary_text);
+                    } else {
+                        crate::brand::paint_mark(ui, mark);
+                    }
                     ui.add_space(6.0);
                 }
                 // With the macOS menu bar the menus are at the top of the screen instead. Either way

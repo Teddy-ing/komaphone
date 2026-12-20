@@ -753,8 +753,10 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let has_full_history = active.canonical.has_full_history();
     let base_revision = active.canonical.base_revision();
     let loading_history = !has_full_history && app.session.worlds.world_history_loading(canvas_id);
+    let unseen = active.canonical.unseen_change_count(review.reviewed_revision, review.viewer, app.ui.world.highlights.include_own);
+    let _ = available;
     ui.add(egui::Label::new(format!("First-visit baseline: revision {}", review.baseline_revision)).wrap());
-    ui.add(egui::Label::new(format!("{} changes since your last review", available.saturating_sub(review.reviewed_revision))).wrap());
+    ui.add(egui::Label::new(format!("{unseen} changes since your last review")).wrap());
     if let Some(interval) = review.interval {
         if !has_full_history {
             if loading_history {

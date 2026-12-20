@@ -671,85 +671,93 @@ pub fn window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let content = custom_size.unwrap_or_else(|| clamp_window_size(DEFAULT_SIZE));
     let mut open = true;
     let mut dragged_size: Option<egui::Vec2> = None;
+    let komaphone = crate::komaphone_workspace::hides_blender_ui(app);
+    let min_y = if komaphone { canvas.top().max(44.0) + 52.0 } else { canvas.top() + 8.0 };
     // Keep `egui::Window::resizable(false)` and paint a dedicated bottom-right resize grip
     // (matching `brush_picker::resize_grip`) so edge hit-zones never steal section-checkbox drags
     // and content height stays strictly stable unless the user drags the grip.
-    egui::Window::new(tl!("Brush Settings"))
+    let mut win = egui::Window::new(tl!("Brush Settings"))
         .id(id)
         .title_bar(false)
         .resizable(false)
         .frame(frame)
-        .default_pos(egui::pos2((canvas.right() - content.x - 30.0).max(canvas.left() + 8.0), canvas.top() + 8.0))
-        .show(ctx, |ui| {
-            let top = ui.cursor().min.y;
-            ui.set_width(content.x);
-            if custom_size.is_some() {
-                ui.set_min_height(content.y);
-            }
-            ui.horizontal(|ui| {
-                let mut tab = app.ui.brush_tab;
-                for (i, name) in [tl!("Brush Settings"), tl!("Brushes")].iter().enumerate() {
-                    if widgets::pill_tab(ui, name, tab == i).clicked() {
-                        tab = i;
-                    }
+        .default_pos(egui::pos2((canvas.right() - content.x - 30.0).max(canvas.left() + 8.0), min_y));
+    if komaphone {
+        let screen = ctx.content_rect();
+        let safe_top = min_y.min(screen.bottom());
+        let safe_rect = egui::Rect::from_min_max(egui::pos2(screen.left(), safe_top), screen.max);
+        win = win.constrain_to(safe_rect);
+    }
+    win.show(ctx, |ui| {
+        let top = ui.cursor().min.y;
+        ui.set_width(content.x);
+        if custom_size.is_some() {
+            ui.set_min_height(content.y);
+        }
+        ui.horizontal(|ui| {
+            let mut tab = app.ui.brush_tab;
+            for (i, name) in [tl!("Brush Settings"), tl!("Brushes")].iter().enumerate() {
+                if widgets::pill_tab(ui, name, tab == i).clicked() {
+                    tab = i;
                 }
-                app.ui.brush_tab = tab;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, "x", 20.0, false, tl!("Close")).clicked() {
+            }
+            app.ui.brush_tab = tab;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, "x", 20.0, false, tl!("Close")).clicked() {
+                    open = false;
+                }
+                let menu_btn = widgets::panel_menu_button(ui);
+                egui::Popup::menu(&menu_btn).show(|ui| {
+                    widgets::style_spectrum_popup_menu(ui);
+                    ui.set_min_width(180.0);
+                    panel_menu(app, ui);
+                    ui.separator();
+                    if ui.button(tl!("Close")).clicked() {
                         open = false;
+                        ui.close();
                     }
-                    let menu_btn = widgets::panel_menu_button(ui);
-                    egui::Popup::menu(&menu_btn).show(|ui| {
-                        widgets::style_spectrum_popup_menu(ui);
-                        ui.set_min_width(180.0);
-                        panel_menu(app, ui);
-                        ui.separator();
-                        if ui.button(tl!("Close")).clicked() {
-                            open = false;
-                            ui.close();
-                        }
-                        if ui.button(tl!("Close Tab Group")).clicked() {
-                            open = false;
-                            ui.close();
-                        }
-                    });
+                    if ui.button(tl!("Close Tab Group")).clicked() {
+                        open = false;
+                        ui.close();
+                    }
                 });
             });
-            ui.add_space(6.0);
-            widgets::hairline(ui);
-            ui.add_space(6.0);
-            let header_h = ui.cursor().min.y - top;
-            let body_target_h = (content.y - header_h).max(200.0);
-            if app.ui.brush_tab == 1 {
-                ui.allocate_ui_with_layout(vec2(content.x, body_target_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    crate::brushes_tab::show(app, ui);
-                });
-            } else {
-                settings_tab(app, ui, custom_size.map(|s| (s.y - header_h).max(200.0)));
-            }
-            let outer = ui.min_rect().expand(10.0);
-            let actual_content = ui.min_rect().size();
-            let grip = egui::Rect::from_min_size(outer.right_bottom() - vec2(16.0, 16.0), vec2(16.0, 16.0));
-            let gresp = ui.interact(grip, id.with("resize-grip"), Sense::drag());
-            let corner = grip.right_bottom() - vec2(3.0, 3.0);
-            for i in 0..3 {
-                let o = i as f32 * 4.0;
-                ui.painter().line_segment([corner - vec2(o, 0.0), corner - vec2(0.0, o)], Stroke::new(1.0, t.text_faint));
-            }
-            if gresp.hovered() || gresp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-            }
-            let start_id = gresp.id.with("start");
-            if gresp.drag_started() {
-                ui.ctx().data_mut(|d| d.insert_temp(start_id, custom_size.unwrap_or(actual_content)));
-            }
-            if gresp.dragged() {
-                let start: egui::Vec2 = ui.ctx().data_mut(|d| d.get_temp(start_id)).unwrap_or(actual_content);
-                let next = start + gresp.total_drag_delta().unwrap_or_default();
-                let clamped = clamp_window_size([next.x, next.y]);
-                dragged_size = Some(clamped);
-            }
         });
+        ui.add_space(6.0);
+        widgets::hairline(ui);
+        ui.add_space(6.0);
+        let header_h = ui.cursor().min.y - top;
+        let body_target_h = (content.y - header_h).max(200.0);
+        if app.ui.brush_tab == 1 {
+            ui.allocate_ui_with_layout(vec2(content.x, body_target_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                crate::brushes_tab::show(app, ui);
+            });
+        } else {
+            settings_tab(app, ui, custom_size.map(|s| (s.y - header_h).max(200.0)));
+        }
+        let outer = ui.min_rect().expand(10.0);
+        let actual_content = ui.min_rect().size();
+        let grip = egui::Rect::from_min_size(outer.right_bottom() - vec2(16.0, 16.0), vec2(16.0, 16.0));
+        let gresp = ui.interact(grip, id.with("resize-grip"), Sense::drag());
+        let corner = grip.right_bottom() - vec2(3.0, 3.0);
+        for i in 0..3 {
+            let o = i as f32 * 4.0;
+            ui.painter().line_segment([corner - vec2(o, 0.0), corner - vec2(0.0, o)], Stroke::new(1.0, t.text_faint));
+        }
+        if gresp.hovered() || gresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        }
+        let start_id = gresp.id.with("start");
+        if gresp.drag_started() {
+            ui.ctx().data_mut(|d| d.insert_temp(start_id, custom_size.unwrap_or(actual_content)));
+        }
+        if gresp.dragged() {
+            let start: egui::Vec2 = ui.ctx().data_mut(|d| d.get_temp(start_id)).unwrap_or(actual_content);
+            let next = start + gresp.total_drag_delta().unwrap_or_default();
+            let clamped = clamp_window_size([next.x, next.y]);
+            dragged_size = Some(clamped);
+        }
+    });
     if let Some(clamped) = dragged_size {
         app.ui.brush_settings_size = Some([clamped.x, clamped.y]);
         ctx.data_mut(|d| d.insert_persisted(size_id, [clamped.x, clamped.y]));

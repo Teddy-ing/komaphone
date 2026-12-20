@@ -62,6 +62,10 @@ pub mod zoom_window_fit;
 
 #[cfg(test)]
 pub(crate) use cursors::eyedropper_ring_colors;
+#[cfg(test)]
+pub(crate) fn show_start_screen_for_test(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    start_screen::start_screen(app, ui);
+}
 pub(crate) use cursors::{alt_picks, alt_samples, composite_color, paint_bucket_cursor, pen_cursor, pencil_cursor_rect, pencil_tip_is_round, pipette_cursor};
 use cursors::{brush_tip_centre, eyedropper_ring, precise_other_cursor, visible_crosshair};
 #[cfg(test)]

@@ -297,7 +297,8 @@ fn color_pane(app: &mut PhotocraftApp, ui: &mut Ui, host: DockHost, tokens: &Tok
         panels::swatches_ui::panel(app, &mut child);
     } else {
         let is_wheel = app.ui.color_panel.mode == ColorPanelMode::ColorWheel;
-        let show_hex = is_wheel && pane_h >= HEX_ROW_MIN_PANE_H;
+        let is_cube = matches!(app.ui.color_panel.mode, ColorPanelMode::HueCube | ColorPanelMode::BrightnessCube);
+        let show_hex = (is_wheel || is_cube) && pane_h >= HEX_ROW_MIN_PANE_H;
         let hex_reserve = if show_hex { HEX_ROW_RESERVE } else { 2.0 };
         let body_h = (ui.available_height() - hex_reserve).max(40.0);
         let row_w = ui.available_width().max(80.0);
@@ -307,7 +308,10 @@ fn color_pane(app: &mut PhotocraftApp, ui: &mut Ui, host: DockHost, tokens: &Tok
         let left_rect = Rect::from_min_size(row_rect.min, vec2(left_w, body_h));
         let strip_rect = Rect::from_min_size(pos2(left_rect.right() + RECENT_STRIP_GAP, row_rect.top()), vec2(RECENT_STRIP_W, body_h));
 
-        ui.data_mut(|d| d.insert_temp::<f32>(panels::color_field_fill_id(), body_h));
+        ui.data_mut(|d| {
+            d.insert_temp::<f32>(panels::color_field_fill_id(), body_h);
+            d.insert_temp::<bool>(panels::color_field_suppress_readout_id(), is_cube);
+        });
         {
             let mut left_ui = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::top_down(Align::Center)));
             left_ui.set_clip_rect(left_ui.clip_rect().intersect(left_rect));
@@ -323,6 +327,7 @@ fn color_pane(app: &mut PhotocraftApp, ui: &mut Ui, host: DockHost, tokens: &Tok
                 panels::color_panel_ui::panel(app, &mut left_ui);
             }
         }
+        ui.data_mut(|d| d.remove_temp::<bool>(panels::color_field_suppress_readout_id()));
         {
             let mut strip_ui = ui.new_child(UiBuilder::new().max_rect(strip_rect).layout(Layout::top_down(Align::Center)));
             strip_ui.set_clip_rect(strip_ui.clip_rect().intersect(strip_rect));
@@ -804,7 +809,37 @@ fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_
     let stride = PRESET_CELL_H + PRESET_GRID_GAP;
     let all_tags = app.ui.komaphone.dock.sorted_tags();
 
-    egui::ScrollArea::vertical().id_salt("komaphone-dock-presets-grid").auto_shrink([false, false]).show_rows(ui, stride, row_count, |ui, row_range| {
+    // TBF-03-EW: auto-scroll the presets grid whenever `active_preset` changes so the selected
+    // brush tile stays in view without fighting manual scrolling on subsequent frames.
+    let scroll_track_id = egui::Id::unique("komaphone-dock-presets-last-active");
+    let prev_active = ui.data(|d| d.get_temp::<Option<String>>(scroll_track_id)).flatten();
+    let active_changed = match (prev_active.as_deref(), active_preset) {
+        (Some(prev), Some(cur)) => !prev.eq_ignore_ascii_case(cur),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    ui.data_mut(|d| d.insert_temp::<Option<String>>(scroll_track_id, active_preset.map(str::to_owned)));
+    let target_scroll_y = if active_changed
+        && let Some(cur) = active_preset
+        && let Some(pos) = matched.iter().position(|&idx| app.session.tools.presets.get(idx).is_some_and(|p| p.name.eq_ignore_ascii_case(cur)))
+    {
+        // `ScrollArea::show_rows` spaces rows by `stride + ui.spacing().item_spacing.y`.
+        let row_spacing = ui.spacing().item_spacing.y;
+        let row_stride = stride + row_spacing;
+        let target_row = pos / cols;
+        let viewport_h = ui.available_height().max(row_stride);
+        let content_h = (row_count as f32 * row_stride - row_spacing).max(0.0);
+        let centered = (target_row as f32 + 0.5) * row_stride - viewport_h * 0.5;
+        Some(centered.clamp(0.0, (content_h - viewport_h).max(0.0)))
+    } else {
+        None
+    };
+
+    let mut scroll = egui::ScrollArea::vertical().id_salt("komaphone-dock-presets-grid").auto_shrink([false, false]);
+    if let Some(y) = target_scroll_y {
+        scroll = scroll.vertical_scroll_offset(y);
+    }
+    scroll.show_rows(ui, stride, row_count, |ui, row_range| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         for row in row_range {
             let start = row * cols;
@@ -821,13 +856,22 @@ fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_
                     let Some(preset) = app.session.tools.presets.get(preset_idx) else { continue };
                     let is_active = active_preset.is_some_and(|a| a.eq_ignore_ascii_case(&preset.name));
                     let is_fav = app.ui.komaphone.dock.is_favorite(&preset.name);
-                    let has_ov = app.ui.komaphone.dock.has_override(&preset.name);
+                    let ov_summary =
+                        app.ui.komaphone.dock.override_for(&preset.name).filter(|o| !o.is_empty()).map(crate::komaphone_presets::PresetOverride::summary);
+                    let has_ov = ov_summary.is_some();
                     let eff_size = app.ui.komaphone.dock.effective_size(preset);
                     let assigned = app.ui.komaphone.dock.tags_for(&preset.name);
                     preset_tile(
                         ui,
                         preset,
-                        TileFlags { active: is_active, favorite: is_fav, modified: has_ov, effective_size: eff_size },
+                        TileFlags {
+                            active: is_active,
+                            favorite: is_fav,
+                            modified: has_ov,
+                            effective_size: eff_size,
+                            scroll_into_view: is_active && active_changed,
+                        },
+                        ov_summary.as_deref(),
                         assigned,
                         &all_tags,
                         tokens,
@@ -846,18 +890,24 @@ struct TileFlags {
     favorite: bool,
     modified: bool,
     effective_size: f32,
+    scroll_into_view: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preset_tile(
     ui: &mut Ui,
     preset: &BrushPreset,
     flags: TileFlags,
+    override_summary: Option<&str>,
     assigned_tags: &[String],
     all_tags: &[String],
     tokens: &Tokens,
     actions: &mut Vec<PresetAction>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(vec2(PRESET_CELL_W, PRESET_CELL_H), Sense::click());
+    if flags.scroll_into_view {
+        resp.scroll_to_me(Some(Align::Center));
+    }
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, flags.active, &preset.name));
     let clip = ui.clip_rect();
     remember_rect(ui.ctx(), clip, &format!("dock.preset.{}", preset.name), rect);
@@ -902,7 +952,12 @@ fn preset_tile(
 
     let mut tip = format!("{}\n{} · {:.0} px", preset.name, if preset.group.is_empty() { "General" } else { &preset.group }, flags.effective_size);
     if flags.modified {
-        tip.push_str(" · Modified");
+        if let Some(summary) = override_summary.filter(|s| !s.is_empty()) {
+            tip.push_str("\nModified: ");
+            tip.push_str(summary);
+        } else {
+            tip.push_str(" · Modified");
+        }
     }
     if !assigned_tags.is_empty() {
         tip.push_str("\nTags: ");

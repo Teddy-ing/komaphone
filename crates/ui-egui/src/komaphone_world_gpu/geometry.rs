@@ -112,6 +112,20 @@ impl TileAtlas {
         }
     }
 
+    /// Evict all provisional dynamic slots (e.g. on live undo/hide so an undone preview can never
+    /// resurface while static tiles catch up).
+    pub fn clear_provisional_dynamic_slots(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(meta) = *slot
+                && meta.dynamic
+                && meta.provisional
+            {
+                self.lookup.remove(&(meta.tile, true));
+                *slot = None;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn overview_pin_cap(&self) -> usize {
         self.pinned_overview_cap

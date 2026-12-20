@@ -763,6 +763,24 @@ impl WorldState {
         let end = start.saturating_add(limit).min(self.events.len());
         self.events.get(start..end).ok_or(Error::Invalid("event range"))
     }
+    /// Pure read-only count of accepted revisions strictly after `reviewed_revision` without
+    /// allocating or clamping to `MAX_EVENT_PAGE`, and without mutating `reviewed_revision`.
+    /// When `include_own` is `false`, excludes retained events authored by `viewer` while
+    /// preserving any pre-checkpoint gap (`base_revision.saturating_sub(reviewed_revision)`).
+    pub fn unseen_change_count(&self, reviewed_revision: u64, viewer: OwnerId, include_own: bool) -> u64 {
+        if reviewed_revision >= self.revision {
+            return 0;
+        }
+        if include_own {
+            return self.revision.saturating_sub(reviewed_revision);
+        }
+        let effective_base = self.base_revision.max(self.revision.saturating_sub(self.events.len() as u64));
+        let pre_checkpoint = effective_base.saturating_sub(reviewed_revision);
+        let scan_after = reviewed_revision.max(effective_base);
+        let start = usize::try_from(scan_after.saturating_sub(self.base_revision)).unwrap_or(self.events.len());
+        let retained = self.events.get(start..).unwrap_or(&[]).iter().filter(|event| event.op.author != viewer).count() as u64;
+        pre_checkpoint.saturating_add(retained)
+    }
     pub fn is_layer_locked(&self, layer: u8) -> Result<bool> {
         self.layers.get(usize::from(layer)).map(|item| item.locked).ok_or(Error::Invalid("layer index"))
     }
@@ -1124,5 +1142,90 @@ impl WorldState {
             Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => None,
         };
         Ok(Change { revision: event.revision, author: event.op.author, device: event.op.device, region })
+    }
+}
+
+#[cfg(test)]
+mod unseen_change_count_tests {
+    use super::*;
+    use crate::{RegionKey, Srgba, Stroke, StrokeId};
+
+    fn id32(n: u8) -> String {
+        format!("{n:032x}")
+    }
+
+    fn stroke_op(canvas: CanvasId, author: OwnerId, device: DeviceId, seq: u64, rev: u64, op_n: u8, stroke_n: u8) -> AcceptedOp {
+        let stroke = Stroke {
+            id: StrokeId::new(&id32(stroke_n)).unwrap(),
+            canvas,
+            owner: author,
+            revision: 0,
+            layer: 0,
+            anchor: RegionKey::default(),
+            width: 4.0,
+            color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            points: vec![[0.0, 0.0], [10.0, 10.0]],
+            brush: None,
+            samples: None,
+        };
+        AcceptedOp {
+            revision: rev,
+            op: WorldOp { id: OpId::new(&id32(op_n)).unwrap(), canvas, author, device, sequence: seq, authority_epoch: 1, action: Edit::AddStroke { stroke } },
+        }
+    }
+
+    fn undo_op(canvas: CanvasId, author: OwnerId, device: DeviceId, seq: u64, rev: u64, op_n: u8, stroke_n: u8) -> AcceptedOp {
+        AcceptedOp {
+            revision: rev,
+            op: WorldOp {
+                id: OpId::new(&id32(op_n)).unwrap(),
+                canvas,
+                author,
+                device,
+                sequence: seq,
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: StrokeId::new(&id32(stroke_n)).unwrap(), visible: false },
+            },
+        }
+    }
+
+    #[test]
+    fn unseen_change_count_excludes_own_strokes_and_undos_and_preserves_pre_checkpoint_gap() {
+        let canvas = CanvasId::new(&id32(1)).unwrap();
+        let me = OwnerId::new(&id32(2)).unwrap();
+        let peer = OwnerId::new(&id32(3)).unwrap();
+        let my_dev = DeviceId::new(&id32(4)).unwrap();
+        let peer_dev = DeviceId::new(&id32(5)).unwrap();
+
+        let mut world = WorldState::new(canvas, me, "CatchUp".into()).unwrap();
+        // Local stroke + local undo: 0 new for `me` when include_own == false, 2 when true.
+        world.apply(&stroke_op(canvas, me, my_dev, 1, 1, 10, 10)).unwrap();
+        world.apply(&undo_op(canvas, me, my_dev, 2, 2, 11, 10)).unwrap();
+        assert_eq!(world.unseen_change_count(0, me, false), 0, "local stroke + local undo must yield 0 new");
+        assert_eq!(world.unseen_change_count(0, me, true), 2, "include_own=true must count local changes");
+        assert_eq!(world.unseen_change_count(0, peer, false), 2, "peer must see both changes from `me`");
+
+        // Remote strokes increment +1 each.
+        world.apply(&stroke_op(canvas, peer, peer_dev, 1, 3, 12, 12)).unwrap();
+        assert_eq!(world.unseen_change_count(0, me, false), 1);
+        world.apply(&stroke_op(canvas, peer, peer_dev, 2, 4, 13, 13)).unwrap();
+        assert_eq!(world.unseen_change_count(0, me, false), 2);
+        assert_eq!(world.unseen_change_count(0, me, true), 4);
+        assert_eq!(world.unseen_change_count(3, me, false), 1);
+        assert_eq!(world.unseen_change_count(4, me, false), 0);
+
+        // Pre-checkpoint gap preserved when world is loaded from a checkpoint at revision 4.
+        let mut from_ckpt = WorldState::from_checkpoint(world.to_checkpoint()).unwrap();
+        assert_eq!(from_ckpt.base_revision(), 4);
+        // Apply 1 local edit (rev 5) and 1 remote edit (rev 6) after checkpoint.
+        from_ckpt.apply(&stroke_op(canvas, me, my_dev, 3, 5, 14, 14)).unwrap();
+        from_ckpt.apply(&stroke_op(canvas, peer, peer_dev, 3, 6, 15, 15)).unwrap();
+        // reviewed_revision = 1 -> pre-checkpoint gap (4 - 1 = 3) + 1 remote post-checkpoint = 4.
+        assert_eq!(from_ckpt.unseen_change_count(1, me, false), 4);
+        assert_eq!(from_ckpt.unseen_change_count(1, me, true), 5);
+        // reviewed_revision = 4 -> 0 pre-checkpoint gap + 1 remote post-checkpoint = 1.
+        assert_eq!(from_ckpt.unseen_change_count(4, me, false), 1);
+        assert_eq!(from_ckpt.unseen_change_count(4, me, true), 2);
     }
 }

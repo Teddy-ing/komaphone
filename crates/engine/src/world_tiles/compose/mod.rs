@@ -426,7 +426,32 @@ fn compose_layers_with_split_cache(
         return Ok(Vec::new());
     }
 
-    // 2. Focus Layer L (cached committed prefix + live previews + live blend).
+    // 2. Above-L band (premultiplied transparent [0.0; 4]): build and cache BEFORE Focus Layer L
+    // so rapid commits on Focus Layer L reuse invariant above/below bands even if focus work cancels.
+    let above_buf = if !above_layers.is_empty() {
+        let buf = compose_layer_group_band(
+            params,
+            plan,
+            b"above-band-v1:",
+            &above_layers,
+            false,
+            cache,
+            prefer_cached_anim,
+            used_stale_anim_cache,
+            pending_assets,
+            rendered_objects,
+            brush_work,
+            resolve_media,
+        )?;
+        if buf.is_empty() {
+            return Ok(Vec::new());
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
+    // 3. Focus Layer L (cached committed prefix + live previews + live blend).
     if plan.active_order.contains(&focus) {
         let focus_buf = compose_single_layer_with_splits(
             params,
@@ -447,25 +472,8 @@ fn compose_layers_with_split_cache(
         src_over_layer_opacity(&mut output, &focus_buf, op);
     }
 
-    // 3. Above-L band (premultiplied transparent [0.0; 4], associatively SrcOver'd on top).
-    if !above_layers.is_empty() {
-        let above_buf = compose_layer_group_band(
-            params,
-            plan,
-            b"above-band-v1:",
-            &above_layers,
-            false,
-            cache,
-            prefer_cached_anim,
-            used_stale_anim_cache,
-            pending_assets,
-            rendered_objects,
-            brush_work,
-            resolve_media,
-        )?;
-        if above_buf.is_empty() {
-            return Ok(Vec::new());
-        }
+    // 4. Associatively composite Above-L band on top.
+    if let Some(above_buf) = above_buf {
         src_over_layer(&mut output, &above_buf);
     }
 
@@ -556,6 +564,9 @@ fn compose_layer_group_band(
         }
         let op = world.layers.get(usize::from(l)).map_or(1.0, |layer| layer.opacity);
         src_over_layer_opacity(&mut band, &scratch, op);
+    }
+    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(Vec::new());
     }
     if band_pending.is_empty() {
         if has_anim {
@@ -752,7 +763,7 @@ fn compose_single_layer_with_splits(
             } else {
                 let mut pref_pending = BTreeSet::new();
                 let ok = run_plan_items(params, prefix_items, &mut layer, &mut pref_pending, rendered_objects, brush_work, resolve_media)?;
-                if !ok {
+                if !ok || params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Ok(Vec::new());
                 }
                 if pref_pending.is_empty() {
@@ -780,6 +791,9 @@ fn compose_single_layer_with_splits(
             }
         }
 
+        if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(Vec::new());
+        }
         if let (Some(key), Some(sig)) = (anim_accepted_key, static_sig) {
             if accepted_pending.is_empty() {
                 cache.insert_anim_accepted(sig, key, Arc::new(layer.clone()));
@@ -853,7 +867,7 @@ fn run_suffix_with_associative_cache(
                     let mut band = vec![[0.0f32; 4]; TILE_PIXELS];
                     let mut run_pending = BTreeSet::new();
                     let ok = run_plan_items(params, slice, &mut band, &mut run_pending, rendered_objects, brush_work, resolve_media)?;
-                    if !ok {
+                    if !ok || params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Ok(false);
                     }
                     src_over_layer(layer, &band);

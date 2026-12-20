@@ -238,7 +238,7 @@ impl WorldGpu {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn collect_layer_b_children(
+    pub(super) fn collect_layer_b_children(
         &mut self,
         mgr: &mut WorldTileManager,
         target: TileKey,

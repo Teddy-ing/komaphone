@@ -12,8 +12,11 @@ use egui::{Pos2, pos2};
 use egui::{Shape, Stroke, StrokeKind};
 use photocraft_engine::scene::{OwnerId, shared::DeviceId};
 
-/// Grace period (seconds) a dimmed `"away"` pill stays visible after a live peer's cursor
-/// becomes `None` before hiding (`SK-D11` `#14A`).
+/// Active dwell debounce (seconds) before a peer whose cursor briefly became `None`
+/// (e.g. moving to the dock/tools) transitions from active to dimmed `"· away"` (`S-03a`).
+pub(super) const PEER_AWAY_ENTER_SECS: f64 = 2.0;
+/// Grace period (seconds) a dimmed `"away"` pill stays visible after entering `"· away"`
+/// before hiding (`SK-D11` `#14A`).
 pub(super) const PEER_AWAY_GRACE_SECS: f64 = 4.0;
 const MAX_PEER_TRACK_ENTRIES: usize = 32;
 /// Inset (logical pt) used to treat a cursor touching the viewport edge as off-screen so
@@ -208,11 +211,25 @@ fn is_within_f64_rect(sx: f64, sy: f64, outer: Rect, inner: Rect) -> bool {
     sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y
 }
 
-fn away_remaining_secs(app: &PhotocraftApp, device: DeviceId, now: f64) -> Option<f64> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PeerAwayPhase {
+    /// Cursor recently became `None` (`< PEER_AWAY_ENTER_SECS`): keep active styling at `last_cursor`.
+    ActiveDwell { remaining_to_away: f64 },
+    /// Sustained `None` (`PEER_AWAY_ENTER_SECS .. PEER_AWAY_ENTER_SECS + PEER_AWAY_GRACE_SECS`).
+    Away { remaining_to_hide: f64 },
+}
+
+fn peer_away_phase(app: &PhotocraftApp, device: DeviceId, now: f64) -> Option<PeerAwayPhase> {
     let entry = app.ui.world.peer_away.iter().find(|e| e.device == device)?;
     let since = entry.away_since?;
     let elapsed = (now - since).max(0.0);
-    (elapsed < PEER_AWAY_GRACE_SECS).then_some(PEER_AWAY_GRACE_SECS - elapsed)
+    if elapsed < PEER_AWAY_ENTER_SECS {
+        Some(PeerAwayPhase::ActiveDwell { remaining_to_away: PEER_AWAY_ENTER_SECS - elapsed })
+    } else if elapsed < PEER_AWAY_ENTER_SECS + PEER_AWAY_GRACE_SECS {
+        Some(PeerAwayPhase::Away { remaining_to_hide: (PEER_AWAY_ENTER_SECS + PEER_AWAY_GRACE_SECS) - elapsed })
+    } else {
+        None
+    }
 }
 
 pub(super) fn offscreen_peer_indicators(app: &PhotocraftApp, ctx: &egui::Context, rect: Rect, view: &Viewport) -> Vec<OffscreenPeerIndicator> {
@@ -235,15 +252,16 @@ pub(super) fn offscreen_peer_indicators(app: &PhotocraftApp, ctx: &egui::Context
         let (world_pt, away) = if let Some(cursor) = peer.cursor {
             (cursor, false)
         } else {
-            // Only show a dimmed `"away"` indicator while within the brief grace period (`#14A`).
-            if away_remaining_secs(app, peer.device, now).is_none() {
+            // 3-phase hysteresis (`S-03a`): hold active label at `last_cursor` for
+            // `PEER_AWAY_ENTER_SECS`, then dimmed `"· away"` for `PEER_AWAY_GRACE_SECS`, then hide.
+            let Some(phase) = peer_away_phase(app, peer.device, now) else {
                 continue;
-            }
+            };
             let tracked = app.ui.world.peer_away.iter().find(|e| e.device == peer.device);
             let Some(pt) = tracked.and_then(|e| e.last_cursor).or_else(|| scene::coordinates::center(&peer.camera).ok()) else {
                 continue;
             };
-            (pt, true)
+            (pt, matches!(phase, PeerAwayPhase::Away { .. }))
         };
         let Ok([sx, sy]) = scene::coordinates::point_to_screen(view, world_pt) else {
             continue;
@@ -333,11 +351,16 @@ pub(super) fn paint_peer_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painte
                 }
             }
         } else if !reviewing(app)
-            && let Some(rem) = away_remaining_secs(app, peer.device, now)
+            && let Some(phase) = peer_away_phase(app, peer.device, now)
         {
+            let rem = match phase {
+                PeerAwayPhase::ActiveDwell { remaining_to_away } => remaining_to_away,
+                PeerAwayPhase::Away { remaining_to_hide } => remaining_to_hide,
+            };
             min_away_remaining = Some(min_away_remaining.map_or(rem, |prev| prev.min(rem)));
             let tracked = app.ui.world.peer_away.iter().find(|e| e.device == peer.device);
-            if let Some(pt) = tracked.and_then(|e| e.last_cursor)
+            if matches!(phase, PeerAwayPhase::Away { .. })
+                && let Some(pt) = tracked.and_then(|e| e.last_cursor)
                 && let Ok([x, y]) = scene::coordinates::point_to_screen(view, pt)
                 && x.is_finite()
                 && y.is_finite()

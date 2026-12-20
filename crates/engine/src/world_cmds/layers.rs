@@ -166,7 +166,7 @@ pub(crate) fn run_paint_bucket_with_index(
     if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
         return Err(error("Paint bucket scale must be between 0.0 and 1.0"));
     }
-    let sample_all_layers = p.sample_all_layers.unwrap_or(true);
+    let sample_all_layers = p.sample_all_layers.unwrap_or(false);
     let expand = p.expand.unwrap_or_else(|| crate::world_flood_fill::FloodFillOptions::default_expand(sample_all_layers));
     if expand > 2 {
         return Err(error("Paint bucket expand must be between 0 and 2 pixels"));

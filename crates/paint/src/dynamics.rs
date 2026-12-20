@@ -357,9 +357,9 @@ impl PathWalker {
             if self.initial_dir.is_none() {
                 self.initial_dir = Some(self.dir);
             }
-        }
-        if let Some(f) = self.pending_first.take() {
-            self.emit(f, out);
+            if let Some(f) = self.pending_first.take() {
+                self.emit(f, out);
+            }
         }
         if len > 1e-9 {
             // Speed spacing needs the segment's duration; without timestamps (a straight ⇧-click
@@ -885,5 +885,35 @@ mod walker_budget_tests {
         let before = steps.get();
         walker.push(StrokePoint::new(end + 0.8, 0.0, 1.0), &one, &mut count);
         assert_eq!(steps.get(), before + 1);
+    }
+
+    #[test]
+    fn stationary_duplicate_point_does_not_stamp_first_dab_horizontally() {
+        let mut steps = Vec::new();
+        let mut walker = PathWalker::new(None);
+        let spacing = |_: &StrokePoint| 5.0;
+        // Initial point, then a stationary 16 ms tick duplicate at (0, 0), then diagonal motion to (10, 10).
+        walker.push(StrokePoint { time: 0.0, ..StrokePoint::new(0.0, 0.0, 1.0) }, &spacing, &mut |s| steps.push(s));
+        walker.push(StrokePoint { time: 16.0, ..StrokePoint::new(0.0, 0.0, 1.0) }, &spacing, &mut |s| steps.push(s));
+        assert!(steps.is_empty(), "duplicate zero-length point must not prematurely stamp dab 0 before motion");
+
+        walker.push(StrokePoint { time: 32.0, ..StrokePoint::new(10.0, 10.0, 1.0) }, &spacing, &mut |s| steps.push(s));
+        walker.finish(&mut |s| steps.push(s));
+        assert!(!steps.is_empty());
+        // Screen-space (dx = +10, dy = +10) -> (-dy).atan2(dx) = -45° (-PI/4).
+        let expected_dir = (-10.0_f64).atan2(10.0) as f32;
+        assert!((steps[0].direction - expected_dir).abs() < 1e-4, "dab 0 must use diagonal direction, got {}", steps[0].direction.to_degrees());
+        assert!((steps[0].initial_direction - expected_dir).abs() < 1e-4);
+        let angle_deg = control_angle(Control::Direction, 1, &steps[0]);
+        assert!((angle_deg - (-45.0)).abs() < 1e-2, "FollowDirection angle must be -45°, got {angle_deg}");
+
+        // Pure single-click stationary stroke still emits 1 dab on finish().
+        let mut click_steps = Vec::new();
+        let mut click_walker = PathWalker::new(None);
+        click_walker.push(StrokePoint { time: 0.0, ..StrokePoint::new(0.0, 0.0, 1.0) }, &spacing, &mut |s| click_steps.push(s));
+        click_walker.push(StrokePoint { time: 16.0, ..StrokePoint::new(0.0, 0.0, 1.0) }, &spacing, &mut |s| click_steps.push(s));
+        assert!(click_steps.is_empty());
+        click_walker.finish(&mut |s| click_steps.push(s));
+        assert_eq!(click_steps.len(), 1, "single stationary click must still emit 1 dab on finish()");
     }
 }

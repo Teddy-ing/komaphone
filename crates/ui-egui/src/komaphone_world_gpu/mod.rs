@@ -150,6 +150,10 @@ impl WorldGpu {
         self.live_blend_handoff.clear();
     }
 
+    pub(crate) fn clear_provisional_dynamic_slots(&mut self) {
+        self.atlas.clear_provisional_dynamic_slots();
+    }
+
     /// Resolve the active target LOD using the presenter's hysteresis state so
     /// `LiveTileBrush` and `present_interactive` always target the exact same LOD.
     pub fn target_lod(&self, view: &Viewport, density: f32) -> Result<u8> {
@@ -382,6 +386,7 @@ impl WorldGpu {
                         && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)))
             {
                 self.clear_live_blend_handoff();
+                self.clear_provisional_dynamic_slots();
             }
             self.last_edit_seq = edit_seq;
             self.last_world_rev = world.revision;
@@ -389,6 +394,7 @@ impl WorldGpu {
             self.last_total_objects = total_count;
         } else if !retain_stale_for_review && layers_vis_changed {
             self.clear_live_blend_handoff();
+            self.clear_provisional_dynamic_slots();
         }
         self.last_layers_vis_gen = layers_vis_gen;
         if layers_vis_changed && !retain_stale_for_review && self.last_presented_view.as_ref() == Some(view) {
@@ -508,9 +514,10 @@ impl WorldGpu {
                     && let Some((_, meta)) = self.atlas.peek_slot(tile, false)
                     && meta.scope_gen == scope_gen
                     && meta.layers_vis_gen == layers_vis_gen
-                    && meta.validated_seq == cpu_tile.validated_seq
-                    && meta.pending_assets == cpu_tile.pending_assets
-                    && meta.assets_gen == patch_assets_gen
+                    && (meta.pending_assets == 0
+                        || (meta.validated_seq == cpu_tile.validated_seq
+                            && meta.pending_assets == cpu_tile.pending_assets
+                            && meta.assets_gen == patch_assets_gen))
                     && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
                 {
                     self.quads.push_tile(tile, layer, view)?;
@@ -761,12 +768,14 @@ impl WorldGpu {
         let mut counts = AsyncDynCounts::default();
         if local_brush_tiles.is_empty() {
             if !has_live_blend {
-                mgr.schedule_split_warm_tiles(BTreeSet::new(), &[], &[]);
+                // TRL-08: preserve queued on-screen `WarmSplitBands` jobs across pointer mouse-up
+                // while still pruning off-screen warm jobs if the viewport pans away.
+                mgr.schedule_split_warm_tiles(visible.iter().copied().collect(), &[], &[]);
             }
             return Ok(counts);
         }
         let Some(lsid) = live_stroke_id else {
-            mgr.schedule_split_warm_tiles(BTreeSet::new(), &[], &[]);
+            mgr.schedule_split_warm_tiles(visible.iter().copied().collect(), &[], &[]);
             return Ok(counts);
         };
         let mut dirty_local: Vec<(TileKey, u64, u64, bool)> = Vec::new();
@@ -854,7 +863,33 @@ impl WorldGpu {
         }
         // Proactively warm up to 4 immediate cardinal neighbors ONLY when no urgent cold tiles are
         // pending, so prefetch never evicts active live-brush tiles from `DynamicSplitCache`.
+        let local_layer = previews.iter().find(|p| p.visible && p.stroke.id == lsid).map_or(0, |p| p.stroke.layer);
+        let visible_set: BTreeSet<TileKey> = visible.iter().copied().collect();
+        let (has_layers_above, local_opacity) = mgr.scene().map_or((false, 1.0), |scene| {
+            let world = scene.world();
+            let hidden = mgr.hidden_layers();
+            let op = world.layers.get(usize::from(local_layer)).map_or(1.0, |l| l.opacity);
+            let mut above_mask = 0u8;
+            if let Some(pos) = world.layer_order.iter().position(|&l| l == local_layer) {
+                for &l in world.layer_order.get(pos + 1..).unwrap_or(&[]) {
+                    if (hidden & (1u8 << l)) == 0 && world.layers.get(usize::from(l)).is_some_and(|layer| layer.opacity > 0.0) {
+                        above_mask |= 1u8 << l;
+                    }
+                }
+            }
+            let above = above_mask != 0
+                && local_brush_tiles.iter().any(|&t| {
+                    scene.tile_intersects_layer_mask(t, above_mask)
+                        || [(-1_i128, 0_i128), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                            let nb = TileKey { lod: t.lod, tx: t.tx.saturating_add(dx), ty: t.ty.saturating_add(dy) };
+                            visible_set.contains(&nb) && scene.tile_intersects_layer_mask(nb, above_mask)
+                        })
+                });
+            (above, op)
+        });
         let local_needs_split_prefetch = any_needs_split
+            || has_layers_above
+            || local_opacity < 1.0 - 1e-6
             || previews.iter().any(|p| {
                 p.visible
                     && (p.stroke.id != lsid
@@ -868,7 +903,6 @@ impl WorldGpu {
                         }))
             });
         if urgent_warm.is_empty() && local_needs_split_prefetch && local_dev.is_some() {
-            let visible_set: BTreeSet<TileKey> = visible.iter().copied().collect();
             let active_local_set: BTreeSet<TileKey> = local_brush_tiles.iter().copied().collect();
             for &tile in local_brush_tiles.iter().rev() {
                 if prefetch_warm.len() >= 4 {
@@ -893,7 +927,6 @@ impl WorldGpu {
                 }
             }
         }
-        let local_layer = previews.iter().find(|p| p.visible && p.stroke.id == lsid).map_or(0, |p| p.stroke.layer);
         mgr.schedule_split_warm_tiles_for_layer(active_warm_set, &urgent_warm, &prefetch_warm, local_layer);
         Ok(counts)
     }
@@ -928,8 +961,13 @@ impl WorldGpu {
             if !dmeta.provisional {
                 stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq >= smeta.validated_seq)
             } else if !dmeta.erase_provisional {
-                // EW-04: prefer non-erase/additive provisional `dyn_peek` over strictly older `stat_peek`.
-                stat_peek.is_none_or(|(_, smeta)| dmeta.validated_seq > smeta.validated_seq)
+                // EW-04 / TRL-04-EW: prefer non-erase/additive provisional `dyn_peek` when
+                // `stat_peek` is absent, strictly older, or stale at equal `validated_seq`
+                // (e.g. lower-layer Synced handoff before static catch-up).
+                stat_peek.is_none_or(|(_, smeta)| {
+                    dmeta.validated_seq > smeta.validated_seq
+                        || (dmeta.validated_seq == smeta.validated_seq && !mgr.is_tile_valid_at(tile, smeta.validated_seq))
+                })
             } else {
                 false
             }
@@ -948,8 +986,34 @@ impl WorldGpu {
                 || !has_fresher_fallback(mgr, &self.atlas, tile, scope_gen, layers_vis_gen, smeta.validated_seq))
             && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
         {
-            // Hold the tile's own previous resident VRAM pixels instead of flashing white!
-            self.quads.push_tile(tile, layer, view)?;
+            // TRL-02: hold stale `stat_peek` as Layer-A backdrop and overlay any strictly fresher
+            // finer child quads instead of holding the stale coarse parent alone until 100% of
+            // children finish.
+            let child_quads = if !mgr.is_tile_valid_at(tile, smeta.validated_seq) {
+                let (children, children_full, _) = self.collect_layer_b_children(
+                    mgr,
+                    tile,
+                    scope_gen,
+                    layers_vis_gen,
+                    frame,
+                    false,
+                    false,
+                    smeta.validated_seq,
+                    uploads,
+                    static_uploads_used,
+                    fallback_child_quads_remaining,
+                );
+                if !children_full {
+                    self.quads.push_tile(tile, layer, view)?;
+                }
+                children
+            } else {
+                self.quads.push_tile(tile, layer, view)?;
+                Vec::new()
+            };
+            for (rect, uv, clayer) in &child_quads {
+                self.quads.push_rect(*rect, *uv, *clayer, view)?;
+            }
             return Ok(FallbackResult { drew_any: true, fully_covered: true });
         }
         let fb = self.try_draw_fallback(mgr, tile, view, scope_gen, layers_vis_gen, frame, uploads, static_uploads_used, fallback_child_quads_remaining)?;
@@ -968,11 +1032,12 @@ impl WorldGpu {
             self.quads.push_tile(tile, layer, view)?;
             return Ok(FallbackResult { drew_any: true, fully_covered: false });
         }
-        // EW-03: On a stationary layer-visibility toggle, hold the tile's own same-scope stale-`layers_vis_gen`
-        // pixels (without re-tagging `layers_vis_gen`) instead of flashing bare white while affected tiles
-        // re-render. Zooming/panning clears `allow_stale_vis_placeholder` so TL-06 hidden layers never resurface.
-        if allow_stale_vis_placeholder {
-            if self.atlas.peek_slot(tile, false).is_some_and(|(_, m)| m.scope_gen == scope_gen)
+        // EW-03 / TRL-06: On a stationary layer-visibility toggle, hold only `prev_vis_gen`
+        // (`layers_vis_gen - 1`) same-scope pixels (without re-tagging `layers_vis_gen`), falling
+        // back to a `prev_vis_gen` coarse/fine tile when the same-LOD slot is older (`G1 < G2`) so
+        // already-hidden layers never resurrect on subsequent visibility toggles (`G2 -> G3`).
+        if allow_stale_vis_placeholder && let Some(prev_vis_gen) = layers_vis_gen.checked_sub(1).filter(|&g| g > 0) {
+            if self.atlas.peek_slot(tile, false).is_some_and(|(_, m)| m.scope_gen == scope_gen && m.layers_vis_gen == prev_vis_gen)
                 && let Some((layer, _)) = self.atlas.get_slot(tile, false, frame)
             {
                 self.quads.push_tile(tile, layer, view)?;
@@ -980,13 +1045,18 @@ impl WorldGpu {
             }
             if *static_uploads_used < self.budget.max_uploads_per_frame
                 && let Some(cpu) = mgr.get_any_cpu_tile(tile)
-                && cpu.layers_vis_gen != layers_vis_gen
+                && cpu.layers_vis_gen == prev_vis_gen
                 && let Some(layer) = self.atlas.allocate(tile, false, SlotKind::Static, cpu.validated_seq, scope_gen, cpu.layers_vis_gen, frame)
             {
                 self.atlas.set_pending_assets(layer, cpu.pending_assets, mgr.patch_assets_gen());
                 uploads.push(PendingUpload { layer, rgba8: cpu.rgba8 });
                 *static_uploads_used += 1;
                 self.quads.push_tile(tile, layer, view)?;
+                return Ok(FallbackResult { drew_any: true, fully_covered: false });
+            }
+            let prev_fb =
+                self.try_draw_fallback(mgr, tile, view, scope_gen, prev_vis_gen, frame, uploads, static_uploads_used, fallback_child_quads_remaining)?;
+            if prev_fb.drew_any {
                 return Ok(FallbackResult { drew_any: true, fully_covered: false });
             }
         }

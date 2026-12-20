@@ -67,7 +67,7 @@ pub(super) mod variables_ui;
 pub(crate) use brush_controls::paint_mode_dropdown_width;
 #[cfg(test)]
 use color::color_field_height;
-pub(crate) use color::{color_field, color_field_fill_id, field_chips, field_hsva, offer_color_field_fill, srgb_hsva};
+pub(crate) use color::{color_field, color_field_fill_id, color_field_suppress_readout_id, field_chips, field_hsva, offer_color_field_fill, srgb_hsva};
 #[cfg(test)]
 pub(crate) use color::{hsva_color32, hsva_srgb, srgb_bytes};
 #[cfg(test)]

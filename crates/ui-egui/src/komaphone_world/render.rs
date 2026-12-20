@@ -122,6 +122,7 @@ pub struct Presentation {
     cpu_presenter: crate::komaphone_world_gpu::CpuTilePresenter,
     output: OutputCache,
     texture: Option<egui::TextureId>,
+    texture_scope: Option<Scope>,
     live_tile: Option<Box<(scene::StrokeId, LiveTileBrush)>>,
     pub(super) live_blender: Option<Box<ActiveBlender>>,
     smoothing_string: Option<([f64; 2], [f64; 2])>,
@@ -510,6 +511,7 @@ impl Presentation {
                     && let Some(gpu) = self.gpu.as_mut()
                 {
                     gpu.clear_live_blend_handoff();
+                    gpu.clear_provisional_dynamic_slots();
                 }
             } else {
                 self.pending_dirty_rects = None;
@@ -642,7 +644,13 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
             presentation.texture = Some(texture);
             painter.image(texture, rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
         }
-        Ok(None) => {}
+        Ok(None) => {
+            // S-02a: keep painting the retained same-scope texture instead of flashing blank white
+            // while Live <-> Review or history backfill prepares.
+            if let Some(texture) = presentation.texture {
+                painter.image(texture, rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+        }
         Err(error) => {
             app.ui.world.message = Some(error);
             if presentation.can_render_current
@@ -772,6 +780,7 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.renderer = None;
     p.output.clear();
     p.texture = None;
+    p.texture_scope = None;
     p.live_tile = None;
     p.live_blender = None;
     *blender_active = false;
@@ -820,7 +829,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     );
     let key = Key { scope: Scope { activation: app.session.worlds.activation, account, canvas: active_canvas_id }, revision };
 
-    if p.key.as_ref().is_some_and(|previous| previous.scope != key.scope) {
+    if p.key.as_ref().is_some_and(|previous| previous.scope != key.scope) || p.texture_scope.as_ref().is_some_and(|prev| *prev != key.scope) {
         reset_scope_presentation(&mut app.ui.world.blender_active, p);
     }
     if p.worker.is_none() {
@@ -1029,6 +1038,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     } else if animated || !previews.is_empty() || p.live_blender.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
+    p.texture_scope = Some(key.scope);
     Ok(Some(texture))
 }
 
@@ -1368,7 +1378,7 @@ fn present_cpu_fallback(
         mgr.schedule_split_warm_tiles_for_layer(active_warm, &urgent_warm, &[], lb.preview.layer);
     } else {
         mgr.schedule_dynamic_tiles(active_async, &async_jobs, previews);
-        mgr.schedule_split_warm_tiles(std::collections::BTreeSet::new(), &[], &[]);
+        mgr.schedule_split_warm_tiles(visible.iter().copied().collect(), &[], &[]);
     }
     mgr.schedule_view_interactive(view, target_lod, &static_visible, &missing, !has_any_local_brush);
     let incomplete = pending > 0 || anim_pending > 0;
@@ -1468,5 +1478,102 @@ mod b8_render_tests {
         }
         assert_eq!(p.camera_jump_events.len(), MAX_CAMERA_JUMP_EVENTS);
         assert_eq!(p.camera_jump_log_count, 1, "log cooldown must prevent spamming on rapid jumps");
+    }
+
+    #[test]
+    fn s02a_retained_same_scope_texture_paints_during_review_preparation_and_clears_on_scope_switch() {
+        let (canvas_a, profile, scope_a) = test_scope();
+        let canvas_b = scene::CanvasId::new(&"8".repeat(32)).unwrap();
+        let mut scope_b = scope_a.clone();
+        scope_b.canvas = canvas_b;
+
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("s02a-retained", egui::ColorImage::filled([4, 4], egui::Color32::from_rgb(200, 40, 40)), Default::default());
+        let tex_id = tex.id();
+
+        // Build an app with a connected same-scope canvas in Review mode lacking full history (`!has_full_history()`),
+        // so `paint_inner` returns `Ok(None)` during Review preparation.
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.activation = scope_a.activation;
+        app.session.worlds.account = Some(scope_a.account.clone());
+        let mut world = WorldState::new(canvas_a, profile, "S02a".into()).unwrap();
+        let stroke = scene::Stroke {
+            id: scene::StrokeId::new(&"4".repeat(32)).unwrap(),
+            canvas: canvas_a,
+            owner: profile,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 4.0,
+            color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            points: vec![[0.0, 0.0], [10.0, 10.0]],
+            brush: None,
+            samples: None,
+        };
+        world
+            .apply(&scene::shared::AcceptedOp {
+                revision: 1,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&"5".repeat(32)).unwrap(),
+                    canvas: canvas_a,
+                    author: profile,
+                    device: scope_a.account.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: scene::shared::Edit::AddStroke { stroke },
+                },
+            })
+            .unwrap();
+        let ckpt_world = Arc::new(WorldState::from_checkpoint(world.to_checkpoint()).unwrap());
+        assert!(!ckpt_world.has_full_history(), "checkpoint world must lack full history to trigger Ok(None)");
+        let mut review = scene::shared::review::ReviewState::first_visit(canvas_a, profile, 0).unwrap();
+        review.begin(1).unwrap();
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas: canvas_a,
+                name: "S02a".into(),
+                initial_name: "S02a".into(),
+                owner: profile,
+                revision: 1,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: Arc::clone(&ckpt_world),
+            display: ckpt_world,
+            viewer: photocraft_engine::worlds::Viewer {
+                camera: coordinates::home(canvas_a),
+                active_layer: 0,
+                hidden_layers: 0,
+                bookmarks: vec![],
+                review: Some(review),
+            },
+            pending: 0,
+            notice: None,
+        });
+        app.world_render.activation = scope_a.activation;
+        app.world_render.key = Some(Key { scope: scope_a.clone(), revision: Revision::Live { canonical: 1, display: 1, pending: 0 } });
+        app.world_render.texture = Some(tex_id);
+        app.world_render.texture_scope = Some(scope_a.clone());
+
+        let view = Viewport { camera: coordinates::home(canvas_a), width: 128, height: 128 };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(&mut app, ui, rect, &view, false);
+        });
+        out.textures_delta.clear();
+        let drew_retained = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id));
+        assert!(drew_retained, "same-scope retained texture must draw during !has_full_history() Review preparation instead of flashing blank white");
+
+        // Switching to a different canvas scope must clear the retained texture and NOT draw Canvas A's texture.
+        app.world_render.texture_scope = Some(scope_b);
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(&mut app, ui, rect, &view, false);
+        });
+        out2.textures_delta.clear();
+        let drew_cross_scope = out2.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id));
+        assert!(!drew_cross_scope, "different-scope texture must be purged and never drawn across canvas switch");
+        assert!(app.world_render.texture.is_none());
     }
 }

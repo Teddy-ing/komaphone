@@ -272,6 +272,45 @@ impl PresetOverride {
         self.mode.hash(h);
         self.behind.hash(h);
     }
+
+    /// Formats a concise human-readable summary of concrete non-default overridden fields
+    /// (e.g. `"Color Burn · 50% · 43 px"`) for preset hover tooltips.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(mode) = self.mode.filter(|m| *m != BlendMode::PassThrough) {
+            parts.push(mode.label().to_owned());
+        }
+        if let Some(behind) = self.behind {
+            parts.push(if behind { "Behind".to_owned() } else { "Normal stack".to_owned() });
+        }
+        if let Some(opacity) = self.opacity.filter(|v| v.is_finite()) {
+            parts.push(format!("{}%", (opacity.clamp(0.0, 1.0) * 100.0).round() as i32));
+        }
+        if let Some(flow) = self.flow.filter(|v| v.is_finite()) {
+            parts.push(format!("Flow {}%", (flow.clamp(0.0, 1.0) * 100.0).round() as i32));
+        }
+        if let Some(size) = self.size.filter(|v| v.is_finite()) {
+            parts.push(format!("{:.0} px", size.clamp(0.5, MAX_BRUSH_SIZE)));
+        }
+        if let Some(hardness) = self.hardness.filter(|v| v.is_finite()) {
+            parts.push(format!("Hard {}%", (hardness.clamp(0.0, 1.0) * 100.0).round() as i32));
+        }
+        if let Some(sm) = self.smoothing_amount.filter(|v| v.is_finite()) {
+            parts.push(format!("Smooth {}%", (sm.clamp(0.0, 1.0) * 100.0).round() as i32));
+        } else if let Some(en) = self.smoothing_enabled {
+            parts.push(if en { "Smooth On".to_owned() } else { "Smooth Off".to_owned() });
+        }
+        if let Some(roundness) = self.roundness.filter(|v| v.is_finite()) {
+            parts.push(format!("Round {}%", (roundness.clamp(0.01, 1.0) * 100.0).round() as i32));
+        }
+        if let Some(angle) = self.angle.filter(|v| v.is_finite()) {
+            parts.push(format!("Angle {:.0}°", angle.clamp(-180.0, 180.0)));
+        }
+        if let Some(spacing) = self.spacing.filter(|v| v.is_finite()) {
+            parts.push(format!("Spacing {}%", (spacing.clamp(0.01, 10.0) * 100.0).round() as i32));
+        }
+        parts.join(" · ")
+    }
 }
 
 /// Persistent and transient state for Komaphone's shared stacked right dock and preset browser.
@@ -506,10 +545,11 @@ impl KomaphoneDockState {
     }
 
     /// Computes a fast fingerprint of persisted dock/view state to skip idle JSON rebuilds.
-    pub(crate) fn persistence_sig(&self, sidebar_collapsed: bool, show_peer_labels: bool, recent: &[[f32; 3]]) -> u64 {
+    pub(crate) fn persistence_sig(&self, sidebar_collapsed: bool, show_peer_labels: bool, fill_opts: (u8, u8, bool, bool), recent: &[[f32; 3]]) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sidebar_collapsed.hash(&mut h);
         show_peer_labels.hash(&mut h);
+        fill_opts.hash(&mut h);
         self.splits.color.to_bits().hash(&mut h);
         self.splits.layers.to_bits().hash(&mut h);
         recent.len().hash(&mut h);
@@ -571,14 +611,22 @@ pub(crate) fn acknowledge_brush_state(app: &mut PhotocraftApp) {
 /// Captures any uncommitted edit to the outgoing active preset before `sync_tool_brush` swaps tools.
 pub(crate) fn capture_before_tool_swap(app: &mut PhotocraftApp) {
     if hides_blender_ui(app) {
+        if app.ui.brush_tool == Tool::Eraser {
+            acknowledge_brush_state(app);
+            return;
+        }
         capture_active_override_if_changed(app);
     }
+}
+
+fn is_eraser_editing_session_brush(app: &PhotocraftApp) -> bool {
+    app.ui.brush_tool == Tool::Eraser || app.ui.tool == Tool::Eraser || (app.ui.world.open && app.ui.world.tool == crate::komaphone_world::WorldTool::Eraser)
 }
 
 /// Records edits to the active preset whenever `session.tools.brush_rev` advances while the
 /// same preset remains selected inside Komaphone (Solo, Party, or Shared Canvas).
 pub fn sync_from_session(app: &mut PhotocraftApp) {
-    if !hides_blender_ui(app) {
+    if !hides_blender_ui(app) || is_eraser_editing_session_brush(app) {
         acknowledge_brush_state(app);
         return;
     }
@@ -586,6 +634,10 @@ pub fn sync_from_session(app: &mut PhotocraftApp) {
 }
 
 fn capture_active_override_if_changed(app: &mut PhotocraftApp) {
+    if app.ui.brush_tool == Tool::Eraser {
+        acknowledge_brush_state(app);
+        return;
+    }
     let cur_rev = app.session.tools.brush_rev;
     let cur_preset = app.session.tools.current_preset.clone();
     if app.ui.komaphone.dock.tracked_brush_rev == cur_rev && app.ui.komaphone.dock.tracked_preset == cur_preset {
@@ -624,7 +676,11 @@ pub fn select_preset(app: &mut PhotocraftApp, name: &str, ensure_paint_tool: boo
     if is_blender_preset(&stock) {
         return false;
     }
-    capture_active_override_if_changed(app);
+    if is_eraser_editing_session_brush(app) {
+        acknowledge_brush_state(app);
+    } else {
+        capture_active_override_if_changed(app);
+    }
 
     if ensure_paint_tool {
         if app.ui.world.open {
@@ -972,5 +1028,44 @@ mod tests {
         assert_eq!(safe.sorted_tags(), vec!["Valid".to_owned()]);
         assert_eq!(safe.override_for("Hard Round").and_then(|o| o.size), Some(photocraft_paint::MAX_BRUSH_SIZE));
         assert!(!safe.has_override("Bad"));
+    }
+
+    #[test]
+    fn tbf03_eraser_edits_leave_brush_preset_overrides_untouched_and_override_summary_lists_fields() {
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.tool = crate::state::Tool::Brush;
+        app.ui.brush_tool = crate::state::Tool::Brush;
+
+        // Establish a known Brush override on Hard Round (mutating only size/opacity/mode).
+        assert!(select_preset(&mut app, "Hard Round", true));
+        let mut edited = app.session.tools.brush.clone();
+        edited.size = 43.0;
+        edited.opacity = 0.50;
+        edited.mode = photocraft_color::BlendMode::ColorBurn;
+        app.run("tools.setBrush", json!({ "brush": edited })).unwrap();
+        sync_from_session(&mut app);
+        let brush_ov = app.ui.komaphone.dock.override_for("Hard Round").cloned().expect("brush override recorded");
+        assert!(brush_ov.summary().starts_with("Color Burn · 50% · 43 px"), "override summary must enumerate mode/opacity/size, got {:?}", brush_ov.summary());
+        let exact_ov = PresetOverride { size: Some(43.0), opacity: Some(0.50), mode: Some(photocraft_color::BlendMode::ColorBurn), ..Default::default() };
+        assert_eq!(exact_ov.summary(), "Color Burn · 50% · 43 px");
+
+        // Switch to Eraser, select Hard Round, and tweak size/blend/opacity: Brush's dock.overrides must remain untouched!
+        app.ui.tool = crate::state::Tool::Eraser;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        assert_eq!(app.ui.brush_tool, crate::state::Tool::Eraser);
+        assert!(select_preset(&mut app, "Hard Round", false));
+        app.run("tools.setBrush", json!({ "brush": { "size": 120.0, "opacity": 0.90, "mode": "Multiply" } })).unwrap();
+        sync_from_session(&mut app);
+        assert_eq!(
+            app.ui.komaphone.dock.override_for("Hard Round"),
+            Some(&brush_ov),
+            "Eraser size/opacity/blend edits must NEVER overwrite Brush's PresetOverride"
+        );
+
+        // Switching back from Eraser to Brush must also preserve Brush's override cleanly.
+        app.ui.tool = crate::state::Tool::Brush;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        assert_eq!(app.ui.komaphone.dock.override_for("Hard Round"), Some(&brush_ov));
     }
 }

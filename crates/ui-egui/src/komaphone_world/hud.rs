@@ -1266,6 +1266,9 @@ fn fill_options_row(app: &mut PhotocraftApp, ui: &mut Ui, visual_editing: bool, 
         .add_enabled_ui(visual_editing, |ui| widgets::checkbox(ui, &mut app.ui.world.fill_all_layers, "All layers"))
         .inner
         .on_hover_text("Use visible lines from all layers as fill boundaries");
+    if all_resp.changed() {
+        app.ui.world.fill_expand = photocraft_engine::world_flood_fill::FloodFillOptions::default_expand(app.ui.world.fill_all_layers);
+    }
     remember(ui, "world.fill.allLayers", &all_resp);
 }
 
@@ -2377,7 +2380,7 @@ fn unseen_change_count(app: &PhotocraftApp) -> u64 {
     if review.interval.is_some() {
         return 0;
     }
-    active.canonical.revision.saturating_sub(review.reviewed_revision)
+    active.canonical.unseen_change_count(review.reviewed_revision, review.viewer, app.ui.world.highlights.include_own)
 }
 
 fn collect_remote_peers(app: &PhotocraftApp) -> Vec<PeerEntry> {

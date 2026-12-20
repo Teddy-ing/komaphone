@@ -120,14 +120,18 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     ui.spacing_mut().item_spacing.y = 2.0;
 
     // Fixed 8-layer stack displayed top-to-bottom (`display_order.iter().rev()`) inside a single
-    // pane-local `ScrollArea` (no outer `ScrollArea` wraps the stacked dock).
+    // pane-local `ScrollArea` (no outer `ScrollArea` wraps the stacked dock), with
+    // `below_stack_notices` pinned as a non-scrolling fixed footer directly underneath (`UDB-04`).
     let mut action: Option<LayerRowAction> = None;
     let active_locked = layers.get(usize::from(active_layer)).is_some_and(|l| l.locked);
     let active_hidden = layer_is_hidden(hidden_mask, active_layer);
+    let footer_h = 4.0 + NOTICE_SLOT_HEIGHT + if hidden_mask != 0 { 4.0 + 22.0 } else { 0.0 } + 4.0;
+    let scroll_max_h = (ui.available_height() - footer_h).max(40.0);
     egui::ScrollArea::vertical()
         .id_salt("world-dock-layers-scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-        .auto_shrink([false, false])
+        .max_height(scroll_max_h)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (rev_idx, &layer_id) in display_order.iter().rev().enumerate() {
@@ -147,12 +151,12 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                 };
                 layer_row(app, ui, layer, state, &tokens, &mut action);
             }
-
-            // Render active-layer lock/hidden notices (in a fixed-height slot) and unhide chip
-            // below the fixed 8-layer stack so toggling visibility never shifts rows or controls.
-            below_stack_notices(app, ui, active_locked, active_hidden, hidden_mask, idle, &tokens);
-            ui.add_space(10.0);
         });
+
+    // Render active-layer lock/hidden notices (in a fixed-height slot) and unhide chip
+    // as a fixed non-scrolling footer below the 8-layer stack so toggling visibility never
+    // shifts rows or clips the badge on compact panes.
+    below_stack_notices(app, ui, active_locked, active_hidden, hidden_mask, idle, &tokens);
 
     if let Some(act) = action {
         let now = ui.input(|i| i.time);

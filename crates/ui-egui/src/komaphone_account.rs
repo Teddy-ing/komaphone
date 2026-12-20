@@ -253,15 +253,6 @@ fn status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_owned()
-    } else {
-        let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{prefix}…")
-    }
-}
-
 /// Returns only `<scheme>://<host>[:<port>]` without credentials, paths, query strings,
 /// or fragments so invite codes or tokens can never surface in endpoint labels (`HIC-09`).
 pub(crate) fn sanitize_endpoint_display(raw: &str) -> Option<String> {
@@ -347,9 +338,8 @@ pub fn pill(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         } else {
             "Account"
         });
-        let short_name = truncate_label(full_name, 18);
         let (status_text, dot_color) = connection_summary(app, &tokens);
-        paint_status_pill(ui, &tokens, &short_name, full_name, Some(dot_color), true, is_open)
+        paint_status_pill(ui, &tokens, full_name, full_name, Some(dot_color), true, is_open)
             .on_hover_text(format!("{full_name} · {status_text} (account & theme)"))
     } else {
         paint_status_pill(ui, &tokens, "Sign in", "Sign in", None, true, is_open).on_hover_text("Sign in with Google or choose a theme")
@@ -407,11 +397,18 @@ fn paint_status_pill(
     open: bool,
 ) -> egui::Response {
     let font = FontId::proportional(12.5);
-    let galley = ui.painter().layout_no_wrap(display_text.to_owned(), font, tokens.text);
     let pad_x = 9.0;
     let dot_extra = if dot_color.is_some() { 14.0 } else { 0.0 };
     let chevron_extra = if show_chevron { 13.0 } else { 0.0 };
-    let width = (pad_x + galley.size().x + dot_extra + chevron_extra + pad_x).max(64.0);
+    let chrome_w = pad_x * 2.0 + dot_extra + chevron_extra;
+    // Dynamic pixel-width elision bounded by available header width minus sibling right-bar reserve
+    // (`Share` + collaborator avatars) so names like "Hosted acceptance" display in full on wide
+    // windows while cleanly eliding on narrow windows without overlap (`UDB-10`).
+    let avail = ui.available_width();
+    let max_pill_w = if avail.is_finite() { (avail - 180.0).clamp(96.0, 260.0).min(avail.max(64.0)) } else { 260.0 };
+    let max_text_w = (max_pill_w - chrome_w).max(32.0);
+    let galley = crate::tab_strip::elided(ui, display_text, font, tokens.text, max_text_w);
+    let width = (chrome_w + galley.size().x).clamp(64.0, max_pill_w.max(64.0));
     let height = 26.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label));
