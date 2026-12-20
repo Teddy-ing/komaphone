@@ -778,15 +778,38 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
             forget_rects(ui.ctx(), ["world.review.loadHistory"]);
         }
         // Keep slider + numeric value box inside the narrow right dock without clipping on the right.
-        let slider_w = (ui.available_width() - 62.0).clamp(56.0, 148.0);
+        let total = interval.total_revisions();
+        let remaining = interval.remaining_revisions();
+        let max_speed = scene::shared::review::max_speed_for_revisions(total).max(interval.speed).min(scene::shared::review::MAX_PLAYBACK_SPEED);
+        let slider_w = (ui.available_width() - 68.0).clamp(56.0, 142.0);
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = slider_w;
             let speed_label = ui.label("Playback speed");
-            let mut speed = interval.speed;
-            let response = ui.add_enabled(has_full_history, egui::Slider::new(&mut speed, 0.25..=8.0).logarithmic(true)).labelled_by(speed_label.id);
+            let mut speed = interval.speed.clamp(scene::shared::review::MIN_PLAYBACK_SPEED, max_speed);
+            let response = ui
+                .add_enabled(
+                    has_full_history,
+                    egui::Slider::new(&mut speed, scene::shared::review::MIN_PLAYBACK_SPEED..=max_speed)
+                        .logarithmic(true)
+                        .custom_formatter(|v, _| super::hud::format_speed(v))
+                        .custom_parser(|s| s.trim().trim_end_matches(['x', 'X']).parse::<f64>().ok()),
+                )
+                .labelled_by(speed_label.id);
             remember(ui, "world.review.speed", &response);
             if response.changed() {
                 run(app, "komaphone.world.review.control", json!({"state":if interval.playing{"play"}else{"pause"},"speed":speed}));
+            }
+            if total > 0 {
+                let total_secs = scene::shared::review::estimated_duration_secs(total, interval.speed);
+                let rem_secs = scene::shared::review::estimated_duration_secs(remaining, interval.speed);
+                let total_label = super::hud::format_duration_short(total_secs);
+                let rem_label = super::hud::format_duration_short(rem_secs);
+                let hint = if remaining > 0 && remaining < total && rem_label != total_label {
+                    format!("~{rem_label} left (~{total_label} total · max {})", super::hud::format_speed(max_speed))
+                } else {
+                    format!("~{total_label} total · max {}", super::hud::format_speed(max_speed))
+                };
+                ui.add(egui::Label::new(egui::RichText::new(hint).small()).wrap());
             }
             let rev_label = ui.label("Revision");
             let mut position = interval.position;

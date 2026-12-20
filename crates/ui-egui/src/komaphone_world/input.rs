@@ -1,7 +1,10 @@
 use super::{
-    Camera, Draft, Pan, PhotocraftApp, Rect, Viewport, WorldBrushResize, WorldTool, active_layer_edit_error, active_world_tool, json,
+    Camera, Draft, Pan, PhotocraftApp, Rect, Viewport, WorldBrushResize, WorldShapeKind, WorldShapeMode, WorldTool, active_layer_edit_error, active_world_tool,
+    json,
     line::{LineDraft, build_line_patch},
-    refresh_locked_line_width, refresh_locked_width_from_brush, run, scene, sync_world_tool,
+    refresh_locked_line_width, refresh_locked_shape_width, refresh_locked_width_from_brush, run, scene,
+    shape::{ShapeDraft, build_shape_patch},
+    sync_world_tool,
 };
 use scene::coordinates;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -694,6 +697,109 @@ fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point
     }
 }
 
+fn begin_shape_draft(
+    app: &mut PhotocraftApp,
+    account: photocraft_engine::worlds::Account,
+    current: &Viewport,
+    kind: WorldShapeKind,
+    screen: [f64; 2],
+    modifiers: egui::Modifiers,
+) -> Result<ShapeDraft, String> {
+    let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
+    sync_world_tool(app);
+    let mut options = app.ui.world.shape;
+    options.sanitize();
+    let zoom = current.camera.zoom;
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return Err("Canvas zoom is invalid".into());
+    }
+    let width_local = if app.ui.world.tools.lock_width {
+        app.ui
+            .world
+            .shape_locked_width
+            .map_or(f64::from(options.stroke_width) / zoom, |(depth, local)| local * 100.0_f64.powi(i32::from(current.camera.region.depth) - i32::from(depth)))
+    } else {
+        f64::from(options.stroke_width) / zoom
+    };
+    if options.mode == WorldShapeMode::Outline && (!width_local.is_finite() || width_local <= 0.0 || width_local > 2048.0) {
+        return Err(oversized_stroke_message(app.ui.world.tools.lock_width).into());
+    }
+    let screen_width = if width_local.is_finite() && width_local > 0.0 {
+        (width_local * zoom).clamp(0.5, f64::from(photocraft_paint::MAX_BRUSH_SIZE))
+    } else {
+        f64::from(options.stroke_width).clamp(1.0, f64::from(photocraft_paint::MAX_BRUSH_SIZE))
+    };
+    let radius_scale = if app.ui.world.tools.lock_width { (screen_width / f64::from(options.stroke_width).max(1e-3)).clamp(0.05, 64.0) } else { 1.0 };
+    let fg = app.session.tools.foreground;
+    let color = scene::Srgba { rgba: [fg[0].clamp(0.0, 1.0), fg[1].clamp(0.0, 1.0), fg[2].clamp(0.0, 1.0), options.opacity.clamp(0.0, 1.0)] };
+    Ok(ShapeDraft {
+        account,
+        canvas: current.camera.canvas,
+        layer,
+        kind,
+        viewport: current.clone(),
+        start_screen: screen,
+        end_screen: screen,
+        last_pointer_screen: screen,
+        modifiers,
+        reposition: false,
+        screen_width,
+        radius_scale,
+        color,
+        options,
+    })
+}
+
+fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_point: f32) {
+    let same_scope =
+        app.session.worlds.account.as_ref() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
+    if !same_scope || super::reviewing(app) || draft.effective_rect_screen().is_none() {
+        return;
+    }
+    match active_layer_edit_error(app) {
+        Ok(layer) if layer == draft.layer => {}
+        Ok(_) => {
+            app.ui.world.message = Some("Active layer changed while drawing shape.".into());
+            return;
+        }
+        Err(msg) => {
+            app.ui.world.message = Some(msg.to_owned());
+            return;
+        }
+    }
+    let patch_id = match photocraft_engine::worlds::new_patch_id() {
+        Ok(id) => id,
+        Err(error) => {
+            app.ui.world.message = Some(error.to_string());
+            return;
+        }
+    };
+    let (patch, blobs) = match build_shape_patch(&draft, patch_id, pixels_per_point) {
+        Ok(built) => built,
+        Err(error) => {
+            app.ui.world.message = Some(error);
+            return;
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    for (hash, bytes) in &blobs {
+        app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
+        app.world_render.record_live_fill_overlay(draft.canvas, &patch, bytes);
+    }
+    match app.session.world_commit_trusted_patch(draft.canvas, patch, blobs) {
+        Ok(()) => {
+            app.ui.world.message = None;
+            crate::komaphone_quick_wheel::record_recent_color(
+                &mut app.ui.komaphone.quick_wheel,
+                [draft.color.rgba[0], draft.color.rgba[1], draft.color.rgba[2]],
+            );
+        }
+        Err(error) => {
+            app.ui.world.message = Some(error.to_string());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_canvas_press(
     app: &mut PhotocraftApp,
@@ -736,6 +842,17 @@ fn handle_canvas_press(
             match begin_line_draft(app, account, &current, screen, modifiers) {
                 Ok(draft) => {
                     app.ui.world.line_draft = Some(Box::new(draft));
+                    app.ui.world.message = None;
+                    ui.ctx().request_repaint();
+                }
+                Err(error) => app.ui.world.message = Some(error),
+            }
+        }
+    } else if !reviewing && let Some(kind) = app.ui.world.tool.shape_kind() {
+        if let Some(account) = app.session.worlds.account.clone() {
+            match begin_shape_draft(app, account, &current, kind, screen, modifiers) {
+                Ok(draft) => {
+                    app.ui.world.shape_draft = Some(Box::new(draft));
                     app.ui.world.message = None;
                     ui.ctx().request_repaint();
                 }
@@ -785,6 +902,15 @@ fn apply_world_brush_resize(app: &mut PhotocraftApp, resize: WorldBrushResize, p
         refresh_locked_line_width(app);
         return;
     }
+    if app.ui.world.tool.is_shape() {
+        if (app.ui.world.shape.stroke_width - new_size).abs() <= f32::EPSILON && (app.ui.world.shape.opacity - new_vert).abs() <= f32::EPSILON {
+            return;
+        }
+        app.ui.world.shape.stroke_width = new_size;
+        app.ui.world.shape.opacity = new_vert;
+        refresh_locked_shape_width(app);
+        return;
+    }
     let unchanged = {
         let brush = &app.session.tools.brush;
         brush.size == new_size && if resize.vary_hardness { brush.hardness == new_vert } else { brush.opacity == new_vert }
@@ -811,7 +937,7 @@ fn apply_world_brush_resize(app: &mut PhotocraftApp, resize: WorldBrushResize, p
 fn can_start_secondary_press(app: &PhotocraftApp, reviewing: bool, modifiers: egui::Modifiers) -> bool {
     let tool_ok = match app.ui.world.tool {
         WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender => true,
-        WorldTool::Line => crate::brush_resize::is_right_gesture(modifiers),
+        WorldTool::Line | WorldTool::Rectangle | WorldTool::Triangle | WorldTool::Ellipse => crate::brush_resize::is_right_gesture(modifiers),
         WorldTool::Fill | WorldTool::Eyedropper | WorldTool::Pan => false,
     };
     tool_ok
@@ -847,6 +973,16 @@ fn handle_secondary_press(app: &mut PhotocraftApp, ui: &egui::Ui, pos: egui::Pos
             ui.ctx().request_repaint();
             return;
         }
+        if app.ui.world.tool.is_shape() {
+            app.ui.world.brush_resize = Some(WorldBrushResize {
+                anchor: [pos.x, pos.y],
+                start_size: app.ui.world.shape.stroke_width,
+                start_hardness: app.ui.world.shape.opacity,
+                vary_hardness: false,
+            });
+            ui.ctx().request_repaint();
+            return;
+        }
         let vary_hardness = app.session.prefs().tools.vary_round_brush_hardness_on_hud;
         let brush = &app.session.tools.brush;
         WORLD_BRUSH_RESIZE_KEY.fetch_add(1, Ordering::Relaxed);
@@ -872,6 +1008,68 @@ fn commit_pointer_camera(app: &mut PhotocraftApp, ctx: &egui::Context, view: &Vi
             app.ui.world.view_save_due = Some(now + 0.30);
             ctx.request_repaint();
         }
+    }
+}
+
+fn set_vector_draft_reposition(app: &mut PhotocraftApp, ctx: &egui::Context, pressed: bool) {
+    if let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
+        ld.reposition = pressed;
+        ctx.request_repaint();
+    }
+    if let Some(sd) = app.ui.world.shape_draft.as_deref_mut() {
+        sd.reposition = pressed;
+        ctx.request_repaint();
+    }
+}
+
+fn set_vector_draft_modifiers(app: &mut PhotocraftApp, ctx: &egui::Context, modifiers: egui::Modifiers) {
+    if let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
+        ld.modifiers = modifiers;
+        ctx.request_repaint();
+    }
+    if let Some(sd) = app.ui.world.shape_draft.as_deref_mut() {
+        sd.modifiers = modifiers;
+        ctx.request_repaint();
+    }
+}
+
+fn move_vector_drafts(app: &mut PhotocraftApp, ctx: &egui::Context, screen: [f64; 2]) {
+    if app.ui.world.line_draft.is_some() {
+        let same_scope = app.ui.world.line_draft.as_deref().is_some_and(|ld| {
+            app.session.worlds.account.as_ref() == Some(&ld.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == ld.canvas)
+        });
+        if same_scope && let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
+            ld.move_pointer(screen);
+        } else {
+            app.ui.world.line_draft = None;
+        }
+        ctx.request_repaint();
+    }
+    if app.ui.world.shape_draft.is_some() {
+        let same_scope = app.ui.world.shape_draft.as_deref().is_some_and(|sd| {
+            app.session.worlds.account.as_ref() == Some(&sd.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == sd.canvas)
+        });
+        if same_scope && let Some(sd) = app.ui.world.shape_draft.as_deref_mut() {
+            sd.move_pointer(screen);
+        } else {
+            app.ui.world.shape_draft = None;
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn release_vector_drafts(app: &mut PhotocraftApp, ctx: &egui::Context, screen: [f64; 2], modifiers: egui::Modifiers) {
+    if let Some(mut ld) = app.ui.world.line_draft.take() {
+        ld.modifiers = modifiers;
+        ld.move_pointer(screen);
+        finish_line_draft(app, *ld, ctx.pixels_per_point());
+        ctx.request_repaint();
+    }
+    if let Some(mut sd) = app.ui.world.shape_draft.take() {
+        sd.modifiers = modifiers;
+        sd.move_pointer(screen);
+        finish_shape_draft(app, *sd, ctx.pixels_per_point());
+        ctx.request_repaint();
     }
 }
 
@@ -906,21 +1104,14 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
         match event {
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => {
                 space = pressed;
-                if let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
-                    ld.reposition = pressed;
-                    ui.ctx().request_repaint();
-                }
+                set_vector_draft_reposition(app, ui.ctx(), pressed);
             }
-            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if app.ui.world.line_draft.is_some() => {
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if app.ui.world.line_draft.is_some() || app.ui.world.shape_draft.is_some() => {
                 app.ui.world.line_draft = None;
+                app.ui.world.shape_draft = None;
                 ui.ctx().request_repaint();
             }
-            egui::Event::ModifiersChanged(modifiers) => {
-                if let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
-                    ld.modifiers = modifiers;
-                    ui.ctx().request_repaint();
-                }
-            }
+            egui::Event::ModifiersChanged(modifiers) => set_vector_draft_modifiers(app, ui.ctx(), modifiers),
             egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers }
                 if can_start_secondary_press(app, reviewing, modifiers)
                     && response.enabled()
@@ -943,18 +1134,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     ui.ctx().request_repaint();
                 } else {
                     let s = screen(pos);
-                    if app.ui.world.line_draft.is_some() {
-                        let same_scope = app.ui.world.line_draft.as_deref().is_some_and(|ld| {
-                            app.session.worlds.account.as_ref() == Some(&ld.account)
-                                && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == ld.canvas)
-                        });
-                        if same_scope && let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
-                            ld.move_pointer(s);
-                        } else {
-                            app.ui.world.line_draft = None;
-                        }
-                        ui.ctx().request_repaint();
-                    }
+                    move_vector_drafts(app, ui.ctx(), s);
                     moved_draft |= move_to(app, s, now, pen, &mut camera);
                     if move_blender(app, s, now, pen) {
                         ui.ctx().request_repaint();
@@ -973,13 +1153,8 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     move_to(app, s, now, pen, &mut camera);
                     app.ui.world.pan = None;
                 }
-                if button == egui::PointerButton::Primary
-                    && let Some(mut ld) = app.ui.world.line_draft.take()
-                {
-                    ld.modifiers = modifiers;
-                    ld.move_pointer(s);
-                    finish_line_draft(app, *ld, ui.ctx().pixels_per_point());
-                    ui.ctx().request_repaint();
+                if button == egui::PointerButton::Primary {
+                    release_vector_drafts(app, ui.ctx(), s, modifiers);
                 }
                 if button == egui::PointerButton::Primary && app.ui.world.draft.as_ref().is_some_and(|d| d.drawing) {
                     move_to(app, s, now, pen, &mut camera);
@@ -996,6 +1171,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                 app.ui.world.pan = None;
                 app.ui.world.brush_resize = None;
                 app.ui.world.line_draft = None;
+                app.ui.world.shape_draft = None;
                 finish(app);
                 finish_blender(app);
             }

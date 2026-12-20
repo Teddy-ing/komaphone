@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::{
     PhotocraftApp, Services, Tool, komaphone_workspace,
-    komaphone_world::{WorldLineCap, WorldLineOptions, WorldLineStyle, WorldTool, select_world_tool_kind},
+    komaphone_world::{WorldLineCap, WorldLineOptions, WorldLineStyle, WorldShapeJoin, WorldShapeMode, WorldShapeOptions, WorldTool, select_world_tool_kind},
 };
 
 fn hex(n: u128) -> String {
@@ -927,6 +927,355 @@ fn line_tool_commits_stroke_and_patch_with_modifiers_cancel_locks_and_undo() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shape_tools_controls_shortcuts_popovers_and_resize() {
+    let me = owner_id(43);
+    let dev = device_id(43);
+    let cid = canvas_id(43);
+    let world = WorldState::new(cid, me, "Shape Controls Test".into()).unwrap();
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    let viewport = Rect::from_min_size(Pos2::ZERO, size);
+    let key_event = |k: Key, modifiers: Modifiers| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers };
+
+    // 1. All 3 new shape buttons sit in the left rail without clipping.
+    run_world_frame(&mut app, &ctx, size, 0.05, vec![]);
+    for id in ["world.tool.line", "world.tool.rectangle", "world.tool.triangle", "world.tool.ellipse"] {
+        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing `{id}`"));
+        assert!(viewport.contains_rect(r), "`{id}` clipped at 1280x720: {r:?}");
+    }
+
+    // 2. Shift+U cycles Line -> Rectangle -> Triangle -> Ellipse -> Line, and U remembers last shape.
+    run_world_frame(&mut app, &ctx, size, 0.08, vec![key_event(Key::U, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Line);
+    run_world_frame(&mut app, &ctx, size, 0.10, vec![key_event(Key::U, Modifiers::SHIFT)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Rectangle);
+    assert_eq!(app.ui.tool, Tool::Rectangle);
+    run_world_frame(&mut app, &ctx, size, 0.12, vec![key_event(Key::U, Modifiers::SHIFT)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Triangle);
+    assert_eq!(app.ui.tool, Tool::Triangle);
+    run_world_frame(&mut app, &ctx, size, 0.14, vec![key_event(Key::U, Modifiers::SHIFT)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Ellipse);
+    assert_eq!(app.ui.tool, Tool::EllipseShape);
+    run_world_frame(&mut app, &ctx, size, 0.16, vec![key_event(Key::B, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Brush);
+    run_world_frame(&mut app, &ctx, size, 0.18, vec![key_event(Key::U, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Ellipse, "U should return to last-used shape tool");
+    run_world_frame(&mut app, &ctx, size, 0.20, vec![key_event(Key::U, Modifiers::SHIFT)]);
+    assert_eq!(app.ui.world.tool, WorldTool::Line);
+
+    // 3. Rectangle & Triangle expose Outline/Fill, Size, Opac, Style, Radius, Lock; Ellipse omits Radius.
+    click_control(&mut app, &ctx, size, 0.24, "world.tool.rectangle");
+    assert_eq!(app.ui.world.tool, WorldTool::Rectangle);
+    for id in [
+        "world.shape.mode.outline",
+        "world.shape.mode.fill",
+        "world.width",
+        "world.opacity",
+        "world.shape.style",
+        "world.shape.radius",
+        "world.brush.lockWidth",
+    ] {
+        let r = komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing rectangle control `{id}`"));
+        assert!(viewport.contains_rect(r), "`{id}` clipped at 1280x720: {r:?}");
+    }
+
+    // Style popover lists patterns + corner joins and updates `app.ui.world.shape`.
+    click_control(&mut app, &ctx, size, 0.30, "world.shape.style");
+    for id in [
+        "world.shape.style.solid",
+        "world.shape.style.dashed",
+        "world.shape.style.dotted",
+        "world.shape.join.miter",
+        "world.shape.join.round",
+        "world.shape.join.bevel",
+    ] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_some(), "missing shape style control `{id}`");
+    }
+    let inspected = crate::control::inspect(&app, &ctx);
+    for id in ["world.tool.rectangle", "world.tool.triangle", "world.tool.ellipse", "world.shape.mode.outline", "world.shape.style", "world.shape.join.round"] {
+        assert!(inspected["roomControls"].get(id).is_some(), "control::inspect missing `{id}`");
+    }
+    click_control(&mut app, &ctx, size, 0.36, "world.shape.style.dashed");
+    click_control(&mut app, &ctx, size, 0.40, "world.shape.join.round");
+    assert_eq!(app.ui.world.shape.style, WorldLineStyle::Dashed);
+    assert_eq!(app.ui.world.shape.join, WorldShapeJoin::Round);
+    run_world_frame(&mut app, &ctx, size, 0.44, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    run_world_frame(&mut app, &ctx, size, 0.46, vec![]);
+
+    // Clicking Fill switches mode cleanly; Ellipse hides `world.shape.radius`.
+    click_control(&mut app, &ctx, size, 0.50, "world.shape.mode.fill");
+    assert_eq!(app.ui.world.shape.mode, WorldShapeMode::Fill);
+    click_control(&mut app, &ctx, size, 0.54, "world.tool.ellipse");
+    assert_eq!(app.ui.world.tool, WorldTool::Ellipse);
+    assert!(komaphone_workspace::control_rect(&ctx, "world.shape.radius").is_none(), "Ellipse must hide corner radius");
+    click_control(&mut app, &ctx, size, 0.58, "world.tool.triangle");
+    assert_eq!(app.ui.world.tool, WorldTool::Triangle);
+    assert!(komaphone_workspace::control_rect(&ctx, "world.shape.radius").is_some(), "Triangle must show corner radius");
+
+    // 4. Bracket keys and Alt+Right-drag resize shape without mutating Brush or Line or opening Quick Wheel.
+    app.session.tools.brush.size = 42.0;
+    app.session.tools.brush.hardness = 0.25;
+    app.ui.world.line.weight = 14.0;
+    app.ui.world.shape.stroke_width = 10.0;
+    app.ui.world.shape.opacity = 0.8;
+    run_world_frame(&mut app, &ctx, size, 0.62, vec![key_event(Key::CloseBracket, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.shape.stroke_width, 13.0);
+    assert_eq!(app.session.tools.brush.size, 42.0);
+    assert_eq!(app.ui.world.line.weight, 14.0);
+    run_world_frame(&mut app, &ctx, size, 0.64, vec![key_event(Key::OpenBracket, Modifiers::NONE)]);
+    assert_eq!(app.ui.world.shape.stroke_width, 10.0);
+    run_world_frame(&mut app, &ctx, size, 0.66, vec![key_event(Key::CloseBracket, Modifiers::SHIFT)]);
+    assert_eq!(app.session.tools.brush.hardness, 0.25);
+
+    let center = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap().center();
+    // Plain right-click does not open Quick Wheel on shapes.
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.70,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: center, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    assert!(!app.ui.komaphone.quick_wheel.open);
+
+    // Alt+Right-drag adjusts shape.stroke_width and shape.opacity.
+    app.ui.world.shape.stroke_width = 20.0;
+    app.ui.world.shape.opacity = 0.5;
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        0.74,
+        vec![
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::ALT },
+            Event::PointerMoved(center + Vec2::new(15.0, 40.0)),
+            Event::PointerButton { pos: center + Vec2::new(15.0, 40.0), button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::ALT },
+        ],
+    );
+    assert!((app.ui.world.shape.stroke_width - 50.0).abs() < 1e-3, "got {}", app.ui.world.shape.stroke_width);
+    assert!((app.ui.world.shape.opacity - 0.7).abs() < 1e-3, "got {}", app.ui.world.shape.opacity);
+    assert_eq!(app.session.tools.brush.size, 42.0);
+    assert_eq!(app.ui.world.line.weight, 14.0);
+    assert!(!app.ui.world.unfinished());
+
+    // 5. Switching back to Brush forgets all `world.shape.*` rects, and JSON round-trip preserves new tools.
+    run_world_frame(&mut app, &ctx, size, 0.78, vec![key_event(Key::B, Modifiers::NONE)]);
+    run_world_frame(&mut app, &ctx, size, 0.80, vec![]);
+    assert_eq!(app.ui.world.tool, WorldTool::Brush);
+    for id in ["world.shape.mode.outline", "world.shape.mode.fill", "world.shape.style", "world.shape.radius", "world.shape.join.miter"] {
+        assert!(komaphone_workspace::control_rect(&ctx, id).is_none(), "stale `{id}` after switching to Brush");
+    }
+    for tool in [WorldTool::Rectangle, WorldTool::Triangle, WorldTool::Ellipse] {
+        let round: WorldTool = serde_json::from_str(&serde_json::to_string(&tool).unwrap()).unwrap();
+        assert_eq!(round, tool);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shape_tools_commit_outline_fill_modifiers_cancel_locks_and_undo() {
+    use photocraft_engine::scene::shared::PatchKind;
+
+    let me = owner_id(44);
+    let dev = device_id(44);
+    let cid = canvas_id(44);
+    let world = WorldState::new(cid, me, "Shape Commit Test".into()).unwrap();
+    let (mut app, _tmp) = world_app_with_sqlite(world, me, dev);
+    let ctx = egui::Context::default();
+    let size = Vec2::new(1280.0, 720.0);
+    let step_until_idle = |app: &mut PhotocraftApp, t: &mut f64| {
+        for _ in 0..4 {
+            run_world_frame(app, &ctx, size, *t, vec![]);
+            *t += 0.02;
+            if !app.ui.world.unfinished() {
+                break;
+            }
+        }
+    };
+    let mut t = 0.05;
+    select_world_tool_kind(&mut app, WorldTool::Rectangle);
+    app.run("tools.setColors", json!({ "foreground": [0.15, 0.55, 0.85, 1.0] })).unwrap();
+    run_world_frame(&mut app, &ctx, size, t, vec![]);
+    t += 0.05;
+    let draw = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+    let c = draw.center();
+
+    // 1. Short click (< 1 px) is ignored cleanly.
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: c + Vec2::new(0.4, 0.2), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    assert!(!app.ui.world.unfinished());
+    assert!(app.session.worlds.active.as_ref().unwrap().display.patches.is_empty());
+    assert!(app.ui.world.message.is_none());
+
+    // 2. Escape mid-drag (even with Alt held) cancels without committing.
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT },
+            Event::PointerMoved(c + Vec2::new(80.0, 60.0)),
+        ],
+    );
+    t += 0.05;
+    assert!(app.ui.world.shape_draft.is_some(), "Alt+drag on Rectangle must start centered shape drag, not eyedropper");
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::ALT },
+            Event::PointerButton { pos: c + Vec2::new(80.0, 60.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT },
+        ],
+    );
+    t += 0.05;
+    assert!(!app.ui.world.unfinished());
+    assert!(app.session.worlds.active.as_ref().unwrap().display.patches.is_empty());
+
+    // 3. Rectangle Outline with Shift (Square) + Alt (centered) + 70% opacity -> 1 atomic PatchKind::Fill.
+    app.ui.world.shape = WorldShapeOptions {
+        mode: WorldShapeMode::Outline,
+        stroke_width: 6.0,
+        opacity: 0.7,
+        style: WorldLineStyle::Solid,
+        join: WorldShapeJoin::Miter,
+        corner_radius: 12.0,
+    };
+    let mods_sa = Modifiers::SHIFT | Modifiers::ALT;
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: mods_sa },
+            Event::PointerMoved(c + Vec2::new(60.0, 25.0)),
+            Event::PointerButton { pos: c + Vec2::new(60.0, 25.0), button: PointerButton::Primary, pressed: false, modifiers: mods_sa },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert_eq!(active.display.patches.len(), 1, "msg={:?}", app.ui.world.message);
+    let p1 = active.display.patches.values().next().unwrap();
+    let p1_id = p1.patch.id;
+    assert!((p1.patch.width - p1.patch.height).abs() < 2.0, "Shift square must have equal width/height: {} vs {}", p1.patch.width, p1.patch.height);
+    assert!(p1.patch.width > 110.0, "Alt centered drag doubles radius to ~120+: got {}", p1.patch.width);
+    match &p1.patch.kind {
+        PatchKind::Fill { color, mask_byte_len, .. } => {
+            assert!((color.rgba[3] - 0.7).abs() < 1e-4);
+            assert!(*mask_byte_len > 0);
+        }
+        other => panic!("expected PatchKind::Fill, got {other:?}"),
+    }
+    assert!(!app.ui.komaphone.quick_wheel.recent_colors.is_empty(), "committed shape should record recent color");
+
+    // 4. Triangle Fill with Space reposition moves without panning camera and commits 1 atomic PatchKind::Fill.
+    select_world_tool_kind(&mut app, WorldTool::Triangle);
+    app.ui.world.shape = WorldShapeOptions { mode: WorldShapeMode::Fill, opacity: 1.0, corner_radius: 8.0, ..Default::default() };
+    let cam_before = app.session.worlds.active.as_ref().unwrap().viewer.camera.clone();
+    let tri_start = c + Vec2::new(-160.0, -60.0);
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(tri_start),
+            Event::PointerButton { pos: tri_start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT },
+            Event::PointerMoved(tri_start + Vec2::new(100.0, 40.0)),
+            Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT },
+            Event::PointerMoved(tri_start + Vec2::new(125.0, 65.0)),
+            Event::Key { key: Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::SHIFT },
+            Event::PointerButton { pos: tri_start + Vec2::new(125.0, 65.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert_eq!(active.viewer.camera, cam_before, "Space mid-drag must reposition triangle, not pan");
+    assert_eq!(active.display.patches.len(), 2, "msg={:?}", app.ui.world.message);
+    let p2 = active.display.patches.values().find(|p| p.patch.id != p1_id).unwrap();
+    let p2_id = p2.patch.id;
+    let ratio = p2.patch.height / p2.patch.width;
+    assert!((ratio - 0.866).abs() < 0.05, "Shift equilateral triangle ratio h/w={ratio:.3}");
+
+    // 5. Ellipse dashed outline commits 1 atomic PatchKind::Fill, and Undo hides it in 1 step.
+    select_world_tool_kind(&mut app, WorldTool::Ellipse);
+    app.ui.world.shape =
+        WorldShapeOptions { mode: WorldShapeMode::Outline, stroke_width: 8.0, opacity: 0.85, style: WorldLineStyle::Dashed, ..Default::default() };
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![
+            Event::PointerMoved(c + Vec2::new(40.0, -40.0)),
+            Event::PointerButton { pos: c + Vec2::new(40.0, -40.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(c + Vec2::new(180.0, 50.0)),
+            Event::PointerButton { pos: c + Vec2::new(180.0, 50.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ],
+    );
+    t += 0.05;
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert_eq!(active.display.patches.len(), 3, "msg={:?}", app.ui.world.message);
+    let p3_id = active.display.patches.values().find(|p| p.patch.id != p1_id && p.patch.id != p2_id).unwrap().patch.id;
+    assert!(app.run("komaphone.world.undo", json!({})).is_ok());
+    step_until_idle(&mut app, &mut t);
+    let active = app.session.worlds.active.as_ref().unwrap();
+    assert!(!active.display.patches.get(&p3_id).unwrap().visible, "1-step undo must hide ellipse patch");
+    assert!(active.display.patches.get(&p2_id).unwrap().visible);
+    assert!(active.display.patches.get(&p1_id).unwrap().visible);
+
+    // 6. Hidden and locked layers refuse starting a shape draft.
+    assert!(app.run("komaphone.world.setLayerHidden", json!({ "layer": 0, "hidden": true })).is_ok());
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![Event::PointerMoved(c), Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+    );
+    t += 0.05;
+    assert!(app.ui.world.shape_draft.is_none());
+    assert_eq!(app.ui.world.message.as_deref(), Some("This layer is hidden in your view"));
+
+    assert!(app.run("komaphone.world.setLayerHidden", json!({ "layer": 0, "hidden": false })).is_ok());
+    assert!(app.run("komaphone.world.updateLayer", json!({ "layer": 0, "locked": true })).is_ok());
+    run_world_frame(
+        &mut app,
+        &ctx,
+        size,
+        t,
+        vec![Event::PointerMoved(c), Event::PointerButton { pos: c, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+    );
+    assert!(app.ui.world.shape_draft.is_none());
+    assert_eq!(app.ui.world.message.as_deref(), Some("Layer is locked"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 mod visual_captures {
     use super::*;
     use std::path::PathBuf;
@@ -1435,5 +1784,115 @@ mod visual_captures {
         harness.event(Event::PointerButton { pos: style_r.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         harness.run_steps(3);
         harness.render().unwrap().save(dir.join("03-line-simple-options.png")).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Opt-in visual verification; set KOMAPHONE_SHAPE_SCREENSHOT_DIR to capture PNGs"]
+    fn capture_world_shape_tool_visuals() {
+        let Some(dir) = std::env::var_os("KOMAPHONE_SHAPE_SCREENSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let _lock = photocraft_testkit::gpu_lock();
+        let me = owner_id(92);
+        let dev = device_id(92);
+        let cid = canvas_id(110);
+        let world = WorldState::new(cid, me, "Shape Tools QA".into()).unwrap();
+        let (mut harness, _tmp) = spawn_world_harness(world, me, dev, 1.0, 0, 0, WorldTool::Rectangle);
+        harness.state_mut().ui.komaphone.studio_mode = true;
+        settle_world(&mut harness);
+        let draw = komaphone_workspace::control_rect(&harness.ctx, "world.drawing").unwrap();
+        let c = draw.center();
+
+        let drag = |h: &mut egui_kittest::Harness<'_, PhotocraftApp>, a: Pos2, b: Pos2, mods: Modifiers, release: bool| {
+            h.hover_at(a);
+            h.step();
+            h.event(Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: mods });
+            h.step();
+            h.event(Event::ModifiersChanged(mods));
+            h.event(Event::PointerMoved(b));
+            h.step();
+            if release {
+                h.event(Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: mods });
+                h.run_steps(6);
+            }
+        };
+
+        // 1. Rounded Rectangle outline (cobalt blue).
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.14, 0.44, 0.84, 1.0] })).unwrap();
+        harness.state_mut().ui.world.shape = WorldShapeOptions {
+            mode: WorldShapeMode::Outline,
+            stroke_width: 8.0,
+            opacity: 1.0,
+            style: WorldLineStyle::Solid,
+            join: WorldShapeJoin::Miter,
+            corner_radius: 16.0,
+        };
+        drag(&mut harness, c + Vec2::new(-320.0, -150.0), c + Vec2::new(-160.0, -20.0), Modifiers::NONE, true);
+
+        // 2. Filled square at 65% opacity overlapping the rectangle.
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.92, 0.56, 0.16, 1.0] })).unwrap();
+        harness.state_mut().ui.world.shape = WorldShapeOptions { mode: WorldShapeMode::Fill, opacity: 0.65, corner_radius: 0.0, ..Default::default() };
+        drag(&mut harness, c + Vec2::new(-210.0, -70.0), c + Vec2::new(-90.0, -20.0), Modifiers::SHIFT, true);
+
+        // 3. Filled equilateral Triangle (emerald).
+        select_world_tool_kind(harness.state_mut(), WorldTool::Triangle);
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.18, 0.64, 0.44, 1.0] })).unwrap();
+        harness.state_mut().ui.world.shape = WorldShapeOptions { mode: WorldShapeMode::Fill, opacity: 0.9, corner_radius: 8.0, ..Default::default() };
+        drag(&mut harness, c + Vec2::new(-30.0, -140.0), c + Vec2::new(110.0, -60.0), Modifiers::SHIFT, true);
+
+        // 4. Dashed Ellipse outline (crimson) + solid filled Circle (lavender).
+        select_world_tool_kind(harness.state_mut(), WorldTool::Ellipse);
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.84, 0.24, 0.30, 1.0] })).unwrap();
+        harness.state_mut().ui.world.shape =
+            WorldShapeOptions { mode: WorldShapeMode::Outline, stroke_width: 6.0, opacity: 1.0, style: WorldLineStyle::Dashed, ..Default::default() };
+        drag(&mut harness, c + Vec2::new(150.0, -140.0), c + Vec2::new(330.0, -20.0), Modifiers::NONE, true);
+
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.54, 0.32, 0.80, 1.0] })).unwrap();
+        harness.state_mut().ui.world.shape = WorldShapeOptions { mode: WorldShapeMode::Fill, opacity: 0.8, ..Default::default() };
+        drag(&mut harness, c + Vec2::new(240.0, 90.0), c + Vec2::new(305.0, 115.0), Modifiers::SHIFT | Modifiers::ALT, true);
+
+        assert_eq!(harness.state().session.worlds.active.as_ref().unwrap().display.patches.len(), 5, "msg={:?}", harness.state().ui.world.message);
+        harness.state_mut().session.worlds.error = None;
+        harness.state_mut().ui.world.message = None;
+        settle_world(&mut harness);
+
+        // 5. Active live rubber-band Triangle outline drag with Shift+Alt readout pill.
+        select_world_tool_kind(harness.state_mut(), WorldTool::Triangle);
+        harness.state_mut().run("tools.setColors", json!({ "foreground": [0.16, 0.18, 0.22, 1.0] })).unwrap();
+        harness.state_mut().ui.world.shape = WorldShapeOptions {
+            mode: WorldShapeMode::Outline,
+            stroke_width: 7.0,
+            opacity: 1.0,
+            style: WorldLineStyle::Solid,
+            join: WorldShapeJoin::Miter,
+            corner_radius: 0.0,
+        };
+        drag(&mut harness, c + Vec2::new(40.0, 100.0), c + Vec2::new(115.0, 130.0), Modifiers::SHIFT | Modifiers::ALT, false);
+        assert!(harness.state().ui.world.shape_draft.is_some());
+        harness.render().unwrap().save(dir.join("01-shapes-gallery-and-preview.png")).unwrap();
+
+        // 6. Cancel drag, switch to Rectangle, open Style & Corners popover.
+        harness.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.run_steps(3);
+        select_world_tool_kind(harness.state_mut(), WorldTool::Rectangle);
+        harness.run_steps(3);
+        let style_r = komaphone_workspace::control_rect(&harness.ctx, "world.shape.style").unwrap();
+        harness.hover_at(style_r.center());
+        harness.step();
+        harness.event(Event::PointerButton { pos: style_r.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        harness.event(Event::PointerButton { pos: style_r.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        harness.run_steps(3);
+        harness.render().unwrap().save(dir.join("02-shapes-style-popover.png")).unwrap();
+
+        // 7. Light theme (`ProLight`) with Ellipse tool in Fill mode.
+        harness.event(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.run_steps(2);
+        select_world_tool_kind(harness.state_mut(), WorldTool::Ellipse);
+        harness.state_mut().ui.world.shape.mode = WorldShapeMode::Fill;
+        harness.state_mut().ui.theme = crate::theme::ThemeKind::ProLight;
+        PhotocraftApp::setup_context(&harness.ctx, crate::theme::ThemeKind::ProLight);
+        harness.run_steps(4);
+        harness.render().unwrap().save(dir.join("03-shapes-fill-mode-light.png")).unwrap();
     }
 }

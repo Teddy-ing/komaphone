@@ -1,6 +1,7 @@
 use super::{
     CommandSpec, Deserialize, Edit, OwnerId, Result, Session, Value, active, edit, empty, error, fresh, identity, json, navigation, opened, parse, spec,
 };
+use photocraft_scene::shared::review::{MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED};
 use photocraft_scene::shared::tours::{TourPlayback, TourStop};
 use photocraft_scene::shared::{Tour, TourId};
 use std::collections::BTreeSet;
@@ -154,9 +155,11 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             }
             Ok(value)
         }),
-        spec("komaphone.world.review.control", "Control change playback", r#"{"state":"play|pause|cancel","speed":number=1(0.25..8)}"#, opened, |s, p| {
+        spec("komaphone.world.review.control", "Control change playback", r#"{"state":"play|pause|cancel","speed":number=1(0.25..4096)}"#, opened, |s, p| {
             let p: ReviewControl = parse(p)?;
-            if !["play", "pause", "cancel"].contains(&p.state.as_str()) || p.speed.is_some_and(|n| !n.is_finite() || !(0.25..=8.).contains(&n)) {
+            if !["play", "pause", "cancel"].contains(&p.state.as_str())
+                || p.speed.is_some_and(|n| !n.is_finite() || !(MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED).contains(&n))
+            {
                 return Err(error("Invalid review playback state or speed"));
             }
             review(s, |state, _| {

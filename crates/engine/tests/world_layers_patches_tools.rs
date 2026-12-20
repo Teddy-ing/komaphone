@@ -1120,3 +1120,74 @@ fn world_cmds_add_patch_paint_bucket_copy_and_undo_redo() {
         "This layer is hidden in your view"
     );
 }
+
+#[test]
+fn step_review_to_handles_multipage_forward_and_rewind_batches() {
+    let canvas = cid(42);
+    let author = owner(0);
+    let mut world = WorldState::new(canvas, author, "High-speed batch replay".into()).unwrap();
+    let total_revs = 650u64;
+    for rev in 1..=total_revs {
+        let x = -40.0 + ((rev % 25) as f64) * 3.2;
+        let y = -40.0 + (((rev / 25) % 26) as f64) * 3.0;
+        let layer = (rev % 4) as u8;
+        let s = Stroke {
+            id: sid(10_000 + u128::from(rev)),
+            canvas,
+            owner: author,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[x, y], [x + 4.0, y + 2.0]],
+            samples: None,
+            brush: None,
+            width: 4.0,
+            color: Srgba { rgba: [0.15, 0.35, 0.75, 1.0] },
+            erase: false,
+            layer,
+        };
+        append_edit(&mut world, 0, Edit::AddStroke { stroke: s });
+    }
+
+    let view = Viewport { camera: coordinates::home(canvas), width: 64, height: 64 };
+    let mut incremental = WorldRenderer::new(&world.replay_to(0).unwrap()).unwrap();
+    let mut no_media = |_: &MediaFrame| -> photocraft_engine::Result<Vec<u8>> { Err(photocraft_engine::EngineError::Other("unexpected media".into())) };
+
+    // Jump forward >2x MAX_EVENT_PAGE (256) in a single batched call and coalesce dirty rects.
+    let dirty_fwd = incremental.step_review_to(&world, 600).unwrap();
+    assert!(dirty_fwd.len() <= 256, "dirty rects must stay bounded, got {}", dirty_fwd.len());
+    assert_eq!(
+        rgba8(&incremental.render(&view, 0, &mut no_media).unwrap()).unwrap(),
+        rgba8(&render_view(&world.replay_to(600).unwrap(), &view, 0, &mut no_media).unwrap()).unwrap(),
+        "batched 0 -> 600 forward step must match fresh replay"
+    );
+
+    // Finish to 650, then rewind > MAX_EVENT_PAGE (650 -> 200) in a single call.
+    incremental.step_review_to(&world, 650).unwrap();
+    let dirty_rew = incremental.step_review_to(&world, 200).unwrap();
+    assert!(dirty_rew.len() <= 256, "rewind dirty rects must stay bounded, got {}", dirty_rew.len());
+    assert_eq!(
+        rgba8(&incremental.render(&view, 0, &mut no_media).unwrap()).unwrap(),
+        rgba8(&render_view(&world.replay_to(200).unwrap(), &view, 0, &mut no_media).unwrap()).unwrap(),
+        "batched 650 -> 200 rewind step must match fresh replay"
+    );
+}
+
+#[test]
+fn world_cmds_review_control_accepts_high_speeds_and_rejects_out_of_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canvas = cid(43);
+    let profile = owner(0);
+    let device = dev(0);
+    let mut s = setup_cmd_session(&tmp, canvas, profile, device);
+    s.worlds.active.as_mut().unwrap().viewer.review = Some(photocraft_scene::shared::ReviewState::first_visit(canvas, profile, 0).unwrap());
+
+    s.execute("komaphone.world.review.begin", json!({})).unwrap();
+    s.execute("komaphone.world.review.control", json!({"state": "play", "speed": 512.0})).unwrap();
+    assert_eq!(s.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.as_ref().unwrap().speed, 512.0);
+    s.execute("komaphone.world.review.control", json!({"state": "pause", "speed": 4096.0})).unwrap();
+    assert_eq!(s.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.as_ref().unwrap().speed, 4096.0);
+
+    for bad in [json!(0.1), json!(4096.1), json!(-4.0), json!("fast")] {
+        assert!(s.execute("komaphone.world.review.control", json!({"state": "play", "speed": bad})).is_err(), "invalid review speed {bad} must fail");
+    }
+}

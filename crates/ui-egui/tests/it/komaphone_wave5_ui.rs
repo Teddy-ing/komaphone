@@ -116,8 +116,18 @@ const PARTY_BANNER_IDS: &[&str] =
 
 const WORLD_HEADER_IDS: &[&str] = &["world.home", "world.canvasMenu", "world.syncPill", "world.revision", "world.share", "account.pill"];
 
-const WORLD_TOOLS_STUDIO: &[&str] =
-    &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
+const WORLD_TOOLS_STUDIO: &[&str] = &[
+    "world.tool.brush",
+    "world.tool.pencil",
+    "world.tool.eraser",
+    "world.tool.fill",
+    "world.tool.line",
+    "world.tool.rectangle",
+    "world.tool.triangle",
+    "world.tool.ellipse",
+    "world.tool.eyedropper",
+    "world.tool.pan",
+];
 
 const WORLD_RAIL_EXTRAS: &[&str] = &["world.color", "world.color.bg", "world.color.swap", "komaphone.world.undo", "komaphone.world.redo"];
 const WORLD_STUDIO_LINE_IDS: &[&str] = &["world.width", "world.opacity", "world.line.style", "world.line.arrows", "world.brush.lockWidth"];

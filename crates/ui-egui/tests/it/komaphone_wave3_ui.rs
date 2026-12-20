@@ -68,8 +68,18 @@ const SOLO_HEADER_IDS: &[&str] = &[
 
 const STUDIO_ACTION_IDS: &[&str] = &["edit.freeTransform", "select.deselect", "view.fitOnScreen", "view.actualPixels"];
 
-const WORLD_TOOL_IDS: &[&str] =
-    &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
+const WORLD_TOOL_IDS: &[&str] = &[
+    "world.tool.brush",
+    "world.tool.pencil",
+    "world.tool.eraser",
+    "world.tool.fill",
+    "world.tool.line",
+    "world.tool.rectangle",
+    "world.tool.triangle",
+    "world.tool.ellipse",
+    "world.tool.eyedropper",
+    "world.tool.pan",
+];
 
 fn offline_update_stub() -> photocraft_engine::updates_cmds::CheckFn {
     Box::new(|| {

@@ -5,6 +5,44 @@ use std::collections::BTreeSet;
 use super::{DeviceId, Error, MAX_EVENT_PAGE, Result, WorldState};
 use crate::{CanvasId, OwnerId, RegionKey};
 
+pub const MIN_PLAYBACK_SPEED: f64 = 0.25;
+pub const DEFAULT_MAX_PLAYBACK_SPEED: f64 = 8.0;
+pub const MAX_PLAYBACK_SPEED: f64 = 4096.0;
+pub const BASE_REVISIONS_PER_SECOND: f64 = 4.0;
+pub const TARGET_MAX_DURATION_SECS: f64 = 10.0;
+
+/// Dynamic UI speed ceiling scaled to `total_revisions` so the full review
+/// interval can play through in ~10 s at top speed (rounded up to powers of 2,
+/// floored at `8x`, and capped at `MAX_PLAYBACK_SPEED`).
+pub fn max_speed_for_revisions(total_revisions: u64) -> f64 {
+    let needed = (total_revisions as f64) / (BASE_REVISIONS_PER_SECOND * TARGET_MAX_DURATION_SECS);
+    let mut speed = DEFAULT_MAX_PLAYBACK_SPEED;
+    while speed < needed && speed < MAX_PLAYBACK_SPEED {
+        speed *= 2.0;
+    }
+    speed.min(MAX_PLAYBACK_SPEED)
+}
+
+/// Power-of-two speed presets from `0.25x` up to `max_speed_for_revisions(total_revisions)`.
+pub fn speed_presets_for_revisions(total_revisions: u64) -> Vec<f64> {
+    let max_speed = max_speed_for_revisions(total_revisions);
+    let mut presets = vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+    let mut speed = 16.0;
+    while speed <= max_speed {
+        presets.push(speed);
+        speed *= 2.0;
+    }
+    presets
+}
+
+/// Estimated playback duration in seconds for `revisions` at `speed`.
+pub fn estimated_duration_secs(revisions: u64, speed: f64) -> f64 {
+    if revisions == 0 || !speed.is_finite() || speed <= 0.0 {
+        return 0.0;
+    }
+    (revisions as f64) / (BASE_REVISIONS_PER_SECOND * speed)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub revision: u64,
@@ -22,6 +60,15 @@ pub struct Interval {
     pub playing: bool,
     pub speed: f64,
     pub fractional_ms: f64,
+}
+
+impl Interval {
+    pub fn total_revisions(&self) -> u64 {
+        self.end_inclusive.saturating_sub(self.start_exclusive)
+    }
+    pub fn remaining_revisions(&self) -> u64 {
+        self.end_inclusive.saturating_sub(self.position)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,7 +106,7 @@ impl ReviewState {
                 || interval.start_exclusive > interval.position
                 || interval.position > interval.end_inclusive
                 || !interval.speed.is_finite()
-                || !(0.25..=8.0).contains(&interval.speed)
+                || !(MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED).contains(&interval.speed)
                 || !interval.fractional_ms.is_finite()
                 || !(0.0..250.0).contains(&interval.fractional_ms))
         {
@@ -103,7 +150,8 @@ impl ReviewState {
             // jump past the fixed end. The renderer reconstructs the final cursor.
             let elapsed = (delta_ms.min(60_000) as f64) * interval.speed + interval.fractional_ms;
             let steps = (elapsed / 250.0).floor() as u64;
-            interval.fractional_ms = elapsed % 250.0;
+            let rem = elapsed % 250.0;
+            interval.fractional_ms = if rem.is_finite() && (0.0..250.0).contains(&rem) { rem } else { 0.0 };
             interval.position = interval.position.saturating_add(steps).min(interval.end_inclusive);
             if interval.position == interval.end_inclusive {
                 interval.playing = false;

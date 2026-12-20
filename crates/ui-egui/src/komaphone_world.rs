@@ -23,6 +23,7 @@ mod qol009_evidence;
 #[cfg(not(target_arch = "wasm32"))]
 mod render;
 mod review;
+mod shape;
 mod thumbnails;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use render::Presentation;
@@ -94,6 +95,7 @@ pub enum WorldDockTab {
 }
 
 pub use line::{WorldLineCap, WorldLineOptions, WorldLineStyle};
+pub use shape::{WorldShapeJoin, WorldShapeKind, WorldShapeMode, WorldShapeOptions};
 
 /// Active tool in the Shared Canvas workspace.
 ///
@@ -108,8 +110,26 @@ pub enum WorldTool {
     Blender,
     Fill,
     Line,
+    Rectangle,
+    Triangle,
+    Ellipse,
     Eyedropper,
     Pan,
+}
+
+impl WorldTool {
+    pub(crate) fn shape_kind(self) -> Option<WorldShapeKind> {
+        match self {
+            Self::Rectangle => Some(WorldShapeKind::Rectangle),
+            Self::Triangle => Some(WorldShapeKind::Triangle),
+            Self::Ellipse => Some(WorldShapeKind::Ellipse),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_shape(self) -> bool {
+        self.shape_kind().is_some()
+    }
 }
 
 impl<'de> Deserialize<'de> for WorldTool {
@@ -122,6 +142,9 @@ impl<'de> Deserialize<'de> for WorldTool {
             Blender,
             Fill,
             Line,
+            Rectangle,
+            Triangle,
+            Ellipse,
             Eyedropper,
             Pan,
         }
@@ -131,6 +154,9 @@ impl<'de> Deserialize<'de> for WorldTool {
             WireWorldTool::Eraser => Self::Eraser,
             WireWorldTool::Fill => Self::Fill,
             WireWorldTool::Line => Self::Line,
+            WireWorldTool::Rectangle => Self::Rectangle,
+            WireWorldTool::Triangle => Self::Triangle,
+            WireWorldTool::Ellipse => Self::Ellipse,
             WireWorldTool::Eyedropper => Self::Eyedropper,
             WireWorldTool::Pan => Self::Pan,
         })
@@ -194,6 +220,8 @@ pub struct WorldUi {
     pub fill_all_layers: bool,
     #[serde(default)]
     pub line: WorldLineOptions,
+    #[serde(default)]
+    pub shape: WorldShapeOptions,
     pub tools: WorldToolState,
     #[serde(skip)]
     pub name: String,
@@ -235,9 +263,13 @@ pub struct WorldUi {
     #[serde(skip)]
     pub(crate) line_locked_width: Option<(u8, f64)>,
     #[serde(skip)]
+    pub(crate) shape_locked_width: Option<(u8, f64)>,
+    #[serde(skip)]
     draft: Option<Box<Draft>>,
     #[serde(skip)]
     pub(crate) line_draft: Option<Box<line::LineDraft>>,
+    #[serde(skip)]
+    pub(crate) shape_draft: Option<Box<shape::ShapeDraft>>,
     #[serde(skip)]
     pan: Option<Pan>,
     #[serde(skip)]
@@ -248,6 +280,10 @@ pub struct WorldUi {
     view_save_due: Option<f64>,
     #[serde(skip)]
     last_time: Option<f64>,
+    #[serde(skip)]
+    review_pending_ms: u64,
+    #[serde(skip)]
+    review_clock_pos: Option<(CanvasId, u64, u64)>,
     #[serde(skip)]
     account: Option<photocraft_engine::worlds::Account>,
     #[serde(skip)]
@@ -260,6 +296,10 @@ pub struct WorldUi {
     last_locked_brush_size: Option<f32>,
     #[serde(skip)]
     last_locked_line_weight: Option<f32>,
+    #[serde(skip)]
+    last_locked_shape_width: Option<f32>,
+    #[serde(skip)]
+    pub(crate) last_shape_tool: WorldTool,
     #[serde(skip)]
     last_world_error: Option<String>,
     #[serde(skip)]
@@ -290,6 +330,28 @@ pub struct WorldUi {
     pub(crate) pending_layer_order: Option<(CanvasId, [u8; scene::shared::LAYER_COUNT], f64)>,
     #[serde(skip)]
     pub(crate) last_stroke_end: Option<(CanvasId, u8, scene::Point, f32)>,
+}
+
+const MAX_REVIEW_CATCHUP_MS: u64 = 500;
+
+impl WorldUi {
+    pub(super) fn tick_review_clock(&mut self, active: Option<(CanvasId, u64, u64, bool)>, delta_ms: u64, ready: bool) -> u64 {
+        let Some((canvas, end, pos, true)) = active else {
+            self.review_clock_pos = None;
+            self.review_pending_ms = 0;
+            return 0;
+        };
+        let key = (canvas, end, pos);
+        if self.review_clock_pos != Some(key) {
+            // Playback just started, switched interval, or user scrubbed manually:
+            // anchor the clock so an idle delta never lurches past the start frame.
+            self.review_clock_pos = Some(key);
+            self.review_pending_ms = 0;
+            return 0;
+        }
+        self.review_pending_ms = self.review_pending_ms.saturating_add(delta_ms).min(MAX_REVIEW_CATCHUP_MS);
+        if ready { std::mem::take(&mut self.review_pending_ms) } else { 0 }
+    }
 }
 
 /// Pending confirmation payload before moving a shared canvas to Trash (`SK-D17`).
@@ -333,6 +395,7 @@ impl Default for WorldUi {
             fill_anti_alias: true,
             fill_all_layers: true,
             line: WorldLineOptions::default(),
+            shape: WorldShapeOptions::default(),
             tools: Default::default(),
             name: "Our canvas".into(),
             rename: String::new(),
@@ -355,19 +418,25 @@ impl Default for WorldUi {
             selected: None,
             world_locked_width: None,
             line_locked_width: None,
+            shape_locked_width: None,
             draft: None,
             line_draft: None,
+            shape_draft: None,
             pan: None,
             brush_resize: None,
             next_view_checkpoint: 0.0,
             view_save_due: None,
             last_time: None,
+            review_pending_ms: 0,
+            review_clock_pos: None,
             account: None,
             pending_create_canvas: None,
             pending_deep_link: None,
             pending_invite_endpoint: None,
             last_locked_brush_size: None,
             last_locked_line_weight: None,
+            last_locked_shape_width: None,
+            last_shape_tool: WorldTool::Line,
             last_world_error: None,
             blender_active: false,
             renaming_layer: None,
@@ -427,14 +496,14 @@ pub(crate) struct DrawingSnapshot {
 }
 impl WorldUi {
     pub fn unfinished(&self) -> bool {
-        self.draft.is_some() || self.blender_active || self.line_draft.is_some()
+        self.draft.is_some() || self.blender_active || self.line_draft.is_some() || self.shape_draft.is_some()
     }
     pub fn is_resizing_brush(&self) -> bool {
         self.brush_resize.is_some()
     }
-    /// True only while the pointer is actively extending an unsubmitted stroke, blender pass, or line.
+    /// True only while the pointer is actively extending an unsubmitted stroke, blender pass, line, or shape.
     pub(crate) fn is_actively_drawing(&self) -> bool {
-        self.is_drawing_draft() || self.blender_active || self.line_draft.is_some()
+        self.is_drawing_draft() || self.blender_active || self.line_draft.is_some() || self.shape_draft.is_some()
     }
     /// True only when an unfinished stroke is stranded (interrupted or failed
     /// to save) rather than actively being drawn or briefly awaiting its local
@@ -457,6 +526,7 @@ impl WorldUi {
         self.pan = None;
         self.brush_resize = None;
         self.line_draft = None;
+        self.shape_draft = None;
         self.blender_active = false;
         self.renaming_layer = None;
         self.layer_opacity_drag = None;
@@ -696,6 +766,7 @@ pub(super) fn sync_lock_width(app: &mut PhotocraftApp, idle: bool, lock_width: b
         refresh_locked_width_from_brush(app);
         if !lock_width {
             app.ui.world.line_locked_width = None;
+            app.ui.world.shape_locked_width = None;
         }
     }
 }
@@ -723,6 +794,35 @@ pub(super) fn sync_line_lock_width(app: &mut PhotocraftApp, idle: bool, lock_wid
         refresh_locked_line_width(app);
         if !lock_width {
             app.ui.world.world_locked_width = None;
+            app.ui.world.shape_locked_width = None;
+        }
+    }
+}
+
+pub(crate) fn refresh_locked_shape_width(app: &mut PhotocraftApp) {
+    app.ui.world.shape.sanitize();
+    let size = app.ui.world.shape.stroke_width;
+    app.ui.world.last_locked_shape_width = Some(size);
+    if app.ui.world.tools.lock_width
+        && let Some(active) = app.session.worlds.active.as_ref()
+        && active.viewer.camera.zoom.is_finite()
+        && active.viewer.camera.zoom > 0.0
+    {
+        let cam = &active.viewer.camera;
+        app.ui.world.shape_locked_width = Some((cam.region.depth, f64::from(size) / cam.zoom));
+    } else if !app.ui.world.tools.lock_width {
+        app.ui.world.shape_locked_width = None;
+    }
+}
+
+pub(super) fn sync_shape_lock_width(app: &mut PhotocraftApp, idle: bool, lock_width: bool, changed: bool, size_changed: bool) {
+    let changed_externally = app.ui.world.last_locked_shape_width != Some(app.ui.world.shape.stroke_width);
+    if idle && (changed || size_changed || (lock_width && (app.ui.world.shape_locked_width.is_none() || changed_externally))) {
+        app.ui.world.tools.lock_width = lock_width;
+        refresh_locked_shape_width(app);
+        if !lock_width {
+            app.ui.world.world_locked_width = None;
+            app.ui.world.line_locked_width = None;
         }
     }
 }
@@ -752,6 +852,7 @@ pub(crate) fn forget_controls(ctx: &egui::Context) {
     panels::forget_dock_rects(ctx, true);
     modals::forget_modal_rects(ctx);
     line::clear_preview_cache(ctx);
+    shape::clear_preview_cache(ctx);
 }
 
 /// Clears transient modal/draft flags and tracked hit-rects when Shared Canvases are closed.
@@ -761,6 +862,7 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.world.share_modal_open = false;
     app.ui.world.pending_trash = None;
     app.ui.world.line_draft = None;
+    app.ui.world.shape_draft = None;
     app.ui.world.last_stroke_end = None;
     forget_controls(ctx);
     crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
@@ -944,6 +1046,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.ui.world.pan = None;
         app.ui.world.brush_resize = None;
         app.ui.world.line_draft = None;
+        app.ui.world.shape_draft = None;
         app.ui.world.view_save_due = None;
         app.ui.world.blender_active = false;
         app.ui.world.retained_visual_drafts.retain(|entry| Some(entry.draft.stroke.viewport.camera.canvas) == selected);
@@ -1058,39 +1161,24 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         }
     }
     sync_review_history_backfill(app, ui);
-    let review_interval = app.session.worlds.active.as_ref().and_then(|active| active.viewer.review.as_ref()).and_then(|review| review.interval.as_ref());
-    #[cfg(not(target_arch = "wasm32"))]
-    let review_ready = review_interval.is_some_and(|interval| app.world_render.review_settled_for(interval.end_inclusive, interval.position));
-    #[cfg(target_arch = "wasm32")]
-    let review_ready = true;
-    let review_playing = review_interval.is_some_and(|interval| interval.playing);
-    if review_playing {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
-    }
-    if let Some(active) = app.session.worlds.active.as_mut() {
-        if let Some(review) = active.viewer.review.as_mut()
-            && review.interval.is_some()
-            && review_ready
-            && let Err(error) = review.advance(ms, active.canonical.revision)
-        {
-            app.ui.world.message = Some(error.to_string());
-        }
-        if let Some(playback) = app.session.worlds.tour_playback.as_mut() {
-            if let Some(tour) = active.display.tours.get(&playback.tour) {
-                match playback.advance(tour, ms) {
-                    Ok(frame) => active.viewer.camera = frame.camera,
-                    Err(error) => {
-                        playback.playing = false;
-                        app.ui.world.message = Some(error.to_string());
-                    }
+    advance_review_playback(app, ui, ms);
+    if let Some(active) = app.session.worlds.active.as_mut()
+        && let Some(playback) = app.session.worlds.tour_playback.as_mut()
+    {
+        if let Some(tour) = active.display.tours.get(&playback.tour) {
+            match playback.advance(tour, ms) {
+                Ok(frame) => active.viewer.camera = frame.camera,
+                Err(error) => {
+                    playback.playing = false;
+                    app.ui.world.message = Some(error.to_string());
                 }
-                if playback.playing {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
-                }
-            } else {
-                app.session.worlds.tour_playback = None;
-                app.ui.world.message = Some("This tour was removed. Your current view is unchanged.".into());
             }
+            if playback.playing {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        } else {
+            app.session.worlds.tour_playback = None;
+            app.ui.world.message = Some("This tour was removed. Your current view is unchanged.".into());
         }
     }
     if now >= app.ui.world.next_view_checkpoint
@@ -1116,6 +1204,39 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         }
     }
 }
+
+fn advance_review_playback(app: &mut PhotocraftApp, ui: &egui::Ui, ms: u64) {
+    let review_meta = app.session.worlds.active.as_ref().and_then(|active| {
+        let interval = active.viewer.review.as_ref()?.interval.as_ref()?;
+        Some((active.info.canvas, interval.end_inclusive, interval.position, interval.playing))
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let review_ready = review_meta.is_some_and(|(_, end, pos, _)| app.world_render.review_settled_for(end, pos));
+    #[cfg(target_arch = "wasm32")]
+    let review_ready = true;
+    if review_meta.is_some_and(|(_, _, _, playing)| playing) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let review_advance_ms = app.ui.world.tick_review_clock(review_meta, ms, review_ready);
+    if review_advance_ms == 0 {
+        return;
+    }
+    if let Some(active) = app.session.worlds.active.as_mut()
+        && let Some(review) = active.viewer.review.as_mut()
+        && review.interval.is_some()
+    {
+        match review.advance(review_advance_ms, active.canonical.revision) {
+            Ok(()) => {
+                if let Some(interval) = review.interval.as_ref() {
+                    app.ui.world.review_clock_pos = if interval.playing { Some((active.info.canvas, interval.end_inclusive, interval.position)) } else { None };
+                }
+            }
+            Err(error) => {
+                app.ui.world.message = Some(error.to_string());
+            }
+        }
+    }
+}
 pub(super) fn active_layer_edit_error(app: &PhotocraftApp) -> Result<u8, &'static str> {
     let Some(active) = app.session.worlds.active.as_ref() else {
         return Err("Open a shared canvas first");
@@ -1137,6 +1258,9 @@ pub(super) fn active_world_tool(app: &PhotocraftApp) -> crate::Tool {
         WorldTool::Eraser => crate::Tool::Eraser,
         WorldTool::Fill => crate::Tool::PaintBucket,
         WorldTool::Line => crate::Tool::Line,
+        WorldTool::Rectangle => crate::Tool::Rectangle,
+        WorldTool::Triangle => crate::Tool::Triangle,
+        WorldTool::Ellipse => crate::Tool::EllipseShape,
         WorldTool::Eyedropper => crate::Tool::Eyedropper,
         WorldTool::Pan => {
             if app.ui.world.tools.erase {
@@ -1165,6 +1289,12 @@ pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
             WorldTool::Pencil
         } else if app.ui.tool == crate::Tool::Line {
             WorldTool::Line
+        } else if app.ui.tool == crate::Tool::Rectangle {
+            WorldTool::Rectangle
+        } else if app.ui.tool == crate::Tool::Triangle {
+            WorldTool::Triangle
+        } else if app.ui.tool == crate::Tool::EllipseShape {
+            WorldTool::Ellipse
         } else {
             WorldTool::Brush
         };
@@ -1204,6 +1334,15 @@ pub(super) fn sync_world_tool(app: &mut PhotocraftApp) {
             app.ui.world.tools.erase = false;
             app.ui.world.line.sanitize();
         }
+        WorldTool::Rectangle | WorldTool::Triangle | WorldTool::Ellipse => {
+            let wanted = active_world_tool(app);
+            if app.ui.tool != wanted {
+                crate::tool_memory::select(app, wanted);
+            }
+            app.ui.world.tools.pan = false;
+            app.ui.world.tools.erase = false;
+            app.ui.world.shape.sanitize();
+        }
         WorldTool::Eyedropper => {
             if app.ui.tool != crate::Tool::Eyedropper {
                 crate::tool_memory::select(app, crate::Tool::Eyedropper);
@@ -1229,6 +1368,9 @@ fn select_world_tool(app: &mut PhotocraftApp, tool: crate::Tool) {
         crate::Tool::Eraser => WorldTool::Eraser,
         crate::Tool::PaintBucket => WorldTool::Fill,
         crate::Tool::Line => WorldTool::Line,
+        crate::Tool::Rectangle => WorldTool::Rectangle,
+        crate::Tool::Triangle => WorldTool::Triangle,
+        crate::Tool::EllipseShape => WorldTool::Ellipse,
         crate::Tool::Eyedropper => WorldTool::Eyedropper,
         crate::Tool::Hand => WorldTool::Pan,
         _ => WorldTool::Brush,
@@ -1243,7 +1385,11 @@ pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
     }
     app.ui.world.brush_resize = None;
     app.ui.world.line_draft = None;
+    app.ui.world.shape_draft = None;
     app.ui.world.tool = tool;
+    if matches!(tool, WorldTool::Line | WorldTool::Rectangle | WorldTool::Triangle | WorldTool::Ellipse) {
+        app.ui.world.last_shape_tool = tool;
+    }
     app.ui.world.tools.pan = tool == WorldTool::Pan;
     app.ui.world.tools.erase = tool == WorldTool::Eraser;
     app.ui.world.message = None;
@@ -1268,6 +1414,11 @@ pub(crate) fn select_world_tool_kind(app: &mut PhotocraftApp, tool: WorldTool) {
             crate::brush_picker::close(&mut app.ui);
             crate::tool_memory::select(app, crate::Tool::Line);
             app.ui.world.line.sanitize();
+        }
+        WorldTool::Rectangle | WorldTool::Triangle | WorldTool::Ellipse => {
+            crate::brush_picker::close(&mut app.ui);
+            crate::tool_memory::select(app, active_world_tool(app));
+            app.ui.world.shape.sanitize();
         }
         WorldTool::Eyedropper => {
             crate::tool_memory::select(app, crate::Tool::Eyedropper);
@@ -1306,8 +1457,11 @@ fn paint_world_brush_resize_hud(app: &PhotocraftApp, ui: &egui::Ui, rect: Rect, 
         return;
     }
     let is_line = app.ui.world.tool == WorldTool::Line;
+    let is_shape = app.ui.world.tool.is_shape();
     let (raw_size, raw_hardness, raw_opacity) = if is_line {
         (app.ui.world.line.weight, 1.0, app.ui.world.line.opacity)
+    } else if is_shape {
+        (app.ui.world.shape.stroke_width, 1.0, app.ui.world.shape.opacity)
     } else {
         let brush = &app.session.tools.brush;
         (brush.size, brush.hardness, brush.opacity)
@@ -1331,9 +1485,18 @@ fn paint_world_brush_resize_hud(app: &PhotocraftApp, ui: &egui::Ui, rect: Rect, 
     painter.circle_stroke(center, radius, egui::Stroke::new(1.0, light));
     ui.ctx().set_cursor_icon(egui::CursorIcon::None);
 
-    let size_label = if is_line { "Weight" } else { "Diameter" };
-    let (vert_label, vert_value) =
-        if resize.vary_hardness && !is_line { ("Hardness", (hardness * 100.0).round() as i64) } else { ("Opacity", (opacity * 100.0).round() as i64) };
+    let size_label = if is_line {
+        "Weight"
+    } else if is_shape {
+        "Outline"
+    } else {
+        "Diameter"
+    };
+    let (vert_label, vert_value) = if resize.vary_hardness && !is_line && !is_shape {
+        ("Hardness", (hardness * 100.0).round() as i64)
+    } else {
+        ("Opacity", (opacity * 100.0).round() as i64)
+    };
     let text = format!("{size_label}: {} px · {vert_label}: {vert_value}%", diameter.round() as i64);
     let tokens = Tokens::get(ui.ctx());
     let readout_pos =
@@ -1380,10 +1543,16 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
         ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
     }
     if app.ui.world.line_draft.is_some() {
+        shape::clear_preview_cache(ui.ctx());
         let preview_painter = ui.painter_at(rect);
         line::paint_preview(app, ui, &preview_painter, rect);
+    } else if app.ui.world.shape_draft.is_some() {
+        line::clear_preview_cache(ui.ctx());
+        let preview_painter = ui.painter_at(rect);
+        shape::paint_preview(app, ui, &preview_painter, rect);
     } else {
         line::clear_preview_cache(ui.ctx());
+        shape::clear_preview_cache(ui.ctx());
         paint_shift_chain_preview(app, ui, rect, &response, &viewport);
     }
     if let Some(resize) = app.ui.world.brush_resize {
@@ -1392,6 +1561,7 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
         || app.ui.world.pan.is_some()
         || app.ui.world.draft.as_ref().is_some_and(|d| d.drawing)
         || app.ui.world.line_draft.is_some()
+        || app.ui.world.shape_draft.is_some()
         || app.ui.world.blender_active
     {
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
@@ -1403,14 +1573,15 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
             && !app.ui.world.blender_active
             && app.ui.world.draft.is_none()
             && app.ui.world.line_draft.is_none()
+            && app.ui.world.shape_draft.is_none()
             && matches!(app.ui.world.tool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Blender | WorldTool::Fill | WorldTool::Line);
         if over_pill {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if app.ui.world.pan.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if app.ui.world.line_draft.as_ref().is_some_and(|d| d.reposition) {
+        } else if app.ui.world.line_draft.as_ref().is_some_and(|d| d.reposition) || app.ui.world.shape_draft.as_ref().is_some_and(|d| d.reposition) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
-        } else if app.ui.world.tools.pan || (space && app.ui.world.line_draft.is_none()) {
+        } else if app.ui.world.tools.pan || (space && app.ui.world.line_draft.is_none() && app.ui.world.shape_draft.is_none()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else if reviewing(app) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
@@ -1424,8 +1595,8 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
             }
         } else if app.ui.world.tool == WorldTool::Fill {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        } else if app.ui.world.tool == WorldTool::Line {
-            if let Some(pos) = hover_pos.filter(|_| over_canvas_layer || app.ui.world.line_draft.is_some()) {
+        } else if app.ui.world.tool == WorldTool::Line || app.ui.world.tool.is_shape() {
+            if let Some(pos) = hover_pos.filter(|_| over_canvas_layer || app.ui.world.line_draft.is_some() || app.ui.world.shape_draft.is_some()) {
                 let painter = ui.painter_at(rect);
                 let icon = crate::tool_cursor::crosshair(&painter, pos, 6.0, 0.0);
                 ui.ctx().set_cursor_icon(icon);
@@ -1534,10 +1705,16 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.egui_wants_keyboard_input() {
         return;
     }
-    if app.ui.world.line_draft.is_some()
-        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Escape))
+    if (app.ui.world.line_draft.is_some() || app.ui.world.shape_draft.is_some())
+        && ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Escape)
+                || input.consume_key(egui::Modifiers::ALT, egui::Key::Escape)
+                || input.consume_key(egui::Modifiers::SHIFT | egui::Modifiers::ALT, egui::Key::Escape)
+        })
     {
         app.ui.world.line_draft = None;
+        app.ui.world.shape_draft = None;
         ctx.request_repaint();
         return;
     }
@@ -1562,8 +1739,22 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::G)) {
         select_world_tool_kind(app, WorldTool::Fill);
     }
-    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::U)) {
-        select_world_tool_kind(app, WorldTool::Line);
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::U)) {
+        let next = match app.ui.world.tool {
+            WorldTool::Line => WorldTool::Rectangle,
+            WorldTool::Rectangle => WorldTool::Triangle,
+            WorldTool::Triangle => WorldTool::Ellipse,
+            WorldTool::Ellipse => WorldTool::Line,
+            _ => app.ui.world.last_shape_tool,
+        };
+        select_world_tool_kind(app, next);
+    } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::U)) {
+        let target = if matches!(app.ui.world.last_shape_tool, WorldTool::Line | WorldTool::Rectangle | WorldTool::Triangle | WorldTool::Ellipse) {
+            app.ui.world.last_shape_tool
+        } else {
+            WorldTool::Line
+        };
+        select_world_tool_kind(app, target);
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::I)) {
         select_world_tool_kind(app, WorldTool::Eyedropper);
@@ -1577,7 +1768,7 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let _ = app.run("tools.defaultColors", json!({}));
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::OpenBracket)) {
-        if app.ui.world.tool != WorldTool::Line {
+        if app.ui.world.tool != WorldTool::Line && !app.ui.world.tool.is_shape() {
             app.ui.world.message = None;
             let _ = app.run("tools.decreaseBrushHardness", json!({}));
         }
@@ -1586,12 +1777,15 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if app.ui.world.tool == WorldTool::Line {
             app.ui.world.line.weight = line::step_line_weight(app.ui.world.line.weight, false);
             refresh_locked_line_width(app);
+        } else if app.ui.world.tool.is_shape() {
+            app.ui.world.shape.stroke_width = line::step_line_weight(app.ui.world.shape.stroke_width, false);
+            refresh_locked_shape_width(app);
         } else {
             let _ = app.run("tools.decreaseBrushSize", json!({}));
         }
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::CloseBracket)) {
-        if app.ui.world.tool != WorldTool::Line {
+        if app.ui.world.tool != WorldTool::Line && !app.ui.world.tool.is_shape() {
             app.ui.world.message = None;
             let _ = app.run("tools.increaseBrushHardness", json!({}));
         }
@@ -1600,6 +1794,9 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if app.ui.world.tool == WorldTool::Line {
             app.ui.world.line.weight = line::step_line_weight(app.ui.world.line.weight, true);
             refresh_locked_line_width(app);
+        } else if app.ui.world.tool.is_shape() {
+            app.ui.world.shape.stroke_width = line::step_line_weight(app.ui.world.shape.stroke_width, true);
+            refresh_locked_shape_width(app);
         } else {
             let _ = app.run("tools.increaseBrushSize", json!({}));
         }

@@ -64,8 +64,18 @@ const OLD_SIDEBAR_COLLAPSED: f32 = 32.0;
 
 const WORLD_HEADER_IDS: &[&str] = &["world.home", "world.canvasMenu", "world.syncPill", "world.revision", "world.share", "account.pill"];
 
-const WORLD_TOOLS: &[&str] =
-    &["world.tool.brush", "world.tool.pencil", "world.tool.eraser", "world.tool.fill", "world.tool.line", "world.tool.eyedropper", "world.tool.pan"];
+const WORLD_TOOLS: &[&str] = &[
+    "world.tool.brush",
+    "world.tool.pencil",
+    "world.tool.eraser",
+    "world.tool.fill",
+    "world.tool.line",
+    "world.tool.rectangle",
+    "world.tool.triangle",
+    "world.tool.ellipse",
+    "world.tool.eyedropper",
+    "world.tool.pan",
+];
 
 const WORLD_RAIL_EXTRAS: &[&str] = &["world.color", "world.color.bg", "world.color.swap", "komaphone.world.undo", "komaphone.world.redo"];
 

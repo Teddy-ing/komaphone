@@ -540,3 +540,112 @@ fn qol013_visual_wgpu_captures() {
     });
     std::fs::write(root.join("measurements.json"), serde_json::to_string_pretty(&combined).unwrap()).unwrap();
 }
+
+#[test]
+fn high_speed_review_popover_renders_cleanly_in_dark_and_light_themes() {
+    let _gpu_lock = photocraft_testkit::gpu_lock();
+    let mut fx = build_dense_multi_author_canvas(true);
+    let mut world = (*fx.world).clone();
+    let first_stroke = *world.strokes.iter().find(|(_, s)| s.device == fx.devices[0]).map(|(id, _)| id).expect("fixture stroke owned by device 0");
+    let mut seq = world.next_sequence(fx.devices[0]).unwrap();
+    while world.revision < 11_500 {
+        let rev = world.revision + 1;
+        let op = WorldOp {
+            id: OpId::new(&hex(900_000 + u128::from(rev))).unwrap(),
+            canvas: fx.canvas,
+            author: fx.owners[0],
+            device: fx.devices[0],
+            sequence: seq,
+            authority_epoch: 1,
+            action: Edit::SetStrokeVisible { stroke: first_stroke, visible: true },
+        };
+        world.apply(&AcceptedOp { revision: rev, op }).unwrap();
+        seq += 1;
+    }
+    fx.world = Arc::new(world);
+
+    let mut review = ReviewState::first_visit(fx.canvas, fx.owners[0], 0).unwrap();
+    review.begin(fx.world.revision).unwrap();
+    review.scrub(140).unwrap();
+    review.interval.as_mut().unwrap().speed = 256.0;
+
+    let out_dir = std::env::var_os("KOMAPHONE_REVIEW_SPEED_SCREENSHOT_DIR").map(PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    for (tag, theme) in [("dark", crate::theme::ThemeKind::ProMedium), ("light", crate::theme::ThemeKind::ProLight)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("world.db");
+        let world_arc = Arc::clone(&fx.world);
+        let canvas = fx.canvas;
+        let owner = fx.owners[0];
+        let device = fx.devices[0];
+        let camera = fx.default_view.camera.clone();
+        let rev_state = review.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 720.0))
+            .with_pixels_per_point(1.0)
+            .with_max_steps(32)
+            .with_accessibility_check(false)
+            .wgpu()
+            .wgpu_setup(eframe::egui_wgpu::WgpuSetup::without_display_handle())
+            .build_eframe(move |cc| {
+                PhotocraftApp::setup_context(&cc.egui_ctx, theme);
+                let mut session = Session::new();
+                session.enable_worlds(db_path.clone(), Default::default()).unwrap();
+                session.worlds.account = Some(Account { endpoint: "https://localhost:43195".into(), profile: owner, device });
+                session.world_open(canvas).unwrap();
+                session.worlds.active = Some(Canvas {
+                    info: CanvasSummary {
+                        canvas,
+                        owner,
+                        name: world_arc.name.clone(),
+                        initial_name: world_arc.name.clone(),
+                        revision: world_arc.revision,
+                        epoch: 1,
+                        updated_ms: 0,
+                        import_origin: None,
+                    },
+                    canonical: Arc::clone(&world_arc),
+                    display: Arc::clone(&world_arc),
+                    pending: 0,
+                    viewer: Viewer { camera: camera.clone(), bookmarks: vec![], review: Some(rev_state.clone()), active_layer: 0, hidden_layers: 0 },
+                    notice: None,
+                });
+                let mut app = PhotocraftApp::new(session, crate::Services::default());
+                app.ui.theme = theme;
+                app.ui.komaphone.enabled = true;
+                app.ui.komaphone.studio_mode = true;
+                app.ui.world.open = true;
+                app.ui.world.sidebar_collapsed = false;
+                app.ui.world.active_drawer = crate::komaphone_world::WorldDockTab::World;
+                app.ui.tool = Tool::Brush;
+                if let Some(state) = cc.wgpu_render_state.as_ref() {
+                    app.set_wgpu(state.clone());
+                }
+                app
+            });
+        settle_review(&mut h);
+        h.run_steps(4);
+
+        let speed_btn = crate::komaphone_workspace::control_rect(&h.ctx, "world.transport.speed").expect("world.transport.speed");
+        let pos = speed_btn.center();
+        h.event(egui::Event::PointerMoved(pos));
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(4);
+
+        let slider_r = crate::komaphone_workspace::control_rect(&h.ctx, "world.transport.speed.slider").expect("speed popover slider");
+        let preset_512 = crate::komaphone_workspace::control_rect(&h.ctx, "world.transport.speed.preset.512x").expect("512x preset");
+        let dock_speed_r = crate::komaphone_workspace::control_rect(&h.ctx, "world.review.speed").expect("dock speed slider");
+        assert!(slider_r.left() >= 0.0 && slider_r.right() <= 1280.0, "{tag}: popover slider out of bounds: {slider_r:?}");
+        assert!(preset_512.left() >= 0.0 && preset_512.right() <= 1280.0, "{tag}: 512x preset out of bounds: {preset_512:?}");
+        assert!(dock_speed_r.right() <= 1280.0 - 4.0, "{tag}: dock speed slider clipped: {dock_speed_r:?}");
+
+        if let Some(dir) = &out_dir {
+            h.render().unwrap().save(dir.join(format!("review-speed-popover-{tag}.png"))).unwrap();
+        }
+    }
+}

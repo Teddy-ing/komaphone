@@ -7,7 +7,9 @@
 //! sub-pixel deep summaries.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, MediaId, PatchId, PatchKind, SharedMedia, SharedPatch, SharedStroke, WorldLayer, WorldState};
+use photocraft_scene::shared::{
+    AcceptedOp, DeviceId, Edit, MAX_EVENT_PAGE, MediaId, PatchId, PatchKind, SharedMedia, SharedPatch, SharedStroke, WorldLayer, WorldState,
+};
 use photocraft_scene::spatial::{TILE_LOGICAL, TileKey, WorldRect, media_world_rect, patch_world_rect, pixel_ticks, stroke_world_rect};
 use photocraft_scene::{LAYER_COUNT, StrokeId, coordinates};
 
@@ -20,6 +22,9 @@ pub const MAX_SUMMARY_NODES_PER_TILE: usize = 512;
 /// Maximum interleaved sub-pixel objects expanded when a coarse direct stroke
 /// from any device straddles a summary epoch on the same layer.
 pub const MAX_INTERLEAVED_EXPAND: usize = 256;
+/// Maximum individual dirty rects returned by a single batched review step
+/// before coalescing to a full-world invalidation rect.
+const MAX_REVIEW_DIRTY_RECTS: usize = 256;
 
 fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
@@ -394,6 +399,14 @@ impl WorldSceneIndex {
     /// dirtying only `<= 33` summary ancestor cells on the affected layer.
     /// Returns the dirty world rect if visible art or layer presentation changed.
     pub fn apply_accepted(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
+        let dirty = self.apply_accepted_deferred(event)?;
+        if !self.dirty_summary.is_empty() {
+            self.rebuild_dirty_summaries();
+        }
+        Ok(dirty)
+    }
+
+    fn apply_accepted_deferred(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
         let old_layer_opacity = match &event.op.action {
             Edit::UpdateLayer { layer, .. } => self.world.layers.get(usize::from(*layer)).map(|l| l.opacity),
             _ => None,
@@ -444,9 +457,6 @@ impl WorldSceneIndex {
             }
             Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => None,
         };
-        if !self.dirty_summary.is_empty() {
-            self.rebuild_dirty_summaries();
-        }
         Ok(dirty)
     }
 
@@ -461,12 +471,36 @@ impl WorldSceneIndex {
             return Ok(dirty);
         }
         if target_rev > self.world.revision {
-            let count = usize::try_from(target_rev - self.world.revision).map_err(|_| err("Review step overflow"))?;
-            let slice = canonical.events_after(self.world.revision, count).map_err(|e| err(e.to_string()))?;
-            for event in slice {
-                if let Some(rect) = self.apply_accepted(event)? {
-                    dirty.push(rect);
+            let mut full_invalidation = false;
+            let res: Result<()> = (|| {
+                while self.world.revision < target_rev {
+                    let remaining = target_rev - self.world.revision;
+                    let step = usize::try_from(remaining.min(MAX_EVENT_PAGE as u64)).unwrap_or(MAX_EVENT_PAGE);
+                    let slice = canonical.events_after(self.world.revision, step).map_err(|e| err(e.to_string()))?;
+                    if slice.is_empty() {
+                        return Err(err("Review history missing expected events"));
+                    }
+                    for event in slice {
+                        if let Some(rect) = self.apply_accepted_deferred(event)?
+                            && !full_invalidation
+                        {
+                            if dirty.len() >= MAX_REVIEW_DIRTY_RECTS {
+                                dirty.clear();
+                                full_invalidation = true;
+                            } else {
+                                dirty.push(rect);
+                            }
+                        }
+                    }
                 }
+                Ok(())
+            })();
+            if !self.dirty_summary.is_empty() {
+                self.rebuild_dirty_summaries();
+            }
+            res?;
+            if full_invalidation {
+                dirty.push(full_world_rect()?);
             }
             return Ok(dirty);
         }
@@ -479,73 +513,94 @@ impl WorldSceneIndex {
             dirty.push(full_world_rect()?);
             return Ok(dirty);
         }
+        let prev_rev = self.world.revision;
         let replayed = canonical.replay_to(target_rev).map_err(|e| err(e.to_string()))?;
-        let undone = canonical.events_after(target_rev, steps as usize).map_err(|e| err(e.to_string()))?;
         let mut touched_strokes = BTreeSet::new();
         let mut touched_media = BTreeSet::new();
         let mut touched_patches = BTreeSet::new();
         let mut layers_changed = false;
-        for event in undone {
-            match &event.op.action {
-                Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
-                    touched_strokes.insert(stroke.id);
-                }
-                Edit::SetStrokeVisible { stroke, .. } => {
-                    touched_strokes.insert(*stroke);
-                }
-                Edit::PlaceMedia { media } => {
-                    touched_media.insert(media.id);
-                }
-                Edit::SetMediaVisible { media, .. } => {
-                    touched_media.insert(*media);
-                }
-                Edit::AddPatch { patch } => {
-                    touched_patches.insert(patch.id);
-                }
-                Edit::SetPatchVisible { patch, .. } => {
-                    touched_patches.insert(*patch);
-                }
-                Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
-                    layers_changed = true;
-                }
-                Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
+        let mut cursor = target_rev;
+        while cursor < prev_rev {
+            let step = usize::try_from((prev_rev - cursor).min(MAX_EVENT_PAGE as u64)).unwrap_or(MAX_EVENT_PAGE);
+            let undone = canonical.events_after(cursor, step).map_err(|e| err(e.to_string()))?;
+            if undone.is_empty() {
+                return Err(err("Review rewind history missing expected events"));
             }
+            for event in undone {
+                match &event.op.action {
+                    Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
+                        touched_strokes.insert(stroke.id);
+                    }
+                    Edit::SetStrokeVisible { stroke, .. } => {
+                        touched_strokes.insert(*stroke);
+                    }
+                    Edit::PlaceMedia { media } => {
+                        touched_media.insert(media.id);
+                    }
+                    Edit::SetMediaVisible { media, .. } => {
+                        touched_media.insert(*media);
+                    }
+                    Edit::AddPatch { patch } => {
+                        touched_patches.insert(patch.id);
+                    }
+                    Edit::SetPatchVisible { patch, .. } => {
+                        touched_patches.insert(*patch);
+                    }
+                    Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
+                        layers_changed = true;
+                    }
+                    Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
+                }
+            }
+            cursor = cursor.saturating_add(undone.len() as u64);
         }
         self.world = replayed;
+        let mut full_invalidation = layers_changed;
+        let mut record_dirty = |rect: WorldRect| {
+            if !full_invalidation {
+                if dirty.len() >= MAX_REVIEW_DIRTY_RECTS {
+                    dirty.clear();
+                    full_invalidation = true;
+                } else {
+                    dirty.push(rect);
+                }
+            }
+        };
         for id in touched_strokes {
             let obj = SceneObject::Stroke(id);
             if let Some(old) = self.entries.get(&obj).copied() {
-                dirty.push(old.rect);
+                record_dirty(old.rect);
                 self.remove_entry(obj);
             }
             if let Some(shared) = self.world.strokes.get(&id).cloned() {
                 let rect = self.index_stroke(id, &shared)?;
-                dirty.push(rect);
+                record_dirty(rect);
             }
         }
         for id in touched_media {
             let obj = SceneObject::Media(id);
             if let Some(old) = self.entries.get(&obj).copied() {
-                dirty.push(old.rect);
+                record_dirty(old.rect);
                 self.remove_entry(obj);
             }
             if let Some(shared) = self.world.media.get(&id).cloned() {
                 let rect = self.index_media(id, &shared)?;
-                dirty.push(rect);
+                record_dirty(rect);
             }
         }
         for id in touched_patches {
             let obj = SceneObject::Patch(id);
             if let Some(old) = self.entries.get(&obj).copied() {
-                dirty.push(old.rect);
+                record_dirty(old.rect);
                 self.remove_entry(obj);
             }
             if let Some(shared) = self.world.patches.get(&id).cloned() {
                 let rect = self.index_patch(id, &shared)?;
-                dirty.push(rect);
+                record_dirty(rect);
             }
         }
-        if layers_changed {
+        if full_invalidation {
+            dirty.clear();
             dirty.push(full_world_rect()?);
         }
         self.rebuild_dirty_summaries();

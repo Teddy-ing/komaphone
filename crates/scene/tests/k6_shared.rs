@@ -437,6 +437,54 @@ fn review_playback_cancel_and_background_sync_never_advance_seen_watermark() {
     assert_eq!(review.reviewed_revision, 0);
 }
 
+#[test]
+fn review_playback_high_speed_scaling_and_validation() {
+    use photocraft_scene::shared::review::{
+        MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, estimated_duration_secs, max_speed_for_revisions, speed_presets_for_revisions,
+    };
+
+    assert_eq!(max_speed_for_revisions(0), 8.0);
+    assert_eq!(max_speed_for_revisions(320), 8.0);
+    assert_eq!(max_speed_for_revisions(321), 16.0);
+    assert_eq!(max_speed_for_revisions(1_000), 32.0);
+    assert_eq!(max_speed_for_revisions(11_500), 512.0);
+    assert_eq!(max_speed_for_revisions(50_000), 2048.0);
+    assert_eq!(max_speed_for_revisions(262_144), MAX_PLAYBACK_SPEED);
+    assert_eq!(max_speed_for_revisions(u64::MAX), MAX_PLAYBACK_SPEED);
+
+    for revs in [1u64, 50, 320, 1_000, 11_500, 50_000, 163_840] {
+        let top = max_speed_for_revisions(revs);
+        assert!(estimated_duration_secs(revs, top) <= 10.0 + 1e-9, "revs={revs} at max speed {top}x should finish in <= 10s");
+    }
+
+    assert_eq!(speed_presets_for_revisions(100), vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0]);
+    assert_eq!(speed_presets_for_revisions(11_500), vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0]);
+
+    let mut review = ReviewState::first_visit(canvas(), author(0), 0).unwrap();
+    review.begin(11_500).unwrap();
+    review.interval.as_mut().unwrap().playing = true;
+    review.interval.as_mut().unwrap().speed = 512.0;
+    review.advance(500, 11_500).unwrap();
+    assert_eq!(review.interval.as_ref().unwrap().position, 1024);
+    assert!(review.interval.as_ref().unwrap().playing);
+    review.advance(6_000, 11_500).unwrap();
+    assert_eq!(review.interval.as_ref().unwrap().position, 11_500);
+    assert!(!review.interval.as_ref().unwrap().playing);
+    assert_eq!(review.interval.as_ref().unwrap().fractional_ms, 0.0);
+
+    review.scrub(0).unwrap();
+    review.interval.as_mut().unwrap().playing = true;
+    review.interval.as_mut().unwrap().speed = MAX_PLAYBACK_SPEED;
+    review.validate(11_500).unwrap();
+    review.advance(250, 11_500).unwrap();
+    assert_eq!(review.interval.as_ref().unwrap().position, 4096);
+
+    for bad in [MIN_PLAYBACK_SPEED - 0.01, MAX_PLAYBACK_SPEED + 0.01, f64::NAN, f64::INFINITY, -1.0] {
+        review.interval.as_mut().unwrap().speed = bad;
+        assert!(review.validate(11_500).is_err(), "speed {bad} must fail validation");
+    }
+}
+
 fn media() -> MediaPlacement {
     use photocraft_scene::shared::media::*;
     let frame = |n, duration_ms| MediaFrame { hash: AssetHash::new(&format!("{n:064x}")).unwrap(), byte_len: 1024, width: 128, height: 96, duration_ms };

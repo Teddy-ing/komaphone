@@ -930,3 +930,158 @@ fn right_dock_review_sliders_fit_without_clipping_and_checkpoint_review_has_no_r
         app.ui.world.message
     );
 }
+
+#[test]
+fn hud_review_speed_popover_scales_with_interval_and_applies_high_speed() {
+    use photocraft_engine::scene::shared::review::{Interval, ReviewState};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx, _view) = fixture();
+    let mut active = app.session.worlds.active.take().unwrap();
+    let (cid, owner) = (active.info.canvas, active.info.owner);
+    app.session.enable_worlds(tmp.path().join("world.db"), Default::default()).unwrap();
+    app.session.world_open(cid).unwrap();
+    app.ui.komaphone.studio_mode = true;
+    app.ui.world.open = true;
+    app.ui.world.sidebar_collapsed = true;
+    {
+        let mut world = (*active.canonical).clone();
+        world.revision = 11_500;
+        active.info.revision = 11_500;
+        active.canonical = Arc::new(world.clone());
+        active.display = Arc::new(world);
+        active.viewer.review = Some(ReviewState {
+            canvas: cid,
+            viewer: owner,
+            baseline_revision: 0,
+            reviewed_revision: 0,
+            interval: Some(Interval { start_exclusive: 0, end_inclusive: 11_500, position: 0, playing: false, speed: 1.0, fractional_ms: 0.0 }),
+        });
+    }
+    app.session.worlds.active = Some(active);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let step = |app: &mut PhotocraftApp, time: f64, events: Vec<egui::Event>| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+            super::super::hud::floating_overlays(app, ui.ctx(), screen);
+        })
+        .textures_delta
+        .clear();
+    };
+    // Settle the bottom-centered floating transport pill layout before reading its button rect.
+    step(&mut app, 0.10, vec![]);
+    step(&mut app, 0.11, vec![]);
+    assert!(app.session.is_enabled("komaphone.world.review.control"), "review.control must be enabled in test fixture");
+    let speed_btn = crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed").expect("world.transport.speed");
+    // Open the speed popover by clicking the HUD transport speed pill.
+    step(
+        &mut app,
+        0.12,
+        vec![
+            egui::Event::PointerMoved(speed_btn.center()),
+            egui::Event::PointerButton { pos: speed_btn.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ],
+    );
+    step(
+        &mut app,
+        0.14,
+        vec![
+            egui::Event::PointerMoved(speed_btn.center()),
+            egui::Event::PointerButton { pos: speed_btn.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ],
+    );
+    step(&mut app, 0.16, vec![]);
+
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed.slider").is_some(), "speed popover slider must appear");
+    // Re-read preset rect after a settle frame so Popup's top-aligned Area has final coordinates.
+    step(&mut app, 0.17, vec![]);
+    let preset_512 =
+        crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed.preset.512x").expect("11,500-revision review must expose 512x preset");
+    assert!(
+        crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed.preset.1024x").is_none(),
+        "11,500-revision review should cap presets at 512x"
+    );
+
+    // Click the 512x preset and confirm it routes through komaphone.world.review.control.
+    step(
+        &mut app,
+        0.18,
+        vec![
+            egui::Event::PointerMoved(preset_512.center()),
+            egui::Event::PointerButton { pos: preset_512.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ],
+    );
+    step(
+        &mut app,
+        0.20,
+        vec![
+            egui::Event::PointerMoved(preset_512.center()),
+            egui::Event::PointerButton { pos: preset_512.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ],
+    );
+    step(&mut app, 0.22, vec![]);
+    let applied_speed = app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.as_ref().unwrap().speed;
+    assert_eq!(applied_speed, 512.0, "clicking 512x preset must update review speed");
+
+    // A small interval (100 revs) keeps presets capped at 8x while popover stays open.
+    {
+        let active = app.session.worlds.active.as_mut().unwrap();
+        active.viewer.review.as_mut().unwrap().interval =
+            Some(Interval { start_exclusive: 0, end_inclusive: 100, position: 0, playing: false, speed: 1.0, fractional_ms: 0.0 });
+    }
+    step(&mut app, 0.24, vec![]);
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed.preset.8x").is_some());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed.preset.16x").is_none());
+    assert!(crate::komaphone_workspace::control_rect(&ctx, "world.transport.speed.preset.512x").is_none());
+
+    // Right-dock review speed slider must not clip even when displaying max 4-digit speed (`4096x`).
+    app.ui.world.sidebar_collapsed = false;
+    app.ui.world.active_drawer = super::super::WorldDockTab::World;
+    {
+        let active = app.session.worlds.active.as_mut().unwrap();
+        active.viewer.review.as_mut().unwrap().interval =
+            Some(Interval { start_exclusive: 0, end_inclusive: 11_500, position: 5_000, playing: false, speed: 4096.0, fractional_ms: 0.0 });
+    }
+    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(0.26), ..Default::default() }, |ui| {
+        super::super::panels::right_dock(&mut app, ui);
+    })
+    .textures_delta
+    .clear();
+    let dock_speed_r = crate::komaphone_workspace::control_rect(&ctx, "world.review.speed").expect("right-dock world.review.speed");
+    assert!(dock_speed_r.right() <= 1280.0 - 4.0, "High-speed dock slider clipped right edge: {dock_speed_r:?}");
+}
+
+#[test]
+fn review_playback_clock_anchors_and_accumulates_across_unsettled_frames() {
+    let mut ui = super::super::WorldUi::default();
+    let cid = photocraft_engine::scene::CanvasId::new(&"11".repeat(16)).unwrap();
+
+    // First playing frame anchors the clock without applying an idle backlog.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, true), 0);
+    // Settled frame advances by its exact delta.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, true), 16);
+    // Unsettled frames accumulate elapsed wall time until the frame settles.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, false), 0);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, false), 0);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, true), 48);
+    // Long stalls clamp safely to 500 ms.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, false), 0);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, false), 0);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, true), 500);
+    // External scrub resets the accumulator cleanly.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 40, false), 0);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 4200, true)), 16, true), 0);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 4200, true)), 16, true), 16);
+    // Pause resets state.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 4200, false)), 16, true), 0);
+
+    // Formatting sanity for high speeds and short durations.
+    assert_eq!(super::super::hud::format_speed(0.25), "0.25x");
+    assert_eq!(super::super::hud::format_speed(8.0), "8x");
+    assert_eq!(super::super::hud::format_speed(512.0), "512x");
+    assert_eq!(super::super::hud::format_speed(287.6), "288x");
+    assert_eq!(super::super::hud::format_duration_short(0.4), "<1s");
+    assert_eq!(super::super::hud::format_duration_short(11.2), "11s");
+    assert_eq!(super::super::hud::format_duration_short(59.6), "1m");
+    assert_eq!(super::super::hud::format_duration_short(90.0), "1.5m");
+    assert_eq!(super::super::hud::format_duration_short(359.0), "6m");
+    assert_eq!(super::super::hud::format_duration_short(11_500.0), "3.2h");
+}
