@@ -190,6 +190,64 @@ impl WorldReplica {
         }
         Ok(true)
     }
+    /// Atomically apply a contiguous batch of returned upload receipts.
+    /// Returns `Ok(true)` if at least one new contiguous revision was applied,
+    /// or `Ok(false)` without mutating state if intervening events are missing
+    /// or all receipts were already applied.
+    pub fn append_contiguous_batch(&mut self, events: &[AcceptedOp]) -> Result<bool> {
+        if events.is_empty() {
+            return Err(invalid("Empty canvas acknowledgment batch"));
+        }
+        let current_rev = self.accepted.revision;
+        let base_rev = self.accepted.base_revision();
+        let mut expected_rev = current_rev;
+        let mut first_new_idx: Option<usize> = None;
+        for (idx, event) in events.iter().enumerate() {
+            if event.op.canvas != self.info.canvas {
+                return Err(invalid("Acknowledgment belongs to another canvas"));
+            }
+            if event.revision <= current_rev {
+                if first_new_idx.is_some() {
+                    return Ok(false);
+                }
+                if event.revision > base_rev {
+                    match self.accepted.receipt(event.op.id) {
+                        Some(existing) if existing == event => {}
+                        _ => return Err(invalid("Conflicting canvas receipt")),
+                    }
+                }
+                continue;
+            }
+            let Some(next_rev) = expected_rev.checked_add(1) else {
+                return Err(invalid("Canvas revision exhausted"));
+            };
+            if event.revision != next_rev {
+                return Ok(false);
+            }
+            if first_new_idx.is_none() {
+                first_new_idx = Some(idx);
+            }
+            expected_rev = next_rev;
+        }
+        let Some(start) = first_new_idx else {
+            return Ok(false);
+        };
+        let to_apply = events.get(start..).ok_or_else(|| invalid("Invalid canvas acknowledgment batch"))?;
+        let mut candidate = (*self.accepted).clone();
+        for event in to_apply {
+            candidate.apply(event).map_err(scene)?;
+        }
+        if candidate.import_origin.as_ref().is_some_and(|origin| current_rev < origin.source_revision && candidate.revision >= origin.source_revision) {
+            candidate.validate().map_err(scene)?;
+        }
+        let last_rev = candidate.revision;
+        self.accepted = Arc::new(candidate);
+        if last_rev >= self.info.revision {
+            self.info.revision = last_rev;
+            self.info.name = self.accepted.name.clone();
+        }
+        Ok(true)
+    }
     /// Optimistic presentation is separate from canonical accepted state and is
     /// rebuilt after network events. Only this account's retained queue is used.
     pub fn with_pending(&self, profile: OwnerId, pending: &[WorldOp]) -> Result<WorldState> {

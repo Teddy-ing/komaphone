@@ -427,6 +427,7 @@ impl Drop for WorldWorker {
 
 const CHECKPOINT_CATCHUP_GAP: u64 = 256;
 const MAX_CHECKPOINT_RETRIES: u8 = 3;
+const MAX_APPEND_BATCH_BYTES: usize = 512 * 1024;
 const HTTP_POLL_FALLBACK: Duration = Duration::from_millis(500);
 const HTTP_POLL_WS_SAFETY_NET: Duration = Duration::from_secs(30);
 
@@ -575,6 +576,7 @@ struct Coordinator {
     generation: u64,
     replicas: BTreeMap<CanvasId, WorldReplica>,
     pending_cache: HashMap<CanvasId, Vec<WorldOp>>,
+    single_op_remaining: HashMap<CanvasId, usize>,
     checkpoint_transfers: BTreeMap<CanvasId, CheckpointTransfer>,
     verifying_checkpoints: BTreeMap<CanvasId, wire::CheckpointRef>,
     history_backfills: BTreeMap<CanvasId, HistoryBackfill>,
@@ -636,6 +638,7 @@ impl Coordinator {
         self.lease = None;
         self.replicas.clear();
         self.pending_cache.clear();
+        self.single_op_remaining.clear();
         self.checkpoint_transfers.clear();
         self.verifying_checkpoints.clear();
         self.history_backfills.clear();
@@ -697,8 +700,12 @@ impl Coordinator {
             return Err(other("Wait for the selected canvas history to finish loading"));
         }
         let pending = self.pending_cache.get(&canvas).map_or(&[][..], Vec::as_slice);
-        if patch::target_layer_if_locked_with_pending(world, pending, action).is_some() {
-            return Err(Error::Rejected { code: "layer_locked".into(), message: "That layer is locked; unlock it or choose another layer to continue".into() });
+        if let Some(violation) = patch::target_layer_lock_violation_with_pending(world, pending, action) {
+            let message = match violation {
+                patch::LayerLockViolation::Locked(_) => "That layer is locked; unlock it or choose another layer to continue",
+                patch::LayerLockViolation::AlphaLocked(_) => "Transparent pixels are locked on that layer; unlock Alpha Lock or paint with preserve_alpha",
+            };
+            return Err(Error::Rejected { code: "layer_locked".into(), message: message.into() });
         }
         let Some((grant_epoch, _)) = self.queue.cached_grant(&lease, canvas)? else {
             return Err(other("Wait for the selected canvas history to finish loading"));
@@ -856,6 +863,7 @@ impl Coordinator {
             Command::SaveView { canvas, state } => {
                 let lease = self.lease()?.clone();
                 self.queue.save_view(&lease, canvas, &state)?;
+                self.on_viewer_active_layer_changed(canvas, state.active_layer);
                 self.outbound.push_back(Event::ViewSaved { sequence, canvas });
                 Ok(())
             }
@@ -1086,6 +1094,9 @@ impl Coordinator {
             self.queue.acknowledge(&queued, &accepted)?;
             self.remove_pending_cached(canvas, accepted.op.id);
         }
+        if self.pending_cache.get(&canvas).is_none_or(Vec::is_empty) {
+            self.single_op_remaining.remove(&canvas);
+        }
         if self.recovery_resume.get(&canvas).is_some_and(|resume| resume.refreshed)
             && let Some(resume) = self.recovery_resume.remove(&canvas)
         {
@@ -1098,6 +1109,110 @@ impl Coordinator {
         }
         self.publish(canvas)
     }
+    fn handle_rejected_reply_error(&mut self, lease: &crate::world_queue::Activation, action: &Action, code: &str) -> Result<bool> {
+        let canvas = match action {
+            Action::Append { operation } | Action::RemixGame { operation, .. } | Action::RemixCanvas { operation, .. } | Action::RemixStroke { operation } => {
+                Some(operation.canvas)
+            }
+            Action::AppendBatch { operations } => operations.first().map(|op| op.canvas),
+            Action::Info { canvas }
+            | Action::Events { canvas, .. }
+            | Action::CheckpointMeta { canvas }
+            | Action::CheckpointChunk { canvas, .. }
+            | Action::UploadPatchChunk { canvas, .. } => Some(*canvas),
+            _ => None,
+        };
+        let Some(canvas) = canvas else {
+            return Ok(false);
+        };
+        let source_rejected = code == "unauthorized" && matches!(action, Action::RemixGame { .. } | Action::RemixCanvas { .. } | Action::RemixStroke { .. });
+        if code == "unauthorized" && !source_rejected {
+            self.queue.revoke(lease, canvas)?;
+            self.replicas.remove(&canvas);
+            self.pending_cache.remove(&canvas);
+            self.single_op_remaining.remove(&canvas);
+            self.checkpoint_transfers.remove(&canvas);
+            self.history_backfills.remove(&canvas);
+            self.patch_lane.remove_canvas(canvas);
+            self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_canvas(canvas);
+            if self.selected == Some(canvas) {
+                self.selected = None;
+                self.invalidate_presence()?;
+            }
+            self.outbound.push_back(Event::Revoked { canvas });
+        } else if code == "conflict" && matches!(action, Action::CheckpointChunk { .. }) {
+            // Server rotated the pinned checkpoint mid-transfer: discard stale stage and re-fetch meta (bounded).
+            let _ = self.queue.clear_checkpoint_stage(lease, canvas);
+            let retries = self.checkpoint_transfers.get(&canvas).map_or(0, |t| t.retries).saturating_add(1);
+            if retries <= MAX_CHECKPOINT_RETRIES {
+                if let Some(transfer) = self.checkpoint_transfers.get_mut(&canvas) {
+                    transfer.retries = retries;
+                }
+                self.requests.push_front((0, Action::CheckpointMeta { canvas }));
+                return Ok(true);
+            }
+            self.checkpoint_transfers.remove(&canvas);
+            if let Some(replica) = self.replicas.get(&canvas) {
+                self.requests.push_front((
+                    0,
+                    Action::Events { canvas, after: replica.accepted().revision, through: Some(replica.info().revision), limit: wire::MAX_PAGE },
+                ));
+                return Ok(true);
+            }
+        } else if matches!(code, "invalid" | "limit")
+            && let Action::UploadPatchChunk { hash, .. } = action
+        {
+            self.ensure_pending_cached(lease, canvas)?;
+            let matching = self.pending_cache.get(&canvas).and_then(|ops| {
+                ops.iter().find(|op| matches!(&op.action, Edit::AddPatch { patch } if patch.asset_hashes().iter().any(|(h, _)| h == hash))).cloned()
+            });
+            if let Some(op) = matching {
+                let queued = self.queue.wrap_queued(lease, op);
+                let reason = if code == "invalid" { RecoveryReason::Invalid } else { RecoveryReason::Conflict };
+                self.queue.reject(&queued, reason)?;
+                self.pending_cache.remove(&canvas);
+                self.single_op_remaining.remove(&canvas);
+                self.publish(canvas)?;
+                self.requests.push_front((0, Action::Info { canvas }));
+            }
+        } else if matches!(code, "conflict" | "invalid" | "layer_locked" | "limit")
+            && let Action::AppendBatch { operations } = action
+            && operations.len() > 1
+        {
+            // HIC-11: Do not quarantine the whole batch on partial failure.
+            // Drain these operations individually with no backoff so valid prefix commits
+            // and only the offending operation enters quarantine.
+            self.single_op_remaining.insert(canvas, operations.len());
+            return Ok(true);
+        } else if (source_rejected || matches!(code, "conflict" | "invalid" | "layer_locked" | "limit"))
+            && let Some(operation) = match action {
+                Action::Append { operation }
+                | Action::RemixGame { operation, .. }
+                | Action::RemixCanvas { operation, .. }
+                | Action::RemixStroke { operation } => Some(operation),
+                Action::AppendBatch { operations } => operations.first(),
+                _ => None,
+            }
+        {
+            self.ensure_pending_cached(lease, canvas)?;
+            if let Some(op) = self.pending_cache.get(&canvas).and_then(|ops| ops.iter().find(|op| op.id == operation.id).cloned()) {
+                let queued = self.queue.wrap_queued(lease, op);
+                let reason = if code == "layer_locked" { RecoveryReason::LayerLocked } else { RecoveryReason::Conflict };
+                self.queue.reject(&queued, reason)?;
+                self.pending_cache.remove(&canvas);
+                self.single_op_remaining.remove(&canvas);
+                self.publish(canvas)?;
+                // A remix requires both source and destination access.
+                // Only an independent destination Info failure proves
+                // destination membership was removed.
+                self.requests.push_front((0, Action::Info { canvas }));
+            }
+        } else {
+            self.pending_cache.remove(&canvas);
+        }
+        Ok(false)
+    }
+
     fn handle_reply_error(&mut self, lease: &crate::world_queue::Activation, action: &Action, sequence: u64, error: Error) -> Result<()> {
         if matches!(action, Action::List { .. }) {
             self.directory_scan = None;
@@ -1119,91 +1234,10 @@ impl Coordinator {
                 }
             }
         }
-        if let Error::Rejected { code, .. } = &error {
-            let canvas = match action {
-                Action::Append { operation }
-                | Action::RemixGame { operation, .. }
-                | Action::RemixCanvas { operation, .. }
-                | Action::RemixStroke { operation } => Some(operation.canvas),
-                Action::Info { canvas }
-                | Action::Events { canvas, .. }
-                | Action::CheckpointMeta { canvas }
-                | Action::CheckpointChunk { canvas, .. }
-                | Action::UploadPatchChunk { canvas, .. } => Some(*canvas),
-                _ => None,
-            };
-            if let Some(canvas) = canvas {
-                let source_rejected =
-                    code == "unauthorized" && matches!(action, Action::RemixGame { .. } | Action::RemixCanvas { .. } | Action::RemixStroke { .. });
-                if code == "unauthorized" && !source_rejected {
-                    self.queue.revoke(lease, canvas)?;
-                    self.replicas.remove(&canvas);
-                    self.pending_cache.remove(&canvas);
-                    self.checkpoint_transfers.remove(&canvas);
-                    self.history_backfills.remove(&canvas);
-                    self.patch_lane.remove_canvas(canvas);
-                    self.patch_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_canvas(canvas);
-                    if self.selected == Some(canvas) {
-                        self.selected = None;
-                        self.invalidate_presence()?;
-                    }
-                    self.outbound.push_back(Event::Revoked { canvas });
-                } else if code == "conflict" && matches!(action, Action::CheckpointChunk { .. }) {
-                    // Server rotated the pinned checkpoint mid-transfer: discard stale stage and re-fetch meta (bounded).
-                    let _ = self.queue.clear_checkpoint_stage(lease, canvas);
-                    let retries = self.checkpoint_transfers.get(&canvas).map_or(0, |t| t.retries).saturating_add(1);
-                    if retries <= MAX_CHECKPOINT_RETRIES {
-                        if let Some(transfer) = self.checkpoint_transfers.get_mut(&canvas) {
-                            transfer.retries = retries;
-                        }
-                        self.requests.push_front((0, Action::CheckpointMeta { canvas }));
-                        return Ok(());
-                    }
-                    self.checkpoint_transfers.remove(&canvas);
-                    if let Some(replica) = self.replicas.get(&canvas) {
-                        self.requests.push_front((
-                            0,
-                            Action::Events { canvas, after: replica.accepted().revision, through: Some(replica.info().revision), limit: wire::MAX_PAGE },
-                        ));
-                        return Ok(());
-                    }
-                } else if matches!(code.as_str(), "invalid" | "limit")
-                    && let Action::UploadPatchChunk { hash, .. } = action
-                {
-                    self.ensure_pending_cached(lease, canvas)?;
-                    let matching = self.pending_cache.get(&canvas).and_then(|ops| {
-                        ops.iter().find(|op| matches!(&op.action, Edit::AddPatch { patch } if patch.asset_hashes().iter().any(|(h, _)| h == hash))).cloned()
-                    });
-                    if let Some(op) = matching {
-                        let queued = self.queue.wrap_queued(lease, op);
-                        let reason = if code == "invalid" { RecoveryReason::Invalid } else { RecoveryReason::Conflict };
-                        self.queue.reject(&queued, reason)?;
-                        self.pending_cache.remove(&canvas);
-                        self.publish(canvas)?;
-                        self.requests.push_front((0, Action::Info { canvas }));
-                    }
-                } else if (source_rejected || matches!(code.as_str(), "conflict" | "invalid" | "layer_locked"))
-                    && let Action::Append { operation }
-                    | Action::RemixGame { operation, .. }
-                    | Action::RemixCanvas { operation, .. }
-                    | Action::RemixStroke { operation } = action
-                {
-                    self.ensure_pending_cached(lease, canvas)?;
-                    if let Some(op) = self.pending_cache.get(&canvas).and_then(|ops| ops.iter().find(|op| op.id == operation.id).cloned()) {
-                        let queued = self.queue.wrap_queued(lease, op);
-                        let reason = if code == "layer_locked" { RecoveryReason::LayerLocked } else { RecoveryReason::Conflict };
-                        self.queue.reject(&queued, reason)?;
-                        self.pending_cache.remove(&canvas);
-                        self.publish(canvas)?;
-                        // A remix requires both source and destination access.
-                        // Only an independent destination Info failure proves
-                        // destination membership was removed.
-                        self.requests.push_front((0, Action::Info { canvas }));
-                    }
-                } else {
-                    self.pending_cache.remove(&canvas);
-                }
-            }
+        if let Error::Rejected { code, .. } = &error
+            && self.handle_rejected_reply_error(lease, action, code)?
+        {
+            return Ok(());
         }
         if let Action::CheckpointMeta { canvas } | Action::CheckpointChunk { canvas, .. } = action {
             self.checkpoint_transfers.remove(canvas);
@@ -1215,6 +1249,77 @@ impl Coordinator {
             self.network_after = Instant::now() + delay;
         }
         Err(error)
+    }
+
+    fn handle_accepted_batch(&mut self, lease: &crate::world_queue::Activation, operations: &[WorldOp], events: &[AcceptedOp]) -> Result<()> {
+        let Some(first) = operations.first() else {
+            return Err(other("Service acknowledged an empty canvas operation batch"));
+        };
+        if events.len() != operations.len() || events.iter().zip(operations.iter()).any(|(ev, op)| ev.op != *op) {
+            return Err(other("Service acknowledged different canvas content; local edits retained"));
+        }
+        let canvas = first.canvas;
+        for (operation, event) in operations.iter().zip(events.iter()) {
+            self.presence_committed(operation, event.revision);
+        }
+        self.ensure_pending_cached(lease, canvas)?;
+        let matching_queued: Vec<Option<crate::world_queue::QueuedOperation>> = {
+            let pending = self.pending_cache.get(&canvas);
+            operations
+                .iter()
+                .map(|operation| pending.and_then(|ops| ops.iter().find(|op| op.id == operation.id).cloned()).map(|op| self.queue.wrap_queued(lease, op)))
+                .collect()
+        };
+        let contiguous = {
+            let replica = self.replicas.get_mut(&canvas).ok_or_else(|| other("Canvas changed before upload finished"))?;
+            replica.append_contiguous_batch(events)?
+        };
+        if contiguous {
+            let (next_seq, info, accepted_rev, world) = {
+                let replica = self.replicas.get(&canvas).ok_or_else(|| other("Canvas changed before upload finished"))?;
+                (
+                    replica.accepted().next_sequence(lease.scope().device).map_err(other)?,
+                    replica.info().clone(),
+                    replica.accepted().revision,
+                    replica.accepted_arc(),
+                )
+            };
+            let ckpt_trigger = self.queue.commit_contiguous_accepted_batch(lease, &info, events, &matching_queued, next_seq)?;
+            for event in events {
+                self.remove_pending_cached(canvas, event.op.id);
+            }
+            if let Some((ckpt_rev, chain_hash)) = ckpt_trigger
+                && accepted_rev == ckpt_rev
+            {
+                self.ckpt_jobs_out.push_back(CkptJob::CompressLocal { generation: self.generation, canvas, world, chain_hash });
+            }
+            if self.recovery_resume.get(&canvas).is_some_and(|resume| resume.refreshed) {
+                self.ready(canvas)?;
+            } else {
+                self.publish(canvas)?;
+            }
+        } else {
+            let ackable: Vec<bool> = {
+                let replica = self.replicas.get(&canvas).ok_or_else(|| other("Canvas changed before upload finished"))?;
+                let accepted = replica.accepted();
+                let base_rev = accepted.base_revision();
+                events.iter().map(|ev| ev.revision <= base_rev || accepted.receipt(ev.op.id) == Some(ev)).collect()
+            };
+            let mut acked_any = false;
+            for ((event, queued), can_ack) in events.iter().zip(matching_queued).zip(ackable) {
+                if can_ack && let Some(queued) = queued {
+                    self.queue.acknowledge(&queued, event)?;
+                    self.remove_pending_cached(canvas, event.op.id);
+                    acked_any = true;
+                }
+            }
+            if acked_any {
+                self.publish(canvas)?;
+            }
+            // Catch up only when noncontiguous: missing peer events exist between local head and accepted revisions.
+            self.requests.push_front((0, Action::Info { canvas }));
+        }
+        Ok(())
     }
 
     fn is_terminal_error(error: &Error) -> bool {
@@ -1291,6 +1396,7 @@ impl Coordinator {
                     replica.update_info(info.clone())?;
                     if old_epoch != Some(info.epoch) {
                         self.pending_cache.remove(&info.canvas);
+                        self.single_op_remaining.remove(&info.canvas);
                     }
                 } else {
                     let cached = self.queue.load_snapshot(&lease, info.canvas)?;
@@ -1410,6 +1516,12 @@ impl Coordinator {
                 if event.op != *operation {
                     return Err(other("Service acknowledged different canvas content; local edit retained"));
                 }
+                if let Some(remaining) = self.single_op_remaining.get_mut(&operation.canvas) {
+                    *remaining = remaining.saturating_sub(1);
+                    if *remaining == 0 {
+                        self.single_op_remaining.remove(&operation.canvas);
+                    }
+                }
                 self.presence_committed(operation, event.revision);
                 self.ensure_pending_cached(&lease, operation.canvas)?;
                 let matching_queued = self
@@ -1456,6 +1568,12 @@ impl Coordinator {
                     // Catch up only when noncontiguous: missing peer events exist between local head and accepted revision.
                     self.requests.push_front((0, Action::Info { canvas: operation.canvas }));
                 }
+            }
+            (Action::AppendBatch { operations }, Response::AcceptedBatch { events }) => {
+                self.handle_accepted_batch(&lease, operations, events)?;
+            }
+            (Action::AppendBatch { .. }, _) => {
+                return Err(other("Service returned an incompatible batch upload response"));
             }
             (
                 Action::GetPrefs { canvas } | Action::PutPrefs { canvas, .. },
@@ -1542,6 +1660,7 @@ impl Coordinator {
                 self.queue.revoke(&lease, *canvas)?;
                 self.replicas.remove(canvas);
                 self.pending_cache.remove(canvas);
+                self.single_op_remaining.remove(canvas);
                 self.checkpoint_transfers.remove(canvas);
                 self.verifying_checkpoints.remove(canvas);
                 self.history_backfills.remove(canvas);
@@ -1815,25 +1934,70 @@ impl Coordinator {
         })
     }
 
-    fn upload_work_for_op(&mut self, lease: &Activation, op: &WorldOp) -> Result<Option<(u64, Action)>> {
-        if let Some((hash, bytes)) = self.queue.next_pending_patch_blob(lease, op.canvas, op)? {
-            let reuse = self.patch_lane.active_upload.as_ref().is_some_and(|u| u.canvas == op.canvas && u.hash == hash && u.next_offset < u.bytes.len() as u64);
+    fn upload_work_for_ops(&mut self, lease: &Activation, ops: &[WorldOp]) -> Result<Option<(u64, Action)>> {
+        let Some(first) = ops.first() else {
+            return Ok(None);
+        };
+        if let Some((hash, bytes)) = self.queue.next_pending_patch_blob(lease, first.canvas, first)? {
+            let reuse =
+                self.patch_lane.active_upload.as_ref().is_some_and(|u| u.canvas == first.canvas && u.hash == hash && u.next_offset < u.bytes.len() as u64);
             if !reuse {
-                self.patch_lane.active_upload = Some(patch::PatchUploadState { canvas: op.canvas, hash, bytes, next_offset: 0 });
+                self.patch_lane.active_upload = Some(patch::PatchUploadState { canvas: first.canvas, hash, bytes, next_offset: 0 });
             }
-            Ok(self.patch_lane.active_upload.as_ref().and_then(patch::PatchUploadState::next_chunk_action).map(|action| (0, action)))
+            return Ok(self.patch_lane.active_upload.as_ref().and_then(patch::PatchUploadState::next_chunk_action).map(|action| (0, action)));
+        }
+        self.patch_lane.active_upload = None;
+        if matches!(first.action, Edit::PlaceMedia { .. } | Edit::CopyStroke { .. }) || self.single_op_remaining.get(&first.canvas).copied().unwrap_or(0) > 0 {
+            return Ok(Some((0, upload_action(first.clone())?)));
+        }
+        // Envelope overhead for `{"version":8,"action":{"kind":"append_batch","operations":[...]}}`.
+        let mut batch_bytes = 96usize;
+        let first_bytes = serde_json::to_vec(first).map_err(other)?.len();
+        batch_bytes = batch_bytes.saturating_add(first_bytes);
+        let mut batch = Vec::with_capacity(ops.len().min(wire::MAX_APPEND_BATCH));
+        batch.push(first.clone());
+        let mut expected_seq = first.sequence.checked_add(1);
+        for op in ops.iter().skip(1) {
+            if batch.len() >= wire::MAX_APPEND_BATCH {
+                break;
+            }
+            if matches!(op.action, Edit::PlaceMedia { .. } | Edit::CopyStroke { .. }) {
+                break;
+            }
+            if op.canvas != first.canvas
+                || op.author != first.author
+                || op.device != first.device
+                || op.authority_epoch != first.authority_epoch
+                || Some(op.sequence) != expected_seq
+                || batch.iter().any(|prev| prev.id == op.id)
+            {
+                break;
+            }
+            if matches!(op.action, Edit::AddPatch { .. }) && self.queue.next_pending_patch_blob(lease, op.canvas, op)?.is_some() {
+                break;
+            }
+            let op_bytes = serde_json::to_vec(op).map_err(other)?.len();
+            if batch_bytes.saturating_add(op_bytes).saturating_add(1) > MAX_APPEND_BATCH_BYTES {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(op_bytes).saturating_add(1);
+            expected_seq = op.sequence.checked_add(1);
+            batch.push(op.clone());
+        }
+        if batch.len() <= 1 {
+            let op = batch.into_iter().next().ok_or_else(|| other("Empty upload batch"))?;
+            Ok(Some((0, upload_action(op)?)))
         } else {
-            self.patch_lane.active_upload = None;
-            Ok(Some((0, upload_action(op.clone())?)))
+            Ok(Some((0, Action::AppendBatch { operations: batch })))
         }
     }
 
     fn next_pending_upload_work(&mut self, lease: &Activation) -> Result<PendingUploadPlan> {
         if let Some(selected) = self.selected {
             self.ensure_pending_cached(lease, selected)?;
-            if let Some(op) = self.pending_cache.get(&selected).and_then(|ops| ops.first()).cloned() {
+            if let Some(ops) = self.pending_cache.get(&selected).filter(|ops| !ops.is_empty()).cloned() {
                 if self.replicas.get(&selected).is_some_and(WorldReplica::complete) {
-                    return Ok(PendingUploadPlan { ready: self.upload_work_for_op(lease, &op)?, fallback_incomplete: None });
+                    return Ok(PendingUploadPlan { ready: self.upload_work_for_ops(lease, &ops)?, fallback_incomplete: None });
                 }
                 return Ok(PendingUploadPlan { ready: Some((0, Action::Info { canvas: selected })), fallback_incomplete: None });
             }
@@ -1849,7 +2013,9 @@ impl Coordinator {
                     continue;
                 }
                 if self.replicas.get(&canvas).is_some_and(WorldReplica::complete) {
-                    return Ok(PendingUploadPlan { ready: self.upload_work_for_op(lease, &queued.operation)?, fallback_incomplete: None });
+                    self.ensure_pending_cached(lease, canvas)?;
+                    let ops = self.pending_cache.get(&canvas).filter(|ops| !ops.is_empty()).cloned().unwrap_or_else(|| vec![queued.operation.clone()]);
+                    return Ok(PendingUploadPlan { ready: self.upload_work_for_ops(lease, &ops)?, fallback_incomplete: None });
                 }
                 if fallback_incomplete.is_none() {
                     fallback_incomplete = Some(canvas);
@@ -2004,6 +2170,7 @@ fn run(
         generation: 0,
         replicas: BTreeMap::new(),
         pending_cache: HashMap::new(),
+        single_op_remaining: HashMap::new(),
         checkpoint_transfers: BTreeMap::new(),
         verifying_checkpoints: BTreeMap::new(),
         history_backfills: BTreeMap::new(),

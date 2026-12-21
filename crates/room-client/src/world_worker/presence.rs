@@ -81,6 +81,18 @@ impl Coordinator {
             self.presence_enqueue(seq, Action::Peers { canvas });
         }
     }
+    pub(super) fn on_viewer_active_layer_changed(&mut self, canvas: CanvasId, active_layer: u8) {
+        if self.selected != Some(canvas) || usize::from(active_layer) >= photocraft_scene::LAYER_COUNT {
+            return;
+        }
+        if let Some((lc, _le, _camera, _cursor, layer)) = self.presence.last_ws_presence.as_mut()
+            && *lc == canvas
+            && *layer != active_layer
+        {
+            *layer = active_layer;
+            self.presence.last_ws_sent = None;
+        }
+    }
     pub(super) fn ws_presence_received(&mut self, canvas: CanvasId, mut peers: Vec<wire::Peer>) {
         if !self.auth_fence.allowed(self.auth_ticket) || self.selected != Some(canvas) {
             return;

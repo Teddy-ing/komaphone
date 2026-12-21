@@ -372,6 +372,57 @@ impl WorldOutbox {
         Ok(ckpt_trigger)
     }
 
+    /// Atomically persist a contiguous batch of accepted events, advance the grant sequence,
+    /// and acknowledge all matching queued operations in ONE `Immediate` SQLite commit.
+    pub(crate) fn commit_contiguous_accepted_batch(
+        &mut self,
+        lease: &Activation,
+        info: &wire::CanvasSummary,
+        events: &[AcceptedOp],
+        queued: &[Option<QueuedOperation>],
+        server_next_sequence: u64,
+    ) -> Result<Option<(u64, String)>> {
+        if events.is_empty() || events.len() != queued.len() {
+            return Err(invalid("Service acknowledged a mismatched canvas operation batch; keep the queued originals"));
+        }
+        let mut max_next_seq = server_next_sequence;
+        for (event, item) in events.iter().zip(queued.iter()) {
+            if event.revision == 0 || event.revision > i64::MAX as u64 {
+                return Err(invalid("Service acknowledged an invalid canvas revision; keep the queued originals"));
+            }
+            if let Some(q) = item {
+                if event.op != q.operation || q.activation != *lease {
+                    return Err(invalid("Service acknowledged different canvas content; keep the queued original"));
+                }
+                let next_seq = event.op.sequence.checked_add(1).ok_or_else(|| invalid("Canvas sequence limit"))?;
+                max_next_seq = max_next_seq.max(next_seq);
+            }
+        }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
+        active(&tx, lease)?;
+        Self::grant_in_tx(&tx, lease, info.canvas, info.epoch, server_next_sequence)?;
+        let ckpt_trigger = storage::append_accepted_events_v4(&tx, lease, info, events)?;
+        let mut acked_any = false;
+        for (event, item) in events.iter().zip(queued.iter()) {
+            if let Some(q) = item {
+                check_queued(&tx, q)?;
+                storage::verify_accepted_for_ack(&tx, &q.activation, event)?;
+                tx.execute("DELETE FROM operations WHERE scope=?1 AND id=?2", params![q.activation.key, event.op.id.as_str()]).map_err(sql)?;
+                acked_any = true;
+            }
+        }
+        if acked_any {
+            let next = integer(max_next_seq)?;
+            tx.execute(
+                "UPDATE grants SET server_next=max(server_next,?3),next_sequence=max(next_sequence,?3) WHERE scope=?1 AND canvas=?2",
+                params![lease.key, info.canvas.as_str(), next],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)?;
+        Ok(ckpt_trigger)
+    }
+
     /// Explicitly resume new edits after preserving conflicting work in recovery.
     /// The caller must obtain a fresh authenticated Info response and durably save
     /// all history through that response's revision before invoking this method.

@@ -39,6 +39,8 @@ struct Place {
     height: f64,
     #[serde(default)]
     layer: Option<u8>,
+    #[serde(default)]
+    preserve_alpha: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +106,15 @@ fn place(s: &mut Session, p: &Value, prepared: wire::PreparedMedia) -> Result<Va
     let p: Place = parse(p)?;
     let layer = p.layer.unwrap_or(active(s)?.viewer.active_layer);
     check_layer_writable(s, layer)?;
+    let lock_alpha = active(s)?.display.layers.get(usize::from(layer)).is_some_and(|meta| meta.lock_alpha);
+    let preserve_alpha = if lock_alpha {
+        if p.preserve_alpha == Some(false) {
+            return Err(error("Transparent pixels are locked on this layer"));
+        }
+        true
+    } else {
+        p.preserve_alpha.unwrap_or(false)
+    };
     let media = MediaPlacement {
         id: match p.id {
             Some(id) => id,
@@ -119,7 +130,7 @@ fn place(s: &mut Session, p: &Value, prepared: wire::PreparedMedia) -> Result<Va
         looping: prepared.looping,
         provenance: prepared.provenance,
         layer,
-        preserve_alpha: false,
+        preserve_alpha,
     };
     media.validate().map_err(error)?;
     edit(s, Edit::PlaceMedia { media: Box::new(media) })
@@ -183,7 +194,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.remix.place",
             "Place prepared animated media",
-            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number,"layer":integer?}"#,
+            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number,"layer":integer?,"preserve_alpha":bool?}"#,
             opened,
             |s, p| {
                 let prepared = s.worlds.assets.prepared().cloned().ok_or_else(|| error("Prepare authorized media for this canvas first"))?;
@@ -201,7 +212,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.remix.paste",
             "Paste an independent shared media copy",
-            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number,"layer":integer?}"#,
+            r#"{"id":media_id?,"anchor":region,"offset":[x,y],"width":number,"height":number,"layer":integer?,"preserve_alpha":bool?}"#,
             opened,
             |s, p| {
                 let (canvas, source) = s.worlds.copy_source.as_ref().ok_or_else(|| error("Copy shared media first"))?;

@@ -237,13 +237,18 @@ impl Store {
         if serde_json::to_vec(&response)?.len() > wire::MAX_RESPONSE_BYTES {
             return Err(Domain::Limit("canvas response; use a smaller page").into());
         }
-        let queued_ckpt = if let Response::Accepted { event } = &response
-            && event.revision > 0
-            && event.revision.is_multiple_of(storage::CHECKPOINT_STRIDE)
-        {
-            storage::pending_job_at_head(&tx, event.op.canvas, event.revision)?
-        } else {
-            None
+        let queued_ckpt = match &response {
+            Response::Accepted { event } if event.revision > 0 && event.revision.is_multiple_of(storage::CHECKPOINT_STRIDE) => {
+                storage::pending_job_at_head(&tx, event.op.canvas, event.revision)?
+            }
+            Response::AcceptedBatch { events } if events.iter().any(|e| e.revision > 0 && e.revision.is_multiple_of(storage::CHECKPOINT_STRIDE)) => {
+                if let Some(last) = events.last() {
+                    storage::pending_job_at_head(&tx, last.op.canvas, last.revision)?
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
         let post_epoch = match &request.action {
             Action::Delete { canvas, .. } => {
@@ -303,10 +308,22 @@ impl Store {
             }
             _ => {}
         }
-        if let Response::Accepted { event } = &response {
-            self.world_presence.committed(&event.op);
-            self.ws_hub.update_canvas_revision(event.op.canvas, event.revision);
-            self.ws_hub.notify_canvas_revision(event.op.canvas, event.revision);
+        match &response {
+            Response::Accepted { event } => {
+                self.world_presence.committed(&event.op);
+                self.ws_hub.update_canvas_revision(event.op.canvas, event.revision);
+                self.ws_hub.notify_canvas_revision(event.op.canvas, event.revision);
+            }
+            Response::AcceptedBatch { events } => {
+                for event in events {
+                    self.world_presence.committed(&event.op);
+                }
+                if let Some(last) = events.last() {
+                    self.ws_hub.update_canvas_revision(last.op.canvas, last.revision);
+                    self.ws_hub.notify_canvas_revision(last.op.canvas, last.revision);
+                }
+            }
+            _ => {}
         }
         Ok(response)
     }

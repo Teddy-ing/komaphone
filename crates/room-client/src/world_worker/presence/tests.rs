@@ -407,3 +407,72 @@ fn ws_presence_emits_dropped_and_sends_idle_heartbeat_without_stale_preview() {
     state.schedule_presence(&senders, now + HEARTBEAT_INTERVAL * 3).unwrap();
     assert_eq!(sent.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn ws_idle_heartbeat_preserves_active_layer_and_save_view_broadcasts_immediately() {
+    let (_root, mut state, canvas) = fixture();
+    let now = Instant::now();
+    let (senders, receivers) = channels();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.ws = Some(super::super::WsSlot::TestSubscribed { canvas, epoch: 1, sent: std::sync::Arc::clone(&sent) });
+
+    let camera = photocraft_scene::coordinates::home(canvas);
+    let cursor = Some(photocraft_scene::Point { x: photocraft_scene::Wide(1234), y: photocraft_scene::Wide(-5678) });
+    state.presence_enqueue(50, Action::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![], cursor, stroke: None, active_layer: 4 });
+    state.schedule_presence(&senders, now).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(matches!(
+        &sent.lock().unwrap()[0],
+        wire::WsClientFrame::Presence { active_layer: 4, cursor: got_cursor, .. } if *got_cursor == cursor
+    ));
+
+    // Idle heartbeat after 750ms preserves active_layer = 4 (does not reset to 0).
+    let t_hb = now + HEARTBEAT_INTERVAL;
+    state.schedule_presence(&senders, t_hb).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert!(matches!(
+        &sent.lock().unwrap()[1],
+        wire::WsClientFrame::Presence { active_layer: 4, camera: got_cam, cursor: got_cursor, preview, stroke, .. }
+            if *got_cam == camera && *got_cursor == cursor && preview.is_empty() && stroke.is_none()
+    ));
+
+    // SaveView with a new active_layer (6) clears last_ws_sent so the very next cadence-eligible
+    // tick broadcasts immediately (well before HEARTBEAT_INTERVAL) while preserving camera & cursor.
+    let save_state = crate::world_queue::ViewerState {
+        camera: camera.clone(),
+        bookmarks: vec![],
+        review: None,
+        bookmarks_updated_ms: 0,
+        prefs_dirty: false,
+        hidden_layers: 0,
+        active_layer: 6,
+    };
+    state.command(51, Command::SaveView { canvas, state: save_state.clone() }).unwrap();
+    let t_switch = t_hb + CADENCE;
+    state.schedule_presence(&senders, t_switch).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 3, "SaveView active_layer change must trigger immediate WS broadcast");
+    assert!(matches!(
+        &sent.lock().unwrap()[2],
+        wire::WsClientFrame::Presence { active_layer: 6, camera: got_cam, cursor: got_cursor, preview, stroke, .. }
+            if *got_cam == camera && *got_cursor == cursor && preview.is_empty() && stroke.is_none()
+    ));
+
+    // Repeating SaveView with unchanged active_layer (6) must NOT force an extra broadcast before HEARTBEAT_INTERVAL.
+    state.command(52, Command::SaveView { canvas, state: save_state }).unwrap();
+    state.schedule_presence(&senders, t_switch + CADENCE).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 3);
+
+    // HTTP fallback PresenceUpdate also forwards active_layer cleanly.
+    state.ws = None;
+    let t_http = t_switch + HEARTBEAT_INTERVAL;
+    ready(&mut state, &senders, &receivers, t_http);
+    let (_slot, job) = dispatch(
+        &mut state,
+        &senders,
+        &receivers,
+        53,
+        Action::Presence { canvas, epoch: 1, camera, preview: vec![], cursor, stroke: None, active_layer: 7 },
+        t_http + CADENCE,
+    );
+    assert!(matches!(job.action, Action::PresenceUpdate { active_layer: 7, .. }));
+}

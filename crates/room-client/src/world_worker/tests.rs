@@ -38,6 +38,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
             generation: 1,
             replicas,
             pending_cache: HashMap::new(),
+            single_op_remaining: HashMap::new(),
             checkpoint_transfers: BTreeMap::new(),
             verifying_checkpoints: BTreeMap::new(),
             history_backfills: BTreeMap::new(),
@@ -658,6 +659,7 @@ fn pending_cache_stays_consistent_across_enqueue_ack_and_restart() {
         generation: 1,
         replicas: BTreeMap::new(),
         pending_cache: HashMap::new(),
+        single_op_remaining: HashMap::new(),
         checkpoint_transfers: BTreeMap::new(),
         verifying_checkpoints: BTreeMap::new(),
         history_backfills: BTreeMap::new(),
@@ -987,4 +989,75 @@ fn transient_error_uses_jittered_250ms_500ms_2s_backoff_and_409_still_quarantine
     assert!(matches!(err, Err(Error::Rejected { ref code, .. }) if code == "unauthorized"));
     assert!(state.outbound.iter().any(|ev| matches!(ev, Event::Revoked { canvas: c } if *c == canvas)));
     assert!(!state.replicas.contains_key(&canvas));
+}
+
+#[test]
+fn batch_assembly_respects_count_byte_cap_and_remix_or_patch_boundaries() {
+    use photocraft_scene::shared::{PatchId, PatchKind, RasterPatch};
+
+    let (_root, mut state, canvas) = fixture();
+    let owner = state.lease().unwrap().scope().profile;
+    let lease = state.lease().unwrap().clone();
+
+    // 1. 1 pending op emits Action::Append; 2 pending ops emit Action::AppendBatch.
+    state.command(1, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 1) } }).unwrap();
+    let plan1 = state.next_pending_upload_work(&lease).unwrap();
+    assert!(matches!(plan1.ready, Some((0, Action::Append { .. }))));
+
+    state.command(2, Command::Edit { canvas, action: Edit::AddStroke { stroke: test_stroke(canvas, owner, 2) } }).unwrap();
+    let plan2 = state.next_pending_upload_work(&lease).unwrap();
+    assert!(matches!(plan2.ready, Some((0, Action::AppendBatch { ref operations })) if operations.len() == 2));
+
+    // 2. PlaceMedia stops batch assembly before the media op (so batch stays len 2, not 3).
+    state.command(3, Command::Edit { canvas, action: media(&state, canvas) }).unwrap();
+    let plan3 = state.next_pending_upload_work(&lease).unwrap();
+    assert!(matches!(plan3.ready, Some((0, Action::AppendBatch { ref operations })) if operations.len() == 2));
+
+    // 3. Un-uploaded AddPatch blob stops batch assembly before the AddPatch op.
+    let (_root2, mut state2, canvas2) = fixture();
+    let owner2 = state2.lease().unwrap().scope().profile;
+    let lease2 = state2.lease().unwrap().clone();
+    state2.command(1, Command::Edit { canvas: canvas2, action: Edit::AddStroke { stroke: test_stroke(canvas2, owner2, 10) } }).unwrap();
+    state2.command(2, Command::Edit { canvas: canvas2, action: Edit::AddStroke { stroke: test_stroke(canvas2, owner2, 11) } }).unwrap();
+    let png = vec![1_u8, 2, 3, 4];
+    let hash = AssetHash::new(&patch::sha256_hex(&png)).unwrap();
+    let patch_obj = RasterPatch {
+        id: PatchId::new(&format!("{:032x}", 88)).unwrap(),
+        canvas: canvas2,
+        owner: owner2,
+        layer: 0,
+        anchor: Default::default(),
+        offset: [0.0, 0.0],
+        width: 4.0,
+        height: 4.0,
+        pixel_w: 1,
+        pixel_h: 1,
+        kind: PatchKind::Fill { color: photocraft_scene::Srgba { rgba: [1.0, 0.0, 0.0, 1.0] }, mask_asset: hash, mask_byte_len: png.len() as u64 },
+        preserve_alpha: false,
+    };
+    state2.command(3, Command::AddPatch { canvas: canvas2, patch: Box::new(patch_obj), blobs: vec![(hash, png)] }).unwrap();
+    let plan_patch = state2.next_pending_upload_work(&lease2).unwrap();
+    assert!(matches!(plan_patch.ready, Some((0, Action::AppendBatch { ref operations })) if operations.len() == 2));
+
+    // 4. MAX_APPEND_BATCH_BYTES (512 KiB) splits large strokes cleanly below 512 KiB.
+    let (_root3, mut state3, canvas3) = fixture();
+    let owner3 = state3.lease().unwrap().scope().profile;
+    let lease3 = state3.lease().unwrap().clone();
+    // Each stroke has 6,000 points (~150 KiB JSON), so at most 3 fit under 512 KiB even with 6 queued.
+    for i in 1..=6_u128 {
+        let mut big = test_stroke(canvas3, owner3, 500 + i);
+        big.points = (0..6_000).map(|k| [f64::from(k) * 0.01, f64::from(k) * 0.02]).collect();
+        state3.command(i as u64, Command::Edit { canvas: canvas3, action: Edit::AddStroke { stroke: big } }).unwrap();
+    }
+    let plan_big = state3.next_pending_upload_work(&lease3).unwrap();
+    let Some((0, Action::AppendBatch { operations })) = plan_big.ready else {
+        panic!("expected AppendBatch for large strokes");
+    };
+    assert!(operations.len() >= 2 && operations.len() < 6, "expected byte-capped batch between 2 and 5, got {}", operations.len());
+    let wire_len = serde_json::to_vec(&wire::Request { version: wire::VERSION, action: Action::AppendBatch { operations } }).unwrap().len();
+    assert!(wire_len <= MAX_APPEND_BATCH_BYTES + 128, "wire batch size {wire_len} must respect MAX_APPEND_BATCH_BYTES");
+
+    // 5. External Command::Request(Action::AppendBatch { .. }) is blocked.
+    let op = state3.pending_cache[&canvas3][0].clone();
+    assert!(state3.command(99, Command::Request(Action::AppendBatch { operations: vec![op] })).is_err());
 }

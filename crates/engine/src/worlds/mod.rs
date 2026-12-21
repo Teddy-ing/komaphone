@@ -583,6 +583,9 @@ impl Session {
         if layer.locked {
             return Err(error("Unlock this layer before drawing"));
         }
+        if layer.lock_alpha && !patch.preserve_alpha {
+            return Err(error("Transparent pixels are locked on this layer"));
+        }
         self.worlds.tour_playback = None;
         self.world_add_patch(canvas, patch, blobs)
     }
@@ -594,16 +597,18 @@ impl Session {
         patch: photocraft_scene::shared::RasterPatch,
         blobs: Vec<(photocraft_scene::shared::media::AssetHash, Vec<u8>)>,
     ) -> Result<()> {
-        if self.worlds.selected != Some(canvas) || self.worlds.active.as_ref().is_none_or(|active| active.info.canvas != canvas) {
+        let active = self.worlds.active.as_ref().ok_or_else(|| error("Open the matching shared canvas before drawing"))?;
+        if self.worlds.selected != Some(canvas) || active.info.canvas != canvas {
             return Err(error("Open the matching shared canvas before drawing"));
         }
-        if self.worlds.active.as_ref().is_some_and(|active| active.viewer.review.as_ref().is_some_and(|review| review.interval.is_some())) {
+        if active.viewer.review.as_ref().is_some_and(|review| review.interval.is_some()) {
             return Err(error("Exit catch-up playback before editing the current canvas"));
         }
         patch.validate().map_err(error)?;
         if patch.canvas != canvas {
             return Err(error("Patch belongs to another canvas"));
         }
+        photocraft_scene::shared::validate_layer_write_locks(&active.display.layers, patch.layer, patch.preserve_alpha, false).map_err(error)?;
         for (hash, bytes) in &blobs {
             self.worlds.cache_patch_blob(canvas, *hash, Arc::new(bytes.clone()));
         }

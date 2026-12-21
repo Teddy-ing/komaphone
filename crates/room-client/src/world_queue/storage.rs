@@ -887,23 +887,9 @@ pub(super) fn append_accepted_events_v4(
         let ev_hash = insert_accepted_event(tx, &lease.key, info.canvas, event)?;
         head.chain_hash = chain_hash_step(&head.chain_hash, event.revision, &ev_hash);
         head.revision = event.revision;
-        match &event.op.action {
-            Edit::Rename { name, .. } => head.name = name.clone(),
-            Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
-                if stroke.uses_brush_v2() {
-                    head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_BRUSH);
-                }
-                if stroke.layer != 0 {
-                    head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_CREATIVE);
-                }
-            }
-            Edit::PlaceMedia { media } if media.layer != 0 => {
-                head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_CREATIVE);
-            }
-            Edit::AddPatch { .. } | Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
-                head.schema_ver = head.schema_ver.max(SHARED_SCHEMA_CREATIVE);
-            }
-            _ => {}
+        head.schema_ver = head.schema_ver.max(event.op.required_schema());
+        if let Edit::Rename { name, .. } = &event.op.action {
+            head.name = name.clone();
         }
     }
 

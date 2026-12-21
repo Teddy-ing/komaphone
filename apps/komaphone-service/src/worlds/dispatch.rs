@@ -262,10 +262,7 @@ pub(super) fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId,
             Ok(Response::Done)
         }
         Action::Append { operation } => {
-            let epoch = grant(db, operation.canvas, profile)?;
-            if operation.author != profile || operation.device != device || operation.authority_epoch != epoch {
-                return denied();
-            }
+            require_writer_access(db, profile, device, operation)?;
             if matches!(operation.action, Edit::PlaceMedia { .. } | Edit::CopyStroke { .. }) {
                 return Err(Error::Invalid("copied artwork requires verified source authorization"));
             }
@@ -274,7 +271,28 @@ pub(super) fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId,
             }
             storage::append_authorized_v6(db, operation, now)
         }
-        Action::AppendBatch { .. } => Err(Error::Invalid("append batch not yet enabled")),
+        Action::AppendBatch { operations } => {
+            wire::validate_append_batch(operations).map_err(|err| match err {
+                photocraft_scene::Error::Limit(_) => Domain::Limit("canvas operation/history capacity; retain local work").into(),
+                _ => Error::Invalid("append batch"),
+            })?;
+            let first = operations.first().ok_or(Error::Invalid("empty append batch"))?;
+            require_writer_access(db, profile, device, first)?;
+            let mut events = Vec::with_capacity(operations.len());
+            for operation in operations {
+                if matches!(operation.action, Edit::PlaceMedia { .. } | Edit::CopyStroke { .. }) {
+                    return Err(Error::Invalid("copied artwork requires verified source authorization"));
+                }
+                if matches!(operation.action, Edit::Rename { .. }) {
+                    require_owner(db, operation.canvas, profile)?;
+                }
+                let Response::Accepted { event } = storage::append_authorized_v6(db, operation, now)? else {
+                    return Err(Error::Storage);
+                };
+                events.push(*event);
+            }
+            Ok(Response::AcceptedBatch { events })
+        }
         Action::Events { canvas, after, through, limit } => {
             let info = summary(db, *canvas, profile)?;
             let through = through.unwrap_or(info.revision);
@@ -314,6 +332,14 @@ pub(super) fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId,
             Err(Error::Invalid("presence requires the live service channel"))
         }
     }
+}
+
+fn require_writer_access(db: &Connection, profile: OwnerId, device: DeviceId, operation: &WorldOp) -> Result<()> {
+    let epoch = grant(db, operation.canvas, profile)?;
+    if operation.author != profile || operation.device != device || operation.authority_epoch != epoch {
+        return denied();
+    }
+    Ok(())
 }
 
 fn revoke(db: &Connection, canvas: CanvasId, member: OwnerId) -> Result<()> {

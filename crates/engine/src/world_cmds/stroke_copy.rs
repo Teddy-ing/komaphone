@@ -15,6 +15,8 @@ struct Paste {
     scale: f64,
     #[serde(default)]
     layer: Option<u8>,
+    #[serde(default)]
+    preserve_alpha: Option<bool>,
 }
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -43,12 +45,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.stroke.paste",
             "Paste an independent stroke into this canvas",
-            r#"{"id":new_stroke_id?,"anchor":region,"offset":[x,y],"scale":number,"layer":integer?}"#,
+            r#"{"id":new_stroke_id?,"anchor":region,"offset":[x,y],"scale":number,"layer":integer?,"preserve_alpha":bool?}"#,
             opened,
             |s, p| {
                 let p: Paste = parse(p)?;
                 let layer = p.layer.unwrap_or(active(s)?.viewer.active_layer);
                 check_layer_writable(s, layer)?;
+                let lock_alpha = active(s)?.display.layers.get(usize::from(layer)).is_some_and(|meta| meta.lock_alpha);
                 let (world, source, credit) = s.worlds.stroke_copy_source.as_ref().ok_or_else(|| error("Copy a synchronized stroke first"))?;
                 let target = StrokeCopyTarget {
                     canvas: active(s)?.info.canvas,
@@ -61,6 +64,21 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 let mut action = world.copy_stroke(*source, credit.clone(), target).map_err(error)?;
                 if let Edit::CopyStroke { stroke, .. } = &mut action {
                     stroke.layer = layer;
+                    if lock_alpha {
+                        if stroke.erase {
+                            return Err(error("Transparent pixels are locked on this layer — unlock Alpha Lock to paste an erase stroke"));
+                        }
+                        if p.preserve_alpha == Some(false) {
+                            return Err(error("Transparent pixels are locked on this layer"));
+                        }
+                        stroke.preserve_alpha = true;
+                    } else if let Some(preserve_alpha) = p.preserve_alpha {
+                        if preserve_alpha && stroke.erase {
+                            return Err(error("Eraser strokes cannot preserve transparent pixels"));
+                        }
+                        stroke.preserve_alpha = preserve_alpha;
+                    }
+                    stroke.validate().map_err(error)?;
                 }
                 edit(s, action)
             },

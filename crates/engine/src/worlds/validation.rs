@@ -197,6 +197,12 @@ mod tests {
         assert!(response(&wire::Response::Peers { peers: vec![] }, Some(&request), 7).is_ok());
         assert!(response(&wire::Response::Done, Some(&request), 7).is_err());
         assert!(response(&wire::Response::Peers { peers: vec![peer.clone(), peer.clone()] }, Some(&request), 7).is_err());
+        let mut max_layer_peer = peer.clone();
+        max_layer_peer.active_layer = (photocraft_scene::LAYER_COUNT - 1) as u8;
+        assert!(response(&wire::Response::Peers { peers: vec![max_layer_peer] }, Some(&request), 7).is_ok());
+        let mut bad_layer_peer = peer.clone();
+        bad_layer_peer.active_layer = photocraft_scene::LAYER_COUNT as u8;
+        assert!(response(&wire::Response::Peers { peers: vec![bad_layer_peer] }, Some(&request), 7).is_err());
         let mut foreign = peer;
         foreign.camera = photocraft_scene::coordinates::home(other);
         assert!(response(&wire::Response::Peers { peers: vec![foreign] }, Some(&request), 7).is_err());
