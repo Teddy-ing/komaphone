@@ -41,6 +41,8 @@ pub struct RasterPatch {
     pub pixel_w: u32,
     pub pixel_h: u32,
     pub kind: PatchKind,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub preserve_alpha: bool,
 }
 
 impl RasterPatch {

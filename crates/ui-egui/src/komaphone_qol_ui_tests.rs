@@ -197,8 +197,10 @@ fn world_fixture() -> PhotocraftApp {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }),
         expires_at_ms: u64::MAX,
+        active_layer: 0,
     }];
     app
 }
@@ -373,6 +375,7 @@ fn qol012_collaborator_name_labels_toggle_hides_only_labels_and_keeps_cursors_pr
             cursor: Some(coordinates::center(&cam).unwrap()),
             stroke: None,
             expires_at_ms: u64::MAX,
+            active_layer: 0,
         });
     }
     let texts_a2 = run_world_frame(&mut client_a, &ctx_a, size, 1.0, 0.2, vec![]);

@@ -115,6 +115,7 @@ fn media(state: &Coordinator, canvas: CanvasId) -> Edit {
                 artifact_hash: hash,
                 authors: vec![Credit { profile: owner, label: "Original author".into() }],
             },
+            preserve_alpha: false,
         }),
     }
 }
@@ -475,6 +476,7 @@ fn test_stroke(canvas: CanvasId, owner: OwnerId, n: u128) -> photocraft_scene::S
         layer: 0,
         brush: None,
         samples: None,
+        preserve_alpha: false,
     }
 }
 
@@ -571,6 +573,7 @@ fn rapid_presence_calls_coalesce_without_blocking_edit_and_disconnected_maps_to_
             preview: vec![[f64::from(i), 1.0]],
             cursor: Some(Default::default()),
             stroke: None,
+            active_layer: 0,
         };
         worker.presence(action).unwrap();
     }
@@ -818,6 +821,7 @@ fn append_preempts_background_get_prefs_and_fetch_media() {
         pixel_w: 2,
         pixel_h: 2,
         kind: PatchKind::Fill { color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] }, mask_asset: patch_hash, mask_byte_len: blob.len() as u64 },
+        preserve_alpha: false,
     };
     state.command(11, Command::AddPatch { canvas, patch: Box::new(patch), blobs: vec![(patch_hash, blob.clone())] }).unwrap();
     state.schedule(&sender).unwrap();

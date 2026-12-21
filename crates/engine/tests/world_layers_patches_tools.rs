@@ -96,6 +96,7 @@ fn brush_stroke_on_layer(
         width: f64::from(width),
         color: Srgba { rgba: color },
         erase,
+        preserve_alpha: false,
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
@@ -179,17 +180,53 @@ fn eight_layer_compositing_order_opacity_and_eraser_isolation() {
 
     // Set L2 opacity to 0.0 -> skipped, revealing L1 (blue).
     let lr = world.layers_revision;
-    append_edit(&mut world, 0, Edit::UpdateLayer { layer: 2, name: "Layer 3".into(), opacity: 0.0, locked: false, expected_revision: lr });
+    append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 2,
+            name: "Layer 3".into(),
+            opacity: 0.0,
+            locked: false,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
     check_center(&world, [0, 0, 255, 255], 2, "L2 zero opacity reveals L1 blue");
 
     // Set L1 opacity to 0.5 -> blends 50% blue over L0 red => (128, 0, 128, 255).
     let lr = world.layers_revision;
-    append_edit(&mut world, 0, Edit::UpdateLayer { layer: 1, name: "Layer 2".into(), opacity: 0.5, locked: false, expected_revision: lr });
+    append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Layer 2".into(),
+            opacity: 0.5,
+            locked: false,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
     check_center(&world, [128, 0, 128, 255], 3, "L1 50% opacity over L0 red");
 
     // Restore L1 to 1.0, then reorder layers so L0 is above L1: [1, 0, 2, 3, 4, 5, 6, 7] -> red on top!
     let lr = world.layers_revision;
-    append_edit(&mut world, 0, Edit::UpdateLayer { layer: 1, name: "Layer 2".into(), opacity: 1.0, locked: false, expected_revision: lr });
+    append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Layer 2".into(),
+            opacity: 1.0,
+            locked: false,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
     let lr = world.layers_revision;
     append_edit(&mut world, 0, Edit::ReorderLayers { order: [1, 0, 2, 3, 4, 5, 6, 7], expected_revision: lr });
     check_center(&world, [255, 0, 0, 255], 2, "reordered L0 above L1 shows red");
@@ -309,7 +346,19 @@ fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matche
         },
     );
     let lr = world.layers_revision;
-    append_edit(&mut world, 0, Edit::UpdateLayer { layer: 2, name: "Top".into(), opacity: 0.5, locked: false, expected_revision: lr });
+    append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 2,
+            name: "Top".into(),
+            opacity: 0.5,
+            locked: false,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
 
     let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
     let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
@@ -528,6 +577,7 @@ fn blend_and_fill_patches_match_bit_identically_across_4way_tile_seams_and_expor
         canvas,
         owner: owner(0),
         layer: 0,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [-20.0, -20.0],
         width: 40.0,
@@ -554,6 +604,7 @@ fn blend_and_fill_patches_match_bit_identically_across_4way_tile_seams_and_expor
         canvas,
         owner: owner(0),
         layer: 1,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [-16.0, -16.0],
         width: 32.0,
@@ -873,7 +924,19 @@ fn archive_round_trip_and_catchup_playback_include_layers_and_patches() {
         },
     );
     let lr = world.layers_revision;
-    append_edit(&mut world, 0, Edit::UpdateLayer { layer: 1, name: "Mid".into(), opacity: 0.5, locked: false, expected_revision: lr });
+    append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Mid".into(),
+            opacity: 0.5,
+            locked: false,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
     let lr = world.layers_revision;
     append_edit(&mut world, 0, Edit::ReorderLayers { order: [1, 0, 2, 3, 4, 5, 6, 7], expected_revision: lr });
 
@@ -883,6 +946,7 @@ fn archive_round_trip_and_catchup_playback_include_layers_and_patches() {
         canvas,
         owner: owner(0),
         layer: 0,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [-8.0, -8.0],
         width: 16.0,
@@ -900,6 +964,7 @@ fn archive_round_trip_and_catchup_playback_include_layers_and_patches() {
         canvas,
         owner: owner(0),
         layer: 1,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [4.0, 4.0],
         width: 12.0,
@@ -1029,6 +1094,74 @@ fn world_cmds_layers_lock_hidden_and_reorder() {
     assert!(s.execute("komaphone.world.reorderLayers", json!({"layer": 1, "direction": "down"})).is_err());
     s.execute("komaphone.world.reorderLayers", json!({"order": [0, 1, 2, 3, 4, 5, 6, 7]})).unwrap();
     assert_eq!(s.worlds.active.as_ref().unwrap().display.layer_order, [0, 1, 2, 3, 4, 5, 6, 7]);
+
+    // 4. updateLayer optional blend_mode + lock_alpha merge cleanly, and stroke/presence seams enforce HIC-12 & active_layer!
+    s.execute("komaphone.world.updateLayer", json!({"layer": 2, "blend_mode": "multiply", "lock_alpha": true})).unwrap();
+    let l2 = &s.worlds.active.as_ref().unwrap().display.layers[2];
+    assert_eq!(l2.blend_mode, photocraft_scene::shared::LayerBlendMode::Multiply);
+    assert!(l2.lock_alpha);
+    assert_eq!(l2.name, "Layer 3");
+    // Partial update of opacity preserves blend_mode & lock_alpha.
+    s.execute("komaphone.world.updateLayer", json!({"layer": 2, "opacity": 0.6})).unwrap();
+    let l2 = &s.worlds.active.as_ref().unwrap().display.layers[2];
+    assert_eq!(l2.blend_mode, photocraft_scene::shared::LayerBlendMode::Multiply);
+    assert!(l2.lock_alpha);
+    assert!((l2.opacity - 0.6).abs() < 1e-6);
+
+    // Alpha-locked layer rejects erase and explicit preserve_alpha=false, auto-stamps preserve_alpha=true when omitted.
+    assert!(
+        s.execute(
+            "komaphone.world.stroke",
+            json!({
+                "canvas": canvas,
+                "anchor": RegionKey::default(),
+                "points": [[0.0, 0.0], [10.0, 0.0]],
+                "width": 6.0,
+                "color": {"rgba": [0.0, 0.0, 0.0, 1.0]},
+                "erase": true,
+                "layer": 2
+            }),
+        )
+        .is_err()
+    );
+    assert!(
+        s.execute(
+            "komaphone.world.stroke",
+            json!({
+                "canvas": canvas,
+                "anchor": RegionKey::default(),
+                "points": [[0.0, 0.0], [10.0, 0.0]],
+                "width": 6.0,
+                "color": {"rgba": [0.0, 0.0, 0.0, 1.0]},
+                "preserve_alpha": false,
+                "layer": 2
+            }),
+        )
+        .is_err()
+    );
+    s.execute(
+        "komaphone.world.stroke",
+        json!({
+            "canvas": canvas,
+            "anchor": RegionKey::default(),
+            "points": [[0.0, 0.0], [10.0, 0.0]],
+            "width": 6.0,
+            "color": {"rgba": [0.2, 0.3, 0.4, 1.0]},
+            "layer": 2
+        }),
+    )
+    .unwrap();
+    assert!(
+        s.worlds.active.as_ref().unwrap().display.strokes.values().any(|st| st.stroke.layer == 2 && st.stroke.preserve_alpha),
+        "stroke on alpha-locked layer must auto-stamp preserve_alpha = true"
+    );
+
+    // Presence accepts omitted active_layer (defaults to viewer.active_layer) and rejects out-of-range active_layer >= 8.
+    s.execute("komaphone.world.presence", json!({"camera": coordinates::home(canvas), "preview": [], "cursor": null, "stroke": null})).unwrap();
+    assert!(
+        s.execute("komaphone.world.presence", json!({"camera": coordinates::home(canvas), "preview": [], "cursor": null, "stroke": null, "active_layer": 8}),)
+            .is_err()
+    );
 }
 
 #[test]
@@ -1069,6 +1202,7 @@ fn world_cmds_add_patch_paint_bucket_copy_and_undo_redo() {
         canvas,
         owner: profile,
         layer: 2,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [0.0, 0.0],
         width: 8.0,
@@ -1143,6 +1277,7 @@ fn step_review_to_handles_multipage_forward_and_rewind_batches() {
             width: 4.0,
             color: Srgba { rgba: [0.15, 0.35, 0.75, 1.0] },
             erase: false,
+            preserve_alpha: false,
             layer,
         };
         append_edit(&mut world, 0, Edit::AddStroke { stroke: s });

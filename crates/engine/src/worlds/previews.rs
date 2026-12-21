@@ -79,6 +79,7 @@ impl Worlds {
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
                     layer: style.layer,
+                    preserve_alpha: style.preserve_alpha,
                 },
                 device: peer.device,
                 provenance: None,

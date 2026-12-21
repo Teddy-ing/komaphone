@@ -343,6 +343,7 @@ fn make_world_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -388,7 +389,21 @@ fn setup_world(app: &mut PhotocraftApp, tab: WorldDockTab, with_sqlite: bool, wi
     .enumerate()
     {
         let exp = world.layers_revision;
-        apply_world_op(&mut world, op, owner, dev, Edit::UpdateLayer { layer: idx as u8, name: name.into(), opacity, locked, expected_revision: exp });
+        apply_world_op(
+            &mut world,
+            op,
+            owner,
+            dev,
+            Edit::UpdateLayer {
+                layer: idx as u8,
+                name: name.into(),
+                opacity,
+                locked,
+                blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: exp,
+            },
+        );
         op += 1;
     }
     for (layer, pts, size, color) in [
@@ -431,8 +446,10 @@ fn setup_world(app: &mut PhotocraftApp, tab: WorldDockTab, with_sqlite: bool, wi
             brush: None,
             samples: None,
             layer: 5,
+            preserve_alpha: false,
         }),
         expires_at_ms: u64::MAX,
+        active_layer: 0,
     }];
     if with_drawing_peers {
         peers.push(Peer {
@@ -450,8 +467,10 @@ fn setup_world(app: &mut PhotocraftApp, tab: WorldDockTab, with_sqlite: bool, wi
                 brush: None,
                 samples: None,
                 layer: 6,
+                preserve_alpha: false,
             }),
             expires_at_ms: u64::MAX,
+            active_layer: 0,
         });
     }
     let world_arc = Arc::new(world);

@@ -8,7 +8,7 @@ use crate::{
 };
 use photocraft_scene::{
     CanvasId, LAYER_COUNT, OwnerId,
-    shared::{AcceptedOp, DeviceId, Edit, MAX_PATCH_RGBA_BYTES, OpId, PatchId, RasterPatch, WorldOp, WorldState, media::AssetHash},
+    shared::{AcceptedOp, DeviceId, Edit, MAX_PATCH_RGBA_BYTES, OpId, PatchId, RasterPatch, WorldLayer, WorldOp, WorldState, media::AssetHash},
     world_protocol::{self as wire, Action, Response},
 };
 use std::{
@@ -331,8 +331,19 @@ impl WorldWorker {
     pub fn set_patch_visible(&self, canvas: CanvasId, patch: PatchId, visible: bool) -> Result<u64> {
         self.send(Command::Edit { canvas, action: Edit::SetPatchVisible { patch, visible } })
     }
-    pub fn update_layer(&self, canvas: CanvasId, layer: u8, name: String, opacity: f32, locked: bool, expected_revision: u64) -> Result<u64> {
-        self.send(Command::Edit { canvas, action: Edit::UpdateLayer { layer, name, opacity, locked, expected_revision } })
+    pub fn update_layer(&self, canvas: CanvasId, layer: WorldLayer, expected_revision: u64) -> Result<u64> {
+        self.send(Command::Edit {
+            canvas,
+            action: Edit::UpdateLayer {
+                layer: layer.id,
+                name: layer.name,
+                opacity: layer.opacity,
+                locked: layer.locked,
+                blend_mode: layer.blend_mode,
+                lock_alpha: layer.lock_alpha,
+                expected_revision,
+            },
+        })
     }
     pub fn reorder_layers(&self, canvas: CanvasId, order: [u8; LAYER_COUNT], expected_revision: u64) -> Result<u64> {
         self.send(Command::Edit { canvas, action: Edit::ReorderLayers { order, expected_revision } })
@@ -781,6 +792,7 @@ impl Coordinator {
                 if matches!(
                     action,
                     Action::Append { .. }
+                        | Action::AppendBatch { .. }
                         | Action::UploadPatchChunk { .. }
                         | Action::RemixGame { .. }
                         | Action::RemixCanvas { .. }
@@ -1552,6 +1564,7 @@ impl Coordinator {
                     | Action::CheckpointChunk { .. }
                     | Action::UploadPatchChunk { .. }
                     | Action::Append { .. }
+                    | Action::AppendBatch { .. }
                     | Action::RemixGame { .. }
                     | Action::RemixCanvas { .. }
                     | Action::RemixStroke { .. }

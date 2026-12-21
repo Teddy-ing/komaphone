@@ -334,6 +334,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
             width: 3.0,
             color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
             erase: false,
+            preserve_alpha: false,
             layer: 0,
             brush: None,
             samples: None,
@@ -365,6 +366,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
             camera: coordinates::home(canvas),
             preview: vec![],
             cursor: Some(Point { x: Wide(5), y: Wide(6) }),
+            active_layer: 0,
             stroke: None,
         })
         .unwrap();
@@ -374,6 +376,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
         width: 3.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -387,6 +390,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
                 camera: coordinates::home(canvas),
                 preview: vec![[0.0, 0.0], [5.0, 5.0]],
                 cursor: Some(Point { x: Wide(10), y: Wide(20) }),
+                active_layer: 0,
                 stroke: Some(committed_style),
                 expires_at_ms: 999_999,
             }],
@@ -421,6 +425,7 @@ fn world_worker_ws_suppresses_500ms_info_polls_wakes_on_revision_streams_presenc
             camera: coordinates::home(canvas),
             preview: vec![],
             cursor: Some(Point { x: Wide(1), y: Wide(2) }),
+            active_layer: 0,
             stroke: None,
         })
         .unwrap();

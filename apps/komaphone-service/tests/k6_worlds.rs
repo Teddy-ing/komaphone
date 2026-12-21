@@ -77,6 +77,7 @@ fn op(n: u32, c: u32, sequence: u64, id: u32) -> WorldOp {
                 width: 3.,
                 color: Srgba { rgba: [0., 0., 0., 1.] },
                 erase: false,
+                preserve_alpha: false,
                 layer: 0,
                 brush: None,
                 samples: None,
@@ -196,6 +197,7 @@ fn removal_invalidates_invitations_reads_presence_and_offline_queue_after_rejoin
             camera: coordinates::home(canvas(100)),
             preview: vec![],
             cursor: Some(Default::default()),
+            active_layer: 0,
             stroke: None,
         },
     );
@@ -346,6 +348,7 @@ fn unknown_world_schema_rejected_and_presence_capacity_separate_from_membership(
         camera: coordinates::home(canvas(100)),
         preview: vec![],
         cursor: Some(Default::default()),
+        active_layer: 0,
         stroke: None,
     });
     store.world_execute_observed(&token(1), &presence, 100, limits, |_| {}).unwrap();

@@ -54,6 +54,7 @@ pub(super) fn copy(db: &Connection, profile: OwnerId, device: DeviceId, operatio
         .map_err(scene_error)?;
     if let Edit::CopyStroke { stroke: expected_stroke, .. } = &mut expected {
         expected_stroke.layer = stroke.layer;
+        expected_stroke.preserve_alpha = stroke.preserve_alpha;
     }
     if expected != operation.action {
         return Err(Error::Invalid("stroke copy differs from authorized source"));

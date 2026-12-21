@@ -274,6 +274,7 @@ pub(super) fn dispatch(db: &Transaction<'_>, profile: OwnerId, device: DeviceId,
             }
             storage::append_authorized_v6(db, operation, now)
         }
+        Action::AppendBatch { .. } => Err(Error::Invalid("append batch not yet enabled")),
         Action::Events { canvas, after, through, limit } => {
             let info = summary(db, *canvas, profile)?;
             let through = through.unwrap_or(info.revision);

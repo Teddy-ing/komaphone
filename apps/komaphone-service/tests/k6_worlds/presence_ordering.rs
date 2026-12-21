@@ -35,6 +35,7 @@ fn sample(stream: OpId, serial: u64, id: Option<u32>) -> Action {
         serial,
         camera: coordinates::home(canvas(100)),
         cursor: Some(Default::default()),
+        active_layer: 0,
         preview: if id.is_some() { vec![[1., 1.], [2., 2.]] } else { vec![] },
         stroke: id.map(|id| PreviewStyle {
             id: StrokeId::new(&hex(id)).unwrap(),
@@ -42,6 +43,7 @@ fn sample(stream: OpId, serial: u64, id: Option<u32>) -> Action {
             width: 3.,
             color: Srgba { rgba: [0., 0., 0., 1.] },
             erase: false,
+            preserve_alpha: false,
             layer: 0,
             brush: None,
             samples: None,
@@ -49,7 +51,7 @@ fn sample(stream: OpId, serial: u64, id: Option<u32>) -> Action {
     }
 }
 fn legacy() -> Action {
-    Action::Presence { canvas: canvas(100), epoch: 1, camera: coordinates::home(canvas(100)), preview: vec![], cursor: None, stroke: None }
+    Action::Presence { canvas: canvas(100), epoch: 1, camera: coordinates::home(canvas(100)), preview: vec![], cursor: None, active_layer: 0, stroke: None }
 }
 fn snapshot(response: Response) -> (u64, Vec<Peer>) {
     let Response::PresenceSnapshot { canvas: scope, observation, peers, .. } = response else { panic!("snapshot") };

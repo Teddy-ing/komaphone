@@ -56,6 +56,7 @@ fn stroke(id: u128, writer: u128, points: Vec<[f64; 2]>, color: [f32; 4], width:
         color: Srgba { rgba: color },
         width,
         erase,
+        preserve_alpha: false,
         brush: None,
         samples: None,
         layer: 0,
@@ -151,6 +152,7 @@ fn media_fixture() -> (MediaPlacement, BTreeMap<photocraft_scene::shared::media:
             MediaFrame { hash: hashes[1], byte_len: green.len() as u64, width: 2, height: 1, duration_ms: 200 },
         ],
         looping: true,
+        preserve_alpha: false,
         provenance: Provenance {
             source: MediaSource::Gallery { entry: SourceId::new(&hex(9)).unwrap(), room: None, game: None, chain: 0, frame: None },
             source_revision: 2,

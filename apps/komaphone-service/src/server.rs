@@ -567,8 +567,11 @@ async fn world_rpc(State(shared): State<Shared>, request: Request) -> Response {
     if request.version != wire::VERSION {
         return fault(DomainError::Version(request.version).into());
     }
-    if request.validate_bounds().is_err() {
-        return fault(DomainError::Limit("canvas request bounds").into());
+    if let Err(err) = request.validate_bounds() {
+        return fault(match err {
+            photocraft_scene::Error::Limit(_) => DomainError::Limit("canvas request bounds").into(),
+            _ => Error::Invalid("canvas request bounds"),
+        });
     }
     let is_invite_lookup = matches!(request.action, wire::Action::PreviewInvite { .. } | wire::Action::Accept { .. } | wire::Action::AcceptCode { .. });
     if is_invite_lookup {
@@ -1069,7 +1072,7 @@ fn fault(error: Error) -> Response {
     let (status, code) = match &error {
         Error::Session => (StatusCode::UNAUTHORIZED, "session"),
         Error::PresenceStream => (StatusCode::CONFLICT, "presence_stream"),
-        Error::LayerLocked => (StatusCode::CONFLICT, "layer_locked"),
+        Error::LayerLocked | Error::LayerAlphaLocked => (StatusCode::CONFLICT, "layer_locked"),
         Error::Domain(DomainError::Unauthorized) => (StatusCode::FORBIDDEN, "unauthorized"),
         Error::Domain(DomainError::Kicked) => (StatusCode::FORBIDDEN, "kicked"),
         Error::Domain(DomainError::Conflict) => (StatusCode::CONFLICT, "conflict"),

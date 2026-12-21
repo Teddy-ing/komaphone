@@ -68,6 +68,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         width: 8.0,
         color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -161,6 +162,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         width: 40.0,
         color: Srgba { rgba: [0.8, 0.1, 0.2, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(brush.clone())),
         samples: Some(samples.clone()),
@@ -176,6 +178,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
                     camera: coordinates::home(c),
                     preview: vec![[20.0, 20.0], [80.0, 40.0]],
                     cursor: None,
+                    active_layer: 0,
                     stroke: Some(preview_style.clone()),
                 },
             },
@@ -198,6 +201,7 @@ fn v4_service_db_migrates_to_v5_with_backup_and_rejects_v2_protocol() {
         width: 40.0,
         color: Srgba { rgba: [0.8, 0.1, 0.2, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(brush.clone())),
         samples: Some(samples.clone()),
@@ -327,6 +331,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 36.0,
         color: Srgba { rgba: [0.1, 0.4, 0.9, 0.45] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(soft_brush.clone())),
         samples: Some(timed_samples.clone()),
@@ -340,13 +345,17 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
             camera: coordinates::home(c),
             preview: vec![[0.0, 0.0], [50.0, 20.0]],
             cursor: Some(coordinates::point(&RegionKey::default(), [50.0, 20.0]).unwrap()),
+            active_layer: 0,
             stroke: Some(preview_style.clone()),
         },
     )
     .await;
-    let Response::Peers { peers } =
-        world_call(service.address, 2, Action::Presence { canvas: c, epoch: 1, camera: coordinates::home(c), preview: vec![], cursor: None, stroke: None })
-            .await
+    let Response::Peers { peers } = world_call(
+        service.address,
+        2,
+        Action::Presence { canvas: c, epoch: 1, camera: coordinates::home(c), preview: vec![], cursor: None, active_layer: 0, stroke: None },
+    )
+    .await
     else {
         panic!("expected peers response");
     };
@@ -364,6 +373,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 36.0,
         color: Srgba { rgba: [0.1, 0.4, 0.9, 0.45] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(soft_brush.clone())),
         samples: Some(timed_samples.clone()),
@@ -378,6 +388,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 20.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 0.6] },
         erase: true,
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(StrokeBrush { authored_size: 20.0, hardness: 0.2, opacity: 0.6, seed: 78, ..Default::default() })),
         samples: None,
@@ -392,6 +403,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
         width: 24.0,
         color: Srgba { rgba: [0.85, 0.25, 0.1, 0.8] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(StrokeBrush {
             authored_size: 24.0,
@@ -526,6 +538,7 @@ async fn two_clients_http_brush_sync_presence_undo_offline_restart_and_v2_reject
                 width: 8.0,
                 color: Srgba { rgba: [0.2, 0.7, 0.3, 0.5] },
                 erase: false,
+                preserve_alpha: false,
                 layer: 0,
                 brush: Some(Box::new(StrokeBrush { authored_size: 16.0, hardness: 0.5, opacity: 0.5, seed: 80, ..Default::default() })),
                 samples: None,

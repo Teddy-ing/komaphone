@@ -42,6 +42,7 @@ fn legacy_stroke(n: u128, c: CanvasId, o: OwnerId) -> Stroke {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     }
 }
 
@@ -59,6 +60,7 @@ fn brush_stroke(n: u128, c: CanvasId, o: OwnerId, brush: StrokeBrush, samples: O
         brush: Some(Box::new(brush)),
         samples,
         layer: 0,
+        preserve_alpha: false,
     }
 }
 
@@ -155,6 +157,7 @@ fn spatial_cells_expand_for_soft_halo_and_scattering() {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     assert_eq!(spatial_cells(&hard, MAX_SPATIAL_CELLS).unwrap().len(), 1);
 
@@ -215,6 +218,7 @@ fn decimate_and_stroke_copy_preserve_brush_and_samples() {
         brush: Some(Box::new(brush.clone())),
         samples: Some(samples.clone()),
         layer: 0,
+        preserve_alpha: false,
     };
     let summary = decimate(&s, 12).unwrap();
     assert_eq!(summary.points.len(), 12);
@@ -289,9 +293,9 @@ fn adversarial_brush_inputs_and_old_protocol_version_are_rejected() {
     bad_png.brush.as_mut().unwrap().tip = BrushTip::Sampled { width: 16, height: 16, png_b64: "AAAA".repeat(8) };
     assert!(bad_png.validate().is_err());
 
-    // Wire protocol version bumped from 6 -> 7 (rejects v2..=v6).
-    assert_eq!(VERSION, 7);
-    for old in [2u16, 3, 4, 5, 6] {
+    // Wire protocol version bumped from 7 -> 8 (rejects v2..=v7).
+    assert_eq!(VERSION, 8);
+    for old in [2u16, 3, 4, 5, 6, 7] {
         let old_req = serde_json::to_vec(&Request { version: old, action: Action::Identity {} }).unwrap();
         assert!(Request::decode(&old_req).is_err());
     }
@@ -308,6 +312,7 @@ fn adversarial_brush_inputs_and_old_protocol_version_are_rejected() {
         brush: Some(Box::new(StrokeBrush { opacity: 0.4, ..Default::default() })),
         samples: Some(vec![StrokeSample { time_ms: 16.0, ..Default::default() }]),
         layer: 0,
+        preserve_alpha: false,
     };
     let roundtrip: PreviewStyle = serde_json::from_slice(&serde_json::to_vec(&preview).unwrap()).unwrap();
     assert_eq!(roundtrip, preview);

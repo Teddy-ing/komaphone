@@ -1346,6 +1346,7 @@ fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport)
             brush: draft.preview_brush.clone(),
             samples: preview_samples,
             layer: draft.layer,
+            preserve_alpha: false,
         });
     } else if let Some(ld) = app.ui.world.line_draft.as_deref()
         && ld.options.uses_stroke()
@@ -1371,6 +1372,7 @@ fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport)
                 brush,
                 samples: None,
                 layer: ld.layer,
+                preserve_alpha: false,
             });
         }
     }

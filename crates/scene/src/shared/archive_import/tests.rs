@@ -48,6 +48,7 @@ fn populated(artists: u128) -> WorldState {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         };
         // Device order intentionally differs from event/author order.
         append(&mut world, 10 + n, 1000 + artists - n, Edit::AddStroke { stroke });
@@ -310,6 +311,7 @@ fn import_then_new_edits_then_reimport_retains_ultimate_credits_and_all_owner_re
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     append(&mut first, 10, 7000, Edit::AddStroke { stroke });
     let archived = ArchiveManifest { schema: 1, world: first.clone(), assets: vec![] };
@@ -359,6 +361,7 @@ fn animated_hidden_media_keeps_frames_timing_and_credits_through_independent_imp
             artifact_hash: AssetHash::new(&"c".repeat(64)).unwrap(),
             authors: vec![Credit { profile: owner(80), label: "Original artist".into() }],
         },
+        preserve_alpha: false,
     };
     append(&mut source, 10, 1002, Edit::PlaceMedia { media: Box::new(media.clone()) });
     append(&mut source, 10, 1002, Edit::SetMediaVisible { media: media.id, visible: false });

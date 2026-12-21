@@ -416,8 +416,10 @@ fn collaborator_chevron_f64_normalization_away_grace_and_active_layer_dot() {
             brush: None,
             samples: None,
             layer: 3,
+            preserve_alpha: false,
         }),
         expires_at_ms: u64::MAX,
+        active_layer: 0,
     });
     assert_eq!(collaborators::active_drawing_peers_on_layer(&app, 3).len(), 1);
     assert!(collaborators::active_drawing_peers_on_layer(&app, 0).is_empty());
@@ -472,6 +474,7 @@ fn s03a_brief_cursor_pulses_never_flap_offscreen_pill_to_away() {
         cursor: Some(far_pt),
         stroke: None,
         expires_at_ms: u64::MAX,
+        active_layer: 0,
     });
     let view = Viewport { camera: home, width: 800, height: 600 };
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
@@ -990,6 +993,7 @@ fn s01_top_bar_new_badge_ignores_local_edits_and_counts_remote_edits() {
         points: vec![[0.0, 0.0], [10.0, 10.0]],
         brush: None,
         samples: None,
+        preserve_alpha: false,
     };
     // Local stroke + local undo.
     world
@@ -1082,6 +1086,7 @@ fn udb10_account_pill_shows_full_name_at_1920px_and_elides_cleanly_at_800px() {
             cursor: None,
             stroke: None,
             expires_at_ms: u64::MAX,
+            active_layer: 0,
         });
     }
 

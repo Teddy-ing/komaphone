@@ -34,6 +34,8 @@ pub enum Error {
     PresenceStream,
     #[error("Layer is locked")]
     LayerLocked,
+    #[error("Layer transparent pixels are locked")]
+    LayerAlphaLocked,
     #[error("Invalid request: {0}")]
     Invalid(&'static str),
     #[error("Service I/O failed: {0}")]

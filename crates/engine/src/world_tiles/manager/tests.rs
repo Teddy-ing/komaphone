@@ -34,6 +34,7 @@ fn make_brush_stroke(id: u128, writer: u128, depth: u8, pts: Vec<[f64; 2]>, colo
         erase: false,
         brush: Some(Box::new(sb)),
         samples: None,
+        preserve_alpha: false,
     }
 }
 fn append_stroke(world: &mut WorldState, writer: u128, stroke: photocraft_scene::Stroke) {

@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use base64::Engine;
 use photocraft_scene::Srgba;
-use photocraft_scene::shared::LAYER_COUNT;
 use photocraft_scene::shared::media::AssetHash;
 use photocraft_scene::shared::patch::{MAX_PATCH_RGBA_BYTES, MAX_PATCH_SIDE, RasterPatch};
+use photocraft_scene::shared::{LAYER_COUNT, LayerBlendMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,6 +36,8 @@ struct UpdateLayer {
     name: Option<String>,
     opacity: Option<f32>,
     locked: Option<bool>,
+    blend_mode: Option<LayerBlendMode>,
+    lock_alpha: Option<bool>,
     expected_revision: Option<u64>,
 }
 
@@ -274,7 +276,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.updateLayer",
             "Update shared canvas layer metadata",
-            r#"{"layer":integer(0..7),"name":string?,"opacity":number(0..1)?,"locked":bool?,"expected_revision":integer?}"#,
+            r#"{"layer":integer(0..7),"name":string?,"opacity":number(0..1)?,"locked":bool?,"blend_mode":string?,"lock_alpha":bool?,"expected_revision":integer?}"#,
             opened,
             |s, p| {
                 let p: UpdateLayer = parse(p)?;
@@ -283,12 +285,14 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 let name = p.name.unwrap_or(current.name);
                 let opacity = p.opacity.unwrap_or(current.opacity);
                 let locked = p.locked.unwrap_or(current.locked);
+                let blend_mode = p.blend_mode.unwrap_or(current.blend_mode);
+                let lock_alpha = p.lock_alpha.unwrap_or(current.lock_alpha);
                 photocraft_scene::validate_name(&name).map_err(error)?;
                 if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
                     return Err(error("Layer opacity must be between 0.0 and 1.0"));
                 }
                 let expected_revision = p.expected_revision.unwrap_or(active_canvas.display.layers_revision);
-                edit(s, Edit::UpdateLayer { layer: p.layer, name, opacity, locked, expected_revision })
+                edit(s, Edit::UpdateLayer { layer: p.layer, name, opacity, locked, blend_mode, lock_alpha, expected_revision })
             },
         ),
         spec(
@@ -451,6 +455,7 @@ mod tests {
             layer: 0,
             brush: None,
             samples: None,
+            preserve_alpha: false,
         };
         let barrier = Stroke {
             id: StrokeId::new("000000000000000000000000000003b4").unwrap(),
@@ -466,6 +471,7 @@ mod tests {
             layer: 0,
             brush: None,
             samples: None,
+            preserve_alpha: false,
         };
         for (rev, (op_id, stroke)) in [("000000000000000000000000000003b5", outer), ("000000000000000000000000000003b6", barrier)].into_iter().enumerate() {
             world

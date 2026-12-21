@@ -79,6 +79,7 @@ fn make_stroke(c: CanvasId, author: OwnerId, id_num: u128, point_count: usize) -
         width: 4.5,
         color: Srgba { rgba: [0.18, 0.42, 0.85, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -656,6 +657,7 @@ fn wave2_loopback_multi_client_ws_fallback_and_epoch_kick() {
         width: 5.0,
         color: Srgba { rgba: [0.2, 0.7, 0.4, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -667,6 +669,7 @@ fn wave2_loopback_multi_client_ws_fallback_and_epoch_kick() {
             camera: coordinates::home(c),
             preview: vec![[1.0, 2.0], [18.0, 24.0]],
             cursor: Some(coordinates::point(&RegionKey::default(), [18.0, 24.0]).unwrap()),
+            active_layer: 0,
             stroke: Some(style),
         })
         .unwrap();
@@ -697,6 +700,7 @@ fn wave2_loopback_multi_client_ws_fallback_and_epoch_kick() {
             camera: coordinates::home(c),
             preview: vec![],
             cursor: Some(coordinates::point(&RegionKey::default(), [30.0, 40.0]).unwrap()),
+            active_layer: 0,
             stroke: None,
         })
         .unwrap();
@@ -1085,6 +1089,7 @@ async fn wave2_simulated_rtt_ws_presence_and_revision_latency() {
         camera: coordinates::home(c),
         preview: vec![],
         cursor: Some(coordinates::point(&RegionKey::default(), [1.0, 1.0]).unwrap()),
+        active_layer: 0,
         stroke: None,
     })
     .await;
@@ -1098,6 +1103,7 @@ async fn wave2_simulated_rtt_ws_presence_and_revision_latency() {
             camera: coordinates::home(c),
             preview: vec![],
             cursor: Some(coordinates::point(&RegionKey::default(), [i as f64 * 5.0, 2.0]).unwrap()),
+            active_layer: 0,
             stroke: None,
         })
         .await;

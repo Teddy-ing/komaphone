@@ -458,6 +458,7 @@ pub(crate) fn build_shape_patch(draft: &ShapeDraft, patch_id: PatchId, pixels_pe
         pixel_w: out_w,
         pixel_h: out_h,
         kind: PatchKind::Fill { color: draft.color, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
+        preserve_alpha: false,
     };
     patch.validate().map_err(|e| e.to_string())?;
     Ok((patch, vec![(mask_hash, mask_png)]))

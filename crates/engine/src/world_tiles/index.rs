@@ -1411,6 +1411,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                preserve_alpha: false,
             },
         );
         // Rev 2 (dev 1 < dev 2): coarse depth-0 eraser over (32, 32), straddling dev 2's tiny marks!
@@ -1430,6 +1431,7 @@ mod tests {
                 erase: true,
                 brush: None,
                 samples: None,
+                preserve_alpha: false,
             },
         );
         // Rev 3 (dev 2): tiny depth-1 blue mark at (32, 32).
@@ -1449,6 +1451,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                preserve_alpha: false,
             },
         );
 
@@ -1500,6 +1503,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                preserve_alpha: false,
             },
         );
         append_stroke(
@@ -1518,6 +1522,7 @@ mod tests {
                 erase: false,
                 brush: None,
                 samples: None,
+                preserve_alpha: false,
             },
         );
 

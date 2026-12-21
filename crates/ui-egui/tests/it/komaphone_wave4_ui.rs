@@ -292,6 +292,7 @@ fn make_world_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -336,7 +337,21 @@ fn make_sample_world(
     ];
     for (idx, (lname, opacity, locked)) in layer_names.into_iter().enumerate() {
         let exp = world.layers_revision;
-        apply_world_op(&mut world, op, owner, dev, Edit::UpdateLayer { layer: idx as u8, name: lname.into(), opacity, locked, expected_revision: exp });
+        apply_world_op(
+            &mut world,
+            op,
+            owner,
+            dev,
+            Edit::UpdateLayer {
+                layer: idx as u8,
+                name: lname.into(),
+                opacity,
+                locked,
+                blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: exp,
+            },
+        );
         op += 1;
     }
     type SampleStrokeSpec = (u8, Vec<[f64; 2]>, f32, [f32; 4]);
@@ -429,7 +444,16 @@ fn setup_world(app: &mut PhotocraftApp, cfg: WorldSetup<'_>) -> WorldIds {
     let mut peer_profiles = Vec::new();
     let home = coordinates::home(cid);
     if cfg.include_self_peer {
-        peers.push(Peer { profile: owner, device: dev, camera: home.clone(), preview: vec![], cursor: None, stroke: None, expires_at_ms: u64::MAX });
+        peers.push(Peer {
+            profile: owner,
+            device: dev,
+            camera: home.clone(),
+            preview: vec![],
+            cursor: None,
+            stroke: None,
+            expires_at_ms: u64::MAX,
+            active_layer: 0,
+        });
     }
     let peer_names = ["Alex", "Sam", "Priya", "Jordan", "Nora", "Devon", "Tessa", "Liam"];
     for idx in 0..cfg.remote_peers {
@@ -440,7 +464,7 @@ fn setup_world(app: &mut PhotocraftApp, cfg: WorldSetup<'_>) -> WorldIds {
         members.push(Member { profile, owner: false });
         let offset = coordinates::point(&RegionKey::default(), [300.0 * f64::from(idx + 1), -120.0 * f64::from(idx)]).expect("pt");
         let pcam = coordinates::target(cid, offset, 0, 1.0).expect("cam");
-        peers.push(Peer { profile, device: pdev, camera: pcam, preview: vec![], cursor: None, stroke: None, expires_at_ms: u64::MAX });
+        peers.push(Peer { profile, device: pdev, camera: pcam, preview: vec![], cursor: None, stroke: None, expires_at_ms: u64::MAX, active_layer: 0 });
         peer_profiles.push(profile);
     }
     people.sort_by_key(|p| p.profile);
@@ -1546,11 +1570,31 @@ fn assert_gallery_place_picker_flows(harness: &mut Wave4Harness, size: Vec2) {
     {
         let st = harness.state_mut();
         st.session.worlds.active = Some(make_canvas(s2.clone(), w2.clone()));
-        let ok_c2 =
-            st.session.world_edit(c2, Edit::UpdateLayer { layer: 0, name: "L0".into(), opacity: 1.0, locked: false, expected_revision: w2.layers_revision });
+        let ok_c2 = st.session.world_edit(
+            c2,
+            Edit::UpdateLayer {
+                layer: 0,
+                name: "L0".into(),
+                opacity: 1.0,
+                locked: false,
+                blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: w2.layers_revision,
+            },
+        );
         assert!(ok_c2.is_ok(), "expected `c2` to be the selected canvas after picker selection, got {ok_c2:?}");
-        let err_c1 =
-            st.session.world_edit(c1, Edit::UpdateLayer { layer: 0, name: "L0".into(), opacity: 1.0, locked: false, expected_revision: w1.layers_revision });
+        let err_c1 = st.session.world_edit(
+            c1,
+            Edit::UpdateLayer {
+                layer: 0,
+                name: "L0".into(),
+                opacity: 1.0,
+                locked: false,
+                blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: w1.layers_revision,
+            },
+        );
         assert!(err_c1.is_err(), "`c1` must NOT be selected after picking `c2`");
     }
 

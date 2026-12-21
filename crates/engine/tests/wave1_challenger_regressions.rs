@@ -136,6 +136,7 @@ fn simple_stroke(canvas: CanvasId, owner_id: OwnerId, stroke_id: StrokeId, point
         width,
         color: Srgba { rgba: color },
         erase,
+        preserve_alpha: false,
         brush: None,
         samples: None,
         layer: 0,
@@ -305,7 +306,7 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                         );
                         Response::PresenceReady { canvas: c, epoch, nonce, stream }
                     }
-                    Action::PresenceUpdate { canvas: c, stream, serial, camera, preview, cursor, stroke, .. } => {
+                    Action::PresenceUpdate { canvas: c, stream, serial, camera, preview, cursor, active_layer, stroke, .. } => {
                         let delay = st.lock().unwrap().delay_presence_ms;
                         if delay > 0 {
                             std::thread::sleep(Duration::from_millis(delay));
@@ -330,6 +331,7 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                                 camera,
                                 preview: pv,
                                 cursor,
+                                active_layer,
                                 stroke: st_opt,
                                 expires_at_ms: u64::MAX / 2,
                             });
@@ -405,12 +407,14 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                 camera: coordinates::home(canvas),
                 preview: vec![[f64::from(i), 2.0]],
                 cursor: Some(Default::default()),
+                active_layer: 0,
                 stroke: Some(PreviewStyle {
                     id: sid(500),
                     anchor: RegionKey::default(),
                     width: 4.0,
                     color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
                     erase: false,
+                    preserve_alpha: false,
                     brush: None,
                     samples: None,
                     layer: 0,
@@ -444,12 +448,14 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                 camera: coordinates::home(canvas),
                 preview: vec![[k as f64, 5.0], [k as f64 + 1.0, 6.0]],
                 cursor: None,
+                active_layer: 0,
                 stroke: Some(PreviewStyle {
                     id: stroke_id,
                     anchor: RegionKey::default(),
                     width: 4.0,
                     color: Srgba { rgba: [0.0, 0.5, 0.0, 1.0] },
                     erase: false,
+                    preserve_alpha: false,
                     brush: None,
                     samples: None,
                     layer: 0,
@@ -490,6 +496,7 @@ fn probe_1_loopback_presence_flood_during_incomplete_catchup_and_over_130_stroke
                     camera: coordinates::home(canvas),
                     preview: vec![],
                     cursor: Some(Default::default()),
+                    active_layer: 0,
                     stroke: None,
                 })
                 .unwrap();
@@ -629,7 +636,7 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
                         );
                         Response::PresenceReady { canvas: c, epoch, nonce, stream }
                     }
-                    Action::PresenceUpdate { canvas: c, stream, serial, camera, preview, cursor, stroke, .. } => {
+                    Action::PresenceUpdate { canvas: c, stream, serial, camera, preview, cursor, active_layer, stroke, .. } => {
                         std::thread::sleep(Duration::from_millis(50));
                         let mut g = st.lock().unwrap();
                         let entry = g.peers.get_mut(&actor_dev).unwrap();
@@ -649,6 +656,7 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
                                 camera,
                                 preview: pv,
                                 cursor,
+                                active_layer,
                                 stroke: st_opt,
                                 expires_at_ms: u64::MAX / 2,
                             });
@@ -717,12 +725,14 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
             camera: coordinates::home(canvas),
             preview: vec![[10.0, 10.0], [30.0, 30.0]],
             cursor: Some(Default::default()),
+            active_layer: 0,
             stroke: Some(PreviewStyle {
                 id: s1,
                 anchor: RegionKey::default(),
                 width: 6.0,
                 color: Srgba { rgba: [0.9, 0.1, 0.1, 1.0] },
                 erase: false,
+                preserve_alpha: false,
                 brush: None,
                 samples: None,
                 layer: 0,
@@ -758,7 +768,15 @@ fn probe_1b_simulated_100ms_rtt_presence_and_commit_continuity() {
         .unwrap();
     wait_worker(&worker_a, Duration::from_secs(5), |ev| matches!(ev, Event::State { canonical, .. } if canonical.revision == 1));
     worker_a
-        .presence(Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: Some(Default::default()), stroke: None })
+        .presence(Action::Presence {
+            canvas,
+            epoch: 1,
+            camera: coordinates::home(canvas),
+            preview: vec![],
+            cursor: Some(Default::default()),
+            active_layer: 0,
+            stroke: None,
+        })
         .unwrap();
 
     // Peer B polls Peers + Info/Events until durable S1 arrives: MUST have 0 blank gap frames!
@@ -833,6 +851,7 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
                 width: f64::from(width),
                 color: Srgba { rgba: color },
                 erase,
+                preserve_alpha: false,
                 brush: Some(Box::new(sb)),
                 samples: None,
                 layer: 0,
@@ -1052,6 +1071,7 @@ fn probe_2b_benchmark_fast_path_a_lower_vs_higher_device_id() {
             width: 18.0,
             color: Srgba { rgba: b.color },
             erase: false,
+            preserve_alpha: false,
             brush: Some(Box::new(sb)),
             samples: None,
             layer: 0,
@@ -1100,6 +1120,7 @@ fn probe_2b_benchmark_fast_path_a_lower_vs_higher_device_id() {
             width: 18.0,
             color: Srgba { rgba: b.color },
             erase: false,
+            preserve_alpha: false,
             brush: Some(Box::new(sb)),
             samples: None,
             layer: 0,
@@ -1176,6 +1197,7 @@ fn probe_3a_wide_brush_over_35_tiles_live_handoff_no_eviction_seam_mismatch() {
         width: 10.0,
         color: Srgba { rgba: [0.0, 0.0, 1.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         brush: Some(Box::new(sb)),
         samples: None,
         layer: 0,
@@ -1238,6 +1260,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
         width: 30.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         brush: Some(Box::new(sb)),
         samples: None,
         layer: 0,
@@ -1331,6 +1354,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
             width: 10.0,
             height: 10.0,
             looping: false,
+            preserve_alpha: false,
             frames: vec![],
             provenance: Provenance {
                 source: MediaSource::Gallery { entry: SourceId::new(&hex(1)).unwrap(), room: None, game: None, chain: 0, frame: None },
@@ -1376,6 +1400,7 @@ fn probe_3c_eraser_over_live_handoff_before_commit_must_erase_handoff_ink() {
         width: 30.0,
         color: Srgba { rgba: [0.0; 4] },
         erase: true,
+        preserve_alpha: false,
         brush: Some(Box::new(sb)),
         samples: None,
         layer: 0,

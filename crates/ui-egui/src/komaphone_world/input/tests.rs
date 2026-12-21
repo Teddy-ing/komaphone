@@ -179,6 +179,7 @@ fn same_stroke_identity_on_another_canvas_never_consumes_the_retained_original_d
                             brush: draft.brush.clone(),
                             samples: None,
                             layer: 0,
+                            preserve_alpha: false,
                         },
                     },
                 },
@@ -583,9 +584,19 @@ fn member_locate_excludes_local_device_and_member_names_left_align() {
             cursor: None,
             stroke: None,
             expires_at_ms: 1000,
+            active_layer: 0,
         },
         // Remote collaborator presence: MUST match [Locate]!
-        Peer { profile: peer_profile, device: peer_device, camera: view.camera.clone(), preview: Vec::new(), cursor: None, stroke: None, expires_at_ms: 1000 },
+        Peer {
+            profile: peer_profile,
+            device: peer_device,
+            camera: view.camera.clone(),
+            preview: Vec::new(),
+            cursor: None,
+            stroke: None,
+            expires_at_ms: 1000,
+            active_layer: 0,
+        },
     ];
 
     assert!(
@@ -604,6 +615,7 @@ fn member_locate_excludes_local_device_and_member_names_left_align() {
         cursor: None,
         stroke: None,
         expires_at_ms: 1000,
+        active_layer: 0,
     });
     assert!(super::super::panels::member_locate_camera(&app, local_account.profile).is_some());
 

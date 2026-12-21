@@ -177,6 +177,7 @@ fn slow_http_upload_does_not_delay_second_local_durable_save() {
             width: 3.,
             color: Srgba { rgba: [0., 0., 0., 1.] },
             erase: false,
+            preserve_alpha: false,
             layer: 0,
             brush: None,
             samples: None,
@@ -301,6 +302,7 @@ fn three_held_presence_http_requests_leave_local_saves_responsive() {
                 camera: photocraft_scene::coordinates::home(canvas),
                 preview: vec![],
                 cursor: None,
+                active_layer: 0,
                 stroke: None,
             }))
             .unwrap();
@@ -320,6 +322,7 @@ fn three_held_presence_http_requests_leave_local_saves_responsive() {
         width: 3.,
         color: Srgba { rgba: [0., 0., 0., 1.] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,

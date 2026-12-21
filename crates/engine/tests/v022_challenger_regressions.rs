@@ -109,6 +109,7 @@ fn brush_stroke(
         width: f64::from(width),
         color: Srgba { rgba: color },
         erase,
+        preserve_alpha: false,
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
@@ -175,6 +176,7 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
                 canvas,
                 owner: owner(1),
                 layer: 1,
+                preserve_alpha: false,
                 anchor: RegionKey::default(),
                 offset: [-8.0, -8.0],
                 width: 16.0,
@@ -203,6 +205,7 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
                 canvas,
                 owner: owner(1),
                 layer: 2,
+                preserve_alpha: false,
                 anchor: RegionKey::default(),
                 offset: [-12.0, -12.0],
                 width: 24.0,
@@ -225,6 +228,7 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
                 canvas,
                 owner: owner(2),
                 layer: 2,
+                preserve_alpha: false,
                 anchor: RegionKey::default(),
                 offset: [20.0, 20.0],
                 width: 16.0,
@@ -337,7 +341,19 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
 
     // Lock Layer 2 in world state -> Alice's top-most own item is `alice_fill_id` on Layer 2, so `komaphone.world.undo` MUST be blocked!
     let mut locked_world = world.clone();
-    append_edit(&mut locked_world, 2, Edit::UpdateLayer { layer: 2, name: "Layer 3".into(), opacity: 1.0, locked: true, expected_revision: 0 });
+    append_edit(
+        &mut locked_world,
+        2,
+        Edit::UpdateLayer {
+            layer: 2,
+            name: "Layer 3".into(),
+            opacity: 1.0,
+            locked: true,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: 0,
+        },
+    );
     session.worlds.active.as_mut().unwrap().canonical = Arc::new(locked_world.clone());
     session.worlds.active.as_mut().unwrap().display = Arc::new(locked_world.clone());
     let undo_locked_err = session.execute("komaphone.world.undo", json!({})).unwrap_err();
@@ -345,7 +361,19 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
 
     // Unlock Layer 2 -> walk full Undo mine (Fill L2 -> Blend L1 -> Stroke L0) and Redo mine (Stroke L0 -> Blend L1 -> Fill L2)!
     let lr = locked_world.layers_revision;
-    append_edit(&mut locked_world, 2, Edit::UpdateLayer { layer: 2, name: "Layer 3".into(), opacity: 1.0, locked: false, expected_revision: lr });
+    append_edit(
+        &mut locked_world,
+        2,
+        Edit::UpdateLayer {
+            layer: 2,
+            name: "Layer 3".into(),
+            opacity: 1.0,
+            locked: false,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
 
     // Apply undo steps directly and verify exact target order + Bob's objects untouched at every step!
     let mut w = locked_world;
@@ -377,7 +405,19 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
     // Lock Layer 0 -> Redo (which targets Alice's Stroke on L0) MUST be blocked!
     let mut w_l0_locked = w.clone();
     let lr = w_l0_locked.layers_revision;
-    append_edit(&mut w_l0_locked, 2, Edit::UpdateLayer { layer: 0, name: "Layer 1".into(), opacity: 1.0, locked: true, expected_revision: lr });
+    append_edit(
+        &mut w_l0_locked,
+        2,
+        Edit::UpdateLayer {
+            layer: 0,
+            name: "Layer 1".into(),
+            opacity: 1.0,
+            locked: true,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: lr,
+        },
+    );
     session.worlds.active.as_mut().unwrap().canonical = Arc::new(w_l0_locked.clone());
     session.worlds.active.as_mut().unwrap().display = Arc::new(w_l0_locked);
     let redo_locked_err = session.execute("komaphone.world.redo", json!({})).unwrap_err();
@@ -439,6 +479,7 @@ fn probe_3a_four_way_tile_seam_bit_identical_for_blend_and_fill_patches() {
                     canvas,
                     owner: owner(1),
                     layer: 0,
+                    preserve_alpha: false,
                     anchor: RegionKey::default(),
                     offset: [off_x, off_y],
                     width,
@@ -458,6 +499,7 @@ fn probe_3a_four_way_tile_seam_bit_identical_for_blend_and_fill_patches() {
                     canvas,
                     owner: owner(1),
                     layer: 1,
+                    preserve_alpha: false,
                     anchor: RegionKey::default(),
                     offset: [off_x + 1.13, off_y - 0.87],
                     width,
@@ -849,6 +891,7 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
                     canvas,
                     owner: owner(1),
                     layer: l as u8,
+                    preserve_alpha: false,
                     anchor: RegionKey::default(),
                     offset: [20.0 + l as f64 * 12.0, 20.0 + l as f64 * 10.0],
                     width: 48.0,
@@ -867,7 +910,15 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
             append_edit(
                 &mut world,
                 1,
-                Edit::UpdateLayer { layer: l as u8, name: format!("Layer {}", l + 1), opacity: opacities[l], locked: false, expected_revision: lr },
+                Edit::UpdateLayer {
+                    layer: l as u8,
+                    name: format!("Layer {}", l + 1),
+                    opacity: opacities[l],
+                    locked: false,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                    lock_alpha: false,
+                    expected_revision: lr,
+                },
             );
         }
     }

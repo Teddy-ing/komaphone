@@ -363,6 +363,7 @@ fn make_world_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -408,7 +409,15 @@ fn setup_world_canvas(app: &mut PhotocraftApp, cfg: WorldFixture<'_>) {
         op,
         owner,
         dev,
-        Edit::UpdateLayer { layer: 0, name: "Detailed Foreground Lineart".into(), opacity: 1.0, locked: locked_layer0, expected_revision: exp },
+        Edit::UpdateLayer {
+            layer: 0,
+            name: "Detailed Foreground Lineart".into(),
+            opacity: 1.0,
+            locked: locked_layer0,
+            blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: exp,
+        },
     );
     op += 1;
     if with_strokes {

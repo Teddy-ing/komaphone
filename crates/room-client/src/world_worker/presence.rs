@@ -44,7 +44,7 @@ pub(super) struct Lane {
     completed: VecDeque<StrokeId>,
     ws_cached_peers: Option<(CanvasId, u64, Vec<wire::Peer>)>,
     ws_peers_seq: Option<u64>,
-    last_ws_presence: Option<(CanvasId, u64, photocraft_scene::Camera, Option<photocraft_scene::Point>)>,
+    last_ws_presence: Option<(CanvasId, u64, photocraft_scene::Camera, Option<photocraft_scene::Point>, u8)>,
     last_ws_sent: Option<Instant>,
 }
 impl Coordinator {
@@ -146,10 +146,12 @@ impl Coordinator {
             let mut sent_presence = false;
             while let Some((sequence, original)) = self.presence.pending.pop_front() {
                 match original {
-                    Action::Presence { canvas: c, epoch: sampled_epoch, camera, preview, cursor, stroke } if c == canvas && sampled_epoch == epoch => {
+                    Action::Presence { canvas: c, epoch: sampled_epoch, camera, preview, cursor, stroke, active_layer }
+                        if c == canvas && sampled_epoch == epoch =>
+                    {
                         if let Some(ws) = &self.ws {
-                            self.presence.last_ws_presence = Some((canvas, epoch, camera.clone(), cursor));
-                            ws.send_presence(wire::WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke });
+                            self.presence.last_ws_presence = Some((canvas, epoch, camera.clone(), cursor, active_layer));
+                            ws.send_presence(wire::WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke, active_layer });
                             self.presence.next_send = Some(now + CADENCE);
                             self.presence.last_ws_sent = Some(now);
                             self.presence.retry_after = None;
@@ -184,10 +186,11 @@ impl Coordinator {
             }
             if !sent_presence
                 && self.presence.last_ws_sent.is_none_or(|t| now.saturating_duration_since(t) >= HEARTBEAT_INTERVAL)
-                && let Some((lc, le, camera, cursor)) = self.presence.last_ws_presence.as_ref().filter(|(lc, le, _, _)| *lc == canvas && *le == epoch).cloned()
+                && let Some((lc, le, camera, cursor, active_layer)) =
+                    self.presence.last_ws_presence.as_ref().filter(|(lc, le, _, _, _)| *lc == canvas && *le == epoch).cloned()
                 && let Some(ws) = &self.ws
             {
-                ws.send_presence(wire::WsClientFrame::Presence { canvas: lc, epoch: le, camera, preview: Vec::new(), cursor, stroke: None });
+                ws.send_presence(wire::WsClientFrame::Presence { canvas: lc, epoch: le, camera, preview: Vec::new(), cursor, stroke: None, active_layer });
                 self.presence.next_send = Some(now + CADENCE);
                 self.presence.last_ws_sent = Some(now);
                 self.presence.retry_after = None;
@@ -208,7 +211,7 @@ impl Coordinator {
         let (sequence, original, action, stream) = if let Some(stream) = &self.presence.stream {
             let Some((sequence, original)) = self.presence.pending.pop_front() else { return Ok(()) };
             let action = match &original {
-                Action::Presence { canvas, epoch: sampled_epoch, camera, preview, cursor, stroke } if *sampled_epoch == epoch => {
+                Action::Presence { canvas, epoch: sampled_epoch, camera, preview, cursor, stroke, active_layer } if *sampled_epoch == epoch => {
                     let Some(serial) = stream.serial.checked_add(1) else {
                         self.presence.stream = None;
                         self.presence.pending.push_front((sequence, original));
@@ -223,6 +226,7 @@ impl Coordinator {
                         preview: preview.clone(),
                         cursor: *cursor,
                         stroke: stroke.clone(),
+                        active_layer: *active_layer,
                     }
                 }
                 Action::Peers { canvas } => Action::PresenceRead { canvas: *canvas, stream: stream.id },
@@ -431,7 +435,11 @@ fn validate_peers(canvas: CanvasId, peers: &[wire::Peer]) -> Result<()> {
     }
     let mut devices = BTreeSet::new();
     for peer in peers {
-        if peer.camera.canvas != canvas || !devices.insert(peer.device) || peer.preview.len() > wire::MAX_PREVIEW_POINTS {
+        if peer.camera.canvas != canvas
+            || !devices.insert(peer.device)
+            || peer.preview.len() > wire::MAX_PREVIEW_POINTS
+            || usize::from(peer.active_layer) >= photocraft_scene::LAYER_COUNT
+        {
             return Err(other("Invalid shared presence"));
         }
         photocraft_scene::coordinates::validate_camera(&peer.camera).map_err(other)?;
@@ -451,6 +459,7 @@ fn validate_peers(canvas: CanvasId, peers: &[wire::Peer]) -> Result<()> {
                     color: style.color,
                     erase: style.erase,
                     layer: style.layer,
+                    preserve_alpha: style.preserve_alpha,
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
                 }

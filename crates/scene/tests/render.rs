@@ -14,6 +14,7 @@ fn stroke(points: Vec<[f64; 2]>, width: f64) -> Stroke {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     }
 }
 fn view(stroke: &Stroke, local: [f64; 2], depth: u8) -> Viewport {

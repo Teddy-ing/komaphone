@@ -40,6 +40,7 @@ fn presence(case: &Case) -> Action {
         camera: coordinates::home(canvas(case.id)),
         preview: vec![],
         cursor: Some(Default::default()),
+        active_layer: 0,
         stroke: None,
     }
 }

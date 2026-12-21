@@ -54,7 +54,11 @@ fn peers(canvas: Option<photocraft_scene::CanvasId>, peers: &[wire::Peer]) -> Re
     let expected_canvas = canvas.or_else(|| peers.first().map(|peer| peer.camera.canvas));
     let mut devices = BTreeSet::new();
     for peer in peers {
-        if expected_canvas.is_some_and(|c| peer.camera.canvas != c) || !devices.insert(peer.device) || peer.preview.len() > wire::MAX_PREVIEW_POINTS {
+        if expected_canvas.is_some_and(|c| peer.camera.canvas != c)
+            || !devices.insert(peer.device)
+            || peer.preview.len() > wire::MAX_PREVIEW_POINTS
+            || usize::from(peer.active_layer) >= photocraft_scene::LAYER_COUNT
+        {
             return Err(error("Invalid shared presence"));
         }
         photocraft_scene::coordinates::validate_camera(&peer.camera).map_err(error)?;
@@ -76,6 +80,7 @@ fn peers(canvas: Option<photocraft_scene::CanvasId>, peers: &[wire::Peer]) -> Re
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
                     layer: style.layer,
+                    preserve_alpha: style.preserve_alpha,
                 }
                 .validate_preview()
                 .map_err(error)?;
@@ -177,7 +182,7 @@ mod tests {
         let canvas = CanvasId::new("11111111111111111111111111111111").unwrap();
         let other = CanvasId::new("22222222222222222222222222222222").unwrap();
         let camera = photocraft_scene::coordinates::home(canvas);
-        let request = wire::Action::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![], cursor: None, stroke: None };
+        let request = wire::Action::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![], cursor: None, stroke: None, active_layer: 0 };
         let peer = wire::Peer {
             profile: OwnerId::new("33333333333333333333333333333333").unwrap(),
             device: photocraft_scene::shared::DeviceId::new("44444444444444444444444444444444").unwrap(),
@@ -186,6 +191,7 @@ mod tests {
             cursor: None,
             stroke: None,
             expires_at_ms: 2000,
+            active_layer: 0,
         };
         assert!(response(&wire::Response::Peers { peers: vec![peer.clone()] }, Some(&request), 7).is_ok());
         assert!(response(&wire::Response::Peers { peers: vec![] }, Some(&request), 7).is_ok());

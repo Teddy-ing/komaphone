@@ -583,6 +583,7 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         };
         if let Err(error) = paint_stroke(&painter, rect.min, &stroke, &viewport, &mut counts) {
             render_error.get_or_insert(error);

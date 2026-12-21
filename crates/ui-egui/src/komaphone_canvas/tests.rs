@@ -396,6 +396,7 @@ fn projection_failure_is_visible_and_preserves_the_scene() {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     app.session.canvases.view = Some(scene::SceneView { viewport: view, revision: 1, strokes: vec![stroke.clone()], stats: Default::default() });
     let ctx = egui::Context::default();
@@ -529,6 +530,7 @@ fn aggregate_projection_budget_rejects_before_painting_a_partial_stroke() {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let ctx = egui::Context::default();
     let mut counts = (1, scene::round::MAX_MESH_VERTICES - 1);
@@ -570,6 +572,7 @@ fn two_dense_saved_curves_share_the_view_without_exhausting_mesh_capacity() {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         })
         .collect();
     let source_counts: Vec<_> = strokes.iter().map(|stroke| stroke.points.len()).collect();

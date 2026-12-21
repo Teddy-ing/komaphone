@@ -18,6 +18,7 @@ fn newer_world_presence_is_forwarded_while_older_publication_is_pending_and_1000
         preview: vec![[x, 0.0]],
         cursor: None,
         stroke: None,
+        active_layer: 0,
     };
     let old = session.world_request(presence(0.0)).unwrap();
     let latest = session.world_request(presence(20.0)).unwrap();
@@ -63,6 +64,7 @@ fn late_peers_response_for_evicted_presence_sequence_does_not_raise_mismatch_err
         preview: vec![[x, 0.0]],
         cursor: None,
         stroke: None,
+        active_layer: 0,
     };
     let seq_1 = session.set_presence(presence(0.0)).unwrap();
     for i in 1..=(MAX_PRESENCE_REQUESTS + 10) {
@@ -79,6 +81,7 @@ fn late_peers_response_for_evicted_presence_sequence_does_not_raise_mismatch_err
         cursor: None,
         stroke: None,
         expires_at_ms: 2000,
+        active_layer: 0,
     };
     session.world_event(photocraft_room_client::world_worker::Event::Response { sequence: seq_1, response: wire::Response::Peers { peers: vec![stale_peer] } });
     assert!(session.worlds.error.is_none());
@@ -199,8 +202,10 @@ fn retained_peer_previews_bridge_commit_drop_until_durable_stroke_or_ttl() {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }),
         expires_at_ms: 5000,
+        active_layer: 0,
     };
 
     // 1. Peer streams s1 -> retained.
@@ -228,6 +233,7 @@ fn retained_peer_previews_bridge_commit_drop_until_durable_stroke_or_ttl() {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     world
         .apply(&AcceptedOp {
@@ -341,8 +347,10 @@ fn unsolicited_ws_peers_sequence_zero_updates_peers_while_untracked_nonzero_erro
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }),
         expires_at_ms: 5000,
+        active_layer: 0,
     };
 
     // Unsolicited WS CanvasPresence (`sequence: 0`) updates peers + retained previews cleanly.
@@ -559,6 +567,7 @@ fn poll_worlds_resets_expired_peers_received_and_avoids_blackout_deadlock() {
         cursor: None,
         stroke: None,
         expires_at_ms: 5000,
+        active_layer: 0,
     };
     session.worlds.peers = vec![peer.clone()];
     // Within the 6 s peer TTL (matching server `PEER_TTL_MS = 6_000`), peers must remain cached.
@@ -583,6 +592,7 @@ fn poll_worlds_resets_expired_peers_received_and_avoids_blackout_deadlock() {
             preview: vec![],
             cursor: None,
             stroke: None,
+            active_layer: 0,
         })
         .unwrap();
     session.poll_worlds();
@@ -661,6 +671,7 @@ fn paint_bucket_downscaled_viewport_aligns_world_bbox_with_scaled_zoom() {
         layer: 0,
         brush: None,
         samples: None,
+        preserve_alpha: false,
     };
     world
         .apply(&AcceptedOp {
@@ -779,6 +790,7 @@ fn optimistic_add_patch_pre_mints_real_op_id_matching_outbox_commit() {
             mask_asset: mask_hash,
             mask_byte_len: mask_png.len() as u64,
         },
+        preserve_alpha: false,
     };
     session.world_add_patch(canvas, patch.clone(), vec![(mask_hash, mask_png)]).unwrap();
 

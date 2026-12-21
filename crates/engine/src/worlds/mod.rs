@@ -633,8 +633,19 @@ impl Session {
     pub fn world_set_patch_visible(&mut self, canvas: CanvasId, patch: photocraft_scene::shared::PatchId, visible: bool) -> Result<()> {
         self.world_edit(canvas, photocraft_scene::shared::Edit::SetPatchVisible { patch, visible })
     }
-    pub fn world_update_layer(&mut self, canvas: CanvasId, layer: u8, name: String, opacity: f32, locked: bool, expected_revision: u64) -> Result<()> {
-        self.world_edit(canvas, photocraft_scene::shared::Edit::UpdateLayer { layer, name, opacity, locked, expected_revision })
+    pub fn world_update_layer(&mut self, canvas: CanvasId, layer: photocraft_scene::shared::WorldLayer, expected_revision: u64) -> Result<()> {
+        self.world_edit(
+            canvas,
+            photocraft_scene::shared::Edit::UpdateLayer {
+                layer: layer.id,
+                name: layer.name,
+                opacity: layer.opacity,
+                locked: layer.locked,
+                blend_mode: layer.blend_mode,
+                lock_alpha: layer.lock_alpha,
+                expected_revision,
+            },
+        )
     }
     pub fn world_reorder_layers(&mut self, canvas: CanvasId, order: [u8; photocraft_scene::shared::LAYER_COUNT], expected_revision: u64) -> Result<()> {
         self.world_edit(canvas, photocraft_scene::shared::Edit::ReorderLayers { order, expected_revision })

@@ -708,6 +708,7 @@ fn make_world_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -748,7 +749,21 @@ fn setup_world_studio(app: &mut PhotocraftApp, tool: WorldTool, with_review: boo
     ];
     for (idx, (lname, opacity, locked)) in layer_names.into_iter().enumerate() {
         let exp = world.layers_revision;
-        apply_world_op(&mut world, op, owner, dev, Edit::UpdateLayer { layer: idx as u8, name: lname.into(), opacity, locked, expected_revision: exp });
+        apply_world_op(
+            &mut world,
+            op,
+            owner,
+            dev,
+            Edit::UpdateLayer {
+                layer: idx as u8,
+                name: lname.into(),
+                opacity,
+                locked,
+                blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: exp,
+            },
+        );
         op += 1;
     }
     let peer_alex = OwnerId::new(&hex32(0x1100)).expect("peer profile");
@@ -792,7 +807,7 @@ fn setup_world_studio(app: &mut PhotocraftApp, tool: WorldTool, with_review: boo
         members.push(Member { profile, owner: false });
         let offset = coordinates::point(&RegionKey::default(), [300.0 * (idx + 1) as f64, -120.0 * idx as f64]).expect("pt");
         let pcam = coordinates::target(cid, offset, 0, 1.0).expect("cam");
-        peers.push(Peer { profile, device: pdev, camera: pcam, preview: vec![], cursor: None, stroke: None, expires_at_ms: u64::MAX });
+        peers.push(Peer { profile, device: pdev, camera: pcam, preview: vec![], cursor: None, stroke: None, expires_at_ms: u64::MAX, active_layer: 0 });
     }
     people.sort_by_key(|p| p.profile);
     let review = if with_review {

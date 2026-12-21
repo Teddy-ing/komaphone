@@ -86,6 +86,7 @@ fn operation(actor: u8, target: u64, sequence: u64, id: u64, prepared: &Prepared
                 canvas: canvas(target),
                 owner: owner(actor),
                 layer: 0,
+                preserve_alpha: false,
                 anchor: Default::default(),
                 offset: [30., 50.],
                 width: 400.,

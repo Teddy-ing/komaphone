@@ -75,6 +75,7 @@ fn make_stroke(c: CanvasId, author: u128, id_num: u128) -> Stroke {
         width: 4.0,
         color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,

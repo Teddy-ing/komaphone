@@ -74,6 +74,7 @@ fn build_stroke(canvas: CanvasId, owner: OwnerId, rev: u64, depth: u8, pts_xy: &
         brush: Some(Box::new(sb)),
         samples: Some(samples),
         layer: 0,
+        preserve_alpha: false,
     }
 }
 
@@ -141,6 +142,7 @@ fn build_dense_multi_author_canvas(include_media: bool) -> DenseFixture {
                 artifact_hash: SceneAssetHash::new(&"b".repeat(64)).unwrap(),
                 authors: vec![Credit { profile: owners[2], label: "Charlie".into() }],
             },
+            preserve_alpha: false,
         };
         apply_op(&mut world, owners[2], devices[2], rev, Edit::PlaceMedia { media: Box::new(media) });
     }

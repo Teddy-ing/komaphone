@@ -160,6 +160,8 @@ pub struct MediaPlacement {
     pub frames: Vec<MediaFrame>,
     pub looping: bool,
     pub provenance: Provenance,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub preserve_alpha: bool,
 }
 impl MediaPlacement {
     pub fn validate(&self) -> Result<()> {

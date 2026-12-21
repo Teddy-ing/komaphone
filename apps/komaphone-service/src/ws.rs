@@ -756,8 +756,12 @@ impl WsHub {
         mut preview: Vec<[f64; 2]>,
         cursor: Option<Point>,
         mut stroke: Option<PreviewStyle>,
+        active_layer: u8,
         now_ms: u64,
     ) -> Result<()> {
+        if usize::from(active_layer) >= photocraft_scene::LAYER_COUNT {
+            return Err(Error::Invalid("presence active layer"));
+        }
         if let Some(style) = &stroke {
             let candidate = photocraft_scene::Stroke {
                 id: style.id,
@@ -772,6 +776,7 @@ impl WsHub {
                 brush: style.brush.clone(),
                 samples: style.samples.clone(),
                 layer: style.layer,
+                preserve_alpha: style.preserve_alpha,
             };
             candidate.validate_preview().map_err(|_| Error::Invalid("presence stroke preview"))?;
         } else if !preview.is_empty() {
@@ -793,7 +798,7 @@ impl WsHub {
             stroke = None;
             preview.clear();
         }
-        let peer = wire::Peer { profile, device, camera, preview, cursor, stroke, expires_at_ms: now_ms.saturating_add(PEER_TTL_MS) };
+        let peer = wire::Peer { profile, device, camera, preview, cursor, stroke, expires_at_ms: now_ms.saturating_add(PEER_TTL_MS), active_layer };
         guard.ws_peers.insert((canvas, device), PeerEntry { profile, epoch, peer });
         let peers = guard.collect_authorized_peers(canvas, now_ms);
         let targets = collect_canvas_targets(&guard, canvas, Some(origin_conn_id));
@@ -1258,7 +1263,7 @@ async fn handle_client_bytes(
             hub.unsubscribe_room(conn_id, room);
             true
         }
-        WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke } => {
+        WsClientFrame::Presence { canvas, epoch, camera, preview, cursor, stroke, active_layer } => {
             let grant = match hub.check_ws_presence_grant(conn_id, profile, device, canvas, epoch) {
                 PresenceGrant::Allowed => Ok(()),
                 PresenceGrant::Denied => Err(()),
@@ -1269,7 +1274,7 @@ async fn handle_client_bytes(
                 send_kick_and_close(socket, Some(canvas), None, "revoked").await;
                 return false;
             }
-            if hub.publish_ws_presence(conn_id, profile, device, canvas, epoch, camera, preview, cursor, stroke, clock.now()).is_err() {
+            if hub.publish_ws_presence(conn_id, profile, device, canvas, epoch, camera, preview, cursor, stroke, active_layer, clock.now()).is_err() {
                 hub.unsubscribe_canvas(conn_id, canvas);
                 send_kick_and_close(socket, Some(canvas), None, "revoked").await;
                 return false;

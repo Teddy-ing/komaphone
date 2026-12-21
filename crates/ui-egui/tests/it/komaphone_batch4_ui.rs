@@ -249,6 +249,7 @@ fn make_world_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -291,7 +292,21 @@ fn setup_world(app: &mut PhotocraftApp, tab: WorldDockTab, with_palette: bool) {
     .enumerate()
     {
         let exp = world.layers_revision;
-        apply_world_op(&mut world, op, owner, dev, Edit::UpdateLayer { layer: idx as u8, name: name.into(), opacity, locked, expected_revision: exp });
+        apply_world_op(
+            &mut world,
+            op,
+            owner,
+            dev,
+            Edit::UpdateLayer {
+                layer: idx as u8,
+                name: name.into(),
+                opacity,
+                locked,
+                blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: exp,
+            },
+        );
         op += 1;
     }
     for (layer, pts, size, color) in [
@@ -327,6 +342,7 @@ fn setup_world(app: &mut PhotocraftApp, tab: WorldDockTab, with_palette: bool) {
         camera: coordinates::home(cid),
         preview: vec![],
         cursor: None,
+        active_layer: 0,
         stroke: None,
         expires_at_ms: u64::MAX,
     }];

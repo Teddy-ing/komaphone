@@ -189,6 +189,7 @@ fn selected_png_pins_review_cursor_offthread_and_preserves_latest_scene_for_arch
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     for (index, action) in [Edit::AddStroke { stroke }, Edit::SetStrokeVisible { stroke: id, visible: false }].into_iter().enumerate() {
         let revision = index as u64 + 1;
@@ -363,6 +364,7 @@ fn media_job(origin: Scope, path: PathBuf) -> Job {
                 authors: vec![Credit { profile: world.owner, label: "Synthetic".into() }],
             },
             layer: 0,
+            preserve_alpha: false,
         };
         world
             .apply(&AcceptedOp {

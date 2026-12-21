@@ -246,6 +246,7 @@ mod tests {
             brush: None,
             samples: None,
             layer: 2,
+            preserve_alpha: false,
         };
         let mk = |seq: u64, action: Edit| WorldOp {
             id: OpId::new(&format!("{seq:032x}")).unwrap(),
@@ -257,8 +258,30 @@ mod tests {
             action,
         };
         let add_op = mk(1, Edit::AddStroke { stroke: stroke.clone() });
-        let lock_op = mk(2, Edit::UpdateLayer { layer: 2, name: "L3".into(), opacity: 1.0, locked: true, expected_revision: 0 });
-        let unlock_op = mk(3, Edit::UpdateLayer { layer: 2, name: "L3".into(), opacity: 1.0, locked: false, expected_revision: 1 });
+        let lock_op = mk(
+            2,
+            Edit::UpdateLayer {
+                layer: 2,
+                name: "L3".into(),
+                opacity: 1.0,
+                locked: true,
+                blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: 0,
+            },
+        );
+        let unlock_op = mk(
+            3,
+            Edit::UpdateLayer {
+                layer: 2,
+                name: "L3".into(),
+                opacity: 1.0,
+                locked: false,
+                blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: 1,
+            },
+        );
         let hide_action = Edit::SetStrokeVisible { stroke: sid, visible: false };
 
         assert_eq!(target_layer_if_locked_with_pending(&world, std::slice::from_ref(&add_op), &hide_action), None);

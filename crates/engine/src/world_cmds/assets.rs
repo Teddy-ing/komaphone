@@ -119,6 +119,7 @@ fn place(s: &mut Session, p: &Value, prepared: wire::PreparedMedia) -> Result<Va
         looping: prepared.looping,
         provenance: prepared.provenance,
         layer,
+        preserve_alpha: false,
     };
     media.validate().map_err(error)?;
     edit(s, Edit::PlaceMedia { media: Box::new(media) })

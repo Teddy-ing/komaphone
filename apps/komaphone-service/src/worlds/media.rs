@@ -105,6 +105,7 @@ fn validate_prepared(prepared: &PreparedMedia) -> Result<()> {
         frames: prepared.frames.clone(),
         looping: prepared.looping,
         provenance: prepared.provenance.clone(),
+        preserve_alpha: false,
     }
     .validate()
     .map_err(scene)

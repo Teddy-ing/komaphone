@@ -116,6 +116,7 @@ fn make_stroke(canvas: CanvasId, id: u128, owner: OwnerId, depth: u8, pts: Vec<[
         brush: Some(Box::new(sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     }
 }
 

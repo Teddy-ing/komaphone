@@ -102,6 +102,7 @@ fn ws_client_authenticates_subscribes_exchanges_presence_and_wakes_on_revision()
                     cursor: Some(Point { x: Wide(12), y: Wide(34) }),
                     stroke: None,
                     expires_at_ms: 99_999,
+                    active_layer: 0,
                 }],
             };
             ws.send(Message::Text(serde_json::to_string(&peer_frame).unwrap().into())).await.unwrap();
@@ -169,6 +170,7 @@ fn ws_client_authenticates_subscribes_exchanges_presence_and_wakes_on_revision()
         preview: vec![],
         cursor: Some(expected_cursor),
         stroke: None,
+        active_layer: 0,
     });
     server_join.join().unwrap();
     assert!(matches!(seen_presence.lock().unwrap().as_ref(), Some(WsClientFrame::Presence { cursor: Some(pt), .. }) if *pt == expected_cursor));

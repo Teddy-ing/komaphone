@@ -207,6 +207,7 @@ fn admin_password_reset_cli_redeem_revokes_sessions_and_preserves_data() {
         width: 2.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         brush: None,
         samples: None,
         layer: 0,

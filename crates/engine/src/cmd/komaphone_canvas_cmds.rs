@@ -249,6 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     erase: p.erase,
                     brush: None,
                     samples: None,
+                    preserve_alpha: false,
                 };
                 stroke.validate().map_err(|e| error(e.to_string()))?;
                 s.canvases.flight = None;

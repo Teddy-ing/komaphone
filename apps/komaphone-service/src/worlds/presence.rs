@@ -109,10 +109,14 @@ fn random_stream() -> Result<OpId> {
     OpId::new(&hex).map_err(|_| Error::Storage)
 }
 fn peer(profile: OwnerId, device: DeviceId, action: &Action, now: u64) -> Result<wire::Peer> {
-    let (Action::Presence { canvas, camera, preview, cursor, stroke, .. } | Action::PresenceUpdate { canvas, camera, preview, cursor, stroke, .. }) = action
+    let (Action::Presence { canvas, camera, preview, cursor, stroke, active_layer, .. }
+    | Action::PresenceUpdate { canvas, camera, preview, cursor, stroke, active_layer, .. }) = action
     else {
         return Err(Error::Invalid("presence sample"));
     };
+    if usize::from(*active_layer) >= photocraft_scene::LAYER_COUNT {
+        return Err(Error::Invalid("presence active layer"));
+    }
     if camera.canvas != *canvas || preview.len() > wire::MAX_PREVIEW_POINTS || preview.iter().flatten().any(|n| !n.is_finite() || n.abs() > 8192.0) {
         return Err(Error::Invalid("canvas presence"));
     }
@@ -134,6 +138,7 @@ fn peer(profile: OwnerId, device: DeviceId, action: &Action, now: u64) -> Result
             brush: style.brush.clone(),
             samples: style.samples.clone(),
             layer: style.layer,
+            preserve_alpha: style.preserve_alpha,
         };
         candidate.validate_preview().map_err(|_| Error::Invalid("presence stroke preview"))?;
     } else if !preview.is_empty() {
@@ -147,6 +152,7 @@ fn peer(profile: OwnerId, device: DeviceId, action: &Action, now: u64) -> Result
         cursor: *cursor,
         stroke: stroke.clone(),
         expires_at_ms: now.saturating_add(PEER_TTL_MS),
+        active_layer: *active_layer,
     })
 }
 
@@ -344,6 +350,7 @@ mod tests {
             preview: vec![],
             cursor: None,
             stroke: None,
+            active_layer: 0,
         };
         assert!(matches!(store.world_execute(&token, &wire::Request { version: wire::VERSION, action }, 101), Err(Error::PresenceStream)));
         let connection = &store.world_presence.connections[&(canvas, device)];
@@ -389,7 +396,9 @@ mod tests {
                     brush: None,
                     samples: None,
                     layer: 0,
+                    preserve_alpha: false,
                 }),
+                active_layer: 0,
             };
             let sample = peer(profile, other, &action, 100).unwrap();
             store.world_presence.connections.insert((canvas, other), Connection { profile, epoch: 1, peer: Some(sample), lease: None });
@@ -448,7 +457,9 @@ mod tests {
                 brush: None,
                 samples: None,
                 layer: 0,
+                preserve_alpha: false,
             }),
+            active_layer: 0,
         };
         store.world_execute(&token, &wire::Request { version: wire::VERSION, action: update }, 101).unwrap();
 
@@ -473,6 +484,7 @@ mod tests {
                     brush: None,
                     samples: None,
                     layer: 0,
+                    preserve_alpha: false,
                 },
             },
         };
@@ -506,7 +518,9 @@ mod tests {
                 brush: None,
                 samples: None,
                 layer: 0,
+                preserve_alpha: false,
             }),
+            active_layer: 0,
         };
         let Response::PresenceSnapshot { peers, .. } = store.world_execute(&token, &wire::Request { version: wire::VERSION, action: replay }, 104).unwrap()
         else {
@@ -537,7 +551,9 @@ mod tests {
                 brush: None,
                 samples: None,
                 layer: 0,
+                preserve_alpha: false,
             }),
+            active_layer: 0,
         };
         let Response::PresenceSnapshot { peers, .. } = store.world_execute(&token, &wire::Request { version: wire::VERSION, action: after }, 300).unwrap()
         else {
@@ -599,14 +615,15 @@ mod tests {
         }
         // First presence tick warms canvas & device caches.
         for (idx, (_, _, tok)) in tokens.iter().enumerate() {
-            let action = Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None };
+            let action = Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None, active_layer: 0 };
             store.world_execute(tok, &wire::Request { version: wire::VERSION, action }, 200 + idx as u64).unwrap();
         }
         let misses_after_warmup = store.ws_hub.cache_miss_queries();
         // Subsequent ticks across all 16 peers must execute ZERO per-peer SQLite queries.
         for tick in 0..10_u64 {
             for (_, _, tok) in &tokens {
-                let action = Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None };
+                let action =
+                    Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None, active_layer: 0 };
                 let Response::Peers { peers } = store.world_execute(tok, &wire::Request { version: wire::VERSION, action }, 300 + tick).unwrap() else {
                     panic!("peers")
                 };

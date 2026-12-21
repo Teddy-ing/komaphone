@@ -5,9 +5,11 @@ use crate::shared::media::{AssetHash, MediaFrame, Provenance};
 use crate::shared::{AcceptedOp, DeviceId, MediaId, OpId, SourceId, WorldOp};
 use crate::{Camera, CanvasId, OwnerId, Point, RegionKey, Srgba, StrokeId};
 
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_APPEND_BATCH: usize = 64;
+pub const MAX_APPEND_BATCH_BYTES: usize = 512 * 1024;
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_PREVIEW_POINTS: usize = 128;
 pub const MAX_PREF_BOOKMARKS: usize = 128;
@@ -177,6 +179,9 @@ pub enum Action {
     Append {
         operation: WorldOp,
     },
+    AppendBatch {
+        operations: Vec<WorldOp>,
+    },
     Events {
         canvas: CanvasId,
         after: u64,
@@ -204,6 +209,8 @@ pub enum Action {
         cursor: Option<Point>,
         #[serde(default)]
         stroke: Option<PreviewStyle>,
+        #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+        active_layer: u8,
     },
     Peers {
         canvas: CanvasId,
@@ -226,6 +233,8 @@ pub enum Action {
         cursor: Option<Point>,
         #[serde(default)]
         stroke: Option<PreviewStyle>,
+        #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+        active_layer: u8,
     },
     PresenceRead {
         canvas: CanvasId,
@@ -307,6 +316,7 @@ impl std::fmt::Debug for Action {
             Self::Remove { canvas, member } => f.debug_struct("Remove").field("canvas", canvas).field("member", member).finish(),
             Self::Leave { canvas } => f.debug_struct("Leave").field("canvas", canvas).finish(),
             Self::Append { operation } => f.debug_struct("Append").field("operation", operation).finish(),
+            Self::AppendBatch { operations } => f.debug_struct("AppendBatch").field("operations", operations).finish(),
             Self::Events { canvas, after, through, limit } => {
                 f.debug_struct("Events").field("canvas", canvas).field("after", after).field("through", through).field("limit", limit).finish()
             }
@@ -319,7 +329,7 @@ impl std::fmt::Debug for Action {
                 .field("offset", offset)
                 .field("len", len)
                 .finish(),
-            Self::Presence { canvas, epoch, camera, preview, cursor, stroke } => f
+            Self::Presence { canvas, epoch, camera, preview, cursor, stroke, active_layer } => f
                 .debug_struct("Presence")
                 .field("canvas", canvas)
                 .field("epoch", epoch)
@@ -327,12 +337,13 @@ impl std::fmt::Debug for Action {
                 .field("preview", preview)
                 .field("cursor", cursor)
                 .field("stroke", stroke)
+                .field("active_layer", active_layer)
                 .finish(),
             Self::Peers { canvas } => f.debug_struct("Peers").field("canvas", canvas).finish(),
             Self::PresenceOpen { canvas, epoch, nonce } => {
                 f.debug_struct("PresenceOpen").field("canvas", canvas).field("epoch", epoch).field("nonce", nonce).finish()
             }
-            Self::PresenceUpdate { canvas, epoch, stream, serial, camera, preview, cursor, stroke } => f
+            Self::PresenceUpdate { canvas, epoch, stream, serial, camera, preview, cursor, stroke, active_layer } => f
                 .debug_struct("PresenceUpdate")
                 .field("canvas", canvas)
                 .field("epoch", epoch)
@@ -342,6 +353,7 @@ impl std::fmt::Debug for Action {
                 .field("preview", preview)
                 .field("cursor", cursor)
                 .field("stroke", stroke)
+                .field("active_layer", active_layer)
                 .finish(),
             Self::PresenceRead { canvas, stream } => f.debug_struct("PresenceRead").field("canvas", canvas).field("stream", stream).finish(),
         }
@@ -427,6 +439,8 @@ pub struct Peer {
     pub cursor: Option<Point>,
     pub stroke: Option<PreviewStyle>,
     pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+    pub active_layer: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -443,6 +457,8 @@ pub struct PreviewStyle {
     pub samples: Option<Vec<crate::brush::StrokeSample>>,
     #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
     pub layer: u8,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub preserve_alpha: bool,
 }
 
 /// Immutable pinned checkpoint metadata returned by `Action::CheckpointMeta`.
@@ -543,6 +559,9 @@ pub enum Response {
     Accepted {
         event: Box<AcceptedOp>,
     },
+    AcceptedBatch {
+        events: Vec<AcceptedOp>,
+    },
     Events {
         events: Vec<AcceptedOp>,
         through: u64,
@@ -635,10 +654,52 @@ impl Request {
                     validate_pref_bookmarks(*canvas, bookmarks)?;
                 }
             }
+            Action::AppendBatch { operations } => {
+                validate_append_batch(operations)?;
+            }
+            Action::Presence { canvas, camera, preview, cursor, stroke, active_layer, .. }
+            | Action::PresenceUpdate { canvas, camera, preview, cursor, stroke, active_layer, .. } => {
+                let placeholder_owner = OwnerId::new("11111111111111111111111111111111")?;
+                validate_presence_fields(*canvas, placeholder_owner, camera, preview, *cursor, stroke.as_ref(), *active_layer)?;
+            }
             _ => {}
         }
         Ok(())
     }
+}
+
+/// Validate `Action::AppendBatch` wire invariants:
+/// non-empty, `<= MAX_APPEND_BATCH`, uniform `(canvas, author, device, authority_epoch)`,
+/// strictly consecutive `sequence`, unique `OpId`s, no `PlaceMedia`/`CopyStroke`, and valid ops.
+pub fn validate_append_batch(operations: &[WorldOp]) -> crate::Result<()> {
+    let Some(first) = operations.first() else {
+        return Err(crate::Error::Invalid("empty append batch"));
+    };
+    if operations.len() > MAX_APPEND_BATCH {
+        return Err(crate::Error::Limit("append batch size"));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, op) in operations.iter().enumerate() {
+        if op.canvas != first.canvas || op.author != first.author || op.device != first.device || op.authority_epoch != first.authority_epoch {
+            return Err(crate::Error::Invalid("append batch envelope mismatch"));
+        }
+        let expected_seq = first.sequence.checked_add(idx as u64).ok_or(crate::Error::Limit("append batch sequence"))?;
+        if op.sequence != expected_seq {
+            return Err(crate::Error::Invalid("append batch sequence must be strictly consecutive"));
+        }
+        if !seen_ids.insert(op.id) {
+            return Err(crate::Error::Invalid("duplicate operation id in append batch"));
+        }
+        if matches!(op.action, crate::shared::Edit::PlaceMedia { .. } | crate::shared::Edit::CopyStroke { .. }) {
+            return Err(crate::Error::Invalid("append batch cannot include remix operations"));
+        }
+        op.validate().map_err(|err| match err {
+            crate::shared::Error::Limit(msg) => crate::Error::Limit(msg),
+            crate::shared::Error::Scene(scene_err) => scene_err,
+            _ => crate::Error::Invalid("append batch operation"),
+        })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -668,6 +729,8 @@ pub enum WsClientFrame {
         cursor: Option<Point>,
         #[serde(default)]
         stroke: Option<PreviewStyle>,
+        #[serde(default, skip_serializing_if = "crate::is_zero_u8")]
+        active_layer: u8,
     },
     Ping {
         seq: u64,
@@ -757,7 +820,11 @@ fn validate_presence_fields(
     preview: &[[f64; 2]],
     cursor: Option<Point>,
     stroke: Option<&PreviewStyle>,
+    active_layer: u8,
 ) -> crate::Result<()> {
+    if usize::from(active_layer) >= crate::LAYER_COUNT {
+        return Err(crate::Error::Invalid("presence active layer"));
+    }
     if camera.canvas != canvas || preview.len() > MAX_PREVIEW_POINTS || preview.iter().flatten().any(|n| !n.is_finite() || n.abs() > crate::MAX_STROKE_LOCAL) {
         return Err(crate::Error::Invalid("canvas presence"));
     }
@@ -779,6 +846,7 @@ fn validate_presence_fields(
             brush: style.brush.clone(),
             samples: style.samples.clone(),
             layer: style.layer,
+            preserve_alpha: style.preserve_alpha,
         };
         candidate.validate_preview().map_err(|_| crate::Error::Invalid("presence stroke preview"))?;
     } else if !preview.is_empty() {
@@ -798,9 +866,9 @@ impl WsClientFrame {
     }
 
     pub fn validate_bounds(&self) -> crate::Result<()> {
-        if let Self::Presence { canvas, camera, preview, cursor, stroke, .. } = self {
+        if let Self::Presence { canvas, camera, preview, cursor, stroke, active_layer, .. } = self {
             let placeholder_owner = OwnerId::new("11111111111111111111111111111111")?;
-            validate_presence_fields(*canvas, placeholder_owner, camera, preview, *cursor, stroke.as_ref())?;
+            validate_presence_fields(*canvas, placeholder_owner, camera, preview, *cursor, stroke.as_ref(), *active_layer)?;
         }
         Ok(())
     }
@@ -823,7 +891,7 @@ impl WsServerFrame {
                     return Err(crate::Error::Limit("ws presence peers"));
                 }
                 for peer in peers {
-                    validate_presence_fields(*canvas, peer.profile, &peer.camera, &peer.preview, peer.cursor, peer.stroke.as_ref())?;
+                    validate_presence_fields(*canvas, peer.profile, &peer.camera, &peer.preview, peer.cursor, peer.stroke.as_ref(), peer.active_layer)?;
                 }
             }
             Self::Kicked { reason, .. } if reason.len() > MAX_WS_REASON_BYTES => {
@@ -886,8 +954,10 @@ mod tests {
     }
 
     #[test]
-    fn wire_version_is_v7_and_chunks_use_compact_base64() {
-        assert_eq!(VERSION, 7);
+    fn wire_version_is_v8_and_chunks_use_compact_base64() {
+        assert_eq!(VERSION, 8);
+        let v7 = serde_json::to_vec(&Request { version: 7, action: Action::Identity {} }).unwrap();
+        assert!(Request::decode(&v7).is_err(), "v7 request must be rejected on v8 wire");
         let id = OpId::new(&hex(1)).unwrap();
         let req =
             Request { version: VERSION, action: Action::ImportChunk { id, object: ImportObject::Manifest {}, offset: 0, bytes: vec![0xAB; MAX_CHUNK_BYTES] } };
@@ -952,6 +1022,7 @@ mod tests {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         };
 
         let client_frames = [
@@ -966,6 +1037,7 @@ mod tests {
                 preview: vec![[0.0, 0.0], [10.0, 10.0]],
                 cursor: Some(Point::default()),
                 stroke: Some(style.clone()),
+                active_layer: 2,
             },
             WsClientFrame::Ping { seq: 42 },
         ];
@@ -990,6 +1062,7 @@ mod tests {
                     cursor: None,
                     stroke: Some(style),
                     expires_at_ms: 99_999,
+                    active_layer: 3,
                 }],
             },
             WsServerFrame::RoomRevision { room, revision: 4, epoch: 1 },
@@ -1011,12 +1084,17 @@ mod tests {
         assert!(WsClientFrame::decode(&serde_json::to_vec(&unknown).unwrap()).is_err());
 
         // Preview points without stroke style rejected; mismatched camera canvas rejected.
-        let bad_preview = WsClientFrame::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![[0.0, 0.0]], cursor: None, stroke: None };
+        let bad_preview =
+            WsClientFrame::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![[0.0, 0.0]], cursor: None, stroke: None, active_layer: 0 };
         assert!(WsClientFrame::decode(&serde_json::to_vec(&bad_preview).unwrap()).is_err());
 
         let wrong_canvas = CanvasId::new(&hex(99)).unwrap();
-        let bad_cam = WsClientFrame::Presence { canvas, epoch: 1, camera: coordinates::home(wrong_canvas), preview: vec![], cursor: None, stroke: None };
+        let bad_cam =
+            WsClientFrame::Presence { canvas, epoch: 1, camera: coordinates::home(wrong_canvas), preview: vec![], cursor: None, stroke: None, active_layer: 0 };
         assert!(WsClientFrame::decode(&serde_json::to_vec(&bad_cam).unwrap()).is_err());
+
+        let bad_layer = WsClientFrame::Presence { canvas, epoch: 1, camera, preview: vec![], cursor: None, stroke: None, active_layer: 8 };
+        assert!(WsClientFrame::decode(&serde_json::to_vec(&bad_layer).unwrap()).is_err());
 
         let long_kick = WsServerFrame::Kicked { canvas: None, room: Some(room), reason: "x".repeat(MAX_WS_REASON_BYTES + 1) };
         assert!(WsServerFrame::decode(&serde_json::to_vec(&long_kick).unwrap()).is_err());

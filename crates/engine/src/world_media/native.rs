@@ -1065,6 +1065,7 @@ mod tests {
             brush: Some(Box::new(sb)),
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }
     }
 

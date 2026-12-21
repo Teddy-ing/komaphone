@@ -304,6 +304,7 @@ fn make_stroke(c: CanvasId, author: u128, id_num: u128) -> Stroke {
         width: 4.0,
         color: Srgba { rgba: [0.1, 0.2, 0.8, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -395,6 +396,7 @@ async fn ws_live_revision_push_presence_fanout_and_http_interoperability() {
         width: 5.0,
         color: Srgba { rgba: [0.2, 0.6, 0.9, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -405,6 +407,7 @@ async fn ws_live_revision_push_presence_fanout_and_http_interoperability() {
         camera: coordinates::home(c),
         preview: vec![[0.0, 0.0], [12.0, 15.0]],
         cursor: Some(coordinates::point(&RegionKey::default(), [12.0, 15.0]).unwrap()),
+        active_layer: 0,
         stroke: Some(style.clone()),
     })
     .await;
@@ -424,8 +427,13 @@ async fn ws_live_revision_push_presence_fanout_and_http_interoperability() {
     assert_eq!(http_peers.len(), 1);
     assert_eq!(http_peers[0].profile, owner(1));
 
-    world_rpc(&http, service.address, 3, Action::Presence { canvas: c, epoch: 1, camera: coordinates::home(c), preview: vec![], cursor: None, stroke: None })
-        .await;
+    world_rpc(
+        &http,
+        service.address,
+        3,
+        Action::Presence { canvas: c, epoch: 1, camera: coordinates::home(c), preview: vec![], cursor: None, active_layer: 0, stroke: None },
+    )
+    .await;
     let WsServerFrame::CanvasPresence { peers: after_http, .. } = ws2.recv_server_frame().await else {
         panic!("expected CanvasPresence from HTTP peer");
     };
@@ -690,6 +698,7 @@ async fn ws_enforces_per_profile_cap_and_drops_slow_presence_without_blocking_re
             camera: coordinates::home(c),
             preview: vec![],
             cursor: Some(coordinates::point(&RegionKey::default(), [i as f64, 0.0]).unwrap()),
+            active_layer: 0,
             stroke: None,
         })
         .await;
@@ -800,6 +809,7 @@ async fn ws_rejects_unsubscribed_presence_without_broadcasting_or_leaking_peers(
             camera: coordinates::home(c),
             preview: vec![],
             cursor: Some(coordinates::point(&RegionKey::default(), [5.0, 6.0]).unwrap()),
+            active_layer: 0,
             stroke: None,
         })
         .await;
@@ -824,6 +834,7 @@ async fn ws_rejects_unsubscribed_presence_without_broadcasting_or_leaking_peers(
             camera: coordinates::home(c),
             preview: vec![],
             cursor: Some(coordinates::point(&RegionKey::default(), [7.0, 8.0]).unwrap()),
+            active_layer: 0,
             stroke: None,
         })
         .await;

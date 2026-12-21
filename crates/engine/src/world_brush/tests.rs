@@ -214,6 +214,7 @@ fn optimized_rasterizer_matches_reference_exact_across_brushes_and_zooms() {
             brush: Some(Box::new(brush)),
             samples: with_samples.then(|| samples.clone()),
             layer: 0,
+            preserve_alpha: false,
         };
         let view = make_view(canvas, zoom, 0, [140.0, 60.0]);
         let mut work = 0u64;
@@ -284,6 +285,7 @@ fn custom_non_pow2_pattern_preserves_exact_native_period_past_65536() {
             brush: Some(Box::new(sb)),
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }
     };
 
@@ -336,6 +338,7 @@ fn live_brush_dirty_tile_cache_matches_full_raster_with_smoothing_tail() {
         brush: Some(Box::new(sb)),
         samples: Some(samples.clone()),
         layer: 0,
+        preserve_alpha: false,
     };
     let view = make_view(canvas, 1.0, 0, [140.0, 40.0]);
     let mut init = full_stroke.clone();
@@ -406,6 +409,7 @@ fn cp8_deep_zoom_uniform_equivalence_matches_dense_oracle() {
             brush: Some(Box::new(sb)),
             samples: Some(samples.clone()),
             layer: 0,
+            preserve_alpha: false,
         };
         let view = make_view(canvas, 1.0, depth, center_local);
         let mut work = 0u64;
@@ -454,6 +458,7 @@ fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition(
         brush: Some(Box::new(paint_sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let mut work = 0u64;
     let paint_raster = rasterize_world_stroke_in_tile(&paint_stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap().unwrap();
@@ -487,6 +492,7 @@ fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition(
         brush: Some(Box::new(erase_sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let mut live_tile_brush = LiveTileBrush::new(&erase_stroke, tile.lod).unwrap();
     live_tile_brush.prepare_tiles(&[tile]).unwrap();
@@ -543,6 +549,7 @@ fn dense_300px_stroke_at_81_45x_capture_and_deep_zoom_rake_succeed_while_hostile
         brush: Some(Box::new(sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let mut cam = coordinates::home(canvas);
     cam.zoom = 81.45;
@@ -572,6 +579,7 @@ fn dense_300px_stroke_at_81_45x_capture_and_deep_zoom_rake_succeed_while_hostile
         brush: Some(Box::new(rake_sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let deep_tile = photocraft_scene::spatial::TileKey::new(45, 0, 0).unwrap();
     let mut rake_work = 0u64;
@@ -594,6 +602,7 @@ fn dense_300px_stroke_at_81_45x_capture_and_deep_zoom_rake_succeed_while_hostile
         brush: Some(Box::new(hostile_sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let normal_view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
     let mut hostile_work = 0u64;
@@ -632,6 +641,7 @@ fn dense_sampled_tip_rake_ancestor_stroke_matches_oracle_within_tolerance() {
         brush: Some(Box::new(rake_sb)),
         samples: Some(samples),
         layer: 0,
+        preserve_alpha: false,
     };
 
     // Test at small physical screen radii (`r_phys = 6.0 px`, `2.4 px`, `0.9 px` -> all <= 8 px).
@@ -690,6 +700,7 @@ fn soft_round_core_zero_updates_min_cov_on_full_tile() {
         brush: Some(Box::new(sb.clone())),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let view = Viewport { camera: coordinates::home(canvas), width: 128, height: 128 };
     let xf = BrushTransform::new(&stroke, &sb, &view, 1.0).unwrap();
@@ -729,6 +740,7 @@ fn live_tile_brush_prepare_tiles_skips_untouched_tiles() {
         brush: Some(Box::new(sb)),
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let lod = 94u8;
     let near = photocraft_scene::spatial::TileKey::new(lod, 0, 0).unwrap();

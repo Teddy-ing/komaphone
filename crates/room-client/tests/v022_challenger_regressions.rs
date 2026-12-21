@@ -222,7 +222,15 @@ fn probe_2b_client_layer_lock_quarantine_no_retry_unlock_recovery_and_zero_op_pe
                 device: peer_dev,
                 sequence: 1,
                 authority_epoch: 1,
-                action: Edit::UpdateLayer { layer: 1, name: "Locked L2".into(), opacity: 1.0, locked: true, expected_revision: 0 },
+                action: Edit::UpdateLayer {
+                    layer: 1,
+                    name: "Locked L2".into(),
+                    opacity: 1.0,
+                    locked: true,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                    lock_alpha: false,
+                    expected_revision: 0,
+                },
             },
         })
         .unwrap();
@@ -239,6 +247,7 @@ fn probe_2b_client_layer_lock_quarantine_no_retry_unlock_recovery_and_zero_op_pe
         width: 4.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 1,
         brush: None,
         samples: None,
@@ -273,6 +282,7 @@ fn probe_2b_client_layer_lock_quarantine_no_retry_unlock_recovery_and_zero_op_pe
                     width: 4.0,
                     color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
                     erase: false,
+                    preserve_alpha: false,
                     layer: 1,
                     brush: None,
                     samples: None,
@@ -297,7 +307,15 @@ fn probe_2b_client_layer_lock_quarantine_no_retry_unlock_recovery_and_zero_op_pe
                 device: peer_dev,
                 sequence: 2,
                 authority_epoch: 1,
-                action: Edit::UpdateLayer { layer: 1, name: "Locked L2".into(), opacity: 1.0, locked: false, expected_revision: 1 },
+                action: Edit::UpdateLayer {
+                    layer: 1,
+                    name: "Locked L2".into(),
+                    opacity: 1.0,
+                    locked: false,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                    lock_alpha: false,
+                    expected_revision: 1,
+                },
             },
         })
         .unwrap();
@@ -316,6 +334,7 @@ fn probe_2b_client_layer_lock_quarantine_no_retry_unlock_recovery_and_zero_op_pe
         width: 4.0,
         color: Srgba { rgba: [0.0, 0.8, 0.2, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 1,
         brush: None,
         samples: None,

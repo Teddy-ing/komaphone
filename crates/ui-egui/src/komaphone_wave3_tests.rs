@@ -411,8 +411,10 @@ fn shared_canvas_clamped_peer_badge_and_offscreen_jump() {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }),
         expires_at_ms: u64::MAX,
+        active_layer: 0,
     }];
     let ctx = egui::Context::default();
     let size = Vec2::new(1280.0, 800.0);
@@ -650,6 +652,7 @@ mod wgpu_visuals {
             brush: Some(Box::new(sb)),
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }
     }
 
@@ -767,6 +770,7 @@ mod wgpu_visuals {
                             cursor: Some(near_top),
                             stroke: None,
                             expires_at_ms: u64::MAX,
+                            active_layer: 0,
                         },
                         Peer {
                             profile: bob,
@@ -776,6 +780,7 @@ mod wgpu_visuals {
                             cursor: Some(offscreen_pt),
                             stroke: None,
                             expires_at_ms: u64::MAX,
+                            active_layer: 0,
                         },
                     ];
                     session.worlds.active = Some(Canvas {

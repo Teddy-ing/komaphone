@@ -37,6 +37,10 @@ pub(crate) fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("Invalid canvas value: {0}")]
@@ -190,6 +194,10 @@ pub struct Stroke {
     /// canonical JSON hashes remain unchanged.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub layer: u8,
+    /// Frozen alpha-preservation flag stamped when drawn on an alpha-locked layer.
+    /// Omitted when `false` so legacy canonical JSON hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preserve_alpha: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -284,6 +292,9 @@ impl Stroke {
     fn validate_inner(&self, preview: bool) -> Result<()> {
         if usize::from(self.layer) >= LAYER_COUNT {
             return Err(Error::Invalid("stroke layer"));
+        }
+        if self.erase && self.preserve_alpha {
+            return Err(Error::Invalid("eraser stroke cannot preserve alpha"));
         }
         coordinates::region_span(self.anchor.depth)?;
         coordinates::point(&self.anchor, [0.0, 0.0])?;

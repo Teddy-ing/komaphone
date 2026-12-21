@@ -226,6 +226,7 @@ fn world_protocol_request_matrix_and_action_debug_secret_redaction() {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     let op = WorldOp { id: op_id, canvas, author: owner, device, sequence: 1, authority_epoch: 1, action: Edit::AddStroke { stroke } };
     let accepted = AcceptedOp { revision: 1, op: op.clone() };
@@ -238,8 +239,18 @@ fn world_protocol_request_matrix_and_action_debug_secret_redaction() {
     let actions = [
         Action::Create { canvas, name: "Studio".into() },
         Action::List { after: None, limit: 32 },
-        Action::Append { operation: op },
+        Action::Append { operation: op.clone() },
+        Action::AppendBatch { operations: vec![op] },
         Action::CheckpointMeta { canvas },
+        Action::Presence {
+            canvas,
+            epoch: 1,
+            camera: photocraft_scene::coordinates::home(canvas),
+            preview: vec![],
+            cursor: None,
+            stroke: None,
+            active_layer: 2,
+        },
         Action::Invite { canvas, id: op_id, recipient: owner, secret: secret.into(), expires_at_ms: 999_999 },
         Action::PreviewInvite { code_or_token: invite_code.into() },
         Action::Accept { canvas, id: op_id, secret: secret.into() },
@@ -267,4 +278,231 @@ fn world_protocol_request_matrix_and_action_debug_secret_redaction() {
         let req: Request = serde_json::from_slice(&raw).unwrap();
         assert_eq!(req.version, version);
     }
+}
+
+#[test]
+fn append_batch_bounds_validation() {
+    use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
+    use photocraft_scene::shared::{MediaId, StrokeProvenance};
+    use photocraft_scene::world_protocol::{MAX_APPEND_BATCH, Response};
+
+    let canvas = CanvasId::new(&hex32(101)).unwrap();
+    let other_canvas = CanvasId::new(&hex32(102)).unwrap();
+    let owner = OwnerId::new(&hex32(103)).unwrap();
+    let other_owner = OwnerId::new(&hex32(104)).unwrap();
+    let device = DeviceId::new(&hex32(105)).unwrap();
+    let other_device = DeviceId::new(&hex32(106)).unwrap();
+
+    let mk_stroke_op = |n: u64, seq: u64| {
+        let stroke = Stroke {
+            id: StrokeId::new(&hex32(1000 + u128::from(n))).unwrap(),
+            canvas,
+            owner,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: vec![[0.0, 0.0], [5.0, 5.0]],
+            width: 3.0,
+            color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            layer: 0,
+            preserve_alpha: false,
+        };
+        WorldOp {
+            id: OpId::new(&hex32(2000 + u128::from(n))).unwrap(),
+            canvas,
+            author: owner,
+            device,
+            sequence: seq,
+            authority_epoch: 1,
+            action: Edit::AddStroke { stroke },
+        }
+    };
+
+    // Valid batch of 1 and MAX_APPEND_BATCH consecutive ops round-trips & decodes.
+    for count in [1usize, MAX_APPEND_BATCH] {
+        let ops: Vec<WorldOp> = (0..count).map(|i| mk_stroke_op(i as u64 + 1, i as u64 + 1)).collect();
+        let req = Request { version: wire::VERSION, action: Action::AppendBatch { operations: ops.clone() } };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        let decoded = Request::decode(&encoded).unwrap();
+        assert!(matches!(decoded.action, Action::AppendBatch { ref operations } if operations.len() == count));
+        let dbg = format!("{:?}", decoded.action);
+        assert!(dbg.contains("AppendBatch"), "{dbg}");
+    }
+
+    // Response::AcceptedBatch round-trips with kind="accepted_batch".
+    let ev = AcceptedOp { revision: 1, op: mk_stroke_op(1, 1) };
+    let resp = Response::AcceptedBatch { events: vec![ev] };
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert!(resp_json.contains("\"kind\":\"accepted_batch\""), "{resp_json}");
+    let decoded_resp: Response = serde_json::from_str(&resp_json).unwrap();
+    assert!(matches!(decoded_resp, Response::AcceptedBatch { events } if events.len() == 1));
+
+    // Empty batch rejected.
+    let empty_req = serde_json::to_vec(&Request { version: wire::VERSION, action: Action::AppendBatch { operations: vec![] } }).unwrap();
+    assert!(Request::decode(&empty_req).is_err());
+
+    // Batch exceeding MAX_APPEND_BATCH rejected.
+    let too_many: Vec<WorldOp> = (0..=MAX_APPEND_BATCH).map(|i| mk_stroke_op(i as u64 + 1, i as u64 + 1)).collect();
+    let over_req = serde_json::to_vec(&Request { version: wire::VERSION, action: Action::AppendBatch { operations: too_many } }).unwrap();
+    assert!(Request::decode(&over_req).is_err());
+
+    // Non-uniform canvas / author / device / authority_epoch rejected.
+    let mut bad_canvas = vec![mk_stroke_op(1, 1), mk_stroke_op(2, 2)];
+    bad_canvas[1].canvas = other_canvas;
+    assert!(wire::validate_append_batch(&bad_canvas).is_err());
+
+    let mut bad_author = vec![mk_stroke_op(1, 1), mk_stroke_op(2, 2)];
+    bad_author[1].author = other_owner;
+    assert!(wire::validate_append_batch(&bad_author).is_err());
+
+    let mut bad_device = vec![mk_stroke_op(1, 1), mk_stroke_op(2, 2)];
+    bad_device[1].device = other_device;
+    assert!(wire::validate_append_batch(&bad_device).is_err());
+
+    let mut bad_epoch = vec![mk_stroke_op(1, 1), mk_stroke_op(2, 2)];
+    bad_epoch[1].authority_epoch = 2;
+    assert!(wire::validate_append_batch(&bad_epoch).is_err());
+
+    // Non-consecutive sequences rejected (gap, duplicate, reversed).
+    assert!(wire::validate_append_batch(&[mk_stroke_op(1, 1), mk_stroke_op(2, 3)]).is_err());
+    assert!(wire::validate_append_batch(&[mk_stroke_op(1, 1), mk_stroke_op(2, 1)]).is_err());
+    assert!(wire::validate_append_batch(&[mk_stroke_op(1, 2), mk_stroke_op(2, 1)]).is_err());
+
+    // Duplicate OpId rejected.
+    let mut dup_id = vec![mk_stroke_op(1, 1), mk_stroke_op(2, 2)];
+    dup_id[1].id = dup_id[0].id;
+    assert!(wire::validate_append_batch(&dup_id).is_err());
+
+    // PlaceMedia & CopyStroke rejected inside AppendBatch.
+    let media_op = WorldOp {
+        id: OpId::new(&hex32(3001)).unwrap(),
+        canvas,
+        author: owner,
+        device,
+        sequence: 1,
+        authority_epoch: 1,
+        action: Edit::PlaceMedia {
+            media: Box::new(MediaPlacement {
+                id: MediaId::new(&hex32(3002)).unwrap(),
+                canvas,
+                owner,
+                layer: 0,
+                anchor: RegionKey::default(),
+                offset: [0.0, 0.0],
+                width: 10.0,
+                height: 10.0,
+                frames: vec![MediaFrame { hash: AssetHash::new(&hex64(0x11)).unwrap(), byte_len: 128, width: 10, height: 10, duration_ms: 100 }],
+                looping: false,
+                provenance: Provenance {
+                    source: MediaSource::Canvas { canvas: other_canvas, media: MediaId::new(&hex32(3003)).unwrap() },
+                    source_revision: 1,
+                    artifact_hash: AssetHash::new(&hex64(0x22)).unwrap(),
+                    authors: vec![Credit { profile: owner, label: "Artist".into() }],
+                },
+                preserve_alpha: false,
+            }),
+        },
+    };
+    assert!(wire::validate_append_batch(&[media_op]).is_err());
+
+    let copy_op = WorldOp {
+        id: OpId::new(&hex32(3004)).unwrap(),
+        canvas,
+        author: owner,
+        device,
+        sequence: 1,
+        authority_epoch: 1,
+        action: Edit::CopyStroke {
+            stroke: match mk_stroke_op(10, 1).action {
+                Edit::AddStroke { stroke } => stroke,
+                _ => unreachable!(),
+            },
+            provenance: Box::new(StrokeProvenance {
+                canvas: other_canvas,
+                stroke: StrokeId::new(&hex32(3005)).unwrap(),
+                source_revision: 1,
+                artifact_hash: AssetHash::new(&hex64(0x33)).unwrap(),
+                author: Credit { profile: owner, label: "Artist".into() },
+                offset: [0.0, 0.0],
+                scale: 1.0,
+            }),
+        },
+    };
+    assert!(wire::validate_append_batch(&[copy_op]).is_err());
+
+    // Invalid op inside batch (erase && preserve_alpha) rejected.
+    let mut invalid_op = mk_stroke_op(20, 1);
+    if let Edit::AddStroke { stroke } = &mut invalid_op.action {
+        stroke.erase = true;
+        stroke.preserve_alpha = true;
+    }
+    assert!(wire::validate_append_batch(&[invalid_op]).is_err());
+}
+
+#[test]
+fn presence_active_layer_bounds_validation() {
+    use photocraft_scene::world_protocol::{Peer, WsClientFrame, WsServerFrame};
+
+    let canvas = CanvasId::new(&hex32(101)).unwrap();
+    let owner = OwnerId::new(&hex32(103)).unwrap();
+    let device = DeviceId::new(&hex32(105)).unwrap();
+
+    // Presence active_layer: 0 omitted, 0..=7 accepted, >= 8 rejected across HTTP and WS.
+    let cam = photocraft_scene::coordinates::home(canvas);
+    let pres0 = Action::Presence { canvas, epoch: 1, camera: cam.clone(), preview: vec![], cursor: None, stroke: None, active_layer: 0 };
+    assert!(!serde_json::to_string(&pres0).unwrap().contains("active_layer"));
+    let req_ok = Request {
+        version: wire::VERSION,
+        action: Action::Presence { canvas, epoch: 1, camera: cam.clone(), preview: vec![], cursor: None, stroke: None, active_layer: 7 },
+    };
+    assert!(Request::decode(&serde_json::to_vec(&req_ok).unwrap()).is_ok());
+
+    let req_bad = Request {
+        version: wire::VERSION,
+        action: Action::Presence { canvas, epoch: 1, camera: cam.clone(), preview: vec![], cursor: None, stroke: None, active_layer: 8 },
+    };
+    assert!(Request::decode(&serde_json::to_vec(&req_bad).unwrap()).is_err());
+
+    let upd_bad = Request {
+        version: wire::VERSION,
+        action: Action::PresenceUpdate {
+            canvas,
+            epoch: 1,
+            stream: OpId::new(&hex32(4001)).unwrap(),
+            serial: 1,
+            camera: cam.clone(),
+            preview: vec![],
+            cursor: None,
+            stroke: None,
+            active_layer: 8,
+        },
+    };
+    assert!(Request::decode(&serde_json::to_vec(&upd_bad).unwrap()).is_err());
+
+    let ws_bad = WsClientFrame::Presence { canvas, epoch: 1, camera: cam.clone(), preview: vec![], cursor: None, stroke: None, active_layer: 8 };
+    assert!(WsClientFrame::decode(&serde_json::to_vec(&ws_bad).unwrap()).is_err());
+
+    let server_bad = WsServerFrame::CanvasPresence {
+        canvas,
+        peers: vec![Peer { profile: owner, device, camera: cam.clone(), preview: vec![], cursor: None, stroke: None, expires_at_ms: 1000, active_layer: 8 }],
+    };
+    assert!(WsServerFrame::decode(&serde_json::to_vec(&server_bad).unwrap()).is_err());
+
+    // PreviewStyle with erase && preserve_alpha rejected in presence validation.
+    let bad_style = PreviewStyle {
+        id: StrokeId::new(&hex32(4002)).unwrap(),
+        anchor: RegionKey::default(),
+        width: 4.0,
+        color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+        erase: true,
+        brush: None,
+        samples: None,
+        layer: 0,
+        preserve_alpha: true,
+    };
+    let ws_bad_style =
+        WsClientFrame::Presence { canvas, epoch: 1, camera: cam, preview: vec![[0.0, 0.0]], cursor: None, stroke: Some(bad_style), active_layer: 0 };
+    assert!(WsClientFrame::decode(&serde_json::to_vec(&ws_bad_style).unwrap()).is_err());
 }

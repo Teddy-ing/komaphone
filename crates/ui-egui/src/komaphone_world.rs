@@ -2046,6 +2046,7 @@ mod tests {
                 cursor: None,
                 stroke: None,
                 expires_at_ms: 1_900_000_000_000,
+                active_layer: 0,
             });
         }
         app.session.worlds.people.sort_by_key(|p| p.profile);

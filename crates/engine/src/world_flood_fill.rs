@@ -520,6 +520,7 @@ pub fn build_fill_patch(
         pixel_w,
         pixel_h,
         kind: PatchKind::Fill { color, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
+        preserve_alpha: false,
     };
     patch.validate().map_err(other)?;
     Ok((patch, vec![(mask_hash, mask_png)]))

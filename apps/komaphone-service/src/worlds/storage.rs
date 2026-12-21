@@ -413,6 +413,17 @@ pub(super) fn insert_world(db: &Connection, world: &WorldState) -> Result<()> {
     Ok(())
 }
 
+/// Shared layer write-lock validation symmetric with `WorldState::apply`:
+/// - Full `layer.locked` blocks all writes (`Error::LayerLocked`).
+/// - `layer.lock_alpha` requires `preserve_alpha == true` and `!erase` (`Error::LayerAlphaLocked`).
+pub(super) fn validate_layer_write_locks(state: &patch::LayersStateRow, layer: u8, preserve_alpha: bool, erase: bool) -> Result<()> {
+    photocraft_scene::shared::validate_layer_write_locks(&state.layers, layer, preserve_alpha, erase).map_err(|err| match err {
+        photocraft_scene::shared::Error::LayerLocked => Error::LayerLocked,
+        photocraft_scene::shared::Error::LayerAlphaLocked => Error::LayerAlphaLocked,
+        _ => Error::Invalid("layer index"),
+    })
+}
+
 /// O(1) indexed authorized append on `world_schema >= 6`.
 /// Preserves exact authorization, device-sequence, limit, and metadata CAS rules of `WorldState::apply`.
 pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms: u64) -> Result<Response> {
@@ -469,9 +480,7 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             if exists {
                 return Err(Domain::Conflict.into());
             }
-            if layer_locked(media.layer, &layers_state)? {
-                return Err(Error::LayerLocked);
-            }
+            validate_layer_write_locks(&layers_state, media.layer, media.preserve_alpha, false)?;
             if meta.media_count >= meta.limits.max_media as u64
                 || meta.media_frame_count.saturating_add(media.frames.len() as u64) > meta.limits.max_media_frames as u64
             {
@@ -505,9 +514,7 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             if exists {
                 return Err(Domain::Conflict.into());
             }
-            if layer_locked(stroke.layer, &layers_state)? {
-                return Err(Error::LayerLocked);
-            }
+            validate_layer_write_locks(&layers_state, stroke.layer, stroke.preserve_alpha, stroke.erase)?;
             if meta.stroke_count >= meta.limits.max_strokes as u64
                 || meta.point_count.saturating_add(stroke.points.len() as u64) > meta.limits.max_points as u64
             {
@@ -541,9 +548,7 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             if exists {
                 return Err(Domain::Conflict.into());
             }
-            if layer_locked(item.layer, &layers_state)? {
-                return Err(Error::LayerLocked);
-            }
+            validate_layer_write_locks(&layers_state, item.layer, item.preserve_alpha, false)?;
             if layers_state.patch_count >= meta.limits.max_patches as u64 {
                 return Err(Domain::Limit("canvas operation/history capacity; retain local work").into());
             }
@@ -622,11 +627,9 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
     let new_chain = chain_hash_step(&meta.chain_hash, next_rev, &ev_hash);
 
     // Apply O(1) index updates.
+    meta.schema_ver = meta.schema_ver.max(operation.required_schema());
     match &operation.action {
         Edit::PlaceMedia { media } => {
-            if media.layer != 0 {
-                meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
-            }
             meta.media_count = meta.media_count.saturating_add(1);
             meta.media_frame_count = meta.media_frame_count.saturating_add(media.frames.len() as u64);
             db.execute(
@@ -650,12 +653,6 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             )?;
         }
         Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
-            if stroke.uses_brush_v2() {
-                meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_BRUSH);
-            }
-            if stroke.layer != 0 {
-                meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
-            }
             meta.stroke_count = meta.stroke_count.saturating_add(1);
             meta.point_count = meta.point_count.saturating_add(stroke.points.len() as u64);
             db.execute(
@@ -679,7 +676,6 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
             )?;
         }
         Edit::AddPatch { patch: item } => {
-            meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
             layers_state.patch_count = layers_state.patch_count.saturating_add(1);
             layers_state_dirty = true;
             db.execute(
@@ -701,18 +697,16 @@ pub(super) fn append_authorized_v6(db: &Connection, operation: &WorldOp, now_ms:
                 params![operation.canvas.as_str(), patch_id.as_str(), i64::from(*visible), sql_int(next_rev)?],
             )?;
         }
-        Edit::UpdateLayer { layer, name, opacity, locked, .. } => {
+        Edit::UpdateLayer { layer, name, opacity, locked, blend_mode, lock_alpha, .. } => {
             let slot = layers_state.layers.get_mut(usize::from(*layer)).ok_or(Error::Invalid("layer index"))?;
-            *slot = WorldLayer { id: *layer, name: name.clone(), opacity: *opacity, locked: *locked };
+            *slot = WorldLayer { id: *layer, name: name.clone(), opacity: *opacity, locked: *locked, blend_mode: *blend_mode, lock_alpha: *lock_alpha };
             layers_state.layers_revision = next_rev;
             layers_state_dirty = true;
-            meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
         }
         Edit::ReorderLayers { order, .. } => {
             layers_state.layer_order = *order;
             layers_state.layers_revision = next_rev;
             layers_state_dirty = true;
-            meta.schema_ver = meta.schema_ver.max(SHARED_SCHEMA_CREATIVE);
         }
         Edit::Rename { name, .. } => {
             meta.name = name.clone();

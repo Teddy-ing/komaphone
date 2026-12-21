@@ -143,6 +143,7 @@ fn google_only_stroke_copy_preserves_attribution_without_legacy_identity() {
         layer: 0,
         brush: None,
         samples: None,
+        preserve_alpha: false,
     };
     let mut operation = WorldOp {
         id: OpId::new(&format!("{:032x}", 1)).unwrap(),

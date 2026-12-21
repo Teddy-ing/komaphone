@@ -79,6 +79,7 @@ fn brush_stroke_60pt(c: CanvasId, author_idx: u128, seq: u64) -> Stroke {
         width: 14.0,
         color: Srgba { rgba: [0.15 * (author_idx as f32 % 6.0), 0.4, 0.75, 0.7] },
         erase: seq.is_multiple_of(19),
+        preserve_alpha: false,
         layer: 0,
         brush: Some(Box::new(StrokeBrush { authored_size: 14.0, hardness: 0.4, opacity: 0.7, flow: 0.5, seed: seq, ..Default::default() })),
         samples: Some(samples),

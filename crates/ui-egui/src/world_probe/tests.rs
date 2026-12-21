@@ -85,6 +85,7 @@ fn stroke() -> SharedStroke {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         },
         device: DeviceId::new("66666666666666666666666666666666").unwrap(),
         provenance: None,

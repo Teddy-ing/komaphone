@@ -62,6 +62,7 @@ fn make_layer_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -1405,7 +1406,21 @@ mod visual_captures {
                 let mut op_seq = 1u128;
                 for (layer, name, opacity, locked) in custom {
                     let exp = world.layers_revision;
-                    apply_op(&mut world, op_seq, me, dev, Edit::UpdateLayer { layer, name: name.into(), opacity, locked, expected_revision: exp });
+                    apply_op(
+                        &mut world,
+                        op_seq,
+                        me,
+                        dev,
+                        Edit::UpdateLayer {
+                            layer,
+                            name: name.into(),
+                            opacity,
+                            locked,
+                            blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                            lock_alpha: false,
+                            expected_revision: exp,
+                        },
+                    );
                     op_seq += 1;
                 }
                 // Reorder: place Lineart (3) above Highlights (4).
@@ -1428,7 +1443,15 @@ mod visual_captures {
                     op_seq,
                     me,
                     dev,
-                    Edit::UpdateLayer { layer: 0, name: "Background Sky".into(), opacity: 1.0, locked: true, expected_revision: exp },
+                    Edit::UpdateLayer {
+                        layer: 0,
+                        name: "Background Sky".into(),
+                        opacity: 1.0,
+                        locked: true,
+                        blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                        lock_alpha: false,
+                        expected_revision: exp,
+                    },
                 );
                 op_seq += 1;
                 // Layer 1 (Color Wash): emerald hill + per-layer eraser notch (leaves sky intact!).

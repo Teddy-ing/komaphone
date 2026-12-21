@@ -26,6 +26,7 @@ fn add(world: &mut WorldState, writer: u32, author: u32, id: u32) {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     apply(world, writer, author, Edit::AddStroke { stroke });
 }

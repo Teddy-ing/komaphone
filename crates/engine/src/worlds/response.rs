@@ -233,7 +233,7 @@ mod tests {
         let canvas = photocraft_scene::CanvasId::new("11111111111111111111111111111111").unwrap();
         let other = photocraft_scene::CanvasId::new("22222222222222222222222222222222").unwrap();
         let camera = photocraft_scene::coordinates::home(canvas);
-        let request = wire::Action::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![], cursor: None, stroke: None };
+        let request = wire::Action::Presence { canvas, epoch: 1, camera: camera.clone(), preview: vec![], cursor: None, stroke: None, active_layer: 0 };
         let peer = wire::Peer {
             profile: photocraft_scene::OwnerId::new("33333333333333333333333333333333").unwrap(),
             device: photocraft_scene::shared::DeviceId::new("44444444444444444444444444444444").unwrap(),
@@ -242,6 +242,7 @@ mod tests {
             cursor: None,
             stroke: None,
             expires_at_ms: 2000,
+            active_layer: 0,
         };
         let mut session = Session::new();
         session.worlds.selected = Some(canvas);

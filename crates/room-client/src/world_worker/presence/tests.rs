@@ -26,7 +26,9 @@ fn sample(canvas: CanvasId, x: f64) -> Action {
             layer: 0,
             brush: None,
             samples: None,
+            preserve_alpha: false,
         }),
+        active_layer: 0,
     }
 }
 fn ready(state: &mut Coordinator, senders: &[SyncSender<Job>], receivers: &[Receiver<Job>], now: Instant) {
@@ -222,6 +224,7 @@ fn all_presence_slots_held_do_not_block_local_durability_and_commit_retains_queu
         layer: style.layer,
         brush: style.brush,
         samples: style.samples,
+        preserve_alpha: style.preserve_alpha,
     };
     let start = Instant::now();
     state.command(5, Command::Edit { canvas, action: Edit::AddStroke { stroke: stroke.clone() } }).unwrap();
@@ -352,6 +355,7 @@ fn ws_presence_enforces_cadence_and_broadcasts_sequence_zero() {
         cursor: None,
         stroke: None,
         expires_at_ms: 5000,
+        active_layer: 0,
     };
     state.outbound.clear();
     state.ws_presence_received(canvas, vec![peer]);

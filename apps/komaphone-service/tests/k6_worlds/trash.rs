@@ -32,6 +32,7 @@ fn deletion_revokes_all_surface_access_and_restores_exact_history_at_fresh_epoch
         camera: coordinates::home(canvas(100)),
         preview: vec![],
         cursor: Some(Default::default()),
+        active_layer: 0,
         stroke: None,
     };
     call(&mut store, 2, presence.clone());

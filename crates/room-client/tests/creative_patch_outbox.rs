@@ -260,6 +260,7 @@ fn offline_patch_outbox_survives_restart_uploads_in_chunks_and_peer_fetches_blob
         canvas,
         owner: owner_a,
         layer: 3,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [5.0, 10.0],
         width: 128.0,
@@ -325,7 +326,20 @@ fn offline_patch_outbox_survives_restart_uploads_in_chunks_and_peer_fetches_blob
     }
 
     // Also test layer update, reorder, and patch visibility via WorldWorker convenience methods!
-    worker_a2.update_layer(canvas, 3, "Paint".into(), 0.8, false, 0).unwrap();
+    worker_a2
+        .update_layer(
+            canvas,
+            photocraft_scene::shared::WorldLayer {
+                id: 3,
+                name: "Paint".into(),
+                opacity: 0.8,
+                locked: false,
+                blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                lock_alpha: false,
+            },
+            0,
+        )
+        .unwrap();
     wait_for(
         &worker_a2,
         Duration::from_secs(5),
@@ -484,7 +498,15 @@ fn layer_locked_quarantines_without_infinite_retry_and_enforces_local_lock_after
                 device: peer_device,
                 sequence: 1,
                 authority_epoch: 1,
-                action: Edit::UpdateLayer { layer: 2, name: "Locked Layer".into(), opacity: 1.0, locked: true, expected_revision: 0 },
+                action: Edit::UpdateLayer {
+                    layer: 2,
+                    name: "Locked Layer".into(),
+                    opacity: 1.0,
+                    locked: true,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                    lock_alpha: false,
+                    expected_revision: 0,
+                },
             },
         })
         .unwrap();
@@ -501,6 +523,7 @@ fn layer_locked_quarantines_without_infinite_retry_and_enforces_local_lock_after
         width: 4.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 2,
         brush: None,
         samples: None,

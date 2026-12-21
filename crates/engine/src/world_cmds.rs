@@ -203,6 +203,8 @@ struct Draw {
     samples: Option<Vec<photocraft_scene::brush::StrokeSample>>,
     #[serde(default)]
     layer: Option<u8>,
+    #[serde(default)]
+    preserve_alpha: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +213,8 @@ struct Presence {
     preview: Vec<[f64; 2]>,
     cursor: Option<photocraft_scene::Point>,
     stroke: Option<wire::PreviewStyle>,
+    #[serde(default)]
+    active_layer: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -385,7 +389,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.stroke",
             "Draw on shared canvas",
-            r#"{"canvas":id,"id":stroke_id?,"anchor":region,"points":[[x,y]],"width":diameter,"color":{"rgba":[r,g,b,a]},"erase":false,"brush":stroke_brush?,"samples":[stroke_sample]?,"layer":integer?}"#,
+            r#"{"canvas":id,"id":stroke_id?,"anchor":region,"points":[[x,y]],"width":diameter,"color":{"rgba":[r,g,b,a]},"erase":false,"brush":stroke_brush?,"samples":[stroke_sample]?,"layer":integer?,"preserve_alpha":bool?}"#,
             opened,
             |s, p| {
                 if p.get("points").and_then(Value::as_array).is_none_or(|p| p.is_empty() || p.len() > photocraft_scene::MAX_POINTS) {
@@ -395,6 +399,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 same(s, p.canvas)?;
                 let layer = p.layer.unwrap_or(active(s)?.viewer.active_layer);
                 check_layer_writable(s, layer)?;
+                let lock_alpha = active(s)?.display.layers.get(usize::from(layer)).is_some_and(|meta| meta.lock_alpha);
+                let preserve_alpha = if lock_alpha {
+                    if p.erase {
+                        return Err(error("Transparent pixels are locked on this layer — unlock Alpha Lock to erase"));
+                    }
+                    if p.preserve_alpha == Some(false) {
+                        return Err(error("Transparent pixels are locked on this layer"));
+                    }
+                    true
+                } else {
+                    p.preserve_alpha.unwrap_or(false)
+                };
                 let stroke = Stroke {
                     id: match p.id {
                         Some(id) => id,
@@ -411,6 +427,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     brush: p.brush,
                     samples: p.samples,
                     layer,
+                    preserve_alpha,
                 };
                 stroke.validate().map_err(error)?;
                 if let Some(brush) = stroke.brush.as_deref() {
@@ -430,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec(
             "komaphone.world.presence",
             "Publish my transient canvas presence",
-            r#"{"camera":camera,"preview":[[x,y]],"cursor":point?,"stroke":preview_style?}"#,
+            r#"{"camera":camera,"preview":[[x,y]],"cursor":point?,"stroke":preview_style?,"active_layer":integer(0..7)?}"#,
             opened,
             |s, p| {
                 if p.get("preview").and_then(Value::as_array).is_none_or(|a| a.len() > wire::MAX_PREVIEW_POINTS) {
@@ -438,6 +455,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let p: Presence = parse(p)?;
                 same(s, p.camera.canvas)?;
+                let active_layer = p.active_layer.unwrap_or(active(s)?.viewer.active_layer);
+                if usize::from(active_layer) >= photocraft_scene::LAYER_COUNT {
+                    return Err(error("Presence active layer must be between 0 and 7"));
+                }
                 photocraft_scene::coordinates::validate_camera(&p.camera).map_err(error)?;
                 if p.preview.iter().flatten().any(|n| !n.is_finite() || n.abs() > 8192.) {
                     return Err(error("Invalid presence sample"));
@@ -465,6 +486,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         brush: style.brush.clone(),
                         samples,
                         layer: style.layer,
+                        preserve_alpha: style.preserve_alpha,
                     };
                     stroke.validate_preview().map_err(error)?;
                     if let Some(brush) = style.brush.as_deref() {
@@ -480,6 +502,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         preview: p.preview,
                         cursor: p.cursor,
                         stroke: p.stroke,
+                        active_layer,
                     },
                 )
             },

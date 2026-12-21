@@ -1,6 +1,6 @@
 //! Schema 8 creative-suite integration tests:
 //! - Automatic Schema 7 -> 8 pre-migration backup (`.before-schema8-*.sqlite3`) & zero data loss
-//! - Wire protocol v7 enforcement (HTTP 426 on v6 `/v1/canvas`, party v3 untouched)
+//! - Wire protocol v8 enforcement (HTTP 426 on older `/v1/canvas`, party v4 untouched)
 //! - Multi-chunk `UploadPatchChunk` (idempotent retry, PNG/dimension/color-type validation, cross-canvas isolation)
 //! - `AddPatch` (Blend + Fill), `SetPatchVisible`, `FetchMedia` patch blob authorization, WS revision broadcast
 //! - Locked-layer enforcement (`409 layer_locked`) across all 7 write/visibility actions, `UpdateLayer` & `ReorderLayers` CAS
@@ -81,6 +81,7 @@ fn make_stroke(c: CanvasId, author: u128, id_num: u128, layer: u8) -> Stroke {
         width: 4.0,
         color: Srgba { rgba: [0.2, 0.4, 0.8, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer,
         brush: None,
         samples: None,
@@ -522,6 +523,7 @@ async fn wire_v6_returns_http_426_patch_upload_isolation_locks_and_archive_round
         canvas: target_canvas,
         owner: owner(1),
         layer,
+        preserve_alpha: false,
         anchor: RegionKey::default(),
         offset: [10.0, 20.0],
         width: 128.0,
@@ -698,7 +700,15 @@ async fn wire_v6_returns_http_426_patch_upload_isolation_locks_and_archive_round
         device: device(1),
         sequence: 4,
         authority_epoch: 1,
-        action: Edit::UpdateLayer { layer: 2, name: "Ink Layer".into(), opacity: 0.75, locked: true, expected_revision: 0 },
+        action: Edit::UpdateLayer {
+            layer: 2,
+            name: "Ink Layer".into(),
+            opacity: 0.75,
+            locked: true,
+            blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: 0,
+        },
     };
     let Response::Accepted { event: lock_ev } = world_ok(&client, service.address, 1, Action::Append { operation: lock_op }).await else {
         panic!("expected accepted lock");
@@ -719,7 +729,15 @@ async fn wire_v6_returns_http_426_patch_upload_isolation_locks_and_archive_round
                 device: device(1),
                 sequence: 5,
                 authority_epoch: 1,
-                action: Edit::UpdateLayer { layer: 2, name: "Stale".into(), opacity: 1.0, locked: false, expected_revision: 0 },
+                action: Edit::UpdateLayer {
+                    layer: 2,
+                    name: "Stale".into(),
+                    opacity: 1.0,
+                    locked: false,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                    lock_alpha: false,
+                    expected_revision: 0,
+                },
             },
         },
     )
@@ -800,7 +818,15 @@ async fn wire_v6_returns_http_426_patch_upload_isolation_locks_and_archive_round
                 device: device(2),
                 sequence: 1,
                 authority_epoch: 1,
-                action: Edit::UpdateLayer { layer: 2, name: "Ink Layer".into(), opacity: 0.75, locked: false, expected_revision: layers_rev },
+                action: Edit::UpdateLayer {
+                    layer: 2,
+                    name: "Ink Layer".into(),
+                    opacity: 0.75,
+                    locked: false,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Normal,
+                    lock_alpha: false,
+                    expected_revision: layers_rev,
+                },
             },
         },
     )
@@ -969,4 +995,164 @@ async fn wire_v6_returns_http_426_patch_upload_isolation_locks_and_archive_round
     // 7. Shut down and reopen Store -> full Schema 8 startup verification succeeds!
     tokio::time::timeout(Duration::from_secs(5), service.shutdown()).await.unwrap().unwrap();
     let _verified = Store::open(&db_path, StoreOptions::default(), now_ms + 1_000).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_update_layer_blend_mode_and_lock_alpha_enforcement() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alpha_lock.sqlite3");
+    let now_ms = 1_700_000_000_000_u64;
+    {
+        let mut store = Store::open(&db_path, StoreOptions::default(), now_ms).unwrap();
+        pair(&mut store, 1, "Alice");
+    }
+    let service = server::spawn("127.0.0.1:0".parse().unwrap(), &db_path, StoreOptions::default()).await.unwrap();
+    let client = reqwest::Client::new();
+    let ca = canvas(41);
+    world_ok(&client, service.address, 1, Action::Create { canvas: ca, name: "Alpha Lock".into() }).await;
+
+    // Seed an unlocked stroke on layer 3 first, then enable Multiply + lock_alpha on layer 3.
+    let base_stroke = make_stroke(ca, 1, 901_001, 3);
+    world_ok(
+        &client,
+        service.address,
+        1,
+        Action::Append {
+            operation: WorldOp {
+                id: OpId::new(&hex(901_001)).unwrap(),
+                canvas: ca,
+                author: owner(1),
+                device: device(1),
+                sequence: 1,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: base_stroke.clone() },
+            },
+        },
+    )
+    .await;
+    world_ok(
+        &client,
+        service.address,
+        1,
+        Action::Append {
+            operation: WorldOp {
+                id: OpId::new(&hex(901_002)).unwrap(),
+                canvas: ca,
+                author: owner(1),
+                device: device(1),
+                sequence: 2,
+                authority_epoch: 1,
+                action: Edit::UpdateLayer {
+                    layer: 3,
+                    name: "Shading".into(),
+                    opacity: 0.75,
+                    locked: false,
+                    blend_mode: photocraft_scene::shared::LayerBlendMode::Multiply,
+                    lock_alpha: true,
+                    expected_revision: 0,
+                },
+            },
+        },
+    )
+    .await;
+
+    // Non-preserve_alpha stroke on alpha-locked layer 3 -> HTTP 409 layer_locked.
+    let (st_plain, body_plain) = world_raw(
+        &client,
+        service.address,
+        1,
+        VERSION,
+        Action::Append {
+            operation: WorldOp {
+                id: OpId::new(&hex(901_003)).unwrap(),
+                canvas: ca,
+                author: owner(1),
+                device: device(1),
+                sequence: 3,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: make_stroke(ca, 1, 901_003, 3) },
+            },
+        },
+    )
+    .await;
+    assert_eq!(st_plain, StatusCode::CONFLICT);
+    assert_eq!(body_plain["code"], "layer_locked");
+
+    // Eraser stroke on alpha-locked layer 3 -> HTTP 409 layer_locked.
+    let mut eraser = make_stroke(ca, 1, 901_004, 3);
+    eraser.erase = true;
+    let (st_er, body_er) = world_raw(
+        &client,
+        service.address,
+        1,
+        VERSION,
+        Action::Append {
+            operation: WorldOp {
+                id: OpId::new(&hex(901_004)).unwrap(),
+                canvas: ca,
+                author: owner(1),
+                device: device(1),
+                sequence: 3,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: eraser },
+            },
+        },
+    )
+    .await;
+    assert_eq!(st_er, StatusCode::CONFLICT);
+    assert_eq!(body_er["code"], "layer_locked");
+
+    // preserve_alpha=true stroke succeeds, AND SetStrokeVisible still succeeds when only lock_alpha is set!
+    let mut alpha_stroke = make_stroke(ca, 1, 901_005, 3);
+    alpha_stroke.preserve_alpha = true;
+    world_ok(
+        &client,
+        service.address,
+        1,
+        Action::Append {
+            operation: WorldOp {
+                id: OpId::new(&hex(901_005)).unwrap(),
+                canvas: ca,
+                author: owner(1),
+                device: device(1),
+                sequence: 3,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: alpha_stroke },
+            },
+        },
+    )
+    .await;
+    world_ok(
+        &client,
+        service.address,
+        1,
+        Action::Append {
+            operation: WorldOp {
+                id: OpId::new(&hex(901_006)).unwrap(),
+                canvas: ca,
+                author: owner(1),
+                device: device(1),
+                sequence: 4,
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: base_stroke.id, visible: false },
+            },
+        },
+    )
+    .await;
+
+    // Replay from Events & reopen Store -> blend_mode + lock_alpha + preserve_alpha survive cleanly!
+    let Response::Events { events, .. } = world_ok(&client, service.address, 1, Action::Events { canvas: ca, after: 0, through: None, limit: 64 }).await else {
+        panic!("expected events");
+    };
+    let mut replayed = WorldState::new(ca, owner(1), "Alpha Lock".into()).unwrap();
+    for ev in &events {
+        replayed.apply(ev).unwrap();
+    }
+    assert_eq!(replayed.schema, SHARED_SCHEMA_CREATIVE);
+    assert_eq!(replayed.layers[3].blend_mode, photocraft_scene::shared::LayerBlendMode::Multiply);
+    assert!(replayed.layers[3].lock_alpha);
+    assert!(!replayed.layers[3].locked);
+
+    tokio::time::timeout(Duration::from_secs(5), service.shutdown()).await.unwrap().unwrap();
+    let _verified = Store::open(&db_path, StoreOptions::default(), now_ms + 2_000).unwrap();
 }

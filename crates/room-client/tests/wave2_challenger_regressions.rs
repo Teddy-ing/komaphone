@@ -458,6 +458,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
                             camera: coordinates::home(c),
                             preview: vec![],
                             cursor: Some(Point { x: Wide(55), y: Wide(66) }),
+                            active_layer: 0,
                             stroke: None,
                             expires_at_ms: 999_999,
                         }],
@@ -513,6 +514,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
         width: 3.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,
@@ -543,6 +545,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
                         width: 2.0,
                         color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
                         erase: false,
+                        preserve_alpha: false,
                         layer: 0,
                         brush: None,
                         samples: None,
@@ -555,7 +558,9 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
     wait_for(&|ev| matches!(ev, Event::State { canonical, .. } if canonical.revision == 2));
 
     // HTTP fallback presence works while WS is down.
-    worker.presence(Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, stroke: None }).unwrap();
+    worker
+        .presence(Action::Presence { canvas, epoch: 1, camera: coordinates::home(canvas), preview: vec![], cursor: None, active_layer: 0, stroke: None })
+        .unwrap();
     wait_for(&|ev| matches!(ev, Event::Response { response: Response::Peers { peers }, .. } if peers.len() == 1 && peers[0].profile == peer_owner));
 
     // Phase 2: Reconnect WS.
@@ -582,6 +587,7 @@ fn probe_world_worker_commits_edits_and_receives_events_across_repeated_ws_drops
         width: 3.0,
         color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
         erase: false,
+        preserve_alpha: false,
         layer: 0,
         brush: None,
         samples: None,

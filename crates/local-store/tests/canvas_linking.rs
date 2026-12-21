@@ -74,6 +74,7 @@ fn fixture(path: &Path) -> CanvasStore {
                         width: 3.,
                         color: Srgba { rgba: [0.2, 0.4, 0.6, 1.] },
                         erase: sequence == 2,
+                        preserve_alpha: false,
                         brush: None,
                         samples: None,
                     },

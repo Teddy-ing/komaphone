@@ -51,6 +51,8 @@ pub enum Error {
     Conflict { current: u64 },
     #[error("Layer is locked")]
     LayerLocked,
+    #[error("Layer transparent pixels are locked")]
+    LayerAlphaLocked,
     #[error("An operation identity was reused with different content")]
     DuplicateMismatch,
     #[error("Unsupported shared canvas schema")]
@@ -82,6 +84,116 @@ identity!(MediaId);
 identity!(SourceId);
 identity!(PatchId);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerBlendMode {
+    #[default]
+    Normal,
+    Darken,
+    Multiply,
+    ColorBurn,
+    Lighten,
+    Screen,
+    ColorDodge,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl LayerBlendMode {
+    pub const ALL: [Self; 16] = [
+        Self::Normal,
+        Self::Darken,
+        Self::Multiply,
+        Self::ColorBurn,
+        Self::Lighten,
+        Self::Screen,
+        Self::ColorDodge,
+        Self::Overlay,
+        Self::SoftLight,
+        Self::HardLight,
+        Self::Difference,
+        Self::Exclusion,
+        Self::Hue,
+        Self::Saturation,
+        Self::Color,
+        Self::Luminosity,
+    ];
+
+    pub const fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Darken => 1,
+            Self::Multiply => 2,
+            Self::ColorBurn => 3,
+            Self::Lighten => 4,
+            Self::Screen => 5,
+            Self::ColorDodge => 6,
+            Self::Overlay => 7,
+            Self::SoftLight => 8,
+            Self::HardLight => 9,
+            Self::Difference => 10,
+            Self::Exclusion => 11,
+            Self::Hue => 12,
+            Self::Saturation => 13,
+            Self::Color => 14,
+            Self::Luminosity => 15,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Darken => "Darken",
+            Self::Multiply => "Multiply",
+            Self::ColorBurn => "Color Burn",
+            Self::Lighten => "Lighten",
+            Self::Screen => "Screen",
+            Self::ColorDodge => "Color Dodge",
+            Self::Overlay => "Overlay",
+            Self::SoftLight => "Soft Light",
+            Self::HardLight => "Hard Light",
+            Self::Difference => "Difference",
+            Self::Exclusion => "Exclusion",
+            Self::Hue => "Hue",
+            Self::Saturation => "Saturation",
+            Self::Color => "Color",
+            Self::Luminosity => "Luminosity",
+        }
+    }
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::Darken => "Drk",
+            Self::Multiply => "Mul",
+            Self::ColorBurn => "Brn",
+            Self::Lighten => "Ltn",
+            Self::Screen => "Scr",
+            Self::ColorDodge => "Ddg",
+            Self::Overlay => "Ovl",
+            Self::SoftLight => "Sft",
+            Self::HardLight => "Hrd",
+            Self::Difference => "Dif",
+            Self::Exclusion => "Exc",
+            Self::Hue => "Hue",
+            Self::Saturation => "Sat",
+            Self::Color => "Col",
+            Self::Luminosity => "Lum",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorldLayer {
@@ -89,6 +201,10 @@ pub struct WorldLayer {
     pub name: String,
     pub opacity: f32,
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "LayerBlendMode::is_normal")]
+    pub blend_mode: LayerBlendMode,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub lock_alpha: bool,
 }
 
 impl WorldLayer {
@@ -104,8 +220,31 @@ impl WorldLayer {
     }
 }
 
+/// Validate full layer lock and alpha-lock rules for a pixel-writing operation targeting `layer`.
+/// - Full `layer.locked` blocks all writes (`Error::LayerLocked`).
+/// - `layer.lock_alpha` requires `preserve_alpha == true` and `!erase` (`Error::LayerAlphaLocked`).
+/// - When `layer.lock_alpha == false`, `preserve_alpha == true` remains allowed so in-flight
+///   strokes started under Alpha Lock commit cleanly if a peer toggles it off.
+pub fn validate_layer_write_locks(layers: &[WorldLayer; LAYER_COUNT], layer: u8, preserve_alpha: bool, erase: bool) -> Result<()> {
+    let meta = layers.get(usize::from(layer)).ok_or(Error::Invalid("layer index"))?;
+    if meta.locked {
+        return Err(Error::LayerLocked);
+    }
+    if meta.lock_alpha && (!preserve_alpha || erase) {
+        return Err(Error::LayerAlphaLocked);
+    }
+    Ok(())
+}
+
 pub fn default_world_layers() -> [WorldLayer; LAYER_COUNT] {
-    std::array::from_fn(|index| WorldLayer { id: index as u8, name: format!("Layer {}", index + 1), opacity: 1.0, locked: false })
+    std::array::from_fn(|index| WorldLayer {
+        id: index as u8,
+        name: format!("Layer {}", index + 1),
+        opacity: 1.0,
+        locked: false,
+        blend_mode: LayerBlendMode::Normal,
+        lock_alpha: false,
+    })
 }
 
 pub fn default_layer_order() -> [u8; LAYER_COUNT] {
@@ -368,7 +507,7 @@ impl WorldCheckpoint {
             if shared.stroke.uses_brush_v2() {
                 uses_brush = true;
             }
-            if shared.stroke.layer != 0 {
+            if shared.stroke.layer != 0 || shared.stroke.preserve_alpha {
                 uses_creative = true;
             }
             total_points = total_points.checked_add(shared.stroke.points.len()).ok_or(Error::Limit("checkpoint points"))?;
@@ -389,7 +528,7 @@ impl WorldCheckpoint {
             {
                 return Err(Error::Invalid("checkpoint media invariants"));
             }
-            if shared.media.layer != 0 {
+            if shared.media.layer != 0 || shared.media.preserve_alpha {
                 uses_creative = true;
             }
             total_frames = total_frames.checked_add(shared.media.frames.len()).ok_or(Error::Limit("checkpoint frames"))?;
@@ -480,6 +619,10 @@ pub enum Edit {
         name: String,
         opacity: f32,
         locked: bool,
+        #[serde(default, skip_serializing_if = "LayerBlendMode::is_normal")]
+        blend_mode: LayerBlendMode,
+        #[serde(default, skip_serializing_if = "crate::is_false")]
+        lock_alpha: bool,
         expected_revision: u64,
     },
     ReorderLayers {
@@ -500,6 +643,31 @@ pub struct WorldOp {
     pub action: Edit,
 }
 impl WorldOp {
+    pub fn required_schema(&self) -> u32 {
+        match &self.action {
+            Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
+                if stroke.layer != 0 || stroke.preserve_alpha {
+                    SHARED_SCHEMA_CREATIVE
+                } else if stroke.uses_brush_v2() {
+                    SHARED_SCHEMA_BRUSH
+                } else {
+                    SHARED_SCHEMA
+                }
+            }
+            Edit::PlaceMedia { media } => {
+                if media.layer != 0 || media.preserve_alpha {
+                    SHARED_SCHEMA_CREATIVE
+                } else {
+                    SHARED_SCHEMA
+                }
+            }
+            Edit::AddPatch { .. } | Edit::SetPatchVisible { .. } | Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => SHARED_SCHEMA_CREATIVE,
+            Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {
+                SHARED_SCHEMA
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.sequence == 0 || self.sequence > i64::MAX as u64 || self.authority_epoch == 0 || self.authority_epoch > i64::MAX as u64 {
             return Err(Error::Invalid("operation sequence or authority epoch"));
@@ -784,6 +952,12 @@ impl WorldState {
     pub fn is_layer_locked(&self, layer: u8) -> Result<bool> {
         self.layers.get(usize::from(layer)).map(|item| item.locked).ok_or(Error::Invalid("layer index"))
     }
+    pub fn is_layer_alpha_locked(&self, layer: u8) -> Result<bool> {
+        self.layers.get(usize::from(layer)).map(|item| item.lock_alpha).ok_or(Error::Invalid("layer index"))
+    }
+    pub fn validate_layer_write(&self, layer: u8, preserve_alpha: bool, erase: bool) -> Result<()> {
+        validate_layer_write_locks(&self.layers, layer, preserve_alpha, erase)
+    }
     pub fn apply(&mut self, accepted: &AcceptedOp) -> Result<Applied> {
         if !matches!(self.schema, SHARED_SCHEMA | SHARED_SCHEMA_BRUSH | SHARED_SCHEMA_CREATIVE) {
             return Err(Error::Schema);
@@ -826,9 +1000,7 @@ impl WorldState {
                 if self.media.contains_key(&media.id) {
                     return Err(Error::DuplicateMismatch);
                 }
-                if self.is_layer_locked(media.layer)? {
-                    return Err(Error::LayerLocked);
-                }
+                self.validate_layer_write(media.layer, media.preserve_alpha, false)?;
                 if self.media.len() >= self.limits.max_media || self.media_frames.saturating_add(media.frames.len()) > self.limits.max_media_frames {
                     return Err(Error::Limit("retained media or frames"));
                 }
@@ -846,9 +1018,7 @@ impl WorldState {
                 if self.strokes.contains_key(&stroke.id) {
                     return Err(Error::DuplicateMismatch);
                 }
-                if self.is_layer_locked(stroke.layer)? {
-                    return Err(Error::LayerLocked);
-                }
+                self.validate_layer_write(stroke.layer, stroke.preserve_alpha, stroke.erase)?;
                 if self.strokes.len() >= self.limits.max_strokes {
                     return Err(Error::Limit("stroke count"));
                 }
@@ -869,9 +1039,7 @@ impl WorldState {
                 if self.patches.contains_key(&patch.id) {
                     return Err(Error::DuplicateMismatch);
                 }
-                if self.is_layer_locked(patch.layer)? {
-                    return Err(Error::LayerLocked);
-                }
+                self.validate_layer_write(patch.layer, patch.preserve_alpha, false)?;
                 if self.patches.len() >= self.limits.max_patches {
                     return Err(Error::Limit("patch count"));
                 }
@@ -920,11 +1088,9 @@ impl WorldState {
                 }
             }
         }
+        self.schema = self.schema.max(op.required_schema());
         match &op.action {
             Edit::PlaceMedia { media } => {
-                if media.layer != 0 {
-                    self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
-                }
                 self.media_frames += media.frames.len();
                 self.media.insert(
                     media.id,
@@ -943,12 +1109,6 @@ impl WorldState {
                 existing.changed_revision = accepted.revision;
             }
             Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
-                if stroke.uses_brush_v2() {
-                    self.schema = self.schema.max(SHARED_SCHEMA_BRUSH);
-                }
-                if stroke.layer != 0 {
-                    self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
-                }
                 self.points += stroke.points.len();
                 self.strokes.insert(
                     stroke.id,
@@ -973,7 +1133,6 @@ impl WorldState {
                 existing.changed_revision = accepted.revision;
             }
             Edit::AddPatch { patch } => {
-                self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
                 self.patches.insert(
                     patch.id,
                     SharedPatch {
@@ -990,16 +1149,14 @@ impl WorldState {
                 existing.visible = *visible;
                 existing.changed_revision = accepted.revision;
             }
-            Edit::UpdateLayer { layer, name, opacity, locked, .. } => {
+            Edit::UpdateLayer { layer, name, opacity, locked, blend_mode, lock_alpha, .. } => {
                 let slot = self.layers.get_mut(usize::from(*layer)).ok_or(Error::Invalid("layer index"))?;
-                *slot = WorldLayer { id: *layer, name: name.clone(), opacity: *opacity, locked: *locked };
+                *slot = WorldLayer { id: *layer, name: name.clone(), opacity: *opacity, locked: *locked, blend_mode: *blend_mode, lock_alpha: *lock_alpha };
                 self.layers_revision = accepted.revision;
-                self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
             }
             Edit::ReorderLayers { order, .. } => {
                 self.layer_order = *order;
                 self.layers_revision = accepted.revision;
-                self.schema = self.schema.max(SHARED_SCHEMA_CREATIVE);
             }
             Edit::Rename { name, .. } => {
                 self.name = name.clone();
@@ -1168,6 +1325,7 @@ mod unseen_change_count_tests {
             points: vec![[0.0, 0.0], [10.0, 10.0]],
             brush: None,
             samples: None,
+            preserve_alpha: false,
         };
         AcceptedOp {
             revision: rev,

@@ -1,8 +1,9 @@
 use photocraft_scene::{
     CanvasId, LAYER_COUNT, OwnerId, RegionKey, Srgba, Stroke, StrokeId, Wide, coordinates,
     shared::{
-        AcceptedOp, DeviceId, Edit, Error, Limits, MAX_PATCH_MASK_BYTES, MAX_PATCH_RGBA_BYTES, MAX_PATCH_SIDE, MediaId, MediaPlacement, OpId, PatchId,
-        PatchKind, RasterPatch, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, SHARED_SCHEMA_CREATIVE, StrokeCopyTarget, WorldCheckpoint, WorldLayer, WorldOp, WorldState,
+        AcceptedOp, DeviceId, Edit, Error, LayerBlendMode, Limits, MAX_PATCH_MASK_BYTES, MAX_PATCH_RGBA_BYTES, MAX_PATCH_SIDE, MediaId, MediaPlacement, OpId,
+        PatchId, PatchKind, RasterPatch, SHARED_SCHEMA, SHARED_SCHEMA_BRUSH, SHARED_SCHEMA_CREATIVE, StrokeCopyTarget, WorldCheckpoint, WorldLayer, WorldOp,
+        WorldState,
         archive_import::ArchiveManifest,
         default_layer_order, default_world_layers,
         media::{AssetHash, Credit, MediaFrame, MediaSource, Provenance},
@@ -59,6 +60,7 @@ fn make_stroke(c: CanvasId, o: OwnerId, n: u128, layer: u8) -> Stroke {
         brush: None,
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 
@@ -80,6 +82,7 @@ fn make_media(c: CanvasId, o: OwnerId, n: u128, layer: u8) -> MediaPlacement {
             artifact_hash: hash(999),
             authors: vec![Credit { profile: o, label: "Artist".into() }],
         },
+        preserve_alpha: false,
     }
 }
 
@@ -96,6 +99,7 @@ fn make_blend_patch(c: CanvasId, o: OwnerId, n: u128, layer: u8) -> RasterPatch 
         pixel_w: 128,
         pixel_h: 96,
         kind: PatchKind::Blend { asset: hash(1000 + n), byte_len: 4096, mask_asset: hash(2000 + n), mask_byte_len: 1024 },
+        preserve_alpha: false,
     }
 }
 
@@ -112,6 +116,7 @@ fn make_fill_patch(c: CanvasId, o: OwnerId, n: u128, layer: u8) -> RasterPatch {
         pixel_w: 256,
         pixel_h: 256,
         kind: PatchKind::Fill { color: Srgba { rgba: [0.8, 0.2, 0.1, 0.75] }, mask_asset: hash(3000 + n), mask_byte_len: 2048 },
+        preserve_alpha: false,
     }
 }
 
@@ -191,13 +196,42 @@ fn eight_layers_cas_reorder_and_strict_lock_rules_enforced_across_all_edits() {
     apply_op(&mut world, bob, dev_b, 4, Edit::AddStroke { stroke: s0.clone() }).unwrap();
 
     // Bob (non-owner member) updates & locks layer 2.
-    apply_op(&mut world, bob, dev_b, 5, Edit::UpdateLayer { layer: 2, name: "Ink".into(), opacity: 0.75, locked: true, expected_revision: 0 }).unwrap();
+    apply_op(
+        &mut world,
+        bob,
+        dev_b,
+        5,
+        Edit::UpdateLayer {
+            layer: 2,
+            name: "Ink".into(),
+            opacity: 0.75,
+            locked: true,
+            blend_mode: LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: 0,
+        },
+    )
+    .unwrap();
     assert_eq!(world.layers_revision, 5);
-    assert_eq!(world.layers[2], WorldLayer { id: 2, name: "Ink".into(), opacity: 0.75, locked: true });
+    assert_eq!(world.layers[2], WorldLayer { id: 2, name: "Ink".into(), opacity: 0.75, locked: true, blend_mode: LayerBlendMode::Normal, lock_alpha: false });
 
     // Stale expected_revision conflicts.
     assert_eq!(
-        apply_op(&mut world, alice, dev_a, 6, Edit::UpdateLayer { layer: 2, name: "Stale".into(), opacity: 1.0, locked: false, expected_revision: 0 }),
+        apply_op(
+            &mut world,
+            alice,
+            dev_a,
+            6,
+            Edit::UpdateLayer {
+                layer: 2,
+                name: "Stale".into(),
+                opacity: 1.0,
+                locked: false,
+                blend_mode: LayerBlendMode::Normal,
+                lock_alpha: false,
+                expected_revision: 0,
+            }
+        ),
         Err(Error::Conflict { current: 5 })
     );
 
@@ -239,7 +273,22 @@ fn eight_layers_cas_reorder_and_strict_lock_rules_enforced_across_all_edits() {
     assert_eq!(world.layers_revision, 7);
 
     // Any member can unlock layer 2 using the current layers_revision (7).
-    apply_op(&mut world, alice, dev_a, 20, Edit::UpdateLayer { layer: 2, name: "Ink".into(), opacity: 0.75, locked: false, expected_revision: 7 }).unwrap();
+    apply_op(
+        &mut world,
+        alice,
+        dev_a,
+        20,
+        Edit::UpdateLayer {
+            layer: 2,
+            name: "Ink".into(),
+            opacity: 0.75,
+            locked: false,
+            blend_mode: LayerBlendMode::Normal,
+            lock_alpha: false,
+            expected_revision: 7,
+        },
+    )
+    .unwrap();
     apply_op(&mut world, alice, dev_a, 21, Edit::SetPatchVisible { patch: p2.id, visible: false }).unwrap();
     assert!(!world.patches[&p2.id].visible);
 
@@ -307,7 +356,22 @@ fn raster_patch_checkpoints_review_and_archives() {
     apply_op(&mut world, o, d, 1, Edit::AddPatch { patch: Box::new(blend.clone()) }).unwrap();
     apply_op(&mut world, o, d, 2, Edit::AddPatch { patch: Box::new(fill.clone()) }).unwrap();
     apply_op(&mut world, o, d, 3, Edit::SetPatchVisible { patch: fill.id, visible: false }).unwrap();
-    apply_op(&mut world, o, d, 4, Edit::UpdateLayer { layer: 1, name: "Shading".into(), opacity: 0.5, locked: false, expected_revision: 0 }).unwrap();
+    apply_op(
+        &mut world,
+        o,
+        d,
+        4,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Shading".into(),
+            opacity: 0.5,
+            locked: false,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: true,
+            expected_revision: 0,
+        },
+    )
+    .unwrap();
     apply_op(&mut world, o, d, 5, Edit::ReorderLayers { order: [1, 0, 2, 3, 4, 5, 6, 7], expected_revision: 4 }).unwrap();
     assert_eq!(world.schema, SHARED_SCHEMA_CREATIVE);
     world.validate().unwrap();
@@ -374,8 +438,8 @@ fn raster_patch_checkpoints_review_and_archives() {
 }
 
 #[test]
-fn wire_v7_patch_upload_bounds_and_preview_layer() {
-    assert_eq!(VERSION, 7);
+fn wire_v8_patch_upload_bounds_and_preview_layer() {
+    assert_eq!(VERSION, 8);
     let c = cid(70);
     let h = hash(777);
 
@@ -385,9 +449,11 @@ fn wire_v7_patch_upload_bounds_and_preview_layer() {
     let decoded = Request::decode(&encoded).unwrap();
     assert!(matches!(decoded.action, Action::UploadPatchChunk { total_bytes: 1024, offset: 0, ref bytes, .. } if bytes.len() == 512));
 
-    // Rejects v6 wire requests.
-    let v6 = serde_json::to_vec(&Request { version: 6, action: Action::Identity {} }).unwrap();
-    assert!(Request::decode(&v6).is_err());
+    // Rejects v6 and v7 wire requests.
+    for old_ver in [6u16, 7] {
+        let old = serde_json::to_vec(&Request { version: old_ver, action: Action::Identity {} }).unwrap();
+        assert!(Request::decode(&old).is_err());
+    }
 
     // Rejects empty, oversized chunk (> MAX_MEDIA_CHUNK_BYTES), oversized total (> MAX_PATCH_RGBA_BYTES), and offset overflow.
     for (total_bytes, offset, bytes) in [
@@ -418,17 +484,246 @@ fn wire_v7_patch_upload_bounds_and_preview_layer() {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     };
     assert!(!serde_json::to_string(&style0).unwrap().contains("\"layer\""));
+    assert!(!serde_json::to_string(&style0).unwrap().contains("\"preserve_alpha\""));
 
     let mut style3 = style0.clone();
     style3.layer = 3;
-    let frame_ok = WsClientFrame::Presence { canvas: c, epoch: 1, camera: coordinates::home(c), preview: vec![[1.0, 2.0]], cursor: None, stroke: Some(style3) };
+    let frame_ok = WsClientFrame::Presence {
+        canvas: c,
+        epoch: 1,
+        camera: coordinates::home(c),
+        preview: vec![[1.0, 2.0]],
+        cursor: None,
+        stroke: Some(style3),
+        active_layer: 3,
+    };
     assert!(WsClientFrame::decode(&serde_json::to_vec(&frame_ok).unwrap()).is_ok());
 
     let mut style_bad = style0;
     style_bad.layer = 8;
-    let frame_bad =
-        WsClientFrame::Presence { canvas: c, epoch: 1, camera: coordinates::home(c), preview: vec![[1.0, 2.0]], cursor: None, stroke: Some(style_bad) };
+    let frame_bad = WsClientFrame::Presence {
+        canvas: c,
+        epoch: 1,
+        camera: coordinates::home(c),
+        preview: vec![[1.0, 2.0]],
+        cursor: None,
+        stroke: Some(style_bad),
+        active_layer: 0,
+    };
     assert!(WsClientFrame::decode(&serde_json::to_vec(&frame_bad).unwrap()).is_err());
+}
+
+#[test]
+fn layer_blend_mode_helpers_serde_and_legacy_decode_compat() {
+    use std::collections::BTreeSet;
+
+    assert_eq!(LayerBlendMode::default(), LayerBlendMode::Normal);
+    assert_eq!(LayerBlendMode::ALL.len(), 16);
+    assert!(LayerBlendMode::Normal.is_normal());
+    assert_eq!(LayerBlendMode::Normal.short_badge(), "");
+
+    let mut codes = BTreeSet::new();
+    let mut labels = BTreeSet::new();
+    let mut badges = BTreeSet::new();
+    for (idx, mode) in LayerBlendMode::ALL.into_iter().enumerate() {
+        assert_eq!(mode.as_u8() as usize, idx);
+        assert!(codes.insert(mode.as_u8()));
+        assert!(!mode.label().is_empty());
+        assert!(labels.insert(mode.label()));
+        if idx == 0 {
+            assert!(mode.is_normal());
+            assert!(mode.short_badge().is_empty());
+        } else {
+            assert!(!mode.is_normal());
+            assert_eq!(mode.short_badge().len(), 3, "short badge for {mode:?}");
+            assert!(badges.insert(mode.short_badge()));
+        }
+        let encoded = serde_json::to_string(&mode).unwrap();
+        let decoded: LayerBlendMode = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, mode);
+    }
+    assert_eq!(serde_json::to_string(&LayerBlendMode::ColorDodge).unwrap(), "\"color_dodge\"");
+    assert_eq!(serde_json::to_string(&LayerBlendMode::SoftLight).unwrap(), "\"soft_light\"");
+
+    // Legacy WorldLayer JSON without `blend_mode` or `lock_alpha` decodes cleanly and re-serializes identically.
+    let legacy_layer_json = r#"{"id":1,"name":"Ink","opacity":0.5,"locked":false}"#;
+    let layer: WorldLayer = serde_json::from_str(legacy_layer_json).unwrap();
+    assert_eq!(layer.blend_mode, LayerBlendMode::Normal);
+    assert!(!layer.lock_alpha);
+    assert_eq!(serde_json::to_string(&layer).unwrap(), legacy_layer_json);
+
+    // Legacy Edit::UpdateLayer JSON without `blend_mode` or `lock_alpha` decodes cleanly and re-serializes identically.
+    let legacy_edit_json = r#"{"kind":"update_layer","layer":1,"name":"Ink","opacity":0.5,"locked":false,"expected_revision":0}"#;
+    let edit: Edit = serde_json::from_str(legacy_edit_json).unwrap();
+    assert_eq!(serde_json::to_string(&edit).unwrap(), legacy_edit_json);
+
+    // Legacy RasterPatch / MediaPlacement / Stroke omit `preserve_alpha` when false and decode legacy JSON without it.
+    let c = cid(81);
+    let o = oid(82);
+    let p = make_fill_patch(c, o, 83, 0);
+    let p_json = serde_json::to_string(&p).unwrap();
+    assert!(!p_json.contains("preserve_alpha"), "{p_json}");
+    let p_back: RasterPatch = serde_json::from_str(&p_json).unwrap();
+    assert_eq!(p_back, p);
+
+    let m = make_media(c, o, 84, 0);
+    let m_json = serde_json::to_string(&m).unwrap();
+    assert!(!m_json.contains("preserve_alpha"), "{m_json}");
+    let m_back: MediaPlacement = serde_json::from_str(&m_json).unwrap();
+    assert_eq!(m_back, m);
+
+    let s = make_stroke(c, o, 85, 0);
+    let s_json = serde_json::to_string(&s).unwrap();
+    assert!(!s_json.contains("preserve_alpha"), "{s_json}");
+    let s_back: Stroke = serde_json::from_str(&s_json).unwrap();
+    assert_eq!(s_back, s);
+}
+
+#[test]
+fn lock_alpha_enforcement_and_required_schema_in_world_state() {
+    let c = cid(90);
+    let alice = oid(91);
+    let dev_a = did(92);
+    let mut world = WorldState::new(c, alice, "Alpha Lock".into()).unwrap();
+
+    // Stroke::validate rejects erase && preserve_alpha.
+    let mut bad_erase = make_stroke(c, alice, 1, 0);
+    bad_erase.erase = true;
+    bad_erase.preserve_alpha = true;
+    assert!(bad_erase.validate().is_err());
+
+    // required_schema returns SHARED_SCHEMA_CREATIVE when preserve_alpha == true on layer 0.
+    let mut pa_layer0 = make_stroke(c, alice, 2, 0);
+    pa_layer0.preserve_alpha = true;
+    let op_pa = WorldOp {
+        id: opid(1),
+        canvas: c,
+        author: alice,
+        device: dev_a,
+        sequence: 1,
+        authority_epoch: 1,
+        action: Edit::AddStroke { stroke: pa_layer0.clone() },
+    };
+    assert_eq!(op_pa.required_schema(), SHARED_SCHEMA_CREATIVE);
+
+    let plain_op = WorldOp {
+        id: opid(2),
+        canvas: c,
+        author: alice,
+        device: dev_a,
+        sequence: 1,
+        authority_epoch: 1,
+        action: Edit::AddStroke { stroke: make_stroke(c, alice, 3, 0) },
+    };
+    assert_eq!(plain_op.required_schema(), SHARED_SCHEMA);
+
+    // preserve_alpha == true is ALLOWED even when layer.lock_alpha == false, and bumps schema to 3.
+    apply_op(&mut world, alice, dev_a, 10, Edit::AddStroke { stroke: pa_layer0.clone() }).unwrap();
+    assert_eq!(world.schema, SHARED_SCHEMA_CREATIVE);
+    world.validate().unwrap();
+
+    // Enable Multiply + Alpha Lock on layer 0.
+    apply_op(
+        &mut world,
+        alice,
+        dev_a,
+        11,
+        Edit::UpdateLayer {
+            layer: 0,
+            name: "Color".into(),
+            opacity: 0.9,
+            locked: false,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: true,
+            expected_revision: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(world.layers[0].blend_mode, LayerBlendMode::Multiply);
+    assert!(world.layers[0].lock_alpha);
+
+    // On alpha-locked layer 0: non-preserving stroke/erase/copy/patch/media are rejected with LayerAlphaLocked.
+    assert_eq!(apply_op(&mut world, alice, dev_a, 12, Edit::AddStroke { stroke: make_stroke(c, alice, 20, 0) }), Err(Error::LayerAlphaLocked));
+    let mut erase_s = make_stroke(c, alice, 21, 0);
+    erase_s.erase = true;
+    assert_eq!(apply_op(&mut world, alice, dev_a, 13, Edit::AddStroke { stroke: erase_s }), Err(Error::LayerAlphaLocked));
+    assert_eq!(apply_op(&mut world, alice, dev_a, 14, Edit::AddPatch { patch: Box::new(make_fill_patch(c, alice, 22, 0)) }), Err(Error::LayerAlphaLocked));
+    assert_eq!(apply_op(&mut world, alice, dev_a, 15, Edit::PlaceMedia { media: Box::new(make_media(c, alice, 23, 0)) }), Err(Error::LayerAlphaLocked));
+
+    // Seed a non-preserve_alpha stroke on layer 1 so we can test CopyStroke onto alpha-locked layer 0.
+    let s1 = make_stroke(c, alice, 24, 1);
+    apply_op(&mut world, alice, dev_a, 16, Edit::AddStroke { stroke: s1.clone() }).unwrap();
+    let mut copy_bad = stroke_copy(
+        &world.strokes[&s1.id],
+        c,
+        Credit { profile: alice, label: "Alice".into() },
+        StrokeCopyTarget { canvas: c, id: sid(25), owner: alice, anchor: RegionKey::default(), offset: [1.0, 1.0], scale: 1.0 },
+    )
+    .unwrap();
+    if let Edit::CopyStroke { stroke, .. } = &mut copy_bad {
+        stroke.layer = 0;
+        stroke.preserve_alpha = false;
+    }
+    assert_eq!(apply_op(&mut world, alice, dev_a, 17, copy_bad.clone()), Err(Error::LayerAlphaLocked));
+
+    // With preserve_alpha == true, all 4 write types succeed on alpha-locked layer 0.
+    if let Edit::CopyStroke { stroke, .. } = &mut copy_bad {
+        stroke.preserve_alpha = true;
+    }
+    apply_op(&mut world, alice, dev_a, 18, copy_bad).unwrap();
+
+    let mut ok_stroke = make_stroke(c, alice, 26, 0);
+    ok_stroke.preserve_alpha = true;
+    apply_op(&mut world, alice, dev_a, 19, Edit::AddStroke { stroke: ok_stroke.clone() }).unwrap();
+
+    let mut ok_patch = make_fill_patch(c, alice, 27, 0);
+    ok_patch.preserve_alpha = true;
+    apply_op(&mut world, alice, dev_a, 20, Edit::AddPatch { patch: Box::new(ok_patch.clone()) }).unwrap();
+
+    let mut ok_media = make_media(c, alice, 28, 0);
+    ok_media.preserve_alpha = true;
+    apply_op(&mut world, alice, dev_a, 21, Edit::PlaceMedia { media: Box::new(ok_media.clone()) }).unwrap();
+
+    // Set*Visible (undo/redo) is NOT blocked by lock_alpha!
+    apply_op(&mut world, alice, dev_a, 22, Edit::SetStrokeVisible { stroke: ok_stroke.id, visible: false }).unwrap();
+    apply_op(&mut world, alice, dev_a, 23, Edit::SetPatchVisible { patch: ok_patch.id, visible: false }).unwrap();
+    apply_op(&mut world, alice, dev_a, 24, Edit::SetMediaVisible { media: ok_media.id, visible: false }).unwrap();
+
+    // Full layer lock overrides even preserve_alpha == true with Error::LayerLocked.
+    let cur_layers_rev = world.layers_revision;
+    apply_op(
+        &mut world,
+        alice,
+        dev_a,
+        25,
+        Edit::UpdateLayer {
+            layer: 0,
+            name: "Color".into(),
+            opacity: 0.9,
+            locked: true,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: true,
+            expected_revision: cur_layers_rev,
+        },
+    )
+    .unwrap();
+    let mut blocked = make_stroke(c, alice, 29, 0);
+    blocked.preserve_alpha = true;
+    assert_eq!(apply_op(&mut world, alice, dev_a, 26, Edit::AddStroke { stroke: blocked }), Err(Error::LayerLocked));
+
+    // Checkpoint round-trip preserves blend_mode, lock_alpha, and preserve_alpha across strokes/patches/media.
+    world.validate().unwrap();
+    let ckpt = world.to_checkpoint();
+    ckpt.validate().unwrap();
+    let (zlib, comp_sha, state_sha, uncomp) = ckpt.encode_zlib().unwrap();
+    let decoded = WorldCheckpoint::decode_zlib_bounded(&zlib, &comp_sha, uncomp, &state_sha, 128 * 1024 * 1024).unwrap();
+    assert_eq!(decoded, ckpt);
+    assert_eq!(decoded.layers[0].blend_mode, LayerBlendMode::Multiply);
+    assert!(decoded.layers[0].lock_alpha);
+    assert!(decoded.strokes[&ok_stroke.id].stroke.preserve_alpha);
+    assert!(decoded.patches[&ok_patch.id].patch.preserve_alpha);
+    assert!(decoded.media[&ok_media.id].media.preserve_alpha);
 }

@@ -61,6 +61,7 @@ fn brush_stroke(id: u128, writer: u128, layer: u8, color: [f32; 4], erase: bool,
         erase: b.erase,
         brush: Some(Box::new(sb)),
         samples: None,
+        preserve_alpha: false,
     }
 }
 fn tile_px(rgba8: &[u8], lx: usize, ly: usize) -> [u8; 4] {
@@ -191,6 +192,7 @@ fn blend_patch_mask_weighted_bilinear_avoids_dark_fringe_at_non_unit_zoom() {
         pixel_w: pw,
         pixel_h: ph,
         kind: PatchKind::Blend { asset: rgba_hash, byte_len: 100, mask_asset: mask_hash, mask_byte_len: 100 },
+        preserve_alpha: false,
     };
     append(&mut world, 0, Edit::AddPatch { patch: Box::new(patch) });
 
@@ -513,6 +515,7 @@ fn trl01_cancelled_mid_stroke_aborts_and_never_poisons_dynamic_split_cache() {
                 artifact_hash: AssetHash::new(&format!("{:064x}", 1900 + id)).unwrap(),
                 authors: vec![Credit { profile: owner(0), label: "A0".into() }],
             },
+            preserve_alpha: false,
         })
     };
     let solid_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: vec![255u8; 16] });
@@ -749,6 +752,7 @@ fn trl08_compose_split_bands_caches_below_and_above_before_focus_layer_cancels()
                     artifact_hash: AssetHash::new(&format!("{:064x}", 9402u128)).unwrap(),
                     authors: vec![Credit { profile: owner(0), label: "A0".into() }],
                 },
+                preserve_alpha: false,
             }),
         },
     );

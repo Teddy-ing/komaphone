@@ -85,6 +85,7 @@ mod tests {
             brush: Some(Box::new(sb)),
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }
     }
 
@@ -202,6 +203,7 @@ mod tests {
                 brush: None,
                 samples: None,
                 layer: 0,
+                preserve_alpha: false,
             },
         );
         // Device 1, rev 2: tiny sub-pixel red marks (depth 1, 0.4 px wide at depth 0) at (32, 32) — BEFORE coarse erase!
@@ -223,6 +225,7 @@ mod tests {
                     brush: None,
                     samples: None,
                     layer: 0,
+                    preserve_alpha: false,
                 },
             );
         }
@@ -243,6 +246,7 @@ mod tests {
                 brush: None,
                 samples: None,
                 layer: 0,
+                preserve_alpha: false,
             },
         );
         // Device 1, rev 11..18: tiny sub-pixel blue marks at (32, 32) — AFTER coarse erase, MUST survive!
@@ -264,6 +268,7 @@ mod tests {
                     brush: None,
                     samples: None,
                     layer: 0,
+                    preserve_alpha: false,
                 },
             );
         }
@@ -354,6 +359,7 @@ mod tests {
                 authors: vec![Credit { profile: owner(writer), label: "Synth".into() }],
             },
             layer: 0,
+            preserve_alpha: false,
         };
         let rev = world.revision + 1;
         let seq = world.next_sequence(dev(1)).unwrap();
@@ -623,6 +629,7 @@ mod tests {
                     authors: vec![Credit { profile: owner(writer), label: format!("A{writer}") }],
                 },
                 layer: 0,
+                preserve_alpha: false,
             };
             world
                 .apply(&AcceptedOp {

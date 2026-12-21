@@ -41,7 +41,7 @@ async fn canvas_version_mismatch_is_upgrade_required_and_preserves_existing_canv
         .unwrap();
     assert_eq!(created.status(), StatusCode::OK);
     let before: serde_json::Value = created.json().await.unwrap();
-    for version in [0, 1, 4, VERSION + 1, u16::MAX] {
+    for version in [0, 1, 4, 6, 7, VERSION + 1, u16::MAX] {
         let failed = client
             .post(&endpoint)
             .bearer_auth(&token)

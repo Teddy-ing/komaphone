@@ -51,6 +51,7 @@ fn canvas_crash_child() {
             width: 5.0,
             color: Srgba { rgba: [0.2, 0.4, 0.6, 1.0] },
             erase: false,
+            preserve_alpha: false,
             brush: None,
             samples: None,
         };

@@ -248,6 +248,7 @@ pub(super) fn response(session: &mut Session, sequence: u64, request: Option<&wi
             looping: media.looping,
             provenance: media.provenance.clone(),
             layer: 0,
+            preserve_alpha: false,
         };
         placement.validate().map_err(error)?;
         session.worlds.assets.prepared = Some((**media).clone());

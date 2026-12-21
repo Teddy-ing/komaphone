@@ -38,6 +38,7 @@ fn stroke(n: u128, owner: OwnerId) -> Stroke {
         brush: None,
         samples: None,
         layer: 0,
+        preserve_alpha: false,
     }
 }
 fn accepted(revision: u64, writer: u128, sequence: u64, action: Edit) -> AcceptedOp {
@@ -511,6 +512,7 @@ fn media() -> MediaPlacement {
             artifact_hash: AssetHash::new(&format!("{:064x}", 9)).unwrap(),
             authors: vec![Credit { profile: author(1), label: "First artist".into() }, Credit { profile: author(2), label: "Second artist".into() }],
         },
+        preserve_alpha: false,
     }
 }
 

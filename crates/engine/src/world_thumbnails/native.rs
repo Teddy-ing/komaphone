@@ -1048,6 +1048,7 @@ mod wave1_tests {
             brush: None,
             samples: None,
             layer: 0,
+            preserve_alpha: false,
         }
     }
 

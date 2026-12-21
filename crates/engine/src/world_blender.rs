@@ -422,6 +422,7 @@ impl WorldBlenderSession {
             pixel_w: pw,
             pixel_h: ph,
             kind: PatchKind::Blend { asset: rgba_hash, byte_len: rgba_png.len() as u64, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
+            preserve_alpha: false,
         };
         patch.validate().map_err(other)?;
         let rgba_frame = Arc::new(RgbaFrame { width: pw, height: ph, rgba: premul_rgba8 });
@@ -597,6 +598,7 @@ mod tests {
             erase: false,
             brush: Some(Box::new(sb)),
             samples: None,
+            preserve_alpha: false,
         };
         let seq = world.next_sequence(DeviceId::new(&hex(101)).unwrap()).unwrap();
         world

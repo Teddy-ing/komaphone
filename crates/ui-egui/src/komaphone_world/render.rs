@@ -1086,6 +1086,7 @@ pub(super) fn collect_previews(
                     brush: style.brush.clone(),
                     samples: style.samples.clone(),
                     layer: style.layer,
+                    preserve_alpha: style.preserve_alpha,
                 },
                 device: peer.device,
                 provenance: None,
@@ -1126,6 +1127,7 @@ pub(super) fn collect_previews(
             brush: draft.brush.clone(),
             samples: (draft.samples.len() == s.points.len()).then(|| draft.samples.clone()),
             layer: draft.layer,
+            preserve_alpha: false,
         };
         if draft_stroke.brush.is_some() {
             local_brush_draft = Some((draft.id, draft.drawing, draft_stroke.clone()));
@@ -1160,6 +1162,7 @@ pub(super) fn collect_previews(
             brush: draft.brush.clone(),
             samples: (draft.samples.len() == s.points.len()).then(|| draft.samples.clone()),
             layer: draft.layer,
+            preserve_alpha: false,
         };
         if local_brush_draft.is_none() && draft_stroke.brush.is_some() {
             local_brush_draft = Some((draft.id, false, draft_stroke.clone()));
@@ -1510,6 +1513,7 @@ mod b8_render_tests {
             points: vec![[0.0, 0.0], [10.0, 10.0]],
             brush: None,
             samples: None,
+            preserve_alpha: false,
         };
         world
             .apply(&scene::shared::AcceptedOp {

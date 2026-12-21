@@ -41,6 +41,7 @@ fn world() -> WorldState {
                             width: 8.,
                             color: Srgba { rgba: color },
                             erase: false,
+                            preserve_alpha: false,
                             brush: None,
                             samples: None,
                             layer: 0,

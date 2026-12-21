@@ -40,6 +40,7 @@ fn deep_offset_remix_and_deletion_jump_to_immutable_media_center() {
         frames: vec![MediaFrame { hash: AssetHash::new(&"a".repeat(64)).unwrap(), byte_len: 1, width: 1, height: 1, duration_ms: 100 }],
         looping: false,
         layer: 0,
+        preserve_alpha: false,
         provenance: Provenance {
             source: MediaSource::Gallery { entry: SourceId::new(&format!("{:032x}", 5)).unwrap(), room: None, game: None, chain: 0, frame: None },
             source_revision: 1,
@@ -76,6 +77,7 @@ fn copied_stroke_navigation_and_hidden_history_use_exact_retained_bounds() {
         width: 2.,
         color: scene::Srgba { rgba: [0., 0., 0., 1.] },
         erase: false,
+        preserve_alpha: false,
         brush: None,
         samples: None,
         layer: 0,
