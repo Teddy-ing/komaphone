@@ -1135,7 +1135,7 @@ pub(super) fn collect_previews(
             brush: draft.brush.clone(),
             samples: (draft.samples.len() == s.points.len()).then(|| draft.samples.clone()),
             layer: draft.layer,
-            preserve_alpha: false,
+            preserve_alpha: draft.preserve_alpha,
         };
         if draft_stroke.brush.is_some() {
             local_brush_draft = Some((draft.id, draft.drawing, draft_stroke.clone()));
@@ -1170,7 +1170,7 @@ pub(super) fn collect_previews(
             brush: draft.brush.clone(),
             samples: (draft.samples.len() == s.points.len()).then(|| draft.samples.clone()),
             layer: draft.layer,
-            preserve_alpha: false,
+            preserve_alpha: draft.preserve_alpha,
         };
         if local_brush_draft.is_none() && draft_stroke.brush.is_some() {
             local_brush_draft = Some((draft.id, false, draft_stroke.clone()));

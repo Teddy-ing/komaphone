@@ -148,72 +148,6 @@ fn validate_order_permutation(order: &[u8; LAYER_COUNT]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn clip_mask_to_layer_alpha(
-    bbox: [u32; 4],
-    mask_gray8: &[u8],
-    width: u32,
-    height: u32,
-    layer_rgba: &[u8],
-    capture_w: u32,
-) -> Option<([u32; 4], Vec<u8>, u32, u32)> {
-    let w = width as usize;
-    let h = height as usize;
-    let cap_w = capture_w as usize;
-    let total = w.checked_mul(h)?;
-    if mask_gray8.len() != total {
-        return None;
-    }
-    let mut clipped = vec![0u8; total];
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    for my in 0..h {
-        let gy = (bbox[1] as usize).checked_add(my)?;
-        let row_dst = my.checked_mul(w)?;
-        let cap_row = gy.checked_mul(cap_w)?;
-        for mx in 0..w {
-            let idx = row_dst.checked_add(mx)?;
-            let m = mask_gray8.get(idx).copied().unwrap_or(0);
-            if m == 0 {
-                continue;
-            }
-            let gx = (bbox[0] as usize).checked_add(mx)?;
-            let alpha_off = cap_row.checked_add(gx)?.checked_mul(4)?.checked_add(3)?;
-            let layer_a = layer_rgba.get(alpha_off).copied().unwrap_or(0);
-            let out = ((u16::from(m) * u16::from(layer_a) + 127) / 255) as u8;
-            if out > 0 {
-                if let Some(slot) = clipped.get_mut(idx) {
-                    *slot = out;
-                }
-                min_x = min_x.min(mx);
-                min_y = min_y.min(my);
-                max_x = max_x.max(mx + 1);
-                max_y = max_y.max(my + 1);
-            }
-        }
-    }
-    if min_x >= max_x || min_y >= max_y {
-        return None;
-    }
-    let out_w = u32::try_from(max_x - min_x).ok()?;
-    let out_h = u32::try_from(max_y - min_y).ok()?;
-    let mut cropped = Vec::with_capacity((out_w as usize).checked_mul(out_h as usize)?);
-    for my in min_y..max_y {
-        let row = my.checked_mul(w)?;
-        let slice = clipped.get(row + min_x..row + max_x)?;
-        cropped.extend_from_slice(slice);
-    }
-    let out_bbox = [
-        bbox[0].checked_add(u32::try_from(min_x).ok()?)?,
-        bbox[1].checked_add(u32::try_from(min_y).ok()?)?,
-        bbox[0].checked_add(u32::try_from(max_x).ok()?)?,
-        bbox[1].checked_add(u32::try_from(max_y).ok()?)?,
-    ];
-    Some((out_bbox, cropped, out_w, out_h))
-}
-
 fn run_paint_bucket(s: &mut Session, p: PaintBucketParams) -> Result<Value> {
     let prepared_index = s.worlds.active.as_ref().and_then(|active_canvas| s.worlds.prepared_index_for(&active_canvas.display));
     run_paint_bucket_with_index(s, p, prepared_index)
@@ -255,7 +189,6 @@ pub(crate) fn run_paint_bucket_with_index(
         let canvas = active(s)?.info.canvas;
         let profile = identity(s)?.0;
         let display = Arc::clone(&active(s)?.display);
-        let lock_alpha = display.layers.get(usize::from(layer)).is_some_and(|meta| meta.lock_alpha);
         let raw_camera = active(s)?.viewer.camera.clone();
         let camera = if (scale - 1.0).abs() <= f64::EPSILON {
             raw_camera
@@ -268,9 +201,14 @@ pub(crate) fn run_paint_bucket_with_index(
         };
         let hidden_layers = active(s)?.viewer.hidden_layers;
         let view = photocraft_scene::Viewport { camera, width: p.width, height: p.height };
-        let (layer_mask, opaque_paper, apply_layer_opacity) = if sample_all_layers { (!hidden_layers, true, true) } else { (1u8 << layer, false, false) };
-
-        let (rgba, layer_rgba) = {
+        let options = crate::world_flood_fill::FloodFillOptions {
+            tolerance: p.tolerance.unwrap_or(32),
+            anti_alias: p.anti_alias.unwrap_or(true),
+            expand,
+            sample_all_layers,
+        };
+        let patch_id = crate::worlds::new_patch_id()?;
+        let filled = {
             let mut renderer = match prepared_index {
                 Some(index) if index.world().canvas == canvas => crate::world_media::WorldRenderer::from_index(index),
                 _ => crate::world_media::WorldRenderer::new(&display)?,
@@ -284,49 +222,23 @@ pub(crate) fn run_paint_bucket_with_index(
                 }
                 Err(error("Wait for visible canvas media and patches to finish loading before filling"))
             };
-            let rgba = renderer.render_capture_rgba(&view, 0, layer_mask, opaque_paper, apply_layer_opacity, &mut resolve)?;
-            let layer_rgba =
-                if lock_alpha && sample_all_layers { Some(renderer.render_capture_rgba(&view, 0, 1u8 << layer, false, false, &mut resolve)?) } else { None };
-            (rgba, layer_rgba)
+            crate::world_flood_fill::flood_fill_world_layer(
+                &mut renderer,
+                patch_id,
+                profile,
+                layer,
+                hidden_layers,
+                &view,
+                p.x,
+                p.y,
+                color,
+                options,
+                &mut resolve,
+            )?
         };
-        if lock_alpha {
-            let alpha_src = layer_rgba.as_deref().unwrap_or(&rgba);
-            let seed_alpha = (p.y as usize)
-                .checked_mul(p.width as usize)
-                .and_then(|n| n.checked_add(p.x as usize))
-                .and_then(|n| n.checked_mul(4))
-                .and_then(|n| n.checked_add(3))
-                .and_then(|off| alpha_src.get(off).copied())
-                .unwrap_or(0);
-            if seed_alpha == 0 {
-                return Err(error("Transparent pixels are locked on this layer"));
-            }
-        }
-
-        let options = crate::world_flood_fill::FloodFillOptions {
-            tolerance: p.tolerance.unwrap_or(32),
-            anti_alias: p.anti_alias.unwrap_or(true),
-            expand,
-            sample_all_layers,
-        };
-        match crate::world_flood_fill::flood_fill_rgba8(&rgba, p.width, p.height, p.x, p.y, options)? {
-            crate::world_flood_fill::FloodFillOutcome::Unclosed => Err(error("Area isn't closed on screen")),
-            crate::world_flood_fill::FloodFillOutcome::Empty => Ok(json!({"filled": false})),
-            crate::world_flood_fill::FloodFillOutcome::Filled { bbox, mask_gray8, width, height } => {
-                let (bbox, mask_gray8, width, height) = if lock_alpha {
-                    let alpha_src = layer_rgba.as_deref().unwrap_or(&rgba);
-                    let Some(clipped) = clip_mask_to_layer_alpha(bbox, &mask_gray8, width, height, alpha_src, p.width) else {
-                        return Ok(json!({"filled": false}));
-                    };
-                    clipped
-                } else {
-                    (bbox, mask_gray8, width, height)
-                };
-                let patch_id = crate::worlds::new_patch_id()?;
-                let (mut patch, blobs) = crate::world_flood_fill::build_fill_patch(patch_id, canvas, profile, layer, color, &view, [0, 0], bbox, &mask_gray8)?;
-                if lock_alpha {
-                    patch.preserve_alpha = true;
-                }
+        match filled {
+            None => Ok(json!({"filled": false})),
+            Some(((patch, blobs), bbox, width, height)) => {
                 s.worlds.tour_playback = None;
                 s.world_add_patch(canvas, patch, blobs)?;
                 Ok(json!({"filled": true, "pending": true, "saved": false, "patch": patch_id, "bbox": bbox, "width": width, "height": height}))

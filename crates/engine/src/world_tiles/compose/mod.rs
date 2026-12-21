@@ -36,6 +36,7 @@ mod tests;
 
 pub use decoder::{DecodedPatchAsset, GrayFrame, PatchAssetResolver, RgbaFrame, decode_patch_asset_png, decode_patch_gray8_png, decode_patch_rgba8_png};
 pub(crate) use live::{LiveColdBase, compose_world_tile_nonblocking_live, warm_dynamic_split_bands};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use render::blend_layer_pixel_over;
 pub use split_cache::DynamicSplitCache;
 

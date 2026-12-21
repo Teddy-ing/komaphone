@@ -1118,13 +1118,24 @@ fn tbf04_alpha_lock_blocks_eraser_with_cursor_toast_and_stamps_preserve_alpha_on
     assert_eq!(toast.0, ALPHA_LOCK_ERASER_TOAST);
     assert_eq!(toast.1, pos);
 
-    // 2. Brush on alpha-locked layer succeeds, clears toast, and stamps `preserve_alpha = true`.
+    // 2. Brush on alpha-locked layer succeeds, clears toast, stamps `preserve_alpha = true`,
+    //    and propagates `preserve_alpha = true` into live & retained local brush previews.
     super::super::select_world_tool(&mut app, crate::Tool::Brush);
     frame(&mut app, &ctx, &view, 0.2, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
     let draft = app.ui.world.draft.as_ref().expect("Brush must start a draft on an alpha-locked layer");
     assert!(draft.preserve_alpha, "Brush draft must stamp preserve_alpha=true");
     assert!(app.ui.world.cursor_toast.is_none());
-    app.ui.world.draft = None;
+    let (previews, local_brush) = super::super::render::collect_previews(&app, &view, false, None);
+    assert_eq!(previews.len(), 1);
+    assert!(previews[0].stroke.preserve_alpha, "live active draft preview must carry preserve_alpha=true");
+    assert!(local_brush.as_ref().is_some_and(|(_, _, s)| s.preserve_alpha), "local_brush_draft must carry preserve_alpha=true");
+    let retained_draft = app.ui.world.draft.take().unwrap();
+    app.ui.world.retained_visual_drafts.push(super::super::RetainedVisualDraft { scope_gen: 1, draft: retained_draft, retained_at: web_time::Instant::now() });
+    let (ret_previews, ret_local) = super::super::render::collect_previews(&app, &view, false, None);
+    assert_eq!(ret_previews.len(), 1);
+    assert!(ret_previews[0].stroke.preserve_alpha, "retained visual draft preview must carry preserve_alpha=true");
+    assert!(ret_local.as_ref().is_some_and(|(_, _, s)| s.preserve_alpha), "retained local_brush_draft must carry preserve_alpha=true");
+    app.ui.world.retained_visual_drafts.clear();
 
     // 3. Line and Shape drafts stamp `preserve_alpha = true`, build patches with `preserve_alpha = true`,
     //    and append `· Alpha locked` to their rubber-band readout text.

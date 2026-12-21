@@ -473,24 +473,29 @@ fn paint_bucket_enforces_lock_alpha_seed_check_and_stamps_preserve_alpha() {
         assert!(err.contains("Transparent pixels are locked"), "sampleAllLayers={sample_all}: {err}");
     }
 
-    // 2. Clicking inside Layer 1's painted red blob at (32, 32) succeeds and commits a Fill patch with preserve_alpha == true!
-    let res = s
-        .execute(
-            "komaphone.world.paintBucket",
-            json!({
-                "x": 32,
-                "y": 32,
-                "width": 64,
-                "height": 64,
-                "color": {"rgba": [0.0, 0.2, 1.0, 1.0]},
-                "expand": 1,
-                "layer": 1,
-                "sampleAllLayers": false
-            }),
-        )
-        .unwrap();
-    assert_eq!(res["filled"], true);
-    let patch_id: PatchId = serde_json::from_value(res["patch"].clone()).unwrap();
-    let committed = &s.worlds.active.as_ref().unwrap().display.patches[&patch_id];
-    assert!(committed.patch.preserve_alpha, "paintBucket on alpha-locked layer must stamp preserve_alpha = true");
+    // 2. Clicking inside Layer 1's painted red blob at (32, 32) succeeds for both sample modes,
+    //    keeps bbox tightly clipped to the inked blob even with `expand: 2`, and stamps `preserve_alpha = true`!
+    for sample_all in [false, true] {
+        let res = s
+            .execute(
+                "komaphone.world.paintBucket",
+                json!({
+                    "x": 32,
+                    "y": 32,
+                    "width": 64,
+                    "height": 64,
+                    "color": {"rgba": [0.0, 0.2, 1.0, 1.0]},
+                    "expand": 2,
+                    "layer": 1,
+                    "sampleAllLayers": sample_all
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["filled"], true, "sampleAllLayers={sample_all}");
+        let bbox: [u32; 4] = serde_json::from_value(res["bbox"].clone()).unwrap();
+        assert!(bbox[0] >= 22 && bbox[1] >= 22 && bbox[2] <= 43 && bbox[3] <= 43, "sampleAllLayers={sample_all}: bbox must stay tight to blob: {bbox:?}");
+        let patch_id: PatchId = serde_json::from_value(res["patch"].clone()).unwrap();
+        let committed = &s.worlds.active.as_ref().unwrap().display.patches[&patch_id];
+        assert!(committed.patch.preserve_alpha, "sampleAllLayers={sample_all}: paintBucket on alpha-locked layer must stamp preserve_alpha = true");
+    }
 }
