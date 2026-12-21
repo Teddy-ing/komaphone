@@ -332,9 +332,13 @@ fn picker_bounds(app: &PhotocraftApp, ctx: &egui::Context) -> egui::Rect {
 /// edits the session brush like the Brushes panel; a press outside, Escape, Enter or a
 /// double-click on a preset closes it.
 pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let Some([x, y]) = app.ui.brush_picker else { return };
+    let Some([x, y]) = app.ui.brush_picker else {
+        crate::komaphone_workspace::forget_rect(ctx, "brushPicker.reset");
+        return;
+    };
     if !has_brush_picker(app.ui.tool) && !crate::komaphone_studio::is_raster_line_tool(app, app.ui.tool) {
         app.ui.brush_picker = None;
+        crate::komaphone_workspace::forget_rect(ctx, "brushPicker.reset");
         return;
     }
     // Escape and Enter close it once this frame's edits are in (a typed size applies), unless they
@@ -365,16 +369,18 @@ pub fn show_picker(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         let before = app.session.tools.brush.clone();
         let mut b = before.clone();
+        let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
         let filtered_presets: Vec<_>;
-        let presets: &[_] = if crate::komaphone_workspace::hides_blender_ui(app) {
+        let presets: &[_] = if hide_blenders {
             filtered_presets = app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).cloned().collect();
             &filtered_presets
         } else {
             &app.session.tools.presets
         };
+        let dock_opt = hide_blenders.then_some(app.ui.komaphone.dock.as_ref());
         let list = &mut app.ui.brush_picker_list;
         let frame = egui::Frame::popup(ui.style())
-            .show(ui, |ui| crate::brush_picker::body(ui, &mut b, presets, app.session.tools.current_preset.as_deref(), list, content));
+            .show(ui, |ui| crate::brush_picker::body_with_overrides(ui, &mut b, presets, app.session.tools.current_preset.as_deref(), dock_opt, list, content));
         let actual_overhead = (frame.response.rect.size() - content).max(chrome_pad);
         ui.ctx().data_mut(|d| d.insert_temp(overhead_id, actual_overhead));
         let picks = frame.inner;

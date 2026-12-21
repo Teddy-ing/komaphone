@@ -108,6 +108,8 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "dock.presets.favorite",
         "dock.presets.tagMenu",
         "dock.presets.reset",
+        "dock.presets.resetAll",
+        "brushPicker.reset",
         "quickWheel.panel",
         "quickWheel.slot.0",
         "quickWheel.slot.1",

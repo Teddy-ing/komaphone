@@ -249,8 +249,25 @@ pub fn body(
     st: &mut BrushesPanelState,
     size: egui::Vec2,
 ) -> Vec<Pick> {
+    body_with_overrides(ui, b, presets, current, None, st, size)
+}
+
+/// Like [`body`], optionally displaying Komaphone per-preset modified badges and a visible Reset
+/// action from `dock`.
+pub fn body_with_overrides(
+    ui: &mut egui::Ui,
+    b: &mut BrushSettings,
+    presets: &[BrushPreset],
+    current: Option<&str>,
+    dock: Option<&crate::komaphone_presets::KomaphoneDockState>,
+    st: &mut BrushesPanelState,
+    size: egui::Vec2,
+) -> Vec<Pick> {
     let t = Tokens::get(ui.ctx());
     let mut picks = Vec::new();
+    let active_mod = dock.and_then(|d| {
+        current.and_then(|name| presets.iter().find(|p| p.name.eq_ignore_ascii_case(name))).and_then(|p| d.active_override(p).map(|ov| (p.name.clone(), ov)))
+    });
     // The picker is its dragged (or remembered) size: at least that tall even when every group
     // is closed, so reopening one has the room to show it.
     ui.set_width(size.x);
@@ -298,12 +315,20 @@ pub fn body(
         icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
         ui.add_space(20.0);
         let clear_w = if st.filter.is_empty() { 0.0 } else { 24.0 };
-        widgets::text_field(ui, ui.scope_id().with("brush-picker-search"), &mut st.filter, tl!("Search Brushes"), (size.x - 118.0 - clear_w).max(60.0), false);
+        let reset_w = if active_mod.is_some() { 58.0 } else { 0.0 };
+        widgets::text_field(
+            ui,
+            ui.scope_id().with("brush-picker-search"),
+            &mut st.filter,
+            tl!("Search Brushes"),
+            (size.x - 122.0 - clear_w - reset_w).max(36.0),
+            false,
+        );
         if !st.filter.is_empty() && named(icons::button(ui, "x", 20.0, false, tl!("Clear")), "Clear Brush Search").clicked() {
             st.filter.clear();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            gear_menu(ui, current, presets, st, &mut picks);
+            gear_menu(ui, current, presets, active_mod.as_ref().map(|(n, _)| n.as_str()), st, &mut picks);
             let new_tip = "Create new brush preset from the current settings";
             let settings_tip = "Brush Settings…  (F5): every option of this brush";
             if named(icons::button(ui, "square-plus", 24.0, false, tl!(new_tip)), "New Brush Preset").clicked() {
@@ -312,13 +337,31 @@ pub fn body(
             if named(icons::button(ui, "sliders-horizontal", 24.0, false, tl!(settings_tip)), "Brush Settings…").clicked() {
                 picks.push(Pick::OpenSettings);
             }
+            if let Some((name, ov)) = active_mod.as_ref() {
+                let summary = ov.summary();
+                let tip = if summary.is_empty() {
+                    format!("Reset {name} to default settings")
+                } else {
+                    format!("Reset {name} to default settings\nModified: {summary}")
+                };
+                let resp = crate::komaphone_dock::paint_reset_pill(ui, 22.0, t.card, &t).on_hover_text(tip);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset active brush preset"));
+                crate::komaphone_workspace::remember(ui, "brushPicker.reset", &resp);
+                if resp.clicked() {
+                    picks.push(Pick::List(Action::ResetOverride(name.clone())));
+                }
+            } else {
+                crate::komaphone_workspace::forget_rect(ui.ctx(), "brushPicker.reset");
+            }
         });
     });
     ui.add_space(4.0);
+    widgets::hairline(ui);
+    ui.add_space(2.0);
     // The list takes the picker's height past the controls above it and the footer below.
     let mut layout = LIST;
     layout.max_height = (size.y - (ui.cursor().min.y - top) - FOOTER_H).max(80.0);
-    picks.extend(brushes_tab::preset_list(ui, presets, current, st, layout).into_iter().map(Pick::List));
+    picks.extend(brushes_tab::preset_list_with_overrides(ui, presets, current, dock, st, layout).into_iter().map(Pick::List));
     // The footer lives in the picker's bottom band whatever the list left over, flush with the
     // bottom and the slider clear of the resize grip's corner.
     ui.add_space((size.y - (ui.cursor().min.y - top) - SLIDER_H).max(FOOTER_GAP));
@@ -416,7 +459,14 @@ pub fn resize_grip(ui: &mut egui::Ui, frame: egui::Rect, content: egui::Vec2, bo
 
 /// The gear: Photoshop's picker menu. A new preset, rename or delete the current one, the list's
 /// view, and Import Brushes.
-fn gear_menu(ui: &mut egui::Ui, current: Option<&str>, presets: &[BrushPreset], st: &mut BrushesPanelState, picks: &mut Vec<Pick>) {
+fn gear_menu(
+    ui: &mut egui::Ui,
+    current: Option<&str>,
+    presets: &[BrushPreset],
+    modified_active: Option<&str>,
+    st: &mut BrushesPanelState,
+    picks: &mut Vec<Pick>,
+) {
     let gear = named(icons::button(ui, "settings", 24.0, false, tl!("Brush Preset Options")), "Brush Preset Options");
     // The menu hangs 30 pt right of the gear, off the button's own edge; the align fallbacks still
     // keep it on screen near the window's edge.
@@ -425,6 +475,13 @@ fn gear_menu(ui: &mut egui::Ui, current: Option<&str>, presets: &[BrushPreset], 
         other => other,
     };
     egui::Popup::menu(&gear).anchor(anchor).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if let Some(name) = modified_active {
+            if ui.button("Reset Preset").clicked() {
+                picks.push(Pick::List(Action::ResetOverride(name.to_owned())));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button(tl!("New Brush Preset…")).clicked() {
             picks.push(Pick::NewPreset);
             ui.close();

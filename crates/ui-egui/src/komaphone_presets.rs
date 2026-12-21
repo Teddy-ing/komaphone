@@ -191,6 +191,23 @@ impl PresetOverride {
         }
     }
 
+    /// Filters out any stored override fields that already match `stock` defaults.
+    pub fn relative_to(&self, stock: &BrushSettings) -> Self {
+        Self {
+            size: self.size.and_then(|v| diff_f32(stock.size, v, 0.5, MAX_BRUSH_SIZE, SIZE_EPS)),
+            opacity: self.opacity.and_then(|v| diff_f32(stock.opacity, v, 0.0, 1.0, UNIT_EPS)),
+            flow: self.flow.and_then(|v| diff_f32(stock.flow, v, 0.0, 1.0, UNIT_EPS)),
+            hardness: self.hardness.and_then(|v| diff_f32(stock.hardness, v, 0.0, 1.0, UNIT_EPS)),
+            smoothing_enabled: self.smoothing_enabled.filter(|&v| v != stock.smoothing.enabled),
+            smoothing_amount: self.smoothing_amount.and_then(|v| diff_f32(stock.smoothing.amount, v, 0.0, 1.0, UNIT_EPS)),
+            roundness: self.roundness.and_then(|v| diff_f32(stock.roundness, v, 0.01, 1.0, UNIT_EPS)),
+            angle: self.angle.and_then(|v| diff_f32(stock.angle, v, -180.0, 180.0, ANGLE_EPS)),
+            spacing: self.spacing.and_then(|v| diff_f32(stock.spacing, v, 0.01, 10.0, UNIT_EPS)),
+            mode: self.mode.filter(|&v| v != stock.mode && v != BlendMode::PassThrough),
+            behind: self.behind.filter(|&v| v != stock.behind),
+        }
+    }
+
     /// True when no field differs from stock defaults.
     pub fn is_empty(&self) -> bool {
         self.size.is_none()
@@ -253,6 +270,64 @@ impl PresetOverride {
         Value::Object(obj)
     }
 
+    /// Builds a scalar-only `tools.setBrush` `"brush"` patch restoring all 11 tracked fields
+    /// directly from `stock` (including `smoothing`, which `BrushPreset::picked_over` otherwise
+    /// preserves from the previous brush).
+    pub fn stock_reset_patch(stock: &BrushSettings) -> Value {
+        let mut obj = Map::new();
+        if stock.size.is_finite() {
+            obj.insert("size".into(), json!(stock.size.clamp(0.5, MAX_BRUSH_SIZE)));
+        }
+        if stock.opacity.is_finite() {
+            obj.insert("opacity".into(), json!(stock.opacity.clamp(0.0, 1.0)));
+        }
+        if stock.flow.is_finite() {
+            obj.insert("flow".into(), json!(stock.flow.clamp(0.0, 1.0)));
+        }
+        if stock.hardness.is_finite() {
+            obj.insert("hardness".into(), json!(stock.hardness.clamp(0.0, 1.0)));
+        }
+        let mut sm = Map::new();
+        sm.insert("enabled".into(), Value::Bool(stock.smoothing.enabled));
+        if stock.smoothing.amount.is_finite() {
+            sm.insert("amount".into(), json!(stock.smoothing.amount.clamp(0.0, 1.0)));
+        }
+        obj.insert("smoothing".into(), Value::Object(sm));
+        if stock.roundness.is_finite() {
+            obj.insert("roundness".into(), json!(stock.roundness.clamp(0.01, 1.0)));
+        }
+        if stock.angle.is_finite() {
+            obj.insert("angle".into(), json!(stock.angle.clamp(-180.0, 180.0)));
+        }
+        if stock.spacing.is_finite() {
+            obj.insert("spacing".into(), json!(stock.spacing.clamp(0.01, 10.0)));
+        }
+        if stock.mode != BlendMode::PassThrough
+            && let Ok(val) = serde_json::to_value(stock.mode)
+        {
+            obj.insert("mode".into(), val);
+        }
+        obj.insert("behind".into(), Value::Bool(stock.behind));
+        Value::Object(obj)
+    }
+
+    /// Builds a scalar-only `tools.setBrush` `"brush"` patch for selecting `stock` with `self`
+    /// applied on top, ensuring stock `smoothing` is restored when `!smoothing_locked` so a prior
+    /// preset's smoothing does not leak across switches.
+    pub fn to_brush_patch_over_stock(&self, stock: &BrushSettings, smoothing_locked: bool) -> Value {
+        let mut val = self.to_brush_patch(smoothing_locked);
+        if !smoothing_locked && let Some(obj) = val.as_object_mut() {
+            let mut sm = Map::new();
+            sm.insert("enabled".into(), Value::Bool(self.smoothing_enabled.unwrap_or(stock.smoothing.enabled)));
+            let amt = self.smoothing_amount.unwrap_or(stock.smoothing.amount);
+            if amt.is_finite() {
+                sm.insert("amount".into(), json!(amt.clamp(0.0, 1.0)));
+            }
+            obj.insert("smoothing".into(), Value::Object(sm));
+        }
+        val
+    }
+
     fn hash_into(&self, h: &mut impl Hasher) {
         let hf = |v: Option<f32>, h: &mut _| {
             v.is_some().hash(h);
@@ -295,10 +370,11 @@ impl PresetOverride {
         if let Some(hardness) = self.hardness.filter(|v| v.is_finite()) {
             parts.push(format!("Hard {}%", (hardness.clamp(0.0, 1.0) * 100.0).round() as i32));
         }
-        if let Some(sm) = self.smoothing_amount.filter(|v| v.is_finite()) {
-            parts.push(format!("Smooth {}%", (sm.clamp(0.0, 1.0) * 100.0).round() as i32));
-        } else if let Some(en) = self.smoothing_enabled {
-            parts.push(if en { "Smooth On".to_owned() } else { "Smooth Off".to_owned() });
+        match (self.smoothing_enabled, self.smoothing_amount.filter(|v| v.is_finite())) {
+            (Some(false), _) => parts.push("Smooth Off".to_owned()),
+            (_, Some(sm)) => parts.push(format!("Smooth {}%", (sm.clamp(0.0, 1.0) * 100.0).round() as i32)),
+            (Some(true), None) => parts.push("Smooth On".to_owned()),
+            (None, None) => {}
         }
         if let Some(roundness) = self.roundness.filter(|v| v.is_finite()) {
             parts.push(format!("Round {}%", (roundness.clamp(0.01, 1.0) * 100.0).round() as i32));
@@ -473,9 +549,25 @@ impl KomaphoneDockState {
         self.override_for(preset).is_some_and(|o| !o.is_empty())
     }
 
+    /// Returns the non-empty override for `preset` after stripping any field that already matches
+    /// `preset`'s stock defaults.
+    pub fn active_override(&self, preset: &BrushPreset) -> Option<PresetOverride> {
+        self.override_for(&preset.name).map(|o| o.relative_to(&preset.brush)).filter(|o| !o.is_empty())
+    }
+
+    /// Returns true if `preset` currently has at least one active override differing from stock.
+    pub fn is_modified(&self, preset: &BrushPreset) -> bool {
+        self.active_override(preset).is_some()
+    }
+
+    /// Counts visible presets in `presets` that currently carry active overrides.
+    pub fn modified_count(&self, presets: &[BrushPreset], hide_blenders: bool) -> usize {
+        presets.iter().filter(|p| (!hide_blenders || !is_blender_preset(p)) && self.is_modified(p)).count()
+    }
+
     /// Effective display size for a preset (saved override if present, else stock size).
     pub fn effective_size(&self, preset: &BrushPreset) -> f32 {
-        self.override_for(&preset.name).and_then(|o| o.size).unwrap_or(preset.brush.size)
+        self.active_override(preset).and_then(|o| o.size).unwrap_or(preset.brush.size)
     }
 
     /// Stores or removes an override for `preset`, keeping map size bounded at `MAX_PRESET_OVERRIDES`.
@@ -698,13 +790,10 @@ pub fn select_preset(app: &mut PhotocraftApp, name: &str, ensure_paint_tool: boo
 
     let mut params = json!({ "preset": stock.name });
     let smoothing_locked = app.session.tools.brush.locks.smoothing;
-    if let Some(ov) = app.ui.komaphone.dock.override_for(&stock.name)
-        && !ov.is_empty()
-    {
-        let patch = ov.to_brush_patch(smoothing_locked);
-        if patch.as_object().is_some_and(|m| !m.is_empty()) {
-            params["brush"] = patch;
-        }
+    let ov = app.ui.komaphone.dock.active_override(&stock).unwrap_or_default();
+    let patch = ov.to_brush_patch_over_stock(&stock.brush, smoothing_locked);
+    if patch.as_object().is_some_and(|m| !m.is_empty()) {
+        params["brush"] = patch;
     }
     match app.run("tools.setBrush", params) {
         Ok(_) => {
@@ -722,17 +811,38 @@ pub fn select_preset(app: &mut PhotocraftApp, name: &str, ensure_paint_tool: boo
     }
 }
 
-/// Clears any saved override for `name` and immediately restores stock defaults if `name` is active.
+fn reset_saved_brush_for_preset(app: &mut PhotocraftApp, stock: &BrushPreset) {
+    let matches_brush_preset =
+        app.ui.tool_presets.iter().any(|(tool, p)| *tool == Tool::Brush && p.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&stock.name)));
+    if !matches_brush_preset {
+        return;
+    }
+    if let Some((_, saved)) = app.ui.tool_brushes.iter_mut().find(|(tool, _)| *tool == Tool::Brush) {
+        let mut restored = stock.brush.clone();
+        restored.color = saved.color;
+        restored.background = saved.background;
+        restored.locks = saved.locks.clone();
+        *saved = restored;
+    }
+}
+
+/// Clears any saved override for `name` and immediately restores all 11 stock defaults if `name`
+/// is active (leaving live Eraser settings untouched when Eraser currently owns the session brush).
 pub fn reset_preset(app: &mut PhotocraftApp, name: &str) -> bool {
     let removed = app.ui.komaphone.dock.remove_override(name);
-    let is_active = app.session.tools.current_preset.as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(name));
+    let Some(stock) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && !is_blender_preset(p)).cloned() else {
+        return removed;
+    };
+    if is_eraser_editing_session_brush(app) {
+        reset_saved_brush_for_preset(app, &stock);
+        return removed;
+    }
+    let is_active = app.session.tools.current_preset.as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(&stock.name));
     if !is_active {
         return removed;
     }
-    let Some(canonical) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && !is_blender_preset(p)).map(|p| p.name.clone()) else {
-        return removed;
-    };
-    match app.run("tools.setBrush", json!({ "preset": canonical })) {
+    let reset_patch = PresetOverride::stock_reset_patch(&stock.brush);
+    match app.run("tools.setBrush", json!({ "preset": stock.name, "brush": reset_patch })) {
         Ok(_) => {
             acknowledge_brush_state(app);
             if app.ui.world.open {
@@ -747,6 +857,32 @@ pub fn reset_preset(app: &mut PhotocraftApp, name: &str) -> bool {
             false
         }
     }
+}
+
+/// Clears every saved per-preset override and immediately restores stock defaults for the active
+/// preset if it was modified. Returns how many overrides were cleared.
+pub fn reset_all_overrides(app: &mut PhotocraftApp) -> usize {
+    let cleared = app.ui.komaphone.dock.overrides.len();
+    let names: Vec<String> = app.ui.komaphone.dock.overrides.keys().cloned().collect();
+    app.ui.komaphone.dock.overrides.clear();
+    if is_eraser_editing_session_brush(app) {
+        for name in &names {
+            if let Some(stock) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && !is_blender_preset(p)).cloned() {
+                reset_saved_brush_for_preset(app, &stock);
+            }
+        }
+        return cleared;
+    }
+    if let Some(active) = app.session.tools.current_preset.clone()
+        && let Some(stock) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(&active) && !is_blender_preset(p)).cloned()
+    {
+        let active_was_modified =
+            names.iter().any(|n| n.eq_ignore_ascii_case(&stock.name)) || !PresetOverride::diff(&stock.brush, &app.session.tools.brush).is_empty();
+        if active_was_modified {
+            let _ = reset_preset(app, &stock.name);
+        }
+    }
+    cleared
 }
 
 /// Writes non-default dock/preset/recent-color fields into a `Preferences::komaphone_view` object.
@@ -888,8 +1024,8 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        DockSplits, KomaphoneDockState, MAX_TAG_CHARS, PresetFilter, PresetOverride, filter_options, normalize_tag, reset_preset, restore_from_view_prefs,
-        select_preset, sync_from_session, write_to_view_prefs,
+        DockSplits, KomaphoneDockState, MAX_TAG_CHARS, PresetFilter, PresetOverride, filter_options, normalize_tag, reset_all_overrides, reset_preset,
+        restore_from_view_prefs, select_preset, sync_from_session, write_to_view_prefs,
     };
     use crate::komaphone_quick_wheel::QuickWheelState;
     use crate::{PhotocraftApp, Services};
@@ -1067,5 +1203,120 @@ mod tests {
         app.ui.tool = crate::state::Tool::Brush;
         crate::paint_mouse::sync_tool_brush(&mut app);
         assert_eq!(app.ui.komaphone.dock.override_for("Hard Round"), Some(&brush_ov));
+    }
+
+    #[test]
+    fn tbf03_option_b_all_11_fields_persist_clear_on_manual_return_and_reset() {
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        let hard_preset = app.session.tools.presets.iter().find(|p| p.name == "Hard Round").cloned().unwrap();
+        let soft_preset = app.session.tools.presets.iter().find(|p| p.name == "Soft Round").cloned().unwrap();
+        let stock_hard = hard_preset.brush.clone();
+        let stock_soft = soft_preset.brush.clone();
+
+        let flipped_smoothing = !stock_hard.smoothing.enabled;
+        assert!(select_preset(&mut app, "Hard Round", true));
+        app.run(
+            "tools.setBrush",
+            json!({
+                "brush": {
+                    "size": 64.0,
+                    "opacity": 0.45,
+                    "flow": 0.65,
+                    "hardness": 0.35,
+                    "smoothing": { "enabled": flipped_smoothing, "amount": 0.55 },
+                    "roundness": 0.50,
+                    "angle": 35.0,
+                    "spacing": 0.25,
+                    "mode": "Multiply",
+                    "behind": true,
+                }
+            }),
+        )
+        .unwrap();
+        sync_from_session(&mut app);
+
+        let ov = app.ui.komaphone.dock.active_override(&hard_preset).expect("all 11 overrides tracked");
+        assert_eq!(ov.size, Some(64.0));
+        assert!((ov.opacity.unwrap() - 0.45).abs() < 1e-4);
+        assert!((ov.flow.unwrap() - 0.65).abs() < 1e-4);
+        assert!((ov.hardness.unwrap() - 0.35).abs() < 1e-4);
+        assert_eq!(ov.smoothing_enabled, Some(flipped_smoothing));
+        assert!((ov.smoothing_amount.unwrap() - 0.55).abs() < 1e-4);
+        assert!((ov.roundness.unwrap() - 0.50).abs() < 1e-4);
+        assert!((ov.angle.unwrap() - 35.0).abs() < 1e-3);
+        assert!((ov.spacing.unwrap() - 0.25).abs() < 1e-4);
+        assert_eq!(ov.mode, Some(BlendMode::Multiply));
+        assert_eq!(ov.behind, Some(true));
+        assert_eq!(app.ui.komaphone.dock.modified_count(&app.session.tools.presets, true), 1);
+
+        // Switching to Soft Round applies Soft Round's stock defaults without leaking Hard Round's overrides (including smoothing!).
+        assert!(select_preset(&mut app, "Soft Round", true));
+        let b_soft = &app.session.tools.brush;
+        assert!((b_soft.size - stock_soft.size).abs() < 1e-2);
+        assert_eq!(b_soft.mode, stock_soft.mode);
+        assert_eq!(b_soft.behind, stock_soft.behind);
+        assert_eq!(b_soft.smoothing.enabled, stock_soft.smoothing.enabled);
+        assert!((b_soft.smoothing.amount - stock_soft.smoothing.amount).abs() < 1e-4);
+        assert!(!app.ui.komaphone.dock.is_modified(&soft_preset));
+
+        // Switching back to Hard Round restores all 11 overridden fields.
+        assert!(select_preset(&mut app, "Hard Round", true));
+        let b_hard = &app.session.tools.brush;
+        assert!((b_hard.size - 64.0).abs() < 1e-2);
+        assert!((b_hard.opacity - 0.45).abs() < 1e-4);
+        assert!((b_hard.flow - 0.65).abs() < 1e-4);
+        assert!((b_hard.hardness - 0.35).abs() < 1e-4);
+        assert_eq!(b_hard.smoothing.enabled, flipped_smoothing);
+        assert!((b_hard.smoothing.amount - 0.55).abs() < 1e-4);
+        assert!((b_hard.roundness - 0.50).abs() < 1e-4);
+        assert!((b_hard.angle - 35.0).abs() < 1e-3);
+        assert!((b_hard.spacing - 0.25).abs() < 1e-4);
+        assert_eq!(b_hard.mode, BlendMode::Multiply);
+        assert!(b_hard.behind);
+
+        // Manually returning all 11 fields to stock clears the override & badge cleanly.
+        app.run("tools.setBrush", json!({ "brush": PresetOverride::stock_reset_patch(&stock_hard) })).unwrap();
+        sync_from_session(&mut app);
+        assert!(!app.ui.komaphone.dock.is_modified(&hard_preset));
+        assert!(!app.ui.komaphone.dock.has_override("Hard Round"));
+        assert_eq!(app.ui.komaphone.dock.modified_count(&app.session.tools.presets, true), 0);
+
+        // Re-modify both Hard Round (including smoothing) and Soft Round, then verify reset_preset & reset_all_overrides.
+        app.run("tools.setBrush", json!({ "brush": { "size": 88.0, "smoothing": { "enabled": true, "amount": 0.7 }, "behind": true } })).unwrap();
+        sync_from_session(&mut app);
+        assert!(select_preset(&mut app, "Soft Round", true));
+        app.run("tools.setBrush", json!({ "brush": { "opacity": 0.35, "mode": "Screen" } })).unwrap();
+        sync_from_session(&mut app);
+        assert_eq!(app.ui.komaphone.dock.modified_count(&app.session.tools.presets, true), 2);
+
+        // Switch back to Hard Round and reset only Hard Round -> all 11 fields (including smoothing & behind) reset!
+        assert!(select_preset(&mut app, "Hard Round", true));
+        assert!(reset_preset(&mut app, "Hard Round"));
+        assert!(!app.ui.komaphone.dock.is_modified(&hard_preset));
+        assert!(app.ui.komaphone.dock.is_modified(&soft_preset));
+        let b_after = &app.session.tools.brush;
+        assert!((b_after.size - stock_hard.size).abs() < 1e-2);
+        assert_eq!(b_after.smoothing.enabled, stock_hard.smoothing.enabled);
+        assert!((b_after.smoothing.amount - stock_hard.smoothing.amount).abs() < 1e-4);
+        assert_eq!(b_after.behind, stock_hard.behind);
+
+        // Reset all modified clears remaining Soft Round override and resets active preset if modified.
+        assert!(select_preset(&mut app, "Soft Round", true));
+        assert_eq!(reset_all_overrides(&mut app), 1);
+        assert_eq!(app.ui.komaphone.dock.modified_count(&app.session.tools.presets, true), 0);
+        assert_eq!(app.session.tools.brush.mode, stock_soft.mode);
+        assert!((app.session.tools.brush.opacity - stock_soft.opacity).abs() < 1e-4);
+    }
+
+    #[test]
+    fn active_override_ignores_no_op_entry_matching_stock() {
+        let presets = photocraft_paint::presets::builtin();
+        let hard = presets.iter().find(|p| p.name == "Hard Round").unwrap();
+        let mut dock = KomaphoneDockState::default();
+        dock.overrides.insert("Hard Round".into(), PresetOverride { size: Some(hard.brush.size), mode: Some(hard.brush.mode), ..Default::default() });
+        assert!(dock.active_override(hard).is_none());
+        assert!(!dock.is_modified(hard));
+        assert_eq!(dock.modified_count(&presets, true), 0);
     }
 }

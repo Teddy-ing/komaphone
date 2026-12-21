@@ -8,9 +8,10 @@
 //! 3. **Layers** pane (caller-supplied body: PhotoCraft Layers in Solo/Party Studio, or the
 //!    8-layer shared stack in Shared Canvas).
 //! 4. **Draggable horizontal split handle** (`dock.split.1`).
-//! 5. **Brush Presets** pane (header with favorite/tags/reset actions, category & custom-tag
-//!    filter dropdown, virtualized scrollable thumbnail grid reusing [`brush_preview`], and
-//!    bottom search bar with vector `×` clear button).
+//! 5. **Brush Presets** pane (header with favorite/tags/visible Reset action, pinned top search
+//!    bar with vector `×` clear button + category/tag filter dropdown, hairline divider, and
+//!    virtualized 4-column scrollable thumbnail grid reusing [`brush_preview`] with on-tile
+//!    modified badges and clean top-scroll clipping).
 //!
 //! Zero nested `ScrollArea`s are created: each pane receives a fixed clipped rectangle.
 
@@ -25,12 +26,12 @@ use photocraft_paint::BrushPreset;
 
 use crate::brush_panel::full_uv;
 use crate::color_panel_ui::rgb32;
-use crate::komaphone_presets::{DockSplits, MAX_TAG_CHARS, PresetFilter, filter_options, reset_preset, select_preset};
+use crate::komaphone_presets::{DockSplits, MAX_TAG_CHARS, PresetFilter, PresetOverride, filter_options, reset_all_overrides, reset_preset, select_preset};
 use crate::komaphone_quick_wheel::{QuickWheelTarget, RECENT_COLOR_LIMIT, apply_foreground_color, clear_recent_colors, colors_close, record_recent_color};
 use crate::komaphone_studio::{ButtonState, attach_tooltip, paint_segment, rgb_to_bytes, studio_hex_rgb_readout};
 use crate::komaphone_workspace::{forget_rect, forget_rects, hides_blender_ui, is_blender_preset, remember, remember_rect};
 use crate::state::ColorPanelMode;
-use crate::theme::{self, Tokens, composite_over, contrast_ratio};
+use crate::theme::{self, Tokens, composite_over, contrast_ratio, mix_color};
 use crate::{PhotocraftApp, brush_preview, brushes_tab, icons, panels, widgets};
 
 /// Shared default right-dock width across Solo/Party Studio and Shared Canvas.
@@ -74,6 +75,7 @@ const STATIC_DOCK_IDS: &[&str] = &[
     "dock.presets.favorite",
     "dock.presets.tagMenu",
     "dock.presets.reset",
+    "dock.presets.resetAll",
 ];
 
 /// Workspace embedding the shared stacked dock.
@@ -503,33 +505,38 @@ enum PresetAction {
     ToggleFavorite(String),
     ToggleTag { preset: String, tag: String },
     Reset(String),
+    ResetAll,
 }
 
 fn presets_pane(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     ui.spacing_mut().item_spacing.y = 3.0;
     let hide_blenders = hides_blender_ui(app);
-    let active_preset = app
+    let active_info = app
         .session
         .tools
         .current_preset
         .as_deref()
         .and_then(|name| app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && (!hide_blenders || !is_blender_preset(p))))
-        .map(|p| p.name.clone());
+        .map(|p| (p.name.clone(), app.ui.komaphone.dock.active_override(p)));
+    let active_preset = active_info.as_ref().map(|(name, _)| name.as_str());
+    let active_override = active_info.as_ref().and_then(|(_, ov)| ov.as_ref());
 
     let matched = app.ui.komaphone.dock.filtered_indices(&app.session.tools.presets, hide_blenders);
+    let modified_count = app.ui.komaphone.dock.modified_count(&app.session.tools.presets, hide_blenders);
     let is_filtered = app.ui.komaphone.dock.filter != PresetFilter::All || !app.ui.komaphone.dock.search.trim().is_empty();
 
     let mut actions: Vec<PresetAction> = Vec::new();
-    presets_header(app, ui, active_preset.as_deref(), is_filtered.then_some(matched.len()), tokens, &mut actions);
-    presets_filter_row(app, ui, hide_blenders, tokens);
+    presets_header(app, ui, active_preset, active_override, modified_count, is_filtered.then_some(matched.len()), tokens, &mut actions);
+    presets_top_controls(app, ui, hide_blenders, tokens);
+    widgets::hairline(ui);
 
-    let grid_h = (ui.available_height() - SEARCH_ROW_H - 4.0).max(24.0);
+    let grid_h = ui.available_height().max(24.0);
     let grid_w = ui.available_width().max(80.0);
     let (grid_rect, _) = ui.allocate_exact_size(vec2(grid_w, grid_h), Sense::hover());
     {
         let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(grid_rect).layout(Layout::top_down(Align::Min)));
         grid_ui.set_clip_rect(grid_ui.clip_rect().intersect(grid_rect));
-        presets_grid(app, &mut grid_ui, &matched, active_preset.as_deref(), tokens, &mut actions);
+        presets_grid(app, &mut grid_ui, &matched, active_preset, modified_count, tokens, &mut actions);
     }
 
     // Forget rects for presets hidden by the current filter/search.
@@ -546,8 +553,6 @@ fn presets_pane(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
         }
     }
 
-    presets_search_row(app, ui, tokens);
-
     for action in actions {
         match action {
             PresetAction::Select(name) => {
@@ -562,21 +567,27 @@ fn presets_pane(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
             PresetAction::Reset(name) => {
                 reset_preset(app, &name);
             }
+            PresetAction::ResetAll => {
+                reset_all_overrides(app);
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn presets_header(
     app: &mut PhotocraftApp,
     ui: &mut Ui,
     active_preset: Option<&str>,
+    active_override: Option<&PresetOverride>,
+    modified_count: usize,
     filtered_count: Option<usize>,
     tokens: &Tokens,
     actions: &mut Vec<PresetAction>,
 ) {
     let has_active = active_preset.is_some();
     let is_fav = active_preset.is_some_and(|n| app.ui.komaphone.dock.is_favorite(n));
-    let has_override = active_preset.is_some_and(|n| app.ui.komaphone.dock.has_override(n));
+    let has_override = active_override.is_some();
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
@@ -589,24 +600,29 @@ fn presets_header(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
 
-            // Reset preset button
+            // Reset preset button: prominent labeled `Reset` pill when active preset is modified,
+            // compact disabled icon when stock so chrome stays quiet and control ID stays stable.
             let reset_enabled = has_override;
-            let (reset_rect, reset_resp) =
-                ui.allocate_exact_size(vec2(HEADER_ICON_SIDE, HEADER_ICON_SIDE), if reset_enabled { Sense::click() } else { Sense::hover() });
-            paint_header_icon_chrome(ui, reset_rect, &reset_resp, false, reset_enabled, tokens);
-            let reset_ink = if !reset_enabled {
-                tokens.text_faint
-            } else if reset_resp.hovered() {
-                tokens.text
+            let reset_resp = if reset_enabled {
+                paint_reset_pill(ui, HEADER_ICON_SIDE, tokens.chrome, tokens)
             } else {
-                tokens.icon
+                let (reset_rect, resp) = ui.allocate_exact_size(vec2(HEADER_ICON_SIDE, HEADER_ICON_SIDE), Sense::hover());
+                paint_header_icon_chrome(ui, reset_rect, &resp, false, false, tokens);
+                paint_reset_icon(ui.painter(), reset_rect, tokens.text_faint);
+                resp
             };
-            paint_reset_icon(ui.painter(), reset_rect, reset_ink);
             reset_resp.widget_info(|| WidgetInfo::labeled(Role::Button, reset_enabled, "Reset active brush preset"));
-            let reset_tip = match active_preset {
-                Some(name) if reset_enabled => format!("Reset {name} to default settings"),
-                Some(_) => "Preset uses default settings".to_owned(),
-                None => "Select a preset to reset".to_owned(),
+            let reset_tip = match (active_preset, active_override) {
+                (Some(name), Some(ov)) => {
+                    let summary = ov.summary();
+                    if summary.is_empty() {
+                        format!("Reset {name} to default settings")
+                    } else {
+                        format!("Reset {name} to default settings\nModified: {summary}")
+                    }
+                }
+                (Some(_), None) => "Preset uses default settings".to_owned(),
+                _ => "Select a preset to reset".to_owned(),
             };
             let reset_resp = attach_tooltip(reset_resp, &reset_tip, reset_enabled);
             remember(ui, "dock.presets.reset", &reset_resp);
@@ -631,9 +647,10 @@ fn presets_header(
             };
             paint_tag_icon(ui.painter(), tag_rect, tag_ink);
             tag_resp.widget_info(|| WidgetInfo::selected(Role::Button, true, popup_open, "Manage brush preset tags"));
-            let tag_resp = attach_tooltip(tag_resp, "Tags & favorite for active preset", true);
+            let tag_resp = attach_tooltip(tag_resp, "Tags, favorite & reset options", true);
             remember(ui, "dock.presets.tagMenu", &tag_resp);
 
+            let mut popover_drawn = false;
             Popup::from_toggle_button_response(&tag_resp)
                 .id(popup_id)
                 .align(RectAlign::TOP_END)
@@ -647,9 +664,13 @@ fn presets_header(
                         .inner_margin(Margin::same(8)),
                 )
                 .show(|ui| {
+                    popover_drawn = true;
                     ui.set_width(204.0);
-                    tags_popover_body(app, ui, active_preset, tokens, actions);
+                    tags_popover_body(app, ui, active_preset, has_override, modified_count, tokens, actions);
                 });
+            if !popover_drawn {
+                forget_rect(ui.ctx(), "dock.presets.resetAll");
+            }
 
             // Favorite star button
             let (fav_rect, fav_resp) =
@@ -683,7 +704,15 @@ fn presets_header(
     });
 }
 
-fn tags_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, active_preset: Option<&str>, tokens: &Tokens, actions: &mut Vec<PresetAction>) {
+fn tags_popover_body(
+    app: &mut PhotocraftApp,
+    ui: &mut Ui,
+    active_preset: Option<&str>,
+    active_modified: bool,
+    modified_count: usize,
+    tokens: &Tokens,
+    actions: &mut Vec<PresetAction>,
+) {
     ui.spacing_mut().item_spacing.y = 4.0;
     let heading = active_preset.unwrap_or("No preset selected");
     ui.add(egui::Label::new(RichText::new(heading).font(theme::semibold(11.5)).color(tokens.text)).selectable(false).truncate());
@@ -767,30 +796,94 @@ fn tags_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, active_preset: Option
         ui.add(egui::Label::new(RichText::new(err).size(10.5).color(color)).wrap().selectable(false));
     }
 
-    if let Some(name) = active_preset {
-        let has_ov = app.ui.komaphone.dock.has_override(name);
+    if active_preset.is_some() || modified_count > 0 {
         widgets::hairline(ui);
-        let btn = ui.add_enabled(has_ov, egui::Button::new("Reset preset"));
+    }
+    if let Some(name) = active_preset {
+        let btn = ui.add_enabled(active_modified, egui::Button::new("Reset preset"));
         if btn.clicked() {
             actions.push(PresetAction::Reset(name.to_owned()));
             ui.close();
         }
     }
+    if modified_count > 0 {
+        let label = format!("Reset all modified ({modified_count})");
+        let btn = ui.button(&label).on_hover_text("Restore every modified brush preset to its default settings");
+        remember(ui, "dock.presets.resetAll", &btn);
+        if btn.clicked() {
+            actions.push(PresetAction::ResetAll);
+            ui.close();
+        }
+    } else {
+        forget_rect(ui.ctx(), "dock.presets.resetAll");
+    }
 }
 
-fn presets_filter_row(app: &mut PhotocraftApp, ui: &mut Ui, hide_blenders: bool, _tokens: &Tokens) {
+/// Pinned top Search + category/tag Filter controls above the Brush Presets scroll grid (`UDB-11`).
+/// Places Search (left) and Filter (right) on one compact row at normal dock widths so the scroll
+/// area keeps room for two full 4-column rows at 720p, and stacks cleanly if narrowed below 210 pt.
+fn presets_top_controls(app: &mut PhotocraftApp, ui: &mut Ui, hide_blenders: bool, tokens: &Tokens) {
+    let avail_w = ui.available_width().max(80.0);
+    if avail_w >= 210.0 {
+        let gap = 4.0;
+        let filter_w = (avail_w * 0.42).clamp(96.0, 114.0);
+        let search_w = (avail_w - filter_w - gap).max(96.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            presets_search_box(app, ui, search_w, tokens);
+            presets_filter_dropdown(app, ui, hide_blenders, filter_w);
+        });
+    } else {
+        presets_search_box(app, ui, avail_w, tokens);
+        presets_filter_dropdown(app, ui, hide_blenders, avail_w);
+    }
+}
+
+fn presets_filter_dropdown(app: &mut PhotocraftApp, ui: &mut Ui, hide_blenders: bool, width: f32) {
     let options = filter_options(&app.session.tools.presets, &app.ui.komaphone.dock, hide_blenders);
     let refs: Vec<(PresetFilter, &str)> = options.iter().map(|(f, s)| (f.clone(), s.as_str())).collect();
-    let width = ui.available_width().max(80.0);
+    let w = width.max(80.0);
     let resp = ui
-        .allocate_ui_with_layout(vec2(width, FILTER_ROW_H), Layout::left_to_right(Align::Center), |ui| {
-            widgets::dropdown_literal(ui, "komaphone-dock-preset-filter", "Brush preset category filter", &mut app.ui.komaphone.dock.filter, &refs, width);
+        .allocate_ui_with_layout(vec2(w, FILTER_ROW_H), Layout::left_to_right(Align::Center), |ui| {
+            widgets::dropdown_literal(ui, "komaphone-dock-preset-filter", "Brush preset category filter", &mut app.ui.komaphone.dock.filter, &refs, w);
         })
         .response;
     remember(ui, "dock.presets.filter", &resp);
 }
 
-fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_preset: Option<&str>, tokens: &Tokens, actions: &mut Vec<PresetAction>) {
+/// Computes a row-aligned vertical scroll offset so auto-scrolling to `target_row` never lands
+/// mid-row and leaves a half-clipped row caption dangling at the top of the scroll viewport.
+fn row_aligned_scroll_y(target_row: usize, row_count: usize, row_stride: f32, row_gap: f32, viewport_h: f32) -> f32 {
+    if row_count == 0 || !row_stride.is_finite() || row_stride <= 0.0 || !viewport_h.is_finite() || viewport_h <= 0.0 {
+        return 0.0;
+    }
+    let content_h = (row_count as f32 * row_stride - row_gap).max(0.0);
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let visible_rows = ((viewport_h + row_gap) / row_stride).floor().max(1.0) as usize;
+    let max_top_row = row_count.saturating_sub(visible_rows);
+    let top_row = target_row.saturating_sub(visible_rows / 2).min(max_top_row);
+    let mut y = (top_row as f32 * row_stride).clamp(0.0, max_scroll);
+    let row_top = target_row as f32 * row_stride;
+    let row_bottom = row_top + (row_stride - row_gap);
+    if row_top < y || row_bottom > y + viewport_h {
+        y = row_top.clamp(0.0, max_scroll);
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn presets_grid(
+    app: &mut PhotocraftApp,
+    ui: &mut Ui,
+    matched: &[usize],
+    active_preset: Option<&str>,
+    modified_count: usize,
+    tokens: &Tokens,
+    actions: &mut Vec<PresetAction>,
+) {
     if matched.is_empty() {
         let msg = if app.ui.komaphone.dock.filter == PresetFilter::Favorites && app.ui.komaphone.dock.search.trim().is_empty() {
             "No favorite brushes yet."
@@ -806,11 +899,18 @@ fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_
     let inner_w = (ui.available_width() - 8.0).max(PRESET_CELL_W);
     let (left_pad, cols) = brushes_tab::grid_columns(inner_w, PRESET_CELL_W, 0.0, PRESET_GRID_GAP);
     let row_count = matched.len().div_ceil(cols);
-    let stride = PRESET_CELL_H + PRESET_GRID_GAP;
+    let row_stride = PRESET_CELL_H + PRESET_GRID_GAP;
     let all_tags = app.ui.komaphone.dock.sorted_tags();
 
-    // TBF-03-EW: auto-scroll the presets grid whenever `active_preset` changes so the selected
-    // brush tile stays in view without fighting manual scrolling on subsequent frames.
+    // Reset scroll cleanly to the top whenever the search text or category/tag filter changes.
+    let query_track_id = egui::Id::unique("komaphone-dock-presets-last-query");
+    let cur_query = (app.ui.komaphone.dock.filter.clone(), app.ui.komaphone.dock.search.clone());
+    let prev_query = ui.data(|d| d.get_temp::<(PresetFilter, String)>(query_track_id));
+    let query_changed = prev_query.as_ref().is_some_and(|p| p != &cur_query);
+    ui.data_mut(|d| d.insert_temp(query_track_id, cur_query));
+
+    // TBF-03-EW + UDB-11: auto-scroll the presets grid to a clean whole-row boundary whenever
+    // `active_preset` changes so the selected brush tile stays in view with no dangling top captions.
     let scroll_track_id = egui::Id::unique("komaphone-dock-presets-last-active");
     let prev_active = ui.data(|d| d.get_temp::<Option<String>>(scroll_track_id)).flatten();
     let active_changed = match (prev_active.as_deref(), active_preset) {
@@ -819,33 +919,32 @@ fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_
         _ => false,
     };
     ui.data_mut(|d| d.insert_temp::<Option<String>>(scroll_track_id, active_preset.map(str::to_owned)));
-    let target_scroll_y = if active_changed
+    let target_scroll_y = if query_changed {
+        Some(0.0)
+    } else if active_changed
         && let Some(cur) = active_preset
         && let Some(pos) = matched.iter().position(|&idx| app.session.tools.presets.get(idx).is_some_and(|p| p.name.eq_ignore_ascii_case(cur)))
     {
-        // `ScrollArea::show_rows` spaces rows by `stride + ui.spacing().item_spacing.y`.
-        let row_spacing = ui.spacing().item_spacing.y;
-        let row_stride = stride + row_spacing;
-        let target_row = pos / cols;
         let viewport_h = ui.available_height().max(row_stride);
-        let content_h = (row_count as f32 * row_stride - row_spacing).max(0.0);
-        let centered = (target_row as f32 + 0.5) * row_stride - viewport_h * 0.5;
-        Some(centered.clamp(0.0, (content_h - viewport_h).max(0.0)))
+        Some(row_aligned_scroll_y(pos / cols, row_count, row_stride, PRESET_GRID_GAP, viewport_h))
     } else {
         None
     };
 
+    // Match `ui.spacing().item_spacing.y` to `PRESET_GRID_GAP` so `ScrollArea::show_rows`'s
+    // virtualization math (`PRESET_CELL_H + PRESET_GRID_GAP`) matches rendered row heights exactly.
+    ui.spacing_mut().item_spacing.y = PRESET_GRID_GAP;
     let mut scroll = egui::ScrollArea::vertical().id_salt("komaphone-dock-presets-grid").auto_shrink([false, false]);
     if let Some(y) = target_scroll_y {
         scroll = scroll.vertical_scroll_offset(y);
     }
-    scroll.show_rows(ui, stride, row_count, |ui, row_range| {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
+    scroll.show_rows(ui, PRESET_CELL_H, row_count, |ui, row_range| {
+        ui.spacing_mut().item_spacing = vec2(0.0, PRESET_GRID_GAP);
         for row in row_range {
             let start = row * cols;
             let end = (start + cols).min(matched.len());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
                 if left_pad > 0.0 {
                     ui.add_space(left_pad);
                 }
@@ -856,21 +955,15 @@ fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_
                     let Some(preset) = app.session.tools.presets.get(preset_idx) else { continue };
                     let is_active = active_preset.is_some_and(|a| a.eq_ignore_ascii_case(&preset.name));
                     let is_fav = app.ui.komaphone.dock.is_favorite(&preset.name);
-                    let ov_summary =
-                        app.ui.komaphone.dock.override_for(&preset.name).filter(|o| !o.is_empty()).map(crate::komaphone_presets::PresetOverride::summary);
-                    let has_ov = ov_summary.is_some();
+                    let active_ov = app.ui.komaphone.dock.active_override(preset);
+                    let ov_summary = active_ov.as_ref().map(PresetOverride::summary);
+                    let has_ov = active_ov.is_some();
                     let eff_size = app.ui.komaphone.dock.effective_size(preset);
                     let assigned = app.ui.komaphone.dock.tags_for(&preset.name);
                     preset_tile(
                         ui,
                         preset,
-                        TileFlags {
-                            active: is_active,
-                            favorite: is_fav,
-                            modified: has_ov,
-                            effective_size: eff_size,
-                            scroll_into_view: is_active && active_changed,
-                        },
+                        TileFlags { active: is_active, favorite: is_fav, modified: has_ov, effective_size: eff_size, modified_count },
                         ov_summary.as_deref(),
                         assigned,
                         &all_tags,
@@ -879,7 +972,6 @@ fn presets_grid(app: &mut PhotocraftApp, ui: &mut Ui, matched: &[usize], active_
                     );
                 }
             });
-            ui.add_space(PRESET_GRID_GAP);
         }
     });
 }
@@ -890,7 +982,7 @@ struct TileFlags {
     favorite: bool,
     modified: bool,
     effective_size: f32,
-    scroll_into_view: bool,
+    modified_count: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -905,14 +997,15 @@ fn preset_tile(
     actions: &mut Vec<PresetAction>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(vec2(PRESET_CELL_W, PRESET_CELL_H), Sense::click());
-    if flags.scroll_into_view {
-        resp.scroll_to_me(Some(Align::Center));
-    }
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, flags.active, &preset.name));
     let clip = ui.clip_rect();
     remember_rect(ui.ctx(), clip, &format!("dock.preset.{}", preset.name), rect);
 
-    if ui.is_rect_visible(rect) {
+    // UDB-11: suppress orphan bottom slivers of scrolled-off tiles so disembodied captions never
+    // dangle at the top edge of the scroll viewport.
+    let visible_below_top = rect.bottom() - clip.top();
+    let dangling_top_sliver = rect.top() < clip.top() && visible_below_top < 16.0;
+    if ui.is_rect_visible(rect) && !dangling_top_sliver {
         let (fill, border, border_w, fg_ink, meta_ink, base_bg) = if flags.active {
             let (fg, meta) = tokens.accent_soft_text_pair(tokens.chrome);
             (tokens.accent_soft, tokens.accent, 1.5, fg, meta, composite_over(tokens.accent_soft, tokens.chrome))
@@ -924,21 +1017,28 @@ fn preset_tile(
         let p = ui.painter();
         p.rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(border_w, border), StrokeKind::Inside);
 
-        let size_str = format!("{}", flags.effective_size.round().clamp(1.0, 5000.0) as i32);
-        let size_galley = p.layout_no_wrap(size_str, theme::mono(8.5), meta_ink);
-        let size_w = size_galley.size().x;
-        p.galley(pos2(rect.left() + 3.0, rect.top() + 2.0), size_galley, meta_ink);
-        if flags.modified {
-            let dot_color = if contrast_ratio(tokens.accent, base_bg) >= 3.0 { tokens.accent } else { fg_ink };
-            p.circle_filled(pos2(rect.left() + 7.5 + size_w, rect.top() + 6.5), 2.0, dot_color);
-        }
-        if flags.favorite {
-            let star_ink = star_color_on(tokens, base_bg);
-            paint_star_icon(p, pos2(rect.right() - 7.5, rect.top() + 7.5), 4.2, true, star_ink);
+        let top_band_unclipped = rect.top() >= clip.top() - 1.0 && rect.top() + 12.5 <= clip.bottom() + 0.5;
+        if top_band_unclipped {
+            let size_str = format!("{}", flags.effective_size.round().clamp(1.0, 5000.0) as i32);
+            let size_galley = p.layout_no_wrap(size_str, theme::mono(8.5), meta_ink);
+            let size_w = size_galley.size().x;
+            p.galley(pos2(rect.left() + 3.0, rect.top() + 2.0), size_galley, meta_ink);
+            if flags.favorite {
+                let star_ink = star_color_on(tokens, base_bg);
+                paint_star_icon(p, pos2(rect.right() - 7.0, rect.top() + 7.0), 4.0, true, star_ink);
+            }
+            if flags.modified {
+                let (badge_fill, badge_border, badge_fg) = modified_badge_colors(tokens, base_bg);
+                let badge_right = if flags.favorite { rect.right() - 12.5 } else { rect.right() - 2.0 };
+                let avail_w = badge_right - (rect.left() + 3.0 + size_w + 1.5);
+                let (label, bw) = if avail_w >= 20.5 { ("Mod", 21.0) } else { ("M", 11.5) };
+                let badge_rect = Rect::from_min_size(pos2((badge_right - bw).max(rect.left() + 2.0), rect.top() + 1.5), vec2(bw, 10.5));
+                paint_modified_badge(p, badge_rect, label, badge_fill, badge_border, badge_fg);
+            }
         }
 
         let stroke_tex = brush_preview::stroke_texture(ui.ctx(), &format!("koma-dock-stroke:{}", preset.name), &preset.brush, 96, 40, fg_ink);
-        let stroke_rect = Rect::from_min_max(pos2(rect.left() + 3.0, rect.top() + 12.0), pos2(rect.right() - 3.0, rect.bottom() - 15.0));
+        let stroke_rect = Rect::from_min_max(pos2(rect.left() + 3.0, rect.top() + 13.5), pos2(rect.right() - 3.0, rect.bottom() - 14.5));
         if stroke_rect.is_positive() {
             p.image(stroke_tex.id(), stroke_rect, full_uv(), Color32::WHITE);
         }
@@ -947,7 +1047,10 @@ fn preset_tile(
         let galley = crate::tab_strip::elided(ui, &preset.name, FontId::proportional(9.0), name_color, PRESET_CELL_W - 6.0);
         let tx = (rect.center().x - galley.size().x * 0.5).max(rect.left() + 3.0);
         let ty = rect.bottom() - galley.size().y - 2.0;
-        p.galley(pos2(tx, ty), galley, name_color);
+        let caption_unclipped = ty >= clip.top() + 0.5 && rect.bottom() - 1.5 <= clip.bottom() + 0.5 && clip.top() <= stroke_rect.center().y;
+        if caption_unclipped {
+            p.galley(pos2(tx, ty), galley, name_color);
+        }
     }
 
     let mut tip = format!("{}\n{} · {:.0} px", preset.name, if preset.group.is_empty() { "General" } else { &preset.group }, flags.effective_size);
@@ -956,8 +1059,9 @@ fn preset_tile(
             tip.push_str("\nModified: ");
             tip.push_str(summary);
         } else {
-            tip.push_str(" · Modified");
+            tip.push_str("\nModified from default");
         }
+        tip.push_str("\nRight-click or click Reset to restore defaults");
     }
     if !assigned_tags.is_empty() {
         tip.push_str("\nTags: ");
@@ -989,12 +1093,19 @@ fn preset_tile(
             actions.push(PresetAction::Reset(preset_name.clone()));
             ui.close();
         }
+        if flags.modified_count > 1 || (flags.modified_count > 0 && !flags.modified) {
+            let label = format!("Reset all modified ({})", flags.modified_count);
+            if ui.button(label).clicked() {
+                actions.push(PresetAction::ResetAll);
+                ui.close();
+            }
+        }
     });
 }
 
-fn presets_search_row(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
-    let width = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, SEARCH_ROW_H), Sense::hover());
+fn presets_search_box(app: &mut PhotocraftApp, ui: &mut Ui, width: f32, tokens: &Tokens) {
+    let w = width.max(80.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, SEARCH_ROW_H), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(rect, CornerRadius::same(CHIP_RADIUS), tokens.field, Stroke::new(1.0, tokens.field_border), StrokeKind::Inside);
     }
@@ -1039,6 +1150,67 @@ fn presets_search_row(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     } else {
         forget_rect(ui.ctx(), "dock.presets.search.clear");
     }
+}
+
+/// High-contrast theme-Token `(fill, border, text)` colors for the on-tile Modified badge and
+/// visible Reset pill, achieving >= 3.0:1 graphical contrast on `surface_bg` and >= 4.5:1 WCAG AA
+/// text contrast on `fill` across all 14 dark and light themes.
+pub(crate) fn modified_badge_colors(tokens: &Tokens, surface_bg: Color32) -> (Color32, Color32, Color32) {
+    let best_fg = |fill: Color32| -> Color32 {
+        [tokens.primary_text, tokens.text, tokens.canvas, tokens.chrome, tokens.dock, tokens.card]
+            .into_iter()
+            .max_by(|&a, &b| contrast_ratio(a, fill).total_cmp(&contrast_ratio(b, fill)))
+            .unwrap_or(tokens.text)
+    };
+    let candidates = [
+        tokens.warning,
+        mix_color(tokens.warning, tokens.text, 0.25),
+        mix_color(tokens.warning, tokens.text, 0.45),
+        tokens.primary_bg,
+        tokens.accent,
+        tokens.text,
+    ];
+    for fill in candidates {
+        let fg = best_fg(fill);
+        if contrast_ratio(fill, surface_bg) >= 3.0 && contrast_ratio(fg, fill) >= 4.5 {
+            let border = mix_color(fill, fg, 0.24);
+            return (fill, border, fg);
+        }
+    }
+    let fill = tokens.primary_bg;
+    let fg = best_fg(fill);
+    (fill, tokens.accent_border, fg)
+}
+
+/// Paints a compact theme-Token rounded pill badge (e.g. `"Mod"` or `"M"`) inside `rect`.
+pub(crate) fn paint_modified_badge(painter: &egui::Painter, rect: Rect, label: &str, fill: Color32, border: Color32, fg: Color32) {
+    painter.rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    let galley = painter.layout_no_wrap(label.to_owned(), theme::semibold(8.0), fg);
+    let pos = pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
+    painter.galley(pos, galley, fg);
+}
+
+/// Paints a visible theme-Token `↺ Reset` pill button suitable for panel headers and pickers.
+pub(crate) fn paint_reset_pill(ui: &mut Ui, height: f32, surface_bg: Color32, tokens: &Tokens) -> Response {
+    let (base_fill, base_border, base_fg) = modified_badge_colors(tokens, surface_bg);
+    let label_galley = ui.painter().layout_no_wrap("Reset".to_owned(), theme::semibold(10.5), base_fg);
+    let pill_w = (16.0 + label_galley.size().x + 9.0).clamp(50.0, 68.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            mix_color(base_fill, base_fg, 0.16)
+        } else if resp.hovered() {
+            mix_color(base_fill, base_fg, 0.08)
+        } else {
+            base_fill
+        };
+        ui.painter().rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, base_border), StrokeKind::Inside);
+        let icon_rect = Rect::from_min_size(pos2(rect.left() + 3.0, rect.center().y - 7.0), vec2(14.0, 14.0));
+        paint_reset_icon(ui.painter(), icon_rect, base_fg);
+        let text_pos = pos2(icon_rect.right() + 1.5, rect.center().y - label_galley.size().y * 0.5);
+        ui.painter().galley(text_pos, label_galley, base_fg);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 // ------------------------------------------------------------------ Vector icons (zero tofu)
@@ -1149,10 +1321,13 @@ mod tests {
     use egui::{Pos2, Rect, vec2};
     use photocraft_engine::Session;
 
-    use super::{DEFAULT_DOCK_WIDTH, DockHost, SPLIT_HANDLE_HEIGHT, SplitEvent, apply_split_drag, show_stacked_dock, star_color_on};
-    use crate::komaphone_presets::DockSplits;
+    use super::{
+        DEFAULT_DOCK_WIDTH, DockHost, PRESET_CELL_H, PRESET_GRID_GAP, SPLIT_HANDLE_HEIGHT, SplitEvent, apply_split_drag, modified_badge_colors,
+        row_aligned_scroll_y, show_stacked_dock, star_color_on,
+    };
+    use crate::komaphone_presets::{DockSplits, PresetOverride};
     use crate::komaphone_workspace::control_rect;
-    use crate::theme::{ThemeKind, Tokens, contrast_ratio};
+    use crate::theme::{ThemeKind, Tokens, composite_over, contrast_ratio};
     use crate::{PhotocraftApp, Services};
 
     #[test]
@@ -1213,5 +1388,92 @@ mod tests {
                 assert!(contrast_ratio(c, bg) >= 3.0, "{kind:?}: star {c:?} on {bg:?} contrast {:.2}", contrast_ratio(c, bg));
             }
         }
+    }
+
+    #[test]
+    fn modified_badge_colors_meet_wcag_aa_across_all_14_themes() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            let active_bg = composite_over(t.accent_soft, t.chrome);
+            for bg in [t.chrome, t.field, t.hover, active_bg] {
+                let (fill, _border, fg) = modified_badge_colors(&t, bg);
+                assert!(contrast_ratio(fill, bg) >= 3.0, "{kind:?}: badge fill {fill:?} on {bg:?} contrast {:.2}", contrast_ratio(fill, bg));
+                assert!(contrast_ratio(fg, fill) >= 4.5, "{kind:?}: badge text {fg:?} on {fill:?} contrast {:.2}", contrast_ratio(fg, fill));
+            }
+        }
+    }
+
+    #[test]
+    fn row_aligned_scroll_y_snaps_to_clean_rows_and_keeps_target_visible() {
+        let stride = PRESET_CELL_H + PRESET_GRID_GAP;
+        for viewport_h in [60.0, 118.0, 165.0, 240.0] {
+            for target_row in 0..12usize {
+                let y = row_aligned_scroll_y(target_row, 12, stride, PRESET_GRID_GAP, viewport_h);
+                assert!(y.is_finite() && y >= 0.0);
+                let row_top = target_row as f32 * stride;
+                let row_bottom = row_top + PRESET_CELL_H;
+                assert!(row_top >= y - 0.5, "target row {target_row} top clipped above y={y} (viewport={viewport_h})");
+                assert!(row_bottom <= y + viewport_h + 0.5, "target row {target_row} bottom clipped below y+vh (viewport={viewport_h})");
+            }
+        }
+    }
+
+    #[test]
+    fn presets_pane_places_search_above_4col_grid_and_expands_reset_pill_when_modified() {
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        let _ = crate::komaphone_presets::select_preset(&mut app, "Hard Round", false);
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(DEFAULT_DOCK_WIDTH, 720.0));
+        let run_once = |app: &mut PhotocraftApp| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show_stacked_dock(app, ui, DockHost::Studio, |_app, ui| {
+                        ui.label("Layers stub");
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        let _ = run_once(&mut app);
+        let search = control_rect(&ctx, "dock.presets.search").expect("search");
+        let filter = control_rect(&ctx, "dock.presets.filter").expect("filter");
+        let first_tile = control_rect(&ctx, "dock.preset.Hard Round").expect("first tile");
+        assert!(search.bottom() < first_tile.top(), "UDB-11: search ({search:?}) must sit above preset grid ({first_tile:?})");
+        assert!(filter.bottom() < first_tile.top(), "filter ({filter:?}) must sit above preset grid ({first_tile:?})");
+
+        // Verify 4 compact columns on row 0.
+        let non_blenders: Vec<String> =
+            app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).take(4).map(|p| p.name.clone()).collect();
+        let row0: Vec<Rect> = non_blenders.iter().map(|n| control_rect(&ctx, &format!("dock.preset.{n}")).expect("row0 tile")).collect();
+        assert_eq!(row0.len(), 4);
+        for pair in row0.windows(2) {
+            assert!((pair[0].top() - pair[1].top()).abs() < 0.5, "row 0 tiles must share top: {row0:?}");
+            assert!(pair[0].right() < pair[1].left(), "row 0 tiles must not overlap: {row0:?}");
+        }
+
+        // Clean state: reset is compact disabled icon (20 pt wide).
+        let clean_reset = control_rect(&ctx, "dock.presets.reset").expect("clean reset");
+        assert!(clean_reset.width() <= 22.0, "clean reset should stay compact icon: {clean_reset:?}");
+
+        // Modified state: reset expands into visible labeled Reset pill and tile shows `Mod` badge.
+        app.ui.komaphone.dock.overrides.insert("Hard Round".into(), PresetOverride { size: Some(77.0), opacity: Some(0.5), ..Default::default() });
+        let shapes = run_once(&mut app);
+        let mod_reset = control_rect(&ctx, "dock.presets.reset").expect("modified reset pill");
+        assert!(mod_reset.width() >= 48.0, "modified reset should expand into labeled Reset pill: {mod_reset:?}");
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
+        assert!(texts.iter().any(|t| t == "Mod"), "modified preset tile must render visible Mod badge: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Reset"), "modified active preset must render visible Reset pill: {texts:?}");
     }
 }

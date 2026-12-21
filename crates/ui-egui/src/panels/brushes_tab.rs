@@ -73,6 +73,8 @@ pub enum Action {
     Rename(Renaming),
     /// Open the Save as copy… dialog seeded with this preset's name and settings.
     SaveAsCopy(String),
+    /// Restore a modified Komaphone preset override back to its stock defaults.
+    ResetOverride(String),
     Delete(String),
     /// Delete a group (`folder` empty) or one of its nested folders, with their presets.
     DeleteGroup {
@@ -308,6 +310,9 @@ pub fn apply(app: &mut PhotocraftApp, acts: Vec<Action>) {
                 };
                 crate::brush_preset_dialog::open_save_as_copy(app, &name, brush.as_ref());
             }
+            Action::ResetOverride(name) => {
+                crate::komaphone_presets::reset_preset(app, &name);
+            }
             Action::Delete(name) => run_or_status(app, "brush.presets.delete", json!({ "name": name })),
             Action::DeleteGroup { group, folder } => {
                 let mut p = json!({ "group": group });
@@ -326,7 +331,17 @@ fn second_half(ui: &egui::Ui, r: egui::Rect, grid: bool) -> bool {
 }
 
 /// Drag, drop and context menu of one preset cell or row.
-fn preset_interactions(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, p: &BrushPreset, presets: &[BrushPreset], grid: bool, acts: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn preset_interactions(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    r: egui::Rect,
+    p: &BrushPreset,
+    presets: &[BrushPreset],
+    grid: bool,
+    modified: bool,
+    acts: &mut Vec<Action>,
+) {
     let t = Tokens::get(ui.ctx());
     resp.dnd_set_drag_payload(BrushDrag::Preset(p.name.clone()));
     if let Some(d) = resp.dnd_hover_payload::<BrushDrag>()
@@ -347,6 +362,13 @@ fn preset_interactions(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, p: &
         acts.push(Action::Select(p.name.clone()));
     }
     resp.context_menu(|ui| {
+        if modified {
+            if ui.button("Reset preset").clicked() {
+                acts.push(Action::ResetOverride(p.name.clone()));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button(tl!("Save as copy…")).clicked() {
             acts.push(Action::SaveAsCopy(p.name.clone()));
             ui.close();
@@ -360,6 +382,18 @@ fn preset_interactions(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, p: &
             ui.close();
         }
     });
+}
+
+fn preset_hover_tip(p: &BrushPreset, ov: Option<&crate::komaphone_presets::PresetOverride>) -> String {
+    let Some(ov) = ov else {
+        return p.name.clone();
+    };
+    let summary = ov.summary();
+    if summary.is_empty() {
+        format!("{}\nModified from default\nRight-click or click Reset to restore defaults", p.name)
+    } else {
+        format!("{}\nModified: {summary}\nRight-click or click Reset to restore defaults", p.name)
+    }
 }
 
 /// Width a list row keeps for the gaps around its stroke preview and the preset name.
@@ -388,6 +422,7 @@ fn list_row(
     presets: &[BrushPreset],
     indent: f32,
     scale: f32,
+    ov: Option<&crate::komaphone_presets::PresetOverride>,
     acts: &mut Vec<Action>,
 ) {
     let t = Tokens::get(ui.ctx());
@@ -402,20 +437,25 @@ fn list_row(
     if !ui.is_rect_visible(r) {
         return;
     }
-    if current {
+    let row_bg = if current {
         ui.painter().rect_filled(r, t.radius_sm, t.accent_soft);
+        crate::theme::composite_over(t.accent_soft, t.card)
     } else if resp.hovered() {
         ui.painter().rect_filled(r, t.radius_sm, t.hover);
-    }
+        t.hover
+    } else {
+        t.card
+    };
     let pb = &p.brush;
+    let eff_size = ov.and_then(|o| o.size).unwrap_or(pb.size);
     let tip = brush_preview::tip_texture(ui.ctx(), &format!("brushes-tip:{}", p.name), &pb.tip, (pb.hardness, pb.angle, pb.roundness), 36, t.text);
     let cell = egui::Rect::from_min_size(r.left_top() + vec2(22.0, 2.0), vec2(36.0, 30.0) * k);
-    let tr = egui::Rect::from_center_size(cell.center(), vec2(30.0, 30.0) * k * crate::brush_sections::thumb_scale(pb.size));
+    let tr = egui::Rect::from_center_size(cell.center(), vec2(30.0, 30.0) * k * crate::brush_sections::thumb_scale(eff_size));
     ui.painter().image(tip.id(), tr, full_uv(), Color32::WHITE);
     ui.painter().text(
         pos2(cell.center().x, r.bottom() - 1.0),
         egui::Align2::CENTER_BOTTOM,
-        format!("{}", pb.size.round() as i64),
+        format!("{}", eff_size.round() as i64),
         egui::FontId::proportional(9.0),
         t.text_faint,
     );
@@ -425,8 +465,23 @@ fn list_row(
     let stroke = brush_preview::stroke_texture(ui.ctx(), &format!("brushes-stroke-{w}:{}", p.name), pb, w as u32, 36, t.text);
     let sr = egui::Rect::from_min_size(pos2(cell.right() + 8.0, r.top() + 4.0 * k), vec2(w, 36.0 * k));
     ui.painter().image(stroke.id(), sr, full_uv(), Color32::WHITE);
-    crate::layer_row_ui::label(ui.painter(), sr.right() + 12.0, r.center().y, r.right() - 4.0, &p.name, egui::FontId::proportional(12.0), t.text_dim);
-    preset_interactions(ui, &resp, r, p, presets, false, acts);
+    let badge_room = if ov.is_some() { 28.0 } else { 0.0 };
+    crate::layer_row_ui::label(
+        ui.painter(),
+        sr.right() + 12.0,
+        r.center().y,
+        r.right() - 4.0 - badge_room,
+        &p.name,
+        egui::FontId::proportional(12.0),
+        t.text_dim,
+    );
+    if ov.is_some() {
+        let (bf, bb, bfg) = crate::komaphone_dock::modified_badge_colors(&t, row_bg);
+        let badge_rect = egui::Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(22.0, 11.5));
+        crate::komaphone_dock::paint_modified_badge(ui.painter(), badge_rect, "Mod", bf, bb, bfg);
+    }
+    let resp = if ov.is_some() { resp.on_hover_text(preset_hover_tip(p, ov)) } else { resp };
+    preset_interactions(ui, &resp, r, p, presets, false, ov.is_some(), acts);
 }
 
 /// The gap between grid cells, across and down.
@@ -450,7 +505,16 @@ pub(crate) fn grid_columns(width: f32, cell: f32, indent: f32, gap: f32) -> (f32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, scroll_into_view: bool, presets: &[BrushPreset], cell: f32, acts: &mut Vec<Action>) {
+fn grid_cell(
+    ui: &mut egui::Ui,
+    p: &BrushPreset,
+    current: bool,
+    scroll_into_view: bool,
+    presets: &[BrushPreset],
+    cell: f32,
+    ov: Option<&crate::komaphone_presets::PresetOverride>,
+    acts: &mut Vec<Action>,
+) {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(cell, cell + 6.0), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &p.name));
@@ -460,26 +524,37 @@ fn grid_cell(ui: &mut egui::Ui, p: &BrushPreset, current: bool, scroll_into_view
     if !ui.is_rect_visible(r) {
         return;
     }
-    if current {
+    let cell_bg = if current {
         ui.painter().rect_filled(r, 3.0, t.accent_soft);
         ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        crate::theme::composite_over(t.accent_soft, t.card)
     } else if resp.hovered() {
         ui.painter().rect_filled(r, 3.0, t.hover);
-    }
+        t.hover
+    } else {
+        t.card
+    };
     let pb = &p.brush;
+    let eff_size = ov.and_then(|o| o.size).unwrap_or(pb.size);
     let tip = brush_preview::tip_texture(ui.ctx(), &format!("brushes-tip:{}", p.name), &pb.tip, (pb.hardness, pb.angle, pb.roundness), 36, t.text);
     let side = (cell - 14.0).max(8.0);
-    let ir = egui::Rect::from_center_size(pos2(r.center().x, r.top() + side / 2.0 + 4.0), vec2(side, side) * crate::brush_sections::thumb_scale(pb.size));
+    let ir = egui::Rect::from_center_size(pos2(r.center().x, r.top() + side / 2.0 + 4.0), vec2(side, side) * crate::brush_sections::thumb_scale(eff_size));
     ui.painter().image(tip.id(), ir, full_uv(), Color32::WHITE);
+    if ov.is_some() {
+        let (bf, bb, bfg) = crate::komaphone_dock::modified_badge_colors(&t, cell_bg);
+        let (label, bw) = if cell >= 42.0 { ("Mod", 21.0) } else { ("M", 11.5) };
+        let badge_rect = egui::Rect::from_min_size(pos2(r.right() - bw - 2.0, r.top() + 2.0), vec2(bw, 10.5));
+        crate::komaphone_dock::paint_modified_badge(ui.painter(), badge_rect, label, bf, bb, bfg);
+    }
     ui.painter().text(
         pos2(r.center().x, r.bottom() - 7.0),
         egui::Align2::CENTER_CENTER,
-        format!("{}", pb.size.round() as i64),
+        format!("{}", eff_size.round() as i64),
         egui::FontId::proportional(9.5),
         t.text_dim,
     );
-    let resp = resp.on_hover_text(&p.name);
-    preset_interactions(ui, &resp, r, p, presets, true, acts);
+    let resp = resp.on_hover_text(preset_hover_tip(p, ov));
+    preset_interactions(ui, &resp, r, p, presets, true, ov.is_some(), acts);
 }
 
 /// Padding, tip cell width and name row height, at scale 1; the footer slider multiplies them
@@ -579,6 +654,7 @@ fn preset_card(
     show: (bool, bool, bool),
     width: f32,
     scale: f32,
+    ov: Option<&crate::komaphone_presets::PresetOverride>,
     acts: &mut Vec<Action>,
 ) {
     let (show_name, show_stroke, show_tip) = show;
@@ -612,18 +688,25 @@ fn preset_card(
     if !ui.is_rect_visible(full) {
         return;
     }
+    let clip = ui.clip_rect();
     // The card is inset a little in its column; the whole column stays the drop target.
     let card = full.shrink2(vec2((4.0 * scale).min(full.width() * 0.5), 0.0));
     // Every card carries its own background, a touch darker than the popup behind it, so the
     // cards read as tiles; the current and hover fills paint over it.
-    ui.painter().rect_filled(card, 3.0, darker(t.card, CARD_BG_SHADE));
-    if current {
+    let base_fill = darker(t.card, CARD_BG_SHADE);
+    ui.painter().rect_filled(card, 3.0, base_fill);
+    let card_bg = if current {
         ui.painter().rect_filled(card, 3.0, t.accent_soft);
         ui.painter().rect_stroke(card, 3.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        crate::theme::composite_over(t.accent_soft, base_fill)
     } else if resp.hovered() {
         ui.painter().rect_filled(card, 3.0, t.hover);
-    }
+        t.hover
+    } else {
+        base_fill
+    };
     let pb = &p.brush;
+    let eff_size = ov.and_then(|o| o.size).unwrap_or(pb.size);
     let inner = card.shrink2(vec2(pad, pad_y));
     let top = egui::Rect::from_min_size(inner.left_top(), vec2(inner.width(), top_h));
     let mut x = top.left();
@@ -635,8 +718,8 @@ fn preset_card(
         let cell = egui::Rect::from_min_size(top.left_top(), vec2(tip_w, top_h));
         let tip = brush_preview::tip_texture(ui.ctx(), &format!("brushes-tip:{}", p.name), &pb.tip, (pb.hardness, pb.angle, pb.roundness), 36, t.text);
         let number =
-            (!compact).then(|| ui.painter().layout_no_wrap(format!("{}", pb.size.round() as i64), egui::FontId::proportional(CARD_NUM_FONT), t.text_faint));
-        let tr = card_tip_rect(cell, number.as_ref().map(|g| g.size().y), pb.size, scale);
+            (!compact).then(|| ui.painter().layout_no_wrap(format!("{}", eff_size.round() as i64), egui::FontId::proportional(CARD_NUM_FONT), t.text_faint));
+        let tr = card_tip_rect(cell, number.as_ref().map(|g| g.size().y), eff_size, scale);
         ui.painter().image(tip.id(), tr, full_uv(), Color32::WHITE);
         if let Some(g) = number {
             let at = pos2(cell.center().x - g.size().x / 2.0, cell.bottom() - 1.0 - g.size().y);
@@ -644,6 +727,7 @@ fn preset_card(
         }
         x = cell.right();
     }
+    let badge_w = if ov.is_some() { if card.width() >= 54.0 { 22.0 } else { 11.5 } } else { 0.0 };
     if show_stroke || name_in_top {
         // The stroke preview, or the name where it goes when the stroke is hidden.
         let cell = egui::Rect::from_min_max(pos2(x, top.top()), top.right_bottom());
@@ -659,7 +743,7 @@ fn preset_card(
                 ui.painter(),
                 cell.left() + 8.0 * scale,
                 cell.center().y,
-                cell.right() - 6.0 * scale,
+                cell.right() - 6.0 * scale - badge_w,
                 &p.name,
                 egui::FontId::proportional(CARD_NAME_FONT),
                 t.text_dim,
@@ -667,22 +751,32 @@ fn preset_card(
         }
     }
     if name_h > 0.0 {
-        // The merged bottom row: the name across the whole card.
+        // The merged bottom row: the name across the whole card. Skip painting if scrolled into a
+        // clipped top sliver so orphan captions never dangle at the top edge (`UDB-11`).
         let cell = egui::Rect::from_min_size(pos2(inner.left(), top.bottom()), vec2(inner.width(), name_h));
-        crate::layer_row_ui::label(
-            ui.painter(),
-            cell.left() + 6.0 * scale,
-            cell.center().y,
-            cell.right() - 6.0 * scale,
-            &p.name,
-            egui::FontId::proportional(CARD_NAME_FONT),
-            t.text_dim,
-        );
+        let caption_clean = cell.top() + 2.0 >= clip.top() && (top_h <= 0.0 || clip.top() <= top.center().y);
+        if caption_clean {
+            crate::layer_row_ui::label(
+                ui.painter(),
+                cell.left() + 6.0 * scale,
+                cell.center().y,
+                cell.right() - 6.0 * scale,
+                &p.name,
+                egui::FontId::proportional(CARD_NAME_FONT),
+                t.text_dim,
+            );
+        }
     }
-    let resp = resp.on_hover_text(&p.name);
+    if ov.is_some() && card.top() >= clip.top() - 1.0 && card.top() + 13.0 <= clip.bottom() + 0.5 {
+        let (bf, bb, bfg) = crate::komaphone_dock::modified_badge_colors(&t, card_bg);
+        let label = if badge_w >= 20.0 { "Mod" } else { "M" };
+        let badge_rect = egui::Rect::from_min_size(pos2(card.right() - badge_w - 3.0, card.top() + 3.0), vec2(badge_w, 10.5));
+        crate::komaphone_dock::paint_modified_badge(ui.painter(), badge_rect, label, bf, bb, bfg);
+    }
+    let resp = resp.on_hover_text(preset_hover_tip(p, ov));
     // A tip-only card's grid drops between columns, like the Brushes tab's: the rest drop between
     // rows (there is a row under the tip there).
-    preset_interactions(ui, &resp, card, p, presets, tip_only, acts);
+    preset_interactions(ui, &resp, card, p, presets, tip_only, ov.is_some(), acts);
 }
 
 /// Indent of one nested folder level.
@@ -727,29 +821,32 @@ pub fn folder_drop(src_group: &str, src_folder: &[String], group: &str, folder: 
 fn group_header(ui: &mut egui::Ui, label: &str, key: &str, folder: &[String], open: bool, count: usize, acts: &mut Vec<Action>) {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click_and_drag());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, t.radius_sm, t.hover);
-    }
     let shown = folder.last().map_or(label, String::as_str);
-    let x = r.left() + 4.0 + FOLDER_INDENT * folder.len().min(MAX_VIEW_DEPTH) as f32;
-    icons::paint(
-        ui,
-        egui::Rect::from_min_size(pos2(x, r.center().y - 7.0), vec2(14.0, 14.0)),
-        if open { "chevron-down" } else { "chevron-right" },
-        12.0,
-        t.text_dim,
-    );
-    icons::paint(
-        ui,
-        egui::Rect::from_min_size(pos2(x + 18.0, r.center().y - 8.0), vec2(16.0, 16.0)),
-        if open { "folder-open" } else { "folder" },
-        14.0,
-        t.icon,
-    );
-    let font = if folder.is_empty() { theme::semibold(12.0) } else { theme::medium(12.0) };
-    ui.painter().text(pos2(x + 40.0, r.center().y), egui::Align2::LEFT_CENTER, shown, font, t.text);
-    ui.painter().text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), theme::medium(11.0), t.text_faint);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, shown));
+    let clip = ui.clip_rect();
+    if ui.is_rect_visible(r) && r.top() + 5.0 >= clip.top() && r.bottom() - 5.0 <= clip.bottom() {
+        if resp.hovered() {
+            ui.painter().rect_filled(r, t.radius_sm, t.hover);
+        }
+        let x = r.left() + 4.0 + FOLDER_INDENT * folder.len().min(MAX_VIEW_DEPTH) as f32;
+        icons::paint(
+            ui,
+            egui::Rect::from_min_size(pos2(x, r.center().y - 7.0), vec2(14.0, 14.0)),
+            if open { "chevron-down" } else { "chevron-right" },
+            12.0,
+            t.text_dim,
+        );
+        icons::paint(
+            ui,
+            egui::Rect::from_min_size(pos2(x + 18.0, r.center().y - 8.0), vec2(16.0, 16.0)),
+            if open { "folder-open" } else { "folder" },
+            14.0,
+            t.icon,
+        );
+        let font = if folder.is_empty() { theme::semibold(12.0) } else { theme::medium(12.0) };
+        ui.painter().text(pos2(x + 40.0, r.center().y), egui::Align2::LEFT_CENTER, shown, font, t.text);
+        ui.painter().text(pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), theme::medium(11.0), t.text_faint);
+    }
     let me = match folder {
         [] => BrushDrag::Group(key.to_string()),
         f => BrushDrag::Folder { group: key.to_string(), folder: f.to_vec() },
@@ -812,6 +909,8 @@ struct Draw<'a> {
     /// size ([`CARD_NAME_FONT`], [`CARD_NUM_FONT`]); at or below [`CARD_COMPACT_SCALE`] the tips
     /// drop their size numbers.
     scale: f32,
+    /// Optional Komaphone dock state for displaying on-tile modified badges & per-preset reset.
+    dock: Option<&'a crate::komaphone_presets::KomaphoneDockState>,
 }
 
 /// Draw `nodes` (a group's or folder's content) at nesting `depth`: runs of presets as rows or a
@@ -852,7 +951,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                             for p in row {
                                 let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
                                 let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
-                                preset_card(ui, p, is_cur, scroll, d.presets, d.show, cell, scale, acts);
+                                let ov = d.dock.and_then(|dock| dock.active_override(p));
+                                preset_card(ui, p, is_cur, scroll, d.presets, d.show, cell, scale, ov.as_ref(), acts);
                             }
                         });
                     }
@@ -864,7 +964,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                             for p in row {
                                 let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
                                 let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
-                                preset_card(ui, p, is_cur, scroll, d.presets, d.show, card_w, scale, acts);
+                                let ov = d.dock.and_then(|dock| dock.active_override(p));
+                                preset_card(ui, p, is_cur, scroll, d.presets, d.show, card_w, scale, ov.as_ref(), acts);
                             }
                         });
                     }
@@ -882,7 +983,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
                         for p in row {
                             let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
                             let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
-                            grid_cell(ui, p, is_cur, scroll, d.presets, grid_cell_width(d.layout.cell, d.scale), acts);
+                            let ov = d.dock.and_then(|dock| dock.active_override(p));
+                            grid_cell(ui, p, is_cur, scroll, d.presets, grid_cell_width(d.layout.cell, d.scale), ov.as_ref(), acts);
                         }
                     });
                 }
@@ -891,7 +993,8 @@ fn draw_nodes(ui: &mut egui::Ui, d: &Draw, nodes: &[Node], depth: usize, acts: &
             for p in run.iter() {
                 let is_cur = d.current.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
                 let scroll = d.scroll_target.is_some_and(|n| p.name.eq_ignore_ascii_case(n));
-                list_row(ui, p, is_cur, scroll, d.presets, indent, d.scale, acts);
+                let ov = d.dock.and_then(|dock| dock.active_override(p));
+                list_row(ui, p, is_cur, scroll, d.presets, indent, d.scale, ov.as_ref(), acts);
             }
         }
         run.clear();
@@ -957,6 +1060,19 @@ fn rename_bar(ui: &mut egui::Ui, st: &mut BrushesPanelState, acts: &mut Vec<Acti
 /// identity, so it survives edits and tells look-alike duplicates apart. Group toggles and renames
 /// update `st`; the returned actions are commands for [`apply`].
 pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&str>, st: &mut BrushesPanelState, layout: ListLayout) -> Vec<Action> {
+    preset_list_with_overrides(ui, presets, current, None, st, layout)
+}
+
+/// Like [`preset_list`], optionally displaying Komaphone per-preset modified badges and reset
+/// context-menu actions from `dock`.
+pub fn preset_list_with_overrides(
+    ui: &mut egui::Ui,
+    presets: &[BrushPreset],
+    current: Option<&str>,
+    dock: Option<&crate::komaphone_presets::KomaphoneDockState>,
+    st: &mut BrushesPanelState,
+    layout: ListLayout,
+) -> Vec<Action> {
     let mut acts = Vec::new();
     rename_bar(ui, st, &mut acts);
     let filter = st.filter.trim().to_lowercase();
@@ -1001,7 +1117,7 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
             if !open {
                 continue;
             }
-            let d = Draw { label: &label, key: &key, presets, current, scroll_target, collapsed, grid, layout, show, scale: st.scale };
+            let d = Draw { label: &label, key: &key, presets, current, scroll_target, collapsed, grid, layout, show, scale: st.scale, dock };
             draw_nodes(ui, &d, &folder_tree(&items), 0, &mut acts);
             ui.add_space(2.0);
         }
@@ -1083,11 +1199,24 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     });
     commit_gesture(app, ui.ctx(), &before, &b);
     ui.add_space(4.0);
+    let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
+    let active_mod = if hide_blenders {
+        app.session
+            .tools
+            .current_preset
+            .as_deref()
+            .and_then(|n| app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(n) && !crate::komaphone_workspace::is_blender_preset(p)))
+            .and_then(|p| app.ui.komaphone.dock.active_override(p).map(|ov| (p.name.clone(), ov)))
+    } else {
+        None
+    };
+    let mut reset_active_name: Option<String> = None;
     ui.horizontal(|ui| {
         icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), "search", 14.0, t.text_faint);
         ui.add_space(20.0);
         let clear_w = if app.ui.brushes_panel.filter.is_empty() { 0.0 } else { 24.0 };
-        let search_w = (inner_w - 112.0 - clear_w).clamp(70.0, (inner_w - 40.0 - clear_w).max(70.0));
+        let reset_w = if active_mod.is_some() { 62.0 } else { 0.0 };
+        let search_w = (inner_w - 112.0 - clear_w - reset_w).clamp(70.0, (inner_w - 40.0 - clear_w - reset_w).max(70.0));
         widgets::text_field(ui, ui.scope_id().with("brush-search"), &mut app.ui.brushes_panel.filter, tl!("Search Brushes"), search_w, false);
         if !app.ui.brushes_panel.filter.is_empty() && icons::button(ui, "x", 20.0, false, tl!("Clear")).clicked() {
             app.ui.brushes_panel.filter.clear();
@@ -1102,10 +1231,27 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if icons::button(ui, "align-justify", 24.0, *view == BrushesView::List, tl!(list_tip)).clicked() {
                 *view = BrushesView::List;
             }
+            if let Some((name, ov)) = active_mod.as_ref() {
+                let summary = ov.summary();
+                let tip = if summary.is_empty() {
+                    format!("Reset {name} to default settings")
+                } else {
+                    format!("Reset {name} to default settings\nModified: {summary}")
+                };
+                let resp = crate::komaphone_dock::paint_reset_pill(ui, 22.0, t.card, &t).on_hover_text(tip);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset active brush preset"));
+                if resp.clicked() {
+                    reset_active_name = Some(name.clone());
+                }
+            }
         });
     });
-    ui.add_space(6.0);
-    let hide_blenders = crate::komaphone_workspace::hides_blender_ui(app);
+    if let Some(name) = reset_active_name {
+        crate::komaphone_presets::reset_preset(app, &name);
+    }
+    ui.add_space(4.0);
+    widgets::hairline(ui);
+    ui.add_space(2.0);
     let (visible_count, acts) = {
         let filtered_presets: Vec<BrushPreset>;
         let visible_presets: &[BrushPreset] = if hide_blenders {
@@ -1115,7 +1261,15 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             &app.session.tools.presets
         };
         let count = visible_presets.len();
-        let acts = preset_list(ui, visible_presets, app.session.tools.current_preset.as_deref(), &mut app.ui.brushes_panel, responsive_list_layout(ui));
+        let dock_opt = hide_blenders.then_some(app.ui.komaphone.dock.as_ref());
+        let acts = preset_list_with_overrides(
+            ui,
+            visible_presets,
+            app.session.tools.current_preset.as_deref(),
+            dock_opt,
+            &mut app.ui.brushes_panel,
+            responsive_list_layout(ui),
+        );
         (count, acts)
     };
     apply(app, acts);
