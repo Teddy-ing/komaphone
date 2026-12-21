@@ -4,7 +4,7 @@ use std::sync::Arc;
 use image::{ImageDecoder, ImageEncoder, ImageReader};
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::patch::{PatchAssetRole, PatchKind};
-use photocraft_scene::shared::{AcceptedOp, LAYER_COUNT, MediaId, PatchId, WorldState};
+use photocraft_scene::shared::{AcceptedOp, LAYER_COUNT, LayerBlendMode, MediaId, PatchId, WorldState};
 use photocraft_scene::spatial::{WorldRect, viewport_world_rect, viewport_world_rect_overview, world_rect_to_screen, world_rect_to_screen_overview};
 use photocraft_scene::{StrokeId, Viewport, coordinates, render, round};
 use sha2::{Digest, Sha256};
@@ -85,6 +85,17 @@ impl WorldRenderer {
     /// Incrementally advance or rewind this renderer to `target_rev` relative to `canonical`.
     pub fn step_review_to(&mut self, canonical: &WorldState, target_rev: u64) -> Result<Vec<WorldRect>> {
         Arc::make_mut(&mut self.index).step_review_to(canonical, target_rev)
+    }
+
+    /// Incrementally reconcile a diverged history (e.g. peer-interleaved optimistic shift)
+    /// without rebuilding unaffected spatial buckets or summary pyramid nodes.
+    /// Runs the fallible read-only pre-pass before cloning `Arc<WorldSceneIndex>` so
+    /// `Ok(None)` fallback and `Err(_)` avoid cloning or partial mutation (`HIC-14`).
+    pub fn reconcile_diverged(&mut self, target: &WorldState) -> Result<Option<Option<Vec<WorldRect>>>> {
+        let Some(plan) = self.index.plan_reconcile_diverged(target)? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::make_mut(&mut self.index).apply_reconcile_plan(plan, target)))
     }
 
     /// Prefetch current image descriptors without copying retained strokes or
@@ -313,6 +324,7 @@ impl WorldRenderer {
 
         let layer_order = self.index.world().layer_order;
         let layer_opacities: [f32; LAYER_COUNT] = std::array::from_fn(|i| self.index.world().layers[i].opacity.clamp(0.0, 1.0));
+        let layer_blend_modes: [LayerBlendMode; LAYER_COUNT] = std::array::from_fn(|i| self.index.world().layers[i].blend_mode);
 
         for layer_idx in layer_order {
             if (layer_mask & (1u8 << layer_idx)) == 0 {
@@ -323,7 +335,7 @@ impl WorldRenderer {
             if plan.is_empty() {
                 continue;
             }
-            let layer_opacity = if apply_layer_opacity { layer_opacities[li] } else { 1.0 };
+            let (layer_mode, layer_opacity) = if apply_layer_opacity { (layer_blend_modes[li], layer_opacities[li]) } else { (LayerBlendMode::Normal, 1.0) };
             if layer_opacity <= 0.0 {
                 continue;
             }
@@ -358,7 +370,7 @@ impl WorldRenderer {
                             };
                             if let Some(raster) = raster {
                                 self.stats.raster_samples = self.stats.raster_samples.saturating_add(stroke_work);
-                                layer_buf.composite_brush(&raster, view.width);
+                                layer_buf.composite_brush(&raster, view.width, stroke.preserve_alpha);
                                 self.stats.rendered_objects += 1;
                             }
                         } else if let Some(projected) =
@@ -380,7 +392,7 @@ impl WorldRenderer {
                                 }
                             }
                             self.stats.raster_samples = self.stats.raster_samples.saturating_add(stroke_work);
-                            layer_buf.apply_coverage(projected.color.rgba, projected.erase);
+                            layer_buf.apply_coverage(projected.color.rgba, projected.erase, stroke.preserve_alpha);
                             self.stats.rendered_objects += 1;
                         }
                     }
@@ -399,7 +411,7 @@ impl WorldRenderer {
                             allow_overview,
                         )?;
                         let mut media_work = 0u64;
-                        layer_buf.image(image, start, end, view, &mut media_work)?;
+                        layer_buf.image(image, start, end, view, media.preserve_alpha, &mut media_work)?;
                         self.stats.raster_samples = self.stats.raster_samples.saturating_add(media_work);
                         self.stats.rendered_objects += 1;
                     }
@@ -425,7 +437,7 @@ impl WorldRenderer {
                                 let rgba_img = &self.decoded.as_ref().ok_or_else(|| error("Missing decoded blend RGBA"))?.1;
                                 let mask_img = &self.decoded_gray.as_ref().ok_or_else(|| error("Missing decoded blend mask"))?.1;
                                 self.stats.decoded_asset_bytes = rgba_img.as_raw().len().saturating_add(mask_img.as_raw().len());
-                                layer_buf.blend_patch(rgba_img, mask_img, start, end, view, &mut patch_work)?;
+                                layer_buf.blend_patch(rgba_img, mask_img, start, end, view, patch.preserve_alpha, &mut patch_work)?;
                             }
                             PatchKind::Fill { color, mask_asset, mask_byte_len } => {
                                 let mask_desc = patch_asset_frame(*mask_asset, *mask_byte_len, patch.pixel_w, patch.pixel_h);
@@ -434,7 +446,7 @@ impl WorldRenderer {
                                 }
                                 let mask_img = &self.decoded_gray.as_ref().ok_or_else(|| error("Missing decoded fill mask"))?.1;
                                 self.stats.decoded_asset_bytes = mask_img.as_raw().len();
-                                layer_buf.fill_patch(color.rgba, mask_img, start, end, view, &mut patch_work)?;
+                                layer_buf.fill_patch(color.rgba, mask_img, start, end, view, patch.preserve_alpha, &mut patch_work)?;
                             }
                         }
                         self.stats.raster_samples = self.stats.raster_samples.saturating_add(patch_work);
@@ -446,7 +458,7 @@ impl WorldRenderer {
                     }
                 }
             }
-            layer_buf.composite_with_opacity(&mut output, layer_opacity);
+            layer_buf.composite_with_blend(&mut output, layer_mode, layer_opacity);
         }
         Ok(output)
     }
@@ -660,9 +672,9 @@ impl LayerBuffer {
             self.dirty.push(index);
         }
     }
-    fn composite_brush(&mut self, raster: &crate::world_brush::RasterizedBrushStroke, width: u32) {
+    fn composite_brush(&mut self, raster: &crate::world_brush::RasterizedBrushStroke, width: u32, preserve_alpha: bool) {
         let Self { pixels, dirty, marked, .. } = self;
-        crate::world_brush::composite_brush_onto_layer(raster, pixels, width, |index| {
+        crate::world_brush::composite_brush_onto_layer(raster, pixels, width, preserve_alpha, |index| {
             if let Some(flag) = marked.get_mut(index)
                 && !*flag
             {
@@ -751,49 +763,79 @@ impl LayerBuffer {
         }
         Ok(())
     }
-    fn apply_coverage(&mut self, color: [f32; 4], erase: bool) {
+    fn apply_coverage(&mut self, color: [f32; 4], erase: bool, preserve_alpha: bool) {
         let covered = std::mem::take(&mut self.covered);
         for &index in &covered {
             let coverage = self.coverage.get(index).copied().unwrap_or(0.0);
+            if let Some(value) = self.coverage.get_mut(index) {
+                *value = 0.0;
+            }
+            if coverage <= 0.0 {
+                continue;
+            }
+            if preserve_alpha && (erase || self.pixels.get(index).is_none_or(|p| p[3] <= 1e-6)) {
+                continue;
+            }
             self.touch(index);
             if let Some(pixel) = self.pixels.get_mut(index) {
                 if erase {
                     for value in pixel {
                         *value *= 1.0 - coverage;
                     }
-                } else {
-                    let alpha = coverage * color[3];
+                } else if preserve_alpha {
+                    let dst_a = pixel[3].clamp(0.0, 1.0);
+                    let alpha = (coverage * color[3]).clamp(0.0, 1.0);
+                    let inv = 1.0 - alpha;
                     for axis in 0..3 {
-                        pixel[axis] = color[axis] * alpha + pixel[axis] * (1.0 - alpha);
+                        pixel[axis] = ((color[axis] * dst_a) * alpha + pixel[axis] * inv).clamp(0.0, dst_a);
                     }
-                    pixel[3] = alpha + pixel[3] * (1.0 - alpha);
+                } else {
+                    let alpha = (coverage * color[3]).clamp(0.0, 1.0);
+                    let inv = 1.0 - alpha;
+                    for axis in 0..3 {
+                        pixel[axis] = color[axis] * alpha + pixel[axis] * inv;
+                    }
+                    pixel[3] = alpha + pixel[3] * inv;
                 }
-            }
-            if let Some(value) = self.coverage.get_mut(index) {
-                *value = 0.0;
             }
         }
         self.covered = covered;
         self.covered.clear();
     }
-    fn composite_with_opacity(&mut self, output: &mut [[f32; 4]], opacity: f32) {
+    fn composite_with_blend(&mut self, output: &mut [[f32; 4]], mode: LayerBlendMode, opacity: f32) {
         let op = opacity.clamp(0.0, 1.0);
-        for index in self.dirty.drain(..) {
-            if let (Some(source), Some(target)) = (self.pixels.get_mut(index), output.get_mut(index)) {
-                let sa = (source[3] * op).clamp(0.0, 1.0);
-                let inv = 1.0 - sa;
-                for axis in 0..3 {
-                    target[axis] = (source[axis] * op + target[axis] * inv).clamp(0.0, 1.0);
+        if mode.is_normal() {
+            for index in self.dirty.drain(..) {
+                if let (Some(source), Some(target)) = (self.pixels.get_mut(index), output.get_mut(index)) {
+                    let sa = (source[3] * op).clamp(0.0, 1.0);
+                    if sa > 0.0 {
+                        let inv = 1.0 - sa;
+                        let out_a = (sa + target[3] * inv).clamp(0.0, 1.0);
+                        for axis in 0..3 {
+                            target[axis] = (source[axis] * op + target[axis] * inv).clamp(0.0, out_a);
+                        }
+                        target[3] = out_a;
+                    }
+                    *source = [0.0; 4];
                 }
-                target[3] = (sa + target[3] * inv).clamp(0.0, 1.0);
-                *source = [0.0; 4];
+                if let Some(marked) = self.marked.get_mut(index) {
+                    *marked = false;
+                }
             }
-            if let Some(marked) = self.marked.get_mut(index) {
-                *marked = false;
+        } else {
+            let color_mode = crate::world_brush::to_color_blend_mode(mode);
+            for index in self.dirty.drain(..) {
+                if let (Some(source), Some(target)) = (self.pixels.get_mut(index), output.get_mut(index)) {
+                    crate::world_tiles::compose::blend_layer_pixel_over(target, *source, color_mode, op);
+                    *source = [0.0; 4];
+                }
+                if let Some(marked) = self.marked.get_mut(index) {
+                    *marked = false;
+                }
             }
         }
     }
-    fn image(&mut self, image: &image::RgbaImage, start: [f64; 2], end: [f64; 2], view: &Viewport, work: &mut u64) -> Result<()> {
+    fn image(&mut self, image: &image::RgbaImage, start: [f64; 2], end: [f64; 2], view: &Viewport, preserve_alpha: bool, work: &mut u64) -> Result<()> {
         if start.iter().chain(end.iter()).any(|n| !n.is_finite()) {
             return Err(error("Invalid projected media bounds"));
         }
@@ -817,18 +859,42 @@ impl LayerBuffer {
                 let sy = ((v * f64::from(image.height())).floor() as u32).min(image.height().saturating_sub(1));
                 let source = image.get_pixel_checked(sx, sy).ok_or_else(|| error("Invalid media pixel"))?.0;
                 let alpha = f32::from(source[3]) / 255.0;
+                if alpha <= 0.0 {
+                    continue;
+                }
                 let index = y as usize * view.width as usize + x as usize;
+                if preserve_alpha && self.pixels.get(index).is_none_or(|p| p[3] <= 1e-6) {
+                    continue;
+                }
                 self.touch(index);
                 let target = self.pixels.get_mut(index).ok_or_else(|| error("Invalid output pixel"))?;
-                for axis in 0..3 {
-                    target[axis] = f32::from(source[axis]) / 255.0 * alpha + target[axis] * (1.0 - alpha);
+                let inv = 1.0 - alpha;
+                if preserve_alpha {
+                    let dst_a = target[3].clamp(0.0, 1.0);
+                    for axis in 0..3 {
+                        target[axis] = ((f32::from(source[axis]) / 255.0 * dst_a) * alpha + target[axis] * inv).clamp(0.0, dst_a);
+                    }
+                } else {
+                    for axis in 0..3 {
+                        target[axis] = f32::from(source[axis]) / 255.0 * alpha + target[axis] * inv;
+                    }
+                    target[3] = alpha + target[3] * inv;
                 }
-                target[3] = alpha + target[3] * (1.0 - alpha);
             }
         }
         Ok(())
     }
-    fn blend_patch(&mut self, rgba: &image::RgbaImage, mask: &image::GrayImage, start: [f64; 2], end: [f64; 2], view: &Viewport, work: &mut u64) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn blend_patch(
+        &mut self,
+        rgba: &image::RgbaImage,
+        mask: &image::GrayImage,
+        start: [f64; 2],
+        end: [f64; 2],
+        view: &Viewport,
+        preserve_alpha: bool,
+        work: &mut u64,
+    ) -> Result<()> {
         if start.iter().chain(end.iter()).any(|n| !n.is_finite()) {
             return Err(error("Invalid projected blend patch bounds"));
         }
@@ -860,18 +926,43 @@ impl LayerBuffer {
                 let sa = src[3].clamp(0.0, 1.0);
                 let inv = 1.0 - m;
                 let index = y as usize * view.width as usize + x as usize;
+                if preserve_alpha && (sa <= 1e-6 || self.pixels.get(index).is_none_or(|p| p[3] <= 1e-6)) {
+                    continue;
+                }
                 self.touch(index);
                 let dst = self.pixels.get_mut(index).ok_or_else(|| error("Invalid output pixel"))?;
-                let out_a = (dst[3] * inv + sa * m).clamp(0.0, 1.0);
-                dst[0] = (dst[0] * inv + src[0].clamp(0.0, sa) * m).clamp(0.0, out_a);
-                dst[1] = (dst[1] * inv + src[1].clamp(0.0, sa) * m).clamp(0.0, out_a);
-                dst[2] = (dst[2] * inv + src[2].clamp(0.0, sa) * m).clamp(0.0, out_a);
-                dst[3] = out_a;
+                if preserve_alpha {
+                    let dst_a = dst[3].clamp(0.0, 1.0);
+                    let inv_sa = 1.0 / sa;
+                    let sr = (src[0].clamp(0.0, sa) * inv_sa).clamp(0.0, 1.0);
+                    let sg = (src[1].clamp(0.0, sa) * inv_sa).clamp(0.0, 1.0);
+                    let sb = (src[2].clamp(0.0, sa) * inv_sa).clamp(0.0, 1.0);
+                    dst[0] = (dst[0] * inv + (sr * dst_a) * m).clamp(0.0, dst_a);
+                    dst[1] = (dst[1] * inv + (sg * dst_a) * m).clamp(0.0, dst_a);
+                    dst[2] = (dst[2] * inv + (sb * dst_a) * m).clamp(0.0, dst_a);
+                    dst[3] = dst_a;
+                } else {
+                    let out_a = (dst[3] * inv + sa * m).clamp(0.0, 1.0);
+                    dst[0] = (dst[0] * inv + src[0].clamp(0.0, sa) * m).clamp(0.0, out_a);
+                    dst[1] = (dst[1] * inv + src[1].clamp(0.0, sa) * m).clamp(0.0, out_a);
+                    dst[2] = (dst[2] * inv + src[2].clamp(0.0, sa) * m).clamp(0.0, out_a);
+                    dst[3] = out_a;
+                }
             }
         }
         Ok(())
     }
-    fn fill_patch(&mut self, color: [f32; 4], mask: &image::GrayImage, start: [f64; 2], end: [f64; 2], view: &Viewport, work: &mut u64) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn fill_patch(
+        &mut self,
+        color: [f32; 4],
+        mask: &image::GrayImage,
+        start: [f64; 2],
+        end: [f64; 2],
+        view: &Viewport,
+        preserve_alpha: bool,
+        work: &mut u64,
+    ) -> Result<()> {
         if start.iter().chain(end.iter()).any(|n| !n.is_finite()) {
             return Err(error("Invalid projected fill patch bounds"));
         }
@@ -906,12 +997,23 @@ impl LayerBuffer {
                 }
                 let inv = 1.0 - sa;
                 let index = y as usize * view.width as usize + x as usize;
+                if preserve_alpha && self.pixels.get(index).is_none_or(|p| p[3] <= 1e-6) {
+                    continue;
+                }
                 self.touch(index);
                 let dst = self.pixels.get_mut(index).ok_or_else(|| error("Invalid output pixel"))?;
-                dst[0] = (cr * sa + dst[0] * inv).clamp(0.0, 1.0);
-                dst[1] = (cg * sa + dst[1] * inv).clamp(0.0, 1.0);
-                dst[2] = (cb * sa + dst[2] * inv).clamp(0.0, 1.0);
-                dst[3] = (sa + dst[3] * inv).clamp(0.0, 1.0);
+                if preserve_alpha {
+                    let dst_a = dst[3].clamp(0.0, 1.0);
+                    dst[0] = ((cr * dst_a) * sa + dst[0] * inv).clamp(0.0, dst_a);
+                    dst[1] = ((cg * dst_a) * sa + dst[1] * inv).clamp(0.0, dst_a);
+                    dst[2] = ((cb * dst_a) * sa + dst[2] * inv).clamp(0.0, dst_a);
+                } else {
+                    let out_a = (sa + dst[3] * inv).clamp(0.0, 1.0);
+                    dst[0] = (cr * sa + dst[0] * inv).clamp(0.0, out_a);
+                    dst[1] = (cg * sa + dst[1] * inv).clamp(0.0, out_a);
+                    dst[2] = (cb * sa + dst[2] * inv).clamp(0.0, out_a);
+                    dst[3] = out_a;
+                }
             }
         }
         Ok(())

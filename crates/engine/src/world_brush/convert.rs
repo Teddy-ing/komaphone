@@ -204,6 +204,30 @@ pub fn blend_mode_to_paint(mode: BrushBlendMode) -> BlendMode {
     }
 }
 
+/// Exhaustive 1:1 converter from shared-canvas [`photocraft_scene::shared::LayerBlendMode`]
+/// to [`photocraft_color::BlendMode`].
+pub fn to_color_blend_mode(mode: photocraft_scene::shared::LayerBlendMode) -> BlendMode {
+    use photocraft_scene::shared::LayerBlendMode;
+    match mode {
+        LayerBlendMode::Normal => BlendMode::Normal,
+        LayerBlendMode::Darken => BlendMode::Darken,
+        LayerBlendMode::Multiply => BlendMode::Multiply,
+        LayerBlendMode::ColorBurn => BlendMode::ColorBurn,
+        LayerBlendMode::Lighten => BlendMode::Lighten,
+        LayerBlendMode::Screen => BlendMode::Screen,
+        LayerBlendMode::ColorDodge => BlendMode::ColorDodge,
+        LayerBlendMode::Overlay => BlendMode::Overlay,
+        LayerBlendMode::SoftLight => BlendMode::SoftLight,
+        LayerBlendMode::HardLight => BlendMode::HardLight,
+        LayerBlendMode::Difference => BlendMode::Difference,
+        LayerBlendMode::Exclusion => BlendMode::Exclusion,
+        LayerBlendMode::Hue => BlendMode::Hue,
+        LayerBlendMode::Saturation => BlendMode::Saturation,
+        LayerBlendMode::Color => BlendMode::Color,
+        LayerBlendMode::Luminosity => BlendMode::Luminosity,
+    }
+}
+
 fn control_from_paint(c: Control) -> BrushControl {
     match c {
         Control::Off => BrushControl::Off,

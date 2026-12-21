@@ -17,7 +17,7 @@ mod cp2_tests;
 mod live;
 mod rasterize;
 
-pub use convert::{blend_mode_from_paint, blend_mode_to_paint, to_paint_settings, to_stroke_brush, validate_stroke_brush_assets};
+pub use convert::{blend_mode_from_paint, blend_mode_to_paint, to_color_blend_mode, to_paint_settings, to_stroke_brush, validate_stroke_brush_assets};
 pub use live::{LiveTileBrush, LiveWorldBrush};
 pub use rasterize::{
     BrushTile, RasterizedBrushStroke, composite_brush_onto_layer, composite_brush_onto_rgba8_tile, pack_world_tile_rgba8, rasterize_world_stroke,

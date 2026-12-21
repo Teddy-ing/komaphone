@@ -242,7 +242,18 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
             (Revision::Live { display: old_disp, .. }, Revision::Live { display: new_disp, .. })
                 if request.source.revision == *new_disp && prev_renderer.world().revision == *old_disp =>
             {
-                diverged_dirty = Some(compute_diverged_dirty_rects(prev_renderer.world(), &request.source));
+                match prev_renderer.reconcile_diverged(&request.source) {
+                    Ok(Some(dirty_opt)) => {
+                        *prev_key = request.key.clone();
+                        return (Ok(prev_renderer.clone()), dirty_opt);
+                    }
+                    Ok(None) => {
+                        diverged_dirty = Some(compute_diverged_dirty_rects(prev_renderer.world(), &request.source));
+                    }
+                    Err(_) => {
+                        diverged_dirty = Some(None);
+                    }
+                }
             }
             (Revision::Review { end: old_end, .. }, Revision::Review { end: new_end, position: new_pos })
                 if old_end == new_end && *new_pos <= *new_end && *new_end <= request.source.revision =>

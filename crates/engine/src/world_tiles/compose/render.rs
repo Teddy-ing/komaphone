@@ -1,9 +1,9 @@
 use super::super::index::{ChronologicalKey, SummaryEpoch, SummaryKey};
 use super::{CANCEL_STROKE_STRIDE, DecodedPatchAsset, LiveBlendPreview, PatchAssetResolver, PlanItem, RgbaFrame, SIDE, TILE_PIXELS, TileComposeParams, err};
 use crate::Result;
-use crate::world_brush::{MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, composite_brush_onto_layer, rasterize_world_stroke_in_tile};
+use crate::world_brush::{MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, composite_brush_onto_layer, rasterize_world_stroke_in_tile, to_color_blend_mode};
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{PatchAssetRole, PatchKind, RasterPatch, SharedMedia, SharedPatch};
+use photocraft_scene::shared::{LayerBlendMode, PatchAssetRole, PatchKind, RasterPatch, SharedMedia, SharedPatch};
 use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, pixel_ticks, tile_span};
 use photocraft_scene::{Double, Srgba, Stroke, StrokeId, coordinates};
 use std::collections::BTreeSet;
@@ -117,14 +117,14 @@ fn composite_stroke_in_tile(
             && live_raster.phys_w == TILE_PHYSICAL
             && live_raster.phys_h == TILE_PHYSICAL
         {
-            composite_brush_onto_layer(live_raster, layer, TILE_PHYSICAL, |_| {});
+            composite_brush_onto_layer(live_raster, layer, TILE_PHYSICAL, stroke.preserve_alpha, |_| {});
             *rendered_objects = rendered_objects.saturating_add(1);
             return Ok(());
         }
         let mut local_work = 0u64;
         if let Some(raster) = rasterize_world_stroke_in_tile(stroke, tile, &mut local_work, MAX_BRUSH_WORK_SAMPLES, allow_parallel, cancel)? {
             *brush_work = brush_work.saturating_add(local_work);
-            composite_brush_onto_layer(&raster, layer, TILE_PHYSICAL, |_| {});
+            composite_brush_onto_layer(&raster, layer, TILE_PHYSICAL, stroke.preserve_alpha, |_| {});
             *rendered_objects = rendered_objects.saturating_add(1);
         }
     } else if rasterize_legacy_stroke_in_tile(stroke, tile, layer)? {
@@ -306,7 +306,7 @@ fn patch_tile_bounds(patch: &RasterPatch, tile: TileKey) -> Result<Option<PatchT
 }
 
 #[inline]
-fn blend_replace_lerp(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32) {
+fn blend_replace_lerp(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32, preserve_alpha: bool) {
     let m = mask.clamp(0.0, 1.0);
     if m <= 0.0 {
         return;
@@ -316,29 +316,55 @@ fn blend_replace_lerp(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32) {
     let pg = patch_premul[1].clamp(0.0, pa);
     let pb = patch_premul[2].clamp(0.0, pa);
     let inv = 1.0 - m;
-    let a = (dst[3] * inv + pa * m).clamp(0.0, 1.0);
-    dst[0] = (dst[0] * inv + pr * m).clamp(0.0, a);
-    dst[1] = (dst[1] * inv + pg * m).clamp(0.0, a);
-    dst[2] = (dst[2] * inv + pb * m).clamp(0.0, a);
-    dst[3] = a;
+    if preserve_alpha {
+        let dst_a = dst[3].clamp(0.0, 1.0);
+        if dst_a <= 1e-6 || pa <= 1e-6 {
+            return;
+        }
+        let inv_pa = 1.0 / pa;
+        let sr = (pr * inv_pa).clamp(0.0, 1.0);
+        let sg = (pg * inv_pa).clamp(0.0, 1.0);
+        let sb = (pb * inv_pa).clamp(0.0, 1.0);
+        dst[0] = (dst[0] * inv + (sr * dst_a) * m).clamp(0.0, dst_a);
+        dst[1] = (dst[1] * inv + (sg * dst_a) * m).clamp(0.0, dst_a);
+        dst[2] = (dst[2] * inv + (sb * dst_a) * m).clamp(0.0, dst_a);
+        dst[3] = dst_a;
+    } else {
+        let a = (dst[3] * inv + pa * m).clamp(0.0, 1.0);
+        dst[0] = (dst[0] * inv + pr * m).clamp(0.0, a);
+        dst[1] = (dst[1] * inv + pg * m).clamp(0.0, a);
+        dst[2] = (dst[2] * inv + pb * m).clamp(0.0, a);
+        dst[3] = a;
+    }
 }
 
 #[inline]
-fn fill_src_over(dst: &mut [f32; 4], color: Srgba, mask: f32) {
+fn fill_src_over(dst: &mut [f32; 4], color: Srgba, mask: f32, preserve_alpha: bool) {
     let m = mask.clamp(0.0, 1.0);
     let src_a = (color.rgba[3].clamp(0.0, 1.0) * m).clamp(0.0, 1.0);
     if src_a <= 0.0 {
         return;
     }
-    let sr = color.rgba[0].clamp(0.0, 1.0) * src_a;
-    let sg = color.rgba[1].clamp(0.0, 1.0) * src_a;
-    let sb = color.rgba[2].clamp(0.0, 1.0) * src_a;
+    let cr = color.rgba[0].clamp(0.0, 1.0);
+    let cg = color.rgba[1].clamp(0.0, 1.0);
+    let cb = color.rgba[2].clamp(0.0, 1.0);
     let inv = 1.0 - src_a;
-    let a = (src_a + dst[3] * inv).clamp(0.0, 1.0);
-    dst[0] = (sr + dst[0] * inv).clamp(0.0, a);
-    dst[1] = (sg + dst[1] * inv).clamp(0.0, a);
-    dst[2] = (sb + dst[2] * inv).clamp(0.0, a);
-    dst[3] = a;
+    if preserve_alpha {
+        let dst_a = dst[3].clamp(0.0, 1.0);
+        if dst_a <= 1e-6 {
+            return;
+        }
+        dst[0] = ((cr * dst_a) * src_a + dst[0] * inv).clamp(0.0, dst_a);
+        dst[1] = ((cg * dst_a) * src_a + dst[1] * inv).clamp(0.0, dst_a);
+        dst[2] = ((cb * dst_a) * src_a + dst[2] * inv).clamp(0.0, dst_a);
+        dst[3] = dst_a;
+    } else {
+        let a = (src_a + dst[3] * inv).clamp(0.0, 1.0);
+        dst[0] = (cr * src_a + dst[0] * inv).clamp(0.0, a);
+        dst[1] = (cg * src_a + dst[1] * inv).clamp(0.0, a);
+        dst[2] = (cb * src_a + dst[2] * inv).clamp(0.0, a);
+        dst[3] = a;
+    }
 }
 
 fn composite_patch_in_tile(
@@ -406,7 +432,7 @@ fn composite_patch_in_tile(
                         continue;
                     };
                     if let Some(dst) = layer.get_mut(row_base + px) {
-                        blend_replace_lerp(dst, p, m);
+                        blend_replace_lerp(dst, p, m, patch.preserve_alpha);
                     }
                 }
             }
@@ -440,7 +466,7 @@ fn composite_patch_in_tile(
                         continue;
                     }
                     if let Some(dst) = layer.get_mut(row_base + px) {
-                        fill_src_over(dst, *color, m);
+                        fill_src_over(dst, *color, m, patch.preserve_alpha);
                     }
                 }
             }
@@ -450,7 +476,7 @@ fn composite_patch_in_tile(
     Ok(())
 }
 
-pub(super) fn composite_live_blend_in_tile(live: &LiveBlendPreview<'_>, tile: TileKey, layer: &mut [[f32; 4]]) {
+pub(super) fn composite_live_blend_in_tile(live: &LiveBlendPreview<'_>, tile: TileKey, layer: &mut [[f32; 4]], preserve_alpha: bool) {
     let expected = (live.pixel_w as usize).saturating_mul(live.pixel_h as usize);
     if live.pixel_w == 0 || live.pixel_h == 0 || live.premul_rgba.len() != expected || live.mask.len() != expected {
         return;
@@ -492,7 +518,7 @@ pub(super) fn composite_live_blend_in_tile(live: &LiveBlendPreview<'_>, tile: Ti
                 continue;
             };
             if let Some(dst) = layer.get_mut(row_base + px) {
-                blend_replace_lerp(dst, p, m);
+                blend_replace_lerp(dst, p, m, preserve_alpha);
             }
         }
     }
@@ -649,15 +675,29 @@ pub(super) fn rasterize_legacy_stroke_in_tile(stroke: &Stroke, tile: TileKey, la
         return Ok(false);
     };
     let color = stroke.color.rgba;
+    let preserve_alpha = stroke.preserve_alpha;
     for (dst, &c) in layer.iter_mut().zip(&cov) {
         if c <= 0.0 {
             continue;
         }
         if stroke.erase {
+            if preserve_alpha {
+                continue;
+            }
             let inv = 1.0 - c;
             for ch in dst.iter_mut() {
                 *ch *= inv;
             }
+        } else if preserve_alpha {
+            let dst_a = dst[3].clamp(0.0, 1.0);
+            if dst_a <= 1e-6 {
+                continue;
+            }
+            let a = (c * color[3]).clamp(0.0, 1.0);
+            let inv = 1.0 - a;
+            dst[0] = ((color[0] * dst_a) * a + dst[0] * inv).clamp(0.0, dst_a);
+            dst[1] = ((color[1] * dst_a) * a + dst[1] * inv).clamp(0.0, dst_a);
+            dst[2] = ((color[2] * dst_a) * a + dst[2] * inv).clamp(0.0, dst_a);
         } else {
             let a = (c * color[3]).clamp(0.0, 1.0);
             let inv = 1.0 - a;
@@ -840,10 +880,20 @@ fn composite_media_in_tile(
             }
             let inv = 1.0 - a;
             if let Some(dst) = layer.get_mut(row_base + px) {
-                dst[0] = f32::from(src[0]) / 255.0 * a + dst[0] * inv;
-                dst[1] = f32::from(src[1]) / 255.0 * a + dst[1] * inv;
-                dst[2] = f32::from(src[2]) / 255.0 * a + dst[2] * inv;
-                dst[3] = a + dst[3] * inv;
+                if media.preserve_alpha {
+                    let dst_a = dst[3].clamp(0.0, 1.0);
+                    if dst_a <= 1e-6 {
+                        continue;
+                    }
+                    dst[0] = ((f32::from(src[0]) / 255.0 * dst_a) * a + dst[0] * inv).clamp(0.0, dst_a);
+                    dst[1] = ((f32::from(src[1]) / 255.0 * dst_a) * a + dst[1] * inv).clamp(0.0, dst_a);
+                    dst[2] = ((f32::from(src[2]) / 255.0 * dst_a) * a + dst[2] * inv).clamp(0.0, dst_a);
+                } else {
+                    dst[0] = f32::from(src[0]) / 255.0 * a + dst[0] * inv;
+                    dst[1] = f32::from(src[1]) / 255.0 * a + dst[1] * inv;
+                    dst[2] = f32::from(src[2]) / 255.0 * a + dst[2] * inv;
+                    dst[3] = a + dst[3] * inv;
+                }
             }
         }
     }
@@ -932,5 +982,55 @@ pub(super) fn src_over_layer_opacity(dst: &mut [[f32; 4]], src: &[[f32; 4]], opa
         d[1] = (s[1] * op + d[1] * inv).clamp(0.0, out_a);
         d[2] = (s[2] * op + d[2] * inv).clamp(0.0, out_a);
         d[3] = out_a;
+    }
+}
+
+/// Composite one isolated premultiplied pixel `src` onto premultiplied `dst` with a
+/// non-Normal `color_mode` and clamped layer opacity `op` using the W3C premul combine formula.
+/// Skips `eff_a <= 0.0` (and `src[3] <= 1e-6`) so empty layer pixels produce zero artifacts.
+#[inline]
+pub(crate) fn blend_layer_pixel_over(dst: &mut [f32; 4], src: [f32; 4], color_mode: photocraft_color::BlendMode, op: f32) {
+    let eff_a = (src[3] * op).clamp(0.0, 1.0);
+    if eff_a <= 0.0 || src[3] <= 1e-6 {
+        return;
+    }
+    let dst_a = dst[3].clamp(0.0, 1.0);
+    if dst_a <= 1e-6 {
+        let sr = (src[0] * op).clamp(0.0, eff_a);
+        let sg = (src[1] * op).clamp(0.0, eff_a);
+        let sb = (src[2] * op).clamp(0.0, eff_a);
+        *dst = [sr, sg, sb, eff_a];
+        return;
+    }
+    let inv_src_a = 1.0 / src[3];
+    let src_rgb = [(src[0] * inv_src_a).clamp(0.0, 1.0), (src[1] * inv_src_a).clamp(0.0, 1.0), (src[2] * inv_src_a).clamp(0.0, 1.0)];
+    let inv_dst_a = 1.0 / dst_a;
+    let dst_rgb = [(dst[0] * inv_dst_a).clamp(0.0, 1.0), (dst[1] * inv_dst_a).clamp(0.0, 1.0), (dst[2] * inv_dst_a).clamp(0.0, 1.0)];
+    let b = photocraft_color::blend::blend_rgb(color_mode, dst_rgb, src_rgb);
+    let out_a = (eff_a + dst_a * (1.0 - eff_a)).clamp(0.0, 1.0);
+    let inv_eff = 1.0 - eff_a;
+    let inv_dst = 1.0 - dst_a;
+    let ea_da = eff_a * dst_a;
+    dst[0] = (inv_eff * dst[0] + inv_dst * (src_rgb[0] * eff_a) + ea_da * b[0]).clamp(0.0, out_a);
+    dst[1] = (inv_eff * dst[1] + inv_dst * (src_rgb[1] * eff_a) + ea_da * b[1]).clamp(0.0, out_a);
+    dst[2] = (inv_eff * dst[2] + inv_dst * (src_rgb[2] * eff_a) + ea_da * b[2]).clamp(0.0, out_a);
+    dst[3] = out_a;
+}
+
+/// Composite an isolated premultiplied layer buffer `src` onto `dst` with `(mode, opacity)`.
+/// Zero-allocation fast path delegates `LayerBlendMode::Normal` directly to [`src_over_layer_opacity`].
+#[inline]
+pub(super) fn blend_layer_over(dst: &mut [[f32; 4]], src: &[[f32; 4]], mode: LayerBlendMode, opacity: f32) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.0 {
+        return;
+    }
+    if mode.is_normal() {
+        src_over_layer_opacity(dst, src, op);
+        return;
+    }
+    let color_mode = to_color_blend_mode(mode);
+    for (d, &s) in dst.iter_mut().zip(src) {
+        blend_layer_pixel_over(d, s, color_mode, op);
     }
 }

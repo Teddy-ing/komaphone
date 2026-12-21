@@ -92,6 +92,27 @@ fn pixel_at(rgba: &[u8], idx: usize) -> [u8; 4] {
 /// If the fill reaches ANY outer boundary pixel (`x == 0 || y == 0 || x == width - 1 || y == height - 1`),
 /// this aborts immediately and returns [`FloodFillOutcome::Unclosed`].
 pub fn flood_fill_rgba8(rgba: &[u8], width: u32, height: u32, seed_x: u32, seed_y: u32, options: FloodFillOptions) -> Result<FloodFillOutcome> {
+    flood_fill_rgba8_with_alpha_lock(rgba, None, width, height, seed_x, seed_y, options, false)
+}
+
+/// [`flood_fill_rgba8`] with Lock Transparent Pixels support.
+///
+/// When `lock_alpha` is `true`, validates that `layer_rgba` (or `rgba` when `layer_rgba` is
+/// `None`) has non-zero alpha at `(seed_x, seed_y)` — returning
+/// `Err("Transparent pixels are locked on this layer")` if alpha is 0 — confines the fill to
+/// inked pixels of layer L, and multiplies the generated `mask_gray8` by layer L's alpha before
+/// cropping so the resulting bounding box stays tight.
+#[allow(clippy::too_many_arguments)]
+pub fn flood_fill_rgba8_with_alpha_lock(
+    rgba: &[u8],
+    layer_rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    seed_x: u32,
+    seed_y: u32,
+    options: FloodFillOptions,
+    lock_alpha: bool,
+) -> Result<FloodFillOutcome> {
     if width == 0 || height == 0 || width > MAX_PATCH_SIDE || height > MAX_PATCH_SIDE {
         return Err(error("Flood fill capture dimensions must be between 1 and 2048 pixels"));
     }
@@ -102,15 +123,26 @@ pub fn flood_fill_rgba8(rgba: &[u8], width: u32, height: u32, seed_x: u32, seed_
     if rgba.len() != expected_bytes {
         return Err(error("Flood fill RGBA8 buffer length does not match dimensions"));
     }
+    if let Some(layer_buf) = layer_rgba
+        && layer_buf.len() != expected_bytes
+    {
+        return Err(error("Flood fill layer alpha RGBA8 buffer length does not match dimensions"));
+    }
     if seed_x >= width || seed_y >= height {
         return Err(error("Flood fill seed point is outside the captured viewport"));
+    }
+    let seed_idx = seed_y as usize * w + seed_x as usize;
+    let alpha_buf = if lock_alpha { Some(layer_rgba.unwrap_or(rgba)) } else { None };
+    if let Some(abuf) = alpha_buf
+        && pixel_at(abuf, seed_idx)[3] == 0
+    {
+        return Err(error("Transparent pixels are locked on this layer"));
     }
     // Any seed directly on the outer edge leaks immediately.
     if seed_x == 0 || seed_y == 0 || seed_x == width - 1 || seed_y == height - 1 {
         return Ok(FloodFillOutcome::Unclosed);
     }
 
-    let seed_idx = seed_y as usize * w + seed_x as usize;
     let seed = pixel_at(rgba, seed_idx);
     let tol = options.tolerance;
 
@@ -134,6 +166,11 @@ pub fn flood_fill_rgba8(rgba: &[u8], width: u32, height: u32, seed_x: u32, seed_
         for (nx, ny) in neighbors {
             let ni = ny as usize * w + nx as usize;
             if visited.get(ni).copied().unwrap_or(1) != 0 {
+                continue;
+            }
+            if let Some(abuf) = alpha_buf
+                && pixel_at(abuf, ni)[3] == 0
+            {
                 continue;
             }
             if rgba_distance(seed, pixel_at(rgba, ni)) <= tol {
@@ -176,7 +213,22 @@ pub fn flood_fill_rgba8(rgba: &[u8], width: u32, height: u32, seed_x: u32, seed_
     }
 
     let expanded = dilate_binary_mask(&core, work_w, work_h, expand);
-    let work_mask = build_coverage_mask(&expanded, work_w, work_h, work_x0, work_y0, rgba, w, seed, tol, options.anti_alias);
+    let mut work_mask = build_coverage_mask(&expanded, work_w, work_h, work_x0, work_y0, rgba, w, seed, tol, options.anti_alias);
+    if let Some(abuf) = alpha_buf {
+        for wy in 0..work_h {
+            let gy = work_y0 as usize + wy;
+            let row = wy * work_w;
+            for wx in 0..work_w {
+                if let Some(slot) = work_mask.get_mut(row + wx)
+                    && *slot > 0
+                {
+                    let gx = work_x0 as usize + wx;
+                    let la = pixel_at(abuf, gy * w + gx)[3];
+                    *slot = ((u16::from(*slot) * u16::from(la) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
     Ok(crop_mask_outcome(&work_mask, work_w, work_h, work_x0, work_y0))
 }
 
@@ -498,6 +550,23 @@ pub fn build_fill_patch(
     bbox: [u32; 4],
     mask_gray8: &[u8],
 ) -> Result<EncodedPatch> {
+    build_fill_patch_with_preserve_alpha(id, canvas, owner, layer, color, view, capture_origin_px, bbox, mask_gray8, false)
+}
+
+/// Build a validated `PatchKind::Fill` [`RasterPatch`] with explicit `preserve_alpha`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_fill_patch_with_preserve_alpha(
+    id: PatchId,
+    canvas: CanvasId,
+    owner: OwnerId,
+    layer: u8,
+    color: Srgba,
+    view: &Viewport,
+    capture_origin_px: [i32; 2],
+    bbox: [u32; 4],
+    mask_gray8: &[u8],
+    preserve_alpha: bool,
+) -> Result<EncodedPatch> {
     if usize::from(layer) >= LAYER_COUNT {
         return Err(error("Layer index must be between 0 and 7"));
     }
@@ -520,10 +589,53 @@ pub fn build_fill_patch(
         pixel_w,
         pixel_h,
         kind: PatchKind::Fill { color, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
-        preserve_alpha: false,
+        preserve_alpha,
     };
     patch.validate().map_err(other)?;
     Ok((patch, vec![(mask_hash, mask_png)]))
+}
+
+/// Output of [`flood_fill_world_layer`]: `(encoded_patch, bbox, width, height)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub type WorldFloodFillOutput = (EncodedPatch, [u32; 4], u32, u32);
+
+/// End-to-end bounded shared-canvas flood fill reading `world.layers[layer].lock_alpha` internally.
+///
+/// When `lock_alpha` is active on `layer`:
+/// - Captures layer `layer`'s straight alpha buffer if `options.sample_all_layers == true`.
+/// - Returns `Err("Transparent pixels are locked on this layer")` if layer `layer` has alpha 0 at `(seed_x, seed_y)`.
+/// - Multiplies `mask_gray8` by layer `layer`'s alpha before cropping so `bbox` stays tight.
+/// - Stamps `patch.preserve_alpha = true`.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn flood_fill_world_layer(
+    renderer: &mut crate::world_media::WorldRenderer,
+    id: PatchId,
+    owner: OwnerId,
+    layer: u8,
+    hidden_layers: u8,
+    view: &Viewport,
+    seed_x: u32,
+    seed_y: u32,
+    color: Srgba,
+    options: FloodFillOptions,
+    resolve: &mut dyn FnMut(&photocraft_scene::shared::media::MediaFrame) -> Result<Vec<u8>>,
+) -> Result<Option<WorldFloodFillOutput>> {
+    let layer_meta = renderer.world().layers.get(usize::from(layer)).ok_or_else(|| error("Layer index must be between 0 and 7"))?;
+    let lock_alpha = layer_meta.lock_alpha;
+    let canvas = renderer.world().canvas;
+    let (layer_mask, opaque_paper, apply_layer_opacity) = if options.sample_all_layers { (!hidden_layers, true, true) } else { (1u8 << layer, false, false) };
+    let rgba = renderer.render_capture_rgba(view, 0, layer_mask, opaque_paper, apply_layer_opacity, resolve)?;
+    let layer_rgba =
+        if lock_alpha && options.sample_all_layers { Some(renderer.render_capture_rgba(view, 0, 1u8 << layer, false, false, resolve)?) } else { None };
+    match flood_fill_rgba8_with_alpha_lock(&rgba, layer_rgba.as_deref(), view.width, view.height, seed_x, seed_y, options, lock_alpha)? {
+        FloodFillOutcome::Unclosed => Err(error("Area isn't closed on screen")),
+        FloodFillOutcome::Empty => Ok(None),
+        FloodFillOutcome::Filled { bbox, mask_gray8, width, height } => {
+            let encoded = build_fill_patch_with_preserve_alpha(id, canvas, owner, layer, color, view, [0, 0], bbox, &mask_gray8, lock_alpha)?;
+            Ok(Some((encoded, bbox, width, height)))
+        }
+    }
 }
 
 #[cfg(test)]

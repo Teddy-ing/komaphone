@@ -684,6 +684,7 @@ impl WorldGpu {
             }
         }
         let preview_rects = collect_preview_device_rects(mgr, previews)?;
+        let blend_warm_dev = mgr.scene().and_then(|s| DeviceId::new(s.world().owner.as_str()).ok());
         let mut active_warm_set = BTreeSet::new();
         let mut urgent_warm: Vec<SplitWarmJob> = Vec::new();
         let mut prefetch_warm: Vec<SplitWarmJob> = Vec::new();
@@ -697,7 +698,7 @@ impl WorldGpu {
                 let is_provisional = composed.used_stale_base || composed.used_cold_split_fallback;
                 let cached_sig = if composed.pending_assets.is_empty() && !is_provisional { dyn_sig } else { 0 };
                 if composed.used_cold_split_fallback {
-                    let devs = tile_split_devices_for(tile.physical_rect(), &preview_rects, None);
+                    let devs = tile_split_devices_for(tile.physical_rect(), &preview_rects, blend_warm_dev);
                     if !devs.is_empty() {
                         active_warm_set.insert(tile);
                         let wsig = compute_warm_sig(scope_gen, edit_seq, tile, 0, &devs);
@@ -717,7 +718,7 @@ impl WorldGpu {
                 }
             }
         }
-        if urgent_warm.is_empty() && !preview_rects.is_empty() {
+        if urgent_warm.is_empty() && (!preview_rects.is_empty() || blend_warm_dev.is_some()) {
             let visible_set: BTreeSet<TileKey> = visible.iter().copied().collect();
             let active_blend_set: BTreeSet<TileKey> = live_blend_tiles.iter().copied().collect();
             for &tile in live_blend_tiles.iter().rev() {
@@ -730,7 +731,7 @@ impl WorldGpu {
                     }
                     let nb = TileKey { lod: tile.lod, tx: tile.tx.saturating_add(dx), ty: tile.ty.saturating_add(dy) };
                     if visible_set.contains(&nb) && !active_blend_set.contains(&nb) && active_warm_set.insert(nb) {
-                        let devs = tile_split_devices_for(nb.physical_rect(), &preview_rects, None);
+                        let devs = tile_split_devices_for(nb.physical_rect(), &preview_rects, blend_warm_dev);
                         if !devs.is_empty() {
                             let wsig = compute_warm_sig(scope_gen, edit_seq, nb, 0, &devs);
                             prefetch_warm.push((nb, wsig, elapsed_ms, devs));
@@ -863,37 +864,45 @@ impl WorldGpu {
         }
         // Proactively warm up to 4 immediate cardinal neighbors ONLY when no urgent cold tiles are
         // pending, so prefetch never evicts active live-brush tiles from `DynamicSplitCache`.
-        let local_layer = previews.iter().find(|p| p.visible && p.stroke.id == lsid).map_or(0, |p| p.stroke.layer);
+        let local_preview = previews.iter().find(|p| p.visible && p.stroke.id == lsid);
+        let local_layer = local_preview.map_or(0, |p| p.stroke.layer);
+        let local_preserve_alpha = local_preview.is_some_and(|p| p.stroke.preserve_alpha);
         let visible_set: BTreeSet<TileKey> = visible.iter().copied().collect();
-        let (has_layers_above, local_opacity) = mgr.scene().map_or((false, 1.0), |scene| {
-            let world = scene.world();
-            let hidden = mgr.hidden_layers();
-            let op = world.layers.get(usize::from(local_layer)).map_or(1.0, |l| l.opacity);
-            let mut above_mask = 0u8;
-            if let Some(pos) = world.layer_order.iter().position(|&l| l == local_layer) {
-                for &l in world.layer_order.get(pos + 1..).unwrap_or(&[]) {
-                    if (hidden & (1u8 << l)) == 0 && world.layers.get(usize::from(l)).is_some_and(|layer| layer.opacity > 0.0) {
-                        above_mask |= 1u8 << l;
+        let (has_layers_above, local_opacity, local_blend_mode) =
+            mgr.scene().map_or((false, 1.0, photocraft_engine::scene::shared::LayerBlendMode::Normal), |scene| {
+                let world = scene.world();
+                let hidden = mgr.hidden_layers();
+                let layer_meta = world.layers.get(usize::from(local_layer));
+                let op = layer_meta.map_or(1.0, |l| l.opacity);
+                let blend = layer_meta.map_or(photocraft_engine::scene::shared::LayerBlendMode::Normal, |l| l.blend_mode);
+                let mut above_mask = 0u8;
+                if let Some(pos) = world.layer_order.iter().position(|&l| l == local_layer) {
+                    for &l in world.layer_order.get(pos + 1..).unwrap_or(&[]) {
+                        if (hidden & (1u8 << l)) == 0 && world.layers.get(usize::from(l)).is_some_and(|layer| layer.opacity > 0.0) {
+                            above_mask |= 1u8 << l;
+                        }
                     }
                 }
-            }
-            let above = above_mask != 0
-                && local_brush_tiles.iter().any(|&t| {
-                    scene.tile_intersects_layer_mask(t, above_mask)
-                        || [(-1_i128, 0_i128), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
-                            let nb = TileKey { lod: t.lod, tx: t.tx.saturating_add(dx), ty: t.ty.saturating_add(dy) };
-                            visible_set.contains(&nb) && scene.tile_intersects_layer_mask(nb, above_mask)
-                        })
-                });
-            (above, op)
-        });
+                let above = above_mask != 0
+                    && local_brush_tiles.iter().any(|&t| {
+                        scene.tile_intersects_layer_mask(t, above_mask)
+                            || [(-1_i128, 0_i128), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                                let nb = TileKey { lod: t.lod, tx: t.tx.saturating_add(dx), ty: t.ty.saturating_add(dy) };
+                                visible_set.contains(&nb) && scene.tile_intersects_layer_mask(nb, above_mask)
+                            })
+                    });
+                (above, op, blend)
+            });
         let local_needs_split_prefetch = any_needs_split
             || has_layers_above
             || local_opacity < 1.0 - 1e-6
+            || !local_blend_mode.is_normal()
+            || local_preserve_alpha
             || previews.iter().any(|p| {
                 p.visible
                     && (p.stroke.id != lsid
                         || p.stroke.erase
+                        || p.stroke.preserve_alpha
                         || p.stroke.brush.as_deref().is_some_and(|b| {
                             b.behind
                                 || !matches!(

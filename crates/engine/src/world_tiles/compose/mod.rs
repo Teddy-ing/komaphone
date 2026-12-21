@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{MediaId, PatchId, PatchKind, SharedStroke};
+use photocraft_scene::shared::{LayerBlendMode, MediaId, PatchId, PatchKind, SharedStroke};
 use photocraft_scene::spatial::{TileKey, WorldRect, stroke_world_rect};
 use photocraft_scene::{LAYER_COUNT, StrokeId};
 
@@ -36,11 +36,12 @@ mod tests;
 
 pub use decoder::{DecodedPatchAsset, GrayFrame, PatchAssetResolver, RgbaFrame, decode_patch_asset_png, decode_patch_gray8_png, decode_patch_rgba8_png};
 pub(crate) use live::{LiveColdBase, compose_world_tile_nonblocking_live, warm_dynamic_split_bands};
+pub(crate) use render::blend_layer_pixel_over;
 pub use split_cache::DynamicSplitCache;
 
 use live::is_tile_all_aliased;
 
-use render::{composite_live_blend_in_tile, run_plan_items, src_over_layer, src_over_layer_opacity};
+use render::{blend_layer_over, composite_live_blend_in_tile, run_plan_items, src_over_layer};
 use split_cache::{
     SplitBandKey, SplitCacheRef, hash_layer_accepted_anim, hash_layer_accepted_static_sig, hash_layer_group, hash_layer_static_run, split_order_around,
 };
@@ -200,8 +201,12 @@ pub fn compose_world_tile_subset(
         if !ok {
             return Ok((Vec::new(), pending_assets));
         }
-        let op = if params.apply_layer_opacity { world.layers.get(usize::from(layer_id)).map_or(1.0, |l| l.opacity) } else { 1.0 };
-        src_over_layer_opacity(&mut output, &scratch, op);
+        let (mode, op) = if params.apply_layer_opacity {
+            world.layers.get(usize::from(layer_id)).map_or((LayerBlendMode::Normal, 1.0), |l| (l.blend_mode, l.opacity))
+        } else {
+            (LayerBlendMode::Normal, 1.0)
+        };
+        blend_layer_over(&mut output, &scratch, mode, op);
     }
     Ok((output, pending_assets))
 }
@@ -318,11 +323,12 @@ fn compose_world_tile_with_focus(
             if let Some(live) = params.live_blend
                 && live.layer == layer_id
             {
-                composite_live_blend_in_tile(&live, params.tile, &mut scratch);
+                let live_preserve_alpha = world.layers.get(usize::from(layer_id)).is_some_and(|l| l.lock_alpha);
+                composite_live_blend_in_tile(&live, params.tile, &mut scratch, live_preserve_alpha);
                 rendered_objects = rendered_objects.saturating_add(1);
             }
-            let op = world.layers.get(usize::from(layer_id)).map_or(1.0, |l| l.opacity);
-            src_over_layer_opacity(&mut output, &scratch, op);
+            let (mode, op) = world.layers.get(usize::from(layer_id)).map_or((LayerBlendMode::Normal, 1.0), |l| (l.blend_mode, l.opacity));
+            blend_layer_over(&mut output, &scratch, mode, op);
         }
         output
     } else if let Some(cache) = split_cache.as_mut() {
@@ -399,8 +405,8 @@ fn compose_layers_with_split_cache(
             if buf.is_empty() {
                 return Ok(Vec::new());
             }
-            let op = world.layers.get(usize::from(layer_id)).map_or(1.0, |l| l.opacity);
-            src_over_layer_opacity(&mut output, &buf, op);
+            let (mode, op) = world.layers.get(usize::from(layer_id)).map_or((LayerBlendMode::Normal, 1.0), |l| (l.blend_mode, l.opacity));
+            blend_layer_over(&mut output, &buf, mode, op);
         }
         return Ok(output);
     };
@@ -411,7 +417,7 @@ fn compose_layers_with_split_cache(
     let mut output = compose_layer_group_band(
         params,
         plan,
-        b"below-band-v1:",
+        b"below-band-v2:",
         &below_layers,
         true,
         cache,
@@ -426,13 +432,16 @@ fn compose_layers_with_split_cache(
         return Ok(Vec::new());
     }
 
-    // 2. Above-L band (premultiplied transparent [0.0; 4]): build and cache BEFORE Focus Layer L
-    // so rapid commits on Focus Layer L reuse invariant above/below bands even if focus work cancels.
-    let above_buf = if !above_layers.is_empty() {
+    // 2. Above-L band: build and cache BEFORE Focus Layer L so rapid commits on Focus Layer L
+    // reuse invariant above/below bands even if focus work cancels.
+    // Non-Normal blend modes in `above_layers` are non-associative over an empty transparent band,
+    // so only collapse `above_layers` into `above-band-v2:` when every above layer is `Normal`.
+    let above_all_normal = above_layers.iter().all(|&l| world.layers.get(usize::from(l)).is_none_or(|layer| layer.blend_mode.is_normal()));
+    let above_collapsed = if !above_layers.is_empty() && above_all_normal {
         let buf = compose_layer_group_band(
             params,
             plan,
-            b"above-band-v1:",
+            b"above-band-v2:",
             &above_layers,
             false,
             cache,
@@ -450,6 +459,28 @@ fn compose_layers_with_split_cache(
     } else {
         None
     };
+    let mut above_individual: Vec<(u8, Vec<[f32; 4]>)> = Vec::new();
+    if !above_layers.is_empty() && !above_all_normal {
+        above_individual.reserve(above_layers.len());
+        for &l in &above_layers {
+            let lbuf = compose_single_layer_with_splits(
+                params,
+                l,
+                &plan.layers[usize::from(l)],
+                cache,
+                prefer_cached_anim,
+                used_stale_anim_cache,
+                pending_assets,
+                rendered_objects,
+                brush_work,
+                resolve_media,
+            )?;
+            if lbuf.is_empty() {
+                return Ok(Vec::new());
+            }
+            above_individual.push((l, lbuf));
+        }
+    }
 
     // 3. Focus Layer L (cached committed prefix + live previews + live blend).
     if plan.active_order.contains(&focus) {
@@ -468,13 +499,19 @@ fn compose_layers_with_split_cache(
         if focus_buf.is_empty() {
             return Ok(Vec::new());
         }
-        let op = world.layers.get(usize::from(focus)).map_or(1.0, |l| l.opacity);
-        src_over_layer_opacity(&mut output, &focus_buf, op);
+        let (mode, op) = world.layers.get(usize::from(focus)).map_or((LayerBlendMode::Normal, 1.0), |l| (l.blend_mode, l.opacity));
+        blend_layer_over(&mut output, &focus_buf, mode, op);
     }
 
-    // 4. Associatively composite Above-L band on top.
-    if let Some(above_buf) = above_buf {
+    // 4. Composite Above-L layers on top: collapsed associative fast path when all Normal,
+    // or exact bottom-to-top per-layer `blend_layer_over` when any above layer is non-Normal.
+    if let Some(above_buf) = above_collapsed {
         src_over_layer(&mut output, &above_buf);
+    } else {
+        for (l, lbuf) in &above_individual {
+            let (mode, op) = world.layers.get(usize::from(*l)).map_or((LayerBlendMode::Normal, 1.0), |layer| (layer.blend_mode, layer.opacity));
+            blend_layer_over(&mut output, lbuf, mode, op);
+        }
     }
 
     Ok(output)
@@ -520,8 +557,8 @@ fn compose_layer_group_band(
             if lbuf.is_empty() {
                 return Ok(Vec::new());
             }
-            let op = world.layers.get(usize::from(l)).map_or(1.0, |layer| layer.opacity);
-            src_over_layer_opacity(&mut buf, &lbuf, op);
+            let (mode, op) = world.layers.get(usize::from(l)).map_or((LayerBlendMode::Normal, 1.0), |layer| (layer.blend_mode, layer.opacity));
+            blend_layer_over(&mut buf, &lbuf, mode, op);
         }
         return Ok(buf);
     }
@@ -562,8 +599,8 @@ fn compose_layer_group_band(
         if !ok {
             return Ok(Vec::new());
         }
-        let op = world.layers.get(usize::from(l)).map_or(1.0, |layer| layer.opacity);
-        src_over_layer_opacity(&mut band, &scratch, op);
+        let (mode, op) = world.layers.get(usize::from(l)).map_or((LayerBlendMode::Normal, 1.0), |layer| (layer.blend_mode, layer.opacity));
+        blend_layer_over(&mut band, &scratch, mode, op);
     }
     if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(Vec::new());
@@ -814,7 +851,8 @@ fn compose_single_layer_with_splits(
     if let Some(live) = params.live_blend
         && live.layer == layer_id
     {
-        composite_live_blend_in_tile(&live, params.tile, &mut layer);
+        let live_preserve_alpha = params.index.world().layers.get(usize::from(layer_id)).is_some_and(|l| l.lock_alpha);
+        composite_live_blend_in_tile(&live, params.tile, &mut layer, live_preserve_alpha);
         *rendered_objects = rendered_objects.saturating_add(1);
     }
     Ok(layer)
@@ -827,10 +865,12 @@ fn is_dynamic_accepted(index: &WorldSceneIndex, item: &PlanItem) -> bool {
 fn is_static_src_over(index: &WorldSceneIndex, item: &PlanItem) -> bool {
     match item {
         PlanItem::DirectStroke(id) => index.world().strokes.get(id).is_some_and(|s| {
-            !s.stroke.erase && s.stroke.brush.as_deref().is_none_or(|b| !b.behind && matches!(b.mode, photocraft_scene::brush::BrushBlendMode::Normal))
+            !s.stroke.erase
+                && !s.stroke.preserve_alpha
+                && s.stroke.brush.as_deref().is_none_or(|b| !b.behind && matches!(b.mode, photocraft_scene::brush::BrushBlendMode::Normal))
         }),
-        PlanItem::DirectMedia(id) => index.world().media.get(id).is_some_and(|m| m.media.frames.len() <= 1),
-        PlanItem::DirectPatch(id) => index.world().patches.get(id).is_some_and(|p| matches!(p.patch.kind, PatchKind::Fill { .. })),
+        PlanItem::DirectMedia(id) => index.world().media.get(id).is_some_and(|m| !m.media.preserve_alpha && m.media.frames.len() <= 1),
+        PlanItem::DirectPatch(id) => index.world().patches.get(id).is_some_and(|p| !p.patch.preserve_alpha && matches!(p.patch.kind, PatchKind::Fill { .. })),
         PlanItem::Summary(..) => true,
         PlanItem::PreviewStroke(_) => false,
     }

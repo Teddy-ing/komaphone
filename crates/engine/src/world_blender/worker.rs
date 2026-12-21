@@ -264,6 +264,7 @@ mod imp {
     fn init_session(spec: BlenderCaptureSpec, source: WorkerStartSource) -> Result<WorldBlenderSession> {
         match source {
             WorkerStartSource::Scene(req) => {
+                let lock_alpha = req.index.world().layers.get(usize::from(req.layer)).is_some_and(|l| l.lock_alpha);
                 let mut renderer = WorldRenderer::from_index(req.index);
                 let mut resolve = |frame: &MediaFrame| -> Result<Vec<u8>> { (req.resolve_asset)(frame) };
                 let target_premul = renderer.render_capture_premul(&spec.capture_view, req.elapsed_ms, 1u8 << req.layer, false, false, &mut resolve)?;
@@ -272,7 +273,8 @@ mod imp {
                 } else {
                     None
                 };
-                WorldBlenderSession::new_hidpi(req.layer, spec, target_premul, sample_premul, &req.brush, req.smudge, req.fg_color)
+                Ok(WorldBlenderSession::new_hidpi(req.layer, spec, target_premul, sample_premul, &req.brush, req.smudge, req.fg_color)?
+                    .with_lock_alpha(lock_alpha))
             }
             WorkerStartSource::Buffers { layer, target_premul, sample_premul, brush, smudge, fg_color } => {
                 WorldBlenderSession::new_hidpi(layer, spec, target_premul, sample_premul, &brush, smudge, fg_color)

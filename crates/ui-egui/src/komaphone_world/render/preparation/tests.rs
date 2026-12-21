@@ -738,3 +738,189 @@ fn optimistic_add_patch_with_pre_minted_op_id_satisfies_same_history_prefix() {
         "matching pre-minted OpId between optimistic display and worker Event::State must take incremental path instead of WorldRenderer::new rebuild"
     );
 }
+
+#[test]
+fn s04b_peer_interleaved_optimistic_shift_reconciles_incrementally_and_preserves_unaffected_tiles() {
+    use photocraft_engine::scene::spatial::{TileKey, select_target_lod, stroke_world_rect};
+    use photocraft_engine::scene::{RegionKey, Viewport};
+    use photocraft_engine::world_tiles::{ScopeKey, TileBudget, WorldTileManager};
+
+    let mut base = (*world(1)).clone();
+    let local_dev = DeviceId::new(&format!("{:032x}", 201)).unwrap();
+    let peer_dev = DeviceId::new(&format!("{:032x}", 301)).unwrap();
+
+    // Seed an unrelated far-away stroke in tile (4, 4) plus tiny depth-1 marks so summary pyramid is populated.
+    let far_stroke = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 9200u128)).unwrap(),
+        canvas: base.canvas,
+        owner: base.owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[1100.0, 1100.0], [1120.0, 1120.0]],
+        width: 8.0,
+        color: Srgba { rgba: [0.2, 0.7, 0.2, 1.0] },
+        erase: false,
+        preserve_alpha: false,
+        brush: None,
+        samples: None,
+        layer: 0,
+    };
+    let seq = base.next_sequence(local_dev).unwrap();
+    base.apply(&AcceptedOp {
+        revision: base.revision + 1,
+        op: WorldOp {
+            id: OpId::new(&format!("{:032x}", 9200u128)).unwrap(),
+            canvas: base.canvas,
+            author: base.owner,
+            device: local_dev,
+            sequence: seq,
+            authority_epoch: 1,
+            action: Edit::AddStroke { stroke: far_stroke },
+        },
+    })
+    .unwrap();
+    let tiny_stroke = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 9201u128)).unwrap(),
+        canvas: base.canvas,
+        owner: base.owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[1140.0, 1140.0], [1140.25, 1140.0]],
+        width: 0.25,
+        color: Srgba { rgba: [0.9, 0.5, 0.1, 1.0] },
+        erase: false,
+        preserve_alpha: false,
+        brush: None,
+        samples: None,
+        layer: 0,
+    };
+    let seq2 = base.next_sequence(local_dev).unwrap();
+    base.apply(&AcceptedOp {
+        revision: base.revision + 1,
+        op: WorldOp {
+            id: OpId::new(&format!("{:032x}", 9201u128)).unwrap(),
+            canvas: base.canvas,
+            author: base.owner,
+            device: local_dev,
+            sequence: seq2,
+            authority_epoch: 1,
+            action: Edit::AddStroke { stroke: tiny_stroke },
+        },
+    })
+    .unwrap();
+
+    // Optimistic display has local stroke at rev R+1 in tile (0, 0).
+    let local_stroke = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 9202u128)).unwrap(),
+        canvas: base.canvas,
+        owner: base.owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[40.0, 40.0], [80.0, 40.0]],
+        width: 10.0,
+        color: Srgba { rgba: [0.1, 0.2, 0.9, 1.0] },
+        erase: false,
+        preserve_alpha: false,
+        brush: None,
+        samples: None,
+        layer: 0,
+    };
+    let local_rect = stroke_world_rect(&local_stroke).unwrap();
+    let mut old_display = base.clone();
+    let local_seq = old_display.next_sequence(local_dev).unwrap();
+    let local_op = WorldOp {
+        id: OpId::new(&format!("{:032x}", 9202u128)).unwrap(),
+        canvas: base.canvas,
+        author: base.owner,
+        device: local_dev,
+        sequence: local_seq,
+        authority_epoch: 1,
+        action: Edit::AddStroke { stroke: local_stroke },
+    };
+    old_display.apply(&AcceptedOp { revision: old_display.revision + 1, op: local_op.clone() }).unwrap();
+
+    // Server interleaves a peer stroke at rev R+1 in tile (-2, -2) and shifts local stroke to rev R+2!
+    let peer_stroke = Stroke {
+        id: StrokeId::new(&format!("{:032x}", 9203u128)).unwrap(),
+        canvas: base.canvas,
+        owner: base.owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[-400.0, -400.0], [-360.0, -400.0]],
+        width: 10.0,
+        color: Srgba { rgba: [0.9, 0.1, 0.1, 1.0] },
+        erase: false,
+        preserve_alpha: false,
+        brush: None,
+        samples: None,
+        layer: 0,
+    };
+    let peer_rect = stroke_world_rect(&peer_stroke).unwrap();
+    let mut new_display = base;
+    let peer_seq = new_display.next_sequence(peer_dev).unwrap();
+    new_display
+        .apply(&AcceptedOp {
+            revision: new_display.revision + 1,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 9203u128)).unwrap(),
+                canvas: new_display.canvas,
+                author: new_display.owner,
+                device: peer_dev,
+                sequence: peer_seq,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: peer_stroke },
+            },
+        })
+        .unwrap();
+    new_display.apply(&AcceptedOp { revision: new_display.revision + 1, op: local_op }).unwrap();
+
+    let old_arc = Arc::new(old_display);
+    let new_arc = Arc::new(new_display);
+    let mut old_key = key(&old_arc, 1);
+    old_key.revision = Revision::Live { canonical: old_arc.revision - 1, display: old_arc.revision, pending: 1 };
+    let mut new_key = key(&new_arc, 1);
+    new_key.revision = Revision::Live { canonical: new_arc.revision - 1, display: new_arc.revision, pending: 1 };
+
+    let mut cached: Option<(Key, WorldRenderer)> = None;
+    let (init_res, init_dirty) = prepare_incremental(&Request { key: old_key, source: Arc::clone(&old_arc) }, &mut cached);
+    let init_renderer = init_res.unwrap();
+    assert!(init_dirty.is_none());
+
+    // Populate WorldTileManager with affected tile (0,0) and unaffected far tile (4,4).
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    let scope = ScopeKey::new(1, "https://synthetic.invalid", old_arc.owner.as_str(), new_key.scope.account.device.as_str(), old_arc.canvas, None);
+    mgr.set_scope(scope, Arc::clone(init_renderer.index()));
+    let view = Viewport { camera: coordinates::home(old_arc.canvas), width: 256, height: 256 };
+    let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+    let t_local = TileKey::new(lod, 0, 0).unwrap();
+    let t_far = TileKey::new(lod, 4, 4).unwrap();
+    mgr.render_static_tile_blocking(t_local, 0, &mut |_| Ok(None)).unwrap();
+    mgr.render_static_tile_blocking(t_far, 0, &mut |_| Ok(None)).unwrap();
+
+    // Diverged peer-interleaved update MUST reconcile incrementally with targeted dirty rects!
+    let (rec_res, rec_dirty) = prepare_incremental(&Request { key: new_key, source: Arc::clone(&new_arc) }, &mut cached);
+    let rec_renderer = rec_res.unwrap();
+    let dirty_rects = rec_dirty.expect("peer-interleaved optimistic shift must return targeted dirty rects");
+    assert_eq!(dirty_rects.len(), 2, "expected deduplicated dirty rects for shifted local + peer stroke only: {dirty_rects:?}");
+    assert!(dirty_rects.iter().any(|r| r.intersects(&local_rect)));
+    assert!(dirty_rects.iter().any(|r| r.intersects(&peer_rect)));
+
+    // Updating WorldTileManager preserves unaffected far tile (4,4) while invalidating (0,0)!
+    mgr.update_scene(Arc::clone(rec_renderer.index()), Some(&dirty_rects));
+    assert!(mgr.get_valid_cpu_tile(t_local).is_none(), "tile touched by shifted stroke must invalidate");
+    assert!(mgr.get_valid_cpu_tile(t_far).is_some(), "unaffected far tile must stay warm and valid");
+
+    // Verify reconciled index matches fresh WorldRenderer::new on queries & summary pyramid!
+    let fresh = WorldRenderer::new(&new_arc).unwrap();
+    for tile in [t_local, t_far, TileKey::new(lod, -2, -2).unwrap(), TileKey::new(lod + 3, 0, 0).unwrap()] {
+        let q_rec = rec_renderer.index().query_tile(tile);
+        let q_fresh = fresh.index().query_tile(tile);
+        assert_eq!(q_rec.direct, q_fresh.direct, "direct query diverged on {tile:?}");
+        assert_eq!(q_rec.summaries.len(), q_fresh.summaries.len(), "summary count diverged on {tile:?}");
+        assert_eq!(
+            rec_renderer.index().tile_content_hash(tile, &q_rec),
+            fresh.index().tile_content_hash(tile, &q_fresh),
+            "tile content hash diverged on {tile:?}"
+        );
+    }
+}

@@ -257,12 +257,22 @@ pub(super) fn take_warm_split_snapshot(
         }
         return all_warm.then_some(snapshot);
     };
-    let (below, above) = split_order_around(&plan.active_order, &params.index.world().layer_order, focus);
-    if !probe_band_group(params, plan, b"below-band-v1:", &below, cache, Some(&mut snapshot)) {
+    let world = params.index.world();
+    let (below, above) = split_order_around(&plan.active_order, &world.layer_order, focus);
+    if !probe_band_group(params, plan, b"below-band-v2:", &below, cache, Some(&mut snapshot)) {
         all_warm = false;
     }
-    if !probe_band_group(params, plan, b"above-band-v1:", &above, cache, Some(&mut snapshot)) {
-        all_warm = false;
+    let above_all_normal = above.iter().all(|&l| world.layers.get(usize::from(l)).is_none_or(|layer| layer.blend_mode.is_normal()));
+    if above_all_normal {
+        if !probe_band_group(params, plan, b"above-band-v2:", &above, cache, Some(&mut snapshot)) {
+            all_warm = false;
+        }
+    } else {
+        for &l in &above {
+            if !probe_layer_prefix(params, l, &plan.layers[usize::from(l)], cache, Some(&mut snapshot)) {
+                all_warm = false;
+            }
+        }
     }
     if usize::from(focus) < LAYER_COUNT && !probe_layer_prefix(params, focus, &plan.layers[usize::from(focus)], cache, Some(&mut snapshot)) {
         all_warm = false;
@@ -281,9 +291,21 @@ pub(super) fn all_required_split_bands_warm(params: &TileComposeParams<'_>, plan
         }
         return all_warm;
     };
-    let (below, above) = split_order_around(&plan.active_order, &params.index.world().layer_order, focus);
-    let below_warm = is_band_group_warm(params, plan, b"below-band-v1:", &below, cache);
-    let above_warm = is_band_group_warm(params, plan, b"above-band-v1:", &above, cache);
+    let world = params.index.world();
+    let (below, above) = split_order_around(&plan.active_order, &world.layer_order, focus);
+    let below_warm = is_band_group_warm(params, plan, b"below-band-v2:", &below, cache);
+    let above_all_normal = above.iter().all(|&l| world.layers.get(usize::from(l)).is_none_or(|layer| layer.blend_mode.is_normal()));
+    let above_warm = if above_all_normal {
+        is_band_group_warm(params, plan, b"above-band-v2:", &above, cache)
+    } else {
+        let mut warm = true;
+        for &l in &above {
+            if !is_layer_prefix_warm(params, l, &plan.layers[usize::from(l)], cache) {
+                warm = false;
+            }
+        }
+        warm
+    };
     let focus_warm = if usize::from(focus) < LAYER_COUNT { is_layer_prefix_warm(params, focus, &plan.layers[usize::from(focus)], cache) } else { true };
     below_warm && above_warm && focus_warm
 }
@@ -319,8 +341,10 @@ pub(super) fn hash_layer_group(
     h.update(&[hidden_layers, layers.len() as u8]);
     let world = index.world();
     for &l in layers {
-        h.update(&[l]);
-        let op = world.layers.get(usize::from(l)).map_or(1.0, |layer| layer.opacity);
+        let layer_meta = world.layers.get(usize::from(l));
+        let op = layer_meta.map_or(1.0, |layer| layer.opacity);
+        let blend_u8 = layer_meta.map_or(0, |layer| layer.blend_mode.as_u8());
+        h.update(&[l, blend_u8]);
         h.update(&op.to_bits().to_le_bytes());
         let lp = &plan.layers[usize::from(l)];
         let accepted_end = lp.items.partition_point(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));

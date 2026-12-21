@@ -89,6 +89,20 @@ pub(crate) fn compose_world_tile_nonblocking_live(
         if cache_disabled {
             return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
         }
+        let live_layer_meta = world.layers.get(usize::from(live.layer));
+        if live_layer_meta.is_some_and(|l| !l.blend_mode.is_normal() || l.lock_alpha) {
+            let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
+            return Ok(TileComposeResult {
+                rgba8,
+                pending_assets: BTreeSet::new(),
+                device_layers,
+                rendered_objects: 0,
+                cancelled: false,
+                used_stale_anim_cache: !base.is_exact_anim,
+                used_cold_split_fallback: true,
+                used_stale_base: !base_is_exact_static,
+            });
+        }
         let base_bytes = base.rgba8.unwrap_or(&[]);
         let rgba8 = composite_live_blend_onto_rgba8(&live, params.tile, base_bytes);
         return Ok(TileComposeResult {
@@ -144,19 +158,27 @@ pub(crate) fn compose_world_tile_nonblocking_live(
     let focus_pos = plan.active_order.iter().position(|&l| l == local_layer);
     let has_layers_above = focus_pos.is_some_and(|pos| pos + 1 < plan.active_order.len());
     let has_layers_below = focus_pos.is_some_and(|pos| pos > 0);
-    let local_opacity = world.layers.get(usize::from(local_layer)).map_or(1.0, |l| l.opacity);
+    let local_layer_meta = world.layers.get(usize::from(local_layer));
+    let local_opacity = local_layer_meta.map_or(1.0, |l| l.opacity);
+    let local_normal_blend = local_layer_meta.is_none_or(|l| l.blend_mode.is_normal());
     let unit_opacity = (local_opacity - 1.0).abs() <= 1e-6;
     let stroke_is_fast_op =
         local_shared.stroke.erase
             || local_shared.stroke.brush.as_deref().is_none_or(|b| {
                 !b.behind && matches!(b.mode, photocraft_scene::brush::BrushBlendMode::Normal | photocraft_scene::brush::BrushBlendMode::Dissolve)
             });
-    let is_fast_path_a = stroke_is_fast_op && !has_other_previews && !has_layers_above && unit_opacity && (!local_shared.stroke.erase || !has_layers_below);
+    let is_fast_path_a = stroke_is_fast_op
+        && local_normal_blend
+        && !local_shared.stroke.preserve_alpha
+        && !has_other_previews
+        && !has_layers_above
+        && unit_opacity
+        && (!local_shared.stroke.erase || !has_layers_below);
     let all_aliased = is_tile_all_aliased(params.index, &query, params.previews, params.live_blend.is_some());
 
-    // Exact no-op erase when active layer has no committed content and no other previews.
+    // Exact no-op erase or preserve_alpha paint when active layer has no committed content and no other previews.
     let local_has_committed = plan.layers[usize::from(local_layer)].items.iter().any(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));
-    if local_shared.stroke.erase && !local_has_committed && !has_other_previews {
+    if (local_shared.stroke.erase || local_shared.stroke.preserve_alpha) && !local_has_committed && !has_other_previews {
         if base.is_exact_static
             && let Some(base_bytes) = base.rgba8
         {
@@ -227,9 +249,10 @@ pub(crate) fn compose_world_tile_nonblocking_live(
     }
 
     // Cold tile requiring split-band isolation: never block UI thread rasterizing committed bands.
-    // Never blend live erase toward white onto flattened `base.rgba8` when lower layers exist,
-    // because doing so punches through untouched lower layers until `WarmSplitBands` finishes.
-    if local_shared.stroke.erase && has_layers_below {
+    // Hold `base.rgba8` until `WarmSplitBands` finishes whenever compositing onto flattened opaque
+    // `base.rgba8` would produce an inaccurate flash (erasing over lower layers, `preserve_alpha`
+    // needing Layer L's alpha mask, or a non-Normal layer blend mode).
+    if (local_shared.stroke.erase && has_layers_below) || local_shared.stroke.preserve_alpha || !local_normal_blend {
         let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
         return Ok(TileComposeResult {
             rgba8,

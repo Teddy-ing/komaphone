@@ -464,7 +464,7 @@ fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition(
     let paint_raster = rasterize_world_stroke_in_tile(&paint_stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap().unwrap();
     let side = TILE_PHYSICAL as usize;
     let mut layer = vec![[0.0f32; 4]; side * side];
-    composite_brush_onto_layer(&paint_raster, &mut layer, TILE_PHYSICAL, |_| {});
+    composite_brush_onto_layer(&paint_raster, &mut layer, TILE_PHYSICAL, false, |_| {});
     let mut paper = vec![[1.0f32; 4]; side * side];
     for (dst, src) in paper.iter_mut().zip(&layer) {
         let inv = 1.0 - src[3];
@@ -501,7 +501,7 @@ fn shared_paper_live_eraser_on_rgba8_tile_matches_transparent_layer_composition(
     let fast_rgba8 = composite_brush_onto_rgba8_tile(tile, erase_raster, &base_rgba8, false);
 
     // Reference: erase transparent `layer` and composite once over white paper `[1.0; 4]`.
-    composite_brush_onto_layer(erase_raster, &mut layer, TILE_PHYSICAL, |_| {});
+    composite_brush_onto_layer(erase_raster, &mut layer, TILE_PHYSICAL, false, |_| {});
     let mut ref_paper = vec![[1.0f32; 4]; side * side];
     for (dst, src) in ref_paper.iter_mut().zip(&layer) {
         let inv = 1.0 - src[3];

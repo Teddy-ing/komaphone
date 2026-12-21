@@ -25,6 +25,15 @@ pub const MAX_INTERLEAVED_EXPAND: usize = 256;
 /// Maximum individual dirty rects returned by a single batched review step
 /// before coalescing to a full-world invalidation rect.
 const MAX_REVIEW_DIRTY_RECTS: usize = 256;
+/// Maximum combined diverged tail events (`old_tail + new_tail`) walked by
+/// [`WorldSceneIndex::reconcile_diverged`] before returning `Ok(None)` for full rebuild.
+pub const MAX_DIVERGED_EVENT_WALK: u64 = 1024;
+
+pub(crate) struct ReconcilePlan {
+    remove_objects: Vec<SceneObject>,
+    insert_entries: Vec<IndexedEntry>,
+    layers_changed: bool,
+}
 
 fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
@@ -359,14 +368,15 @@ impl WorldSceneIndex {
         self.world.layers_revision
     }
 
-    /// Stable hash of shared layer order, all 8 layer opacities, and personal `hidden_layers`.
+    /// Stable hash of shared layer order, all 8 layer blend modes & opacities, and personal
+    /// `hidden_layers`. Intentionally omits `lock_alpha` so toggling Alpha Lock causes zero tile invalidation.
     pub fn layers_fingerprint(&self, hidden_layers: u8) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"komaphone-layers-fp-v1:");
+        h.update(b"komaphone-layers-fp-v2:");
         h.update(&[hidden_layers]);
         h.update(&self.world.layer_order);
         for layer in &self.world.layers {
-            h.update(&[layer.id]);
+            h.update(&[layer.id, layer.blend_mode.as_u8()]);
             h.update(&layer.opacity.to_bits().to_le_bytes());
         }
         *h.finalize().as_bytes()
@@ -407,8 +417,8 @@ impl WorldSceneIndex {
     }
 
     fn apply_accepted_deferred(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
-        let old_layer_opacity = match &event.op.action {
-            Edit::UpdateLayer { layer, .. } => self.world.layers.get(usize::from(*layer)).map(|l| l.opacity),
+        let old_layer_visual = match &event.op.action {
+            Edit::UpdateLayer { layer, .. } => self.world.layers.get(usize::from(*layer)).map(|l| (l.opacity, l.blend_mode)),
             _ => None,
         };
         let old_order = self.world.layer_order;
@@ -441,8 +451,8 @@ impl WorldSceneIndex {
                 }
             }
             Edit::SetPatchVisible { patch, visible } => self.set_object_visible(SceneObject::Patch(*patch), *visible, event.revision),
-            Edit::UpdateLayer { opacity, .. } => {
-                if old_layer_opacity.is_none_or(|prev| prev.to_bits() != opacity.to_bits()) {
+            Edit::UpdateLayer { opacity, blend_mode, .. } => {
+                if old_layer_visual.is_none_or(|(prev_op, prev_mode)| prev_op.to_bits() != opacity.to_bits() || prev_mode != *blend_mode) {
                     Some(full_world_rect()?)
                 } else {
                     None
@@ -607,65 +617,208 @@ impl WorldSceneIndex {
         Ok(dirty)
     }
 
-    fn index_stroke(&mut self, id: StrokeId, shared: &SharedStroke) -> Result<WorldRect> {
-        let layer = validate_layer(shared.stroke.layer)?;
-        let rect = stroke_world_rect(&shared.stroke).map_err(|e| err(e.to_string()))?;
-        let obj = SceneObject::Stroke(id);
-        let extent_bit = floor_log2_u128(rect.max_extent_ticks());
-        let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
-        let entry = IndexedEntry {
-            object: obj,
-            layer,
-            rect,
-            device: shared.device,
-            created_rev: shared.created_revision,
-            changed_rev: shared.changed_revision,
-            extent_bit,
-            leaf_level,
-            visible: shared.visible,
+    /// Incrementally reconcile a diverged history (e.g. peer-interleaved optimistic revision
+    /// shifts or rollbacks) against `target` in-place without rebuilding unaffected objects or
+    /// summary pyramid nodes.
+    ///
+    /// - Returns `Ok(None)` when the diff cannot be walked within [`MAX_DIVERGED_EVENT_WALK`] or
+    ///   crosses a canvas/owner/checkpoint boundary (caller should fall back to `Self::new(target)`).
+    /// - Returns `Ok(Some(None))` when reconciled in-place with full invalidation required
+    ///   (layer metadata/order changed or `> 256` distinct dirty rects).
+    /// - Returns `Ok(Some(Some(rects)))` when reconciled in-place with deduplicated targeted rects.
+    /// - Returns `Err(_)` without mutating `self` if `target` fails validation (`HIC-14`).
+    pub fn reconcile_diverged(&mut self, target: &WorldState) -> Result<Option<Option<Vec<WorldRect>>>> {
+        let Some(plan) = self.plan_reconcile_diverged(target)? else {
+            return Ok(None);
         };
+        Ok(Some(self.apply_reconcile_plan(plan, target)))
+    }
+
+    /// Fallible read-only pre-pass for [`Self::reconcile_diverged`]: validates `target` and builds
+    /// all replacement [`IndexedEntry`] values before any mutation or `Arc::make_mut` clone.
+    pub(crate) fn plan_reconcile_diverged(&self, target: &WorldState) -> Result<Option<ReconcilePlan>> {
+        if self.world.canvas != target.canvas || self.world.owner != target.owner || self.world.base_revision() != target.base_revision() {
+            return Ok(None);
+        }
+        let base = self.world.base_revision();
+        if self.world.revision < base || target.revision < base {
+            return Ok(None);
+        }
+
+        let common_end = self.world.revision.min(target.revision);
+        let mut first_diverged = common_end.saturating_add(1);
+        let mut cursor = base;
+        while cursor < common_end {
+            let step = usize::try_from((common_end - cursor).min(MAX_EVENT_PAGE as u64)).unwrap_or(MAX_EVENT_PAGE);
+            let Ok(old_page) = self.world.events_after(cursor, step) else {
+                return Ok(None);
+            };
+            let Ok(new_page) = target.events_after(cursor, step) else {
+                return Ok(None);
+            };
+            if old_page.len() != step || new_page.len() != step {
+                return Ok(None);
+            }
+            let mut found = false;
+            for (idx, (a, b)) in old_page.iter().zip(new_page.iter()).enumerate() {
+                if a.revision != b.revision || a.op.id != b.op.id {
+                    first_diverged = cursor.saturating_add(idx as u64 + 1);
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+            cursor = cursor.saturating_add(step as u64);
+        }
+
+        if first_diverged > self.world.revision && first_diverged > target.revision {
+            if base == 0
+                || (self.world.schema == target.schema
+                    && self.world.name == target.name
+                    && self.world.strokes.len() == target.strokes.len()
+                    && self.world.media.len() == target.media.len()
+                    && self.world.patches.len() == target.patches.len()
+                    && self.world.tours.len() == target.tours.len()
+                    && self.world.layers_revision == target.layers_revision
+                    && self.world.layer_order == target.layer_order
+                    && self.world.layers == target.layers
+                    && self.world.point_count() == target.point_count())
+            {
+                target.validate().map_err(|e| err(e.to_string()))?;
+                return Ok(Some(ReconcilePlan { remove_objects: Vec::new(), insert_entries: Vec::new(), layers_changed: false }));
+            }
+            return Ok(None);
+        }
+
+        let start_after = first_diverged.saturating_sub(1);
+        let old_rem = self.world.revision.saturating_sub(start_after);
+        let new_rem = target.revision.saturating_sub(start_after);
+        if old_rem.saturating_add(new_rem) > MAX_DIVERGED_EVENT_WALK {
+            return Ok(None);
+        }
+
+        let mut touched_strokes = BTreeSet::new();
+        let mut touched_media = BTreeSet::new();
+        let mut touched_patches = BTreeSet::new();
+        let mut layers_changed = self.world.layers != target.layers || self.world.layer_order != target.layer_order;
+        let mut collect_tail = |state: &WorldState| -> Option<()> {
+            let mut pos = start_after;
+            while pos < state.revision {
+                let step = usize::try_from((state.revision - pos).min(MAX_EVENT_PAGE as u64)).unwrap_or(MAX_EVENT_PAGE);
+                let page = state.events_after(pos, step).ok()?;
+                if page.is_empty() {
+                    return None;
+                }
+                for ev in page {
+                    match &ev.op.action {
+                        Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
+                            touched_strokes.insert(stroke.id);
+                        }
+                        Edit::SetStrokeVisible { stroke, .. } => {
+                            touched_strokes.insert(*stroke);
+                        }
+                        Edit::PlaceMedia { media } => {
+                            touched_media.insert(media.id);
+                        }
+                        Edit::SetMediaVisible { media, .. } => {
+                            touched_media.insert(*media);
+                        }
+                        Edit::AddPatch { patch } => {
+                            touched_patches.insert(patch.id);
+                        }
+                        Edit::SetPatchVisible { patch, .. } => {
+                            touched_patches.insert(*patch);
+                        }
+                        Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
+                            layers_changed = true;
+                        }
+                        Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
+                    }
+                }
+                pos = pos.saturating_add(page.len() as u64);
+            }
+            Some(())
+        };
+        if collect_tail(&self.world).is_none() || collect_tail(target).is_none() {
+            return Ok(None);
+        }
+
+        target.validate().map_err(|e| err(e.to_string()))?;
+        let cap = touched_strokes.len().saturating_add(touched_media.len()).saturating_add(touched_patches.len());
+        let mut remove_objects = Vec::with_capacity(cap);
+        let mut insert_entries = Vec::with_capacity(cap);
+        for id in touched_strokes {
+            remove_objects.push(SceneObject::Stroke(id));
+            if let Some(shared) = target.strokes.get(&id) {
+                insert_entries.push(build_stroke_entry(id, shared)?);
+            }
+        }
+        for id in touched_media {
+            remove_objects.push(SceneObject::Media(id));
+            if let Some(shared) = target.media.get(&id) {
+                insert_entries.push(build_media_entry(id, shared)?);
+            }
+        }
+        for id in touched_patches {
+            remove_objects.push(SceneObject::Patch(id));
+            if let Some(shared) = target.patches.get(&id) {
+                insert_entries.push(build_patch_entry(id, shared)?);
+            }
+        }
+        Ok(Some(ReconcilePlan { remove_objects, insert_entries, layers_changed }))
+    }
+
+    pub(crate) fn apply_reconcile_plan(&mut self, plan: ReconcilePlan, target: &WorldState) -> Option<Vec<WorldRect>> {
+        self.world = target.clone();
+        let mut dirty_rects = Vec::new();
+        let mut overflow = plan.layers_changed;
+        let mut record_rect = |rect: WorldRect| {
+            if !overflow && !dirty_rects.contains(&rect) {
+                if dirty_rects.len() >= MAX_REVIEW_DIRTY_RECTS {
+                    dirty_rects.clear();
+                    overflow = true;
+                } else {
+                    dirty_rects.push(rect);
+                }
+            }
+        };
+        for obj in plan.remove_objects {
+            if let Some(old) = self.entries.get(&obj).copied() {
+                if old.visible {
+                    record_rect(old.rect);
+                }
+                self.remove_entry(obj);
+            }
+        }
+        for entry in plan.insert_entries {
+            if entry.visible {
+                record_rect(entry.rect);
+            }
+            self.insert_entry(entry);
+        }
+        self.rebuild_dirty_summaries();
+        if overflow { None } else { Some(dirty_rects) }
+    }
+
+    fn index_stroke(&mut self, id: StrokeId, shared: &SharedStroke) -> Result<WorldRect> {
+        let entry = build_stroke_entry(id, shared)?;
+        let rect = entry.rect;
         self.insert_entry(entry);
         Ok(rect)
     }
 
     fn index_media(&mut self, id: MediaId, shared: &SharedMedia) -> Result<WorldRect> {
-        let layer = validate_layer(shared.media.layer)?;
-        let rect = media_world_rect(&shared.media).map_err(|e| err(e.to_string()))?;
-        let obj = SceneObject::Media(id);
-        let extent_bit = floor_log2_u128(rect.max_extent_ticks());
-        let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
-        let entry = IndexedEntry {
-            object: obj,
-            layer,
-            rect,
-            device: shared.device,
-            created_rev: shared.created_revision,
-            changed_rev: shared.changed_revision,
-            extent_bit,
-            leaf_level,
-            visible: shared.visible,
-        };
+        let entry = build_media_entry(id, shared)?;
+        let rect = entry.rect;
         self.insert_entry(entry);
         Ok(rect)
     }
 
     fn index_patch(&mut self, id: PatchId, shared: &SharedPatch) -> Result<WorldRect> {
-        let layer = validate_layer(shared.patch.layer)?;
-        let rect = patch_world_rect(&shared.patch).map_err(|e| err(e.to_string()))?;
-        let obj = SceneObject::Patch(id);
-        let extent_bit = floor_log2_u128(rect.max_extent_ticks());
-        let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
-        let entry = IndexedEntry {
-            object: obj,
-            layer,
-            rect,
-            device: shared.device,
-            created_rev: shared.created_revision,
-            changed_rev: shared.changed_revision,
-            extent_bit,
-            leaf_level,
-            visible: shared.visible,
-        };
+        let entry = build_patch_entry(id, shared)?;
+        let rect = entry.rect;
         self.insert_entry(entry);
         Ok(rect)
     }
@@ -935,21 +1088,37 @@ impl WorldSceneIndex {
                 let stroke = &shared.stroke;
                 let opacity = stroke.brush.as_deref().map_or(stroke.color.rgba[3], |b| b.opacity * stroke.color.rgba[3]).clamp(0.0, 1.0);
                 let behind = stroke.brush.as_deref().is_some_and(|b| b.behind && !stroke.erase);
+                let preserve_alpha = stroke.preserve_alpha;
                 let k = (opacity * coverage_ratio).clamp(0.0, 1.0);
                 for sy in sy0..=sy1 {
                     for sx in sx0..=sx1 {
                         let Some(dst) = grid.get_mut(sy * 8 + sx) else { continue };
                         if stroke.erase {
+                            if preserve_alpha {
+                                continue;
+                            }
                             for ch in dst.iter_mut() {
                                 *ch *= 1.0 - k;
                             }
                         } else if behind {
+                            if preserve_alpha {
+                                continue;
+                            }
                             let inv = 1.0 - dst[3];
                             let sa = k;
                             dst[0] += stroke.color.rgba[0] * sa * inv;
                             dst[1] += stroke.color.rgba[1] * sa * inv;
                             dst[2] += stroke.color.rgba[2] * sa * inv;
                             dst[3] += sa * inv;
+                        } else if preserve_alpha {
+                            let dst_a = dst[3].clamp(0.0, 1.0);
+                            if dst_a <= 1e-6 {
+                                continue;
+                            }
+                            let inv = 1.0 - k;
+                            dst[0] = ((stroke.color.rgba[0] * dst_a) * k + dst[0] * inv).clamp(0.0, dst_a);
+                            dst[1] = ((stroke.color.rgba[1] * dst_a) * k + dst[1] * inv).clamp(0.0, dst_a);
+                            dst[2] = ((stroke.color.rgba[2] * dst_a) * k + dst[2] * inv).clamp(0.0, dst_a);
                         } else {
                             let inv = 1.0 - k;
                             dst[0] = stroke.color.rgba[0] * k + dst[0] * inv;
@@ -960,17 +1129,28 @@ impl WorldSceneIndex {
                     }
                 }
             }
-            SceneObject::Media(_) => {
+            SceneObject::Media(id) => {
                 // Neutral subtle placeholder color for sub-pixel media clusters until zoomed closer.
+                let preserve_alpha = self.world.media.get(&id).is_some_and(|m| m.media.preserve_alpha);
                 let k = (0.5 * coverage_ratio).clamp(0.0, 1.0);
                 let inv = 1.0 - k;
                 for sy in sy0..=sy1 {
                     for sx in sx0..=sx1 {
                         let Some(dst) = grid.get_mut(sy * 8 + sx) else { continue };
-                        dst[0] = 0.5 * k + dst[0] * inv;
-                        dst[1] = 0.5 * k + dst[1] * inv;
-                        dst[2] = 0.5 * k + dst[2] * inv;
-                        dst[3] = k + dst[3] * inv;
+                        if preserve_alpha {
+                            let dst_a = dst[3].clamp(0.0, 1.0);
+                            if dst_a <= 1e-6 {
+                                continue;
+                            }
+                            dst[0] = ((0.5 * dst_a) * k + dst[0] * inv).clamp(0.0, dst_a);
+                            dst[1] = ((0.5 * dst_a) * k + dst[1] * inv).clamp(0.0, dst_a);
+                            dst[2] = ((0.5 * dst_a) * k + dst[2] * inv).clamp(0.0, dst_a);
+                        } else {
+                            dst[0] = 0.5 * k + dst[0] * inv;
+                            dst[1] = 0.5 * k + dst[1] * inv;
+                            dst[2] = 0.5 * k + dst[2] * inv;
+                            dst[3] = k + dst[3] * inv;
+                        }
                     }
                 }
             }
@@ -978,6 +1158,7 @@ impl WorldSceneIndex {
                 let Some(shared) = self.world.patches.get(&id) else {
                     return;
                 };
+                let preserve_alpha = shared.patch.preserve_alpha;
                 match &shared.patch.kind {
                     PatchKind::Fill { color, .. } => {
                         let k = (color.rgba[3] * coverage_ratio).clamp(0.0, 1.0);
@@ -985,10 +1166,20 @@ impl WorldSceneIndex {
                         for sy in sy0..=sy1 {
                             for sx in sx0..=sx1 {
                                 let Some(dst) = grid.get_mut(sy * 8 + sx) else { continue };
-                                dst[0] = color.rgba[0] * k + dst[0] * inv;
-                                dst[1] = color.rgba[1] * k + dst[1] * inv;
-                                dst[2] = color.rgba[2] * k + dst[2] * inv;
-                                dst[3] = k + dst[3] * inv;
+                                if preserve_alpha {
+                                    let dst_a = dst[3].clamp(0.0, 1.0);
+                                    if dst_a <= 1e-6 {
+                                        continue;
+                                    }
+                                    dst[0] = ((color.rgba[0] * dst_a) * k + dst[0] * inv).clamp(0.0, dst_a);
+                                    dst[1] = ((color.rgba[1] * dst_a) * k + dst[1] * inv).clamp(0.0, dst_a);
+                                    dst[2] = ((color.rgba[2] * dst_a) * k + dst[2] * inv).clamp(0.0, dst_a);
+                                } else {
+                                    dst[0] = color.rgba[0] * k + dst[0] * inv;
+                                    dst[1] = color.rgba[1] * k + dst[1] * inv;
+                                    dst[2] = color.rgba[2] * k + dst[2] * inv;
+                                    dst[3] = k + dst[3] * inv;
+                                }
                             }
                         }
                     }
@@ -1303,7 +1494,7 @@ impl WorldSceneIndex {
     /// and personal `hidden_layers` (used to key the optional local disk tile cache).
     pub fn tile_content_hash_for_view(&self, tile: TileKey, query: &TileQuery, hidden_layers: u8) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"komaphone-world-tile-v3:");
+        h.update(b"komaphone-world-tile-v4:");
         h.update(self.world.canvas.as_str().as_bytes());
         h.update(&[tile.lod]);
         h.update(&tile.tx.to_le_bytes());
@@ -1351,6 +1542,60 @@ impl WorldSceneIndex {
         }
         *h.finalize().as_bytes()
     }
+}
+
+fn build_stroke_entry(id: StrokeId, shared: &SharedStroke) -> Result<IndexedEntry> {
+    let layer = validate_layer(shared.stroke.layer)?;
+    let rect = stroke_world_rect(&shared.stroke).map_err(|e| err(e.to_string()))?;
+    let extent_bit = floor_log2_u128(rect.max_extent_ticks());
+    let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
+    Ok(IndexedEntry {
+        object: SceneObject::Stroke(id),
+        layer,
+        rect,
+        device: shared.device,
+        created_rev: shared.created_revision,
+        changed_rev: shared.changed_revision,
+        extent_bit,
+        leaf_level,
+        visible: shared.visible,
+    })
+}
+
+fn build_media_entry(id: MediaId, shared: &SharedMedia) -> Result<IndexedEntry> {
+    let layer = validate_layer(shared.media.layer)?;
+    let rect = media_world_rect(&shared.media).map_err(|e| err(e.to_string()))?;
+    let extent_bit = floor_log2_u128(rect.max_extent_ticks());
+    let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
+    Ok(IndexedEntry {
+        object: SceneObject::Media(id),
+        layer,
+        rect,
+        device: shared.device,
+        created_rev: shared.created_revision,
+        changed_rev: shared.changed_revision,
+        extent_bit,
+        leaf_level,
+        visible: shared.visible,
+    })
+}
+
+fn build_patch_entry(id: PatchId, shared: &SharedPatch) -> Result<IndexedEntry> {
+    let layer = validate_layer(shared.patch.layer)?;
+    let rect = patch_world_rect(&shared.patch).map_err(|e| err(e.to_string()))?;
+    let extent_bit = floor_log2_u128(rect.max_extent_ticks());
+    let leaf_level = (extent_bit / 3).min(MAX_SUMMARY_LEVEL);
+    Ok(IndexedEntry {
+        object: SceneObject::Patch(id),
+        layer,
+        rect,
+        device: shared.device,
+        created_rev: shared.created_revision,
+        changed_rev: shared.changed_revision,
+        extent_bit,
+        leaf_level,
+        visible: shared.visible,
+    })
 }
 
 #[cfg(test)]

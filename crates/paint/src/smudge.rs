@@ -414,6 +414,7 @@ pub struct SmudgeSession {
     settings: SmudgeSettings,
     fg_premul: [f32; 4],
     stroke_opacity: f32,
+    lock_alpha: bool,
     carry_color: Option<[f32; 4]>,
     carry_patch: Option<CarryPatch>,
     // Reusable per-dab scratch buffers to avoid per-dab heap churn during 60 fps streaming.
@@ -469,6 +470,7 @@ impl SmudgeSession {
             settings,
             fg_premul: premultiply_rgba(fg_color),
             stroke_opacity,
+            lock_alpha: false,
             carry_color: None,
             carry_patch: None,
             dab_buf: Vec::new(),
@@ -480,6 +482,24 @@ impl SmudgeSession {
             prefix_buf: Vec::new(),
             fresh_patch: Vec::new(),
         }
+    }
+
+    /// Enable or disable transparent-pixel alpha locking for this smudge session.
+    /// When `true`, pixels with `dst[3] <= 1e-6` are skipped and non-empty pixels keep
+    /// their existing alpha unchanged while blending straight colour.
+    pub fn with_lock_alpha(mut self, lock_alpha: bool) -> Self {
+        self.lock_alpha = lock_alpha;
+        self
+    }
+
+    /// Update the transparent-pixel alpha lock flag on this smudge session.
+    pub fn set_lock_alpha(&mut self, lock_alpha: bool) {
+        self.lock_alpha = lock_alpha;
+    }
+
+    #[inline]
+    pub fn lock_alpha(&self) -> bool {
+        self.lock_alpha
     }
 
     /// Feed a batch of stroke points incrementally. Returns `Some(dirty_rect)` when pixels inside
@@ -722,12 +742,34 @@ impl SmudgeSession {
 
     /// Apply one premultiplied pixel blend `work = lerp(work, src, k)` while maintaining the exact
     /// replace-lerp invariants (`touched_mask`, `patch_accum`, and live `target_layer`).
+    /// When `self.lock_alpha` is `true`, skips `dst[3] <= 1e-6` and preserves existing alpha.
+    /// Returns `true` when the pixel was modified.
     #[inline]
-    fn blend_pixel_at(&mut self, idx: usize, src: [f32; 4], k: f32) {
-        let k = k.clamp(0.0, 1.0);
-        if k <= 0.0 {
-            return;
-        }
+    fn blend_pixel_at(&mut self, idx: usize, src: [f32; 4], k: f32) -> bool {
+        let (src, k) = if self.lock_alpha {
+            let dst_a = self.work_pixels().get(idx).map_or(0.0, |p| p[3]).clamp(0.0, 1.0);
+            if dst_a <= 1e-6 {
+                return false;
+            }
+            let src_a = src[3].clamp(0.0, 1.0);
+            if src_a <= 1e-6 {
+                return false;
+            }
+            let eff_k = (k.clamp(0.0, 1.0) * src_a).clamp(0.0, 1.0);
+            if eff_k <= 0.0 {
+                return false;
+            }
+            let inv_sa = 1.0 / src_a;
+            let locked_src =
+                [(src[0] * inv_sa).clamp(0.0, 1.0) * dst_a, (src[1] * inv_sa).clamp(0.0, 1.0) * dst_a, (src[2] * inv_sa).clamp(0.0, 1.0) * dst_a, dst_a];
+            (locked_src, eff_k)
+        } else {
+            let k = k.clamp(0.0, 1.0);
+            if k <= 0.0 {
+                return false;
+            }
+            (src, k)
+        };
         let inv = 1.0 - k;
         if let Some(m) = self.touched_mask.get_mut(idx) {
             *m = (*m + k * (1.0 - *m)).min(1.0);
@@ -740,7 +782,11 @@ impl SmudgeSession {
         }
         if let (Some(work), Some(orig)) = (self.work.as_mut(), self.orig.as_ref()) {
             if let Some(w) = work.get_mut(idx) {
-                *w = lerp4(*w, src, k);
+                let mut next = lerp4(*w, src, k);
+                if self.lock_alpha {
+                    next[3] = w[3];
+                }
+                *w = next;
             }
             if let (Some(out), Some(&o), Some(&m), Some(&acc)) =
                 (self.target_layer.pixels.get_mut(idx), orig.get(idx), self.touched_mask.get(idx), self.patch_accum.get(idx))
@@ -751,11 +797,16 @@ impl SmudgeSession {
                 out[0] = o[0] * s + acc[0] * op;
                 out[1] = o[1] * s + acc[1] * op;
                 out[2] = o[2] * s + acc[2] * op;
-                out[3] = o[3] * s + acc[3] * op;
+                out[3] = if self.lock_alpha { o[3] } else { o[3] * s + acc[3] * op };
             }
         } else if let Some(p) = self.target_layer.pixels.get_mut(idx) {
-            *p = lerp4(*p, src, k);
+            let mut next = lerp4(*p, src, k);
+            if self.lock_alpha {
+                next[3] = p[3];
+            }
+            *p = next;
         }
+        true
     }
 
     fn apply_dulling_dab(&mut self, dab: &Dab, rect: Rect) -> Option<Rect> {
@@ -791,8 +842,7 @@ impl SmudgeSession {
                         continue;
                     }
                     let x = rect.x0 + xx as i32;
-                    self.blend_pixel_at(row + (x - cx0) as usize, self.fg_premul, dep_k);
-                    changed = true;
+                    changed |= self.blend_pixel_at(row + (x - cx0) as usize, self.fg_premul, dep_k);
                 }
             }
             return changed.then_some(rect);
@@ -850,8 +900,7 @@ impl SmudgeSession {
                     let ty = -dx * sn - dy * cs;
                     let carried_p = carry.sample_bilinear(tx * inv_reach, ty * inv_reach);
                     let src_p = if dep_k <= 0.0 { carried_p } else { lerp4(carried_p, self.fg_premul, dep_k / k_total) };
-                    self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
-                    changed = true;
+                    changed |= self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
                 }
             }
             self.carry_patch = Some(carry);
@@ -955,8 +1004,7 @@ impl SmudgeSession {
                         } else {
                             lerp4(carried_p, self.fg_premul, dep_k / k_total)
                         };
-                        self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
-                        changed = true;
+                        changed |= self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
                     }
                 }
                 self.carry_patch = Some(carry);
@@ -1009,8 +1057,7 @@ impl SmudgeSession {
                         continue;
                     }
                     let x = rect.x0 + xx as i32;
-                    self.blend_pixel_at(row + (x - cx0) as usize, self.fg_premul, dep_k);
-                    changed = true;
+                    changed |= self.blend_pixel_at(row + (x - cx0) as usize, self.fg_premul, dep_k);
                 }
             }
             return changed.then_some(rect);
@@ -1090,8 +1137,7 @@ impl SmudgeSession {
                     lerp4(combined_p, self.fg_premul, dep_k / k_total)
                 };
                 let x = rect.x0 + xx as i32;
-                self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
-                changed = true;
+                changed |= self.blend_pixel_at(row + (x - cx0) as usize, src_p, k_total);
             }
         }
         changed.then_some(rect)
@@ -2111,5 +2157,52 @@ mod tests {
         let live_rgba8 = session.target_layer().to_premul_rgba8();
         let max_err = reconstructed.iter().zip(&live_rgba8).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(max_err <= 1, "reconstructed blend patch must match target_layer within 1/255, got {max_err}");
+    }
+
+    #[test]
+    fn smudge_session_lock_alpha_preserves_alpha_and_skips_transparent_pixels() {
+        for mode in [SmudgeMode::Dulling, SmudgeMode::Smearing, SmudgeMode::Blur] {
+            // Left band [20..50]: opaque red, middle band [50..80]: 50% blue, outside: transparent [0; 4].
+            let canvas = make_canvas(120, 60, |x, y| {
+                if (15..45).contains(&y) && (20..50).contains(&x) {
+                    [1.0, 0.0, 0.0, 1.0]
+                } else if (15..45).contains(&y) && (50..80).contains(&x) {
+                    [0.0, 0.0, 1.0, 0.5]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }
+            });
+            let orig = canvas.clone();
+            let brush = BrushSettings { size: 24.0, hardness: 0.6, spacing: 0.10, opacity: 0.85, pressure_size: false, ..Default::default() };
+            let settings =
+                SmudgeSettings { mode, smudge_length: 0.85, smudge_radius: 0.40, color_rate: 0.0, blur_strength: Some(0.85), sample_all_layers: false };
+            let mut session = SmudgeSession::new(canvas, &brush, settings, [0.0; 4]).with_lock_alpha(true);
+            assert!(session.lock_alpha());
+            // Drag from transparent left across red into semi-transparent blue and out into transparent right.
+            session.push_points(&line_points(5.0, 30.0, 105.0, 30.0, 30));
+            session.finish();
+
+            let mut saw_red_in_blue = false;
+            for y in 0..60 {
+                for x in 0..120 {
+                    let before = orig.pixel(x, y);
+                    let after = session.canvas().pixel(x, y);
+                    assert!((before[3] - after[3]).abs() <= 1e-5, "{mode:?}: lock_alpha changed alpha at ({x},{y}) from {} to {}", before[3], after[3]);
+                    if before[3] <= 1e-6 {
+                        assert_eq!(after, [0.0; 4], "{mode:?}: transparent pixel at ({x},{y}) must stay empty");
+                    }
+                    if y == 30 && (51..65).contains(&x) && after[0] > 0.05 {
+                        saw_red_in_blue = true;
+                    }
+                }
+            }
+            assert!(saw_red_in_blue, "{mode:?}: expected red to smudge into adjacent semi-transparent blue interior");
+            // Dragging strictly over transparent pixels must be a complete no-op.
+            let empty_canvas = SmudgeCanvas::filled(Rect::new(0, 0, 40, 40), [0.0; 4]).unwrap();
+            let mut empty_sess = SmudgeSession::new(empty_canvas, &brush, settings, [1.0, 0.0, 0.0, 1.0]).with_lock_alpha(true);
+            assert!(empty_sess.push_points(&line_points(10.0, 20.0, 30.0, 20.0, 10)).is_none());
+            assert!(empty_sess.finish().is_none());
+            assert!(empty_sess.extract_blend_patch().is_none());
+        }
     }
 }

@@ -537,7 +537,15 @@ fn is_live_undo_or_hide(old: &WorldState, new: &WorldState) -> bool {
         return true;
     }
     let delta = new.revision.saturating_sub(old.revision);
-    if new.base_revision() == old.base_revision()
+    let prefix_matches = old.revision == old.base_revision()
+        || (old.revision > old.base_revision()
+            && old
+                .events_after(old.revision - 1, 1)
+                .ok()
+                .zip(new.events_after(old.revision - 1, 1).ok())
+                .is_some_and(|(a, b)| a.len() == 1 && b.len() == 1 && a == b));
+    if prefix_matches
+        && new.base_revision() == old.base_revision()
         && delta > 0
         && delta <= 64
         && let Ok(events) = new.events_after(old.revision, delta as usize)
@@ -1579,5 +1587,81 @@ mod b8_render_tests {
         let drew_cross_scope = out2.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == tex_id));
         assert!(!drew_cross_scope, "different-scope texture must be purged and never drawn across canvas switch");
         assert!(app.world_render.texture.is_none());
+    }
+
+    #[test]
+    fn s04b_is_live_undo_or_hide_detects_peer_interleaved_hide_before_shifted_local_pending_op() {
+        let canvas = scene::CanvasId::new(&"1".repeat(32)).unwrap();
+        let author = scene::OwnerId::new(&"2".repeat(32)).unwrap();
+        let peer_dev = scene::shared::DeviceId::new(&"3".repeat(32)).unwrap();
+        let local_dev = scene::shared::DeviceId::new(&"4".repeat(32)).unwrap();
+
+        let make_stroke = |hex_ch: &str, x: f64| scene::Stroke {
+            id: scene::StrokeId::new(&hex_ch.repeat(32)).unwrap(),
+            canvas,
+            owner: author,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 4.0,
+            color: scene::Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+            erase: false,
+            points: vec![[x, 0.0], [x + 10.0, 0.0]],
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+
+        // Base rev 1: peer stroke `a` (visible).
+        let mut base = scene::shared::WorldState::new(canvas, author, "InterleavedUndo".into()).unwrap();
+        let stroke_a = make_stroke("a", 0.0);
+        let stroke_a_id = stroke_a.id;
+        base.apply(&scene::shared::AcceptedOp {
+            revision: 1,
+            op: scene::shared::WorldOp {
+                id: scene::shared::OpId::new(&"a".repeat(32)).unwrap(),
+                canvas,
+                author,
+                device: peer_dev,
+                sequence: 1,
+                authority_epoch: 1,
+                action: scene::shared::Edit::AddStroke { stroke: stroke_a },
+            },
+        })
+        .unwrap();
+
+        // Old optimistic display (rev 2): base + pending local stroke `b` at rev 2.
+        let local_op = scene::shared::WorldOp {
+            id: scene::shared::OpId::new(&"b".repeat(32)).unwrap(),
+            canvas,
+            author,
+            device: local_dev,
+            sequence: 1,
+            authority_epoch: 1,
+            action: scene::shared::Edit::AddStroke { stroke: make_stroke("b", 40.0) },
+        };
+        let mut old = base.clone();
+        old.apply(&scene::shared::AcceptedOp { revision: 2, op: local_op.clone() }).unwrap();
+
+        // New display (rev 3): peer hides stroke `a` at rev 2, shifting pending local stroke `b` to rev 3!
+        let mut new = base;
+        new.apply(&scene::shared::AcceptedOp {
+            revision: 2,
+            op: scene::shared::WorldOp {
+                id: scene::shared::OpId::new(&"c".repeat(32)).unwrap(),
+                canvas,
+                author,
+                device: peer_dev,
+                sequence: 2,
+                authority_epoch: 1,
+                action: scene::shared::Edit::SetStrokeVisible { stroke: stroke_a_id, visible: false },
+            },
+        })
+        .unwrap();
+        new.apply(&scene::shared::AcceptedOp { revision: 3, op: local_op }).unwrap();
+
+        // `new.events_after(2, 1)` only sees rev 3 (`AddStroke b`), so the old buggy shortcut missed
+        // the peer undo at rev 2. With the prefix guard, `is_live_undo_or_hide` MUST return `true`!
+        assert!(is_live_undo_or_hide(&old, &new), "peer SetStrokeVisible interleaved at R+1 before shifted local op at R+2 must be detected");
     }
 }

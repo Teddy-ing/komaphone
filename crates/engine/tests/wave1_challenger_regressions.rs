@@ -1320,7 +1320,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
     assert_eq!((thumb.width, thumb.height), (160, 100));
     assert_eq!(thumb.revision, world.revision);
     assert!(
-        thumb.rgba.chunks_exact(4).any(|p| p[0] < 235 && p[1] < 235 && p[2] < 235),
+        thumb.rgba.as_chunks::<4>().0.iter().any(|p| p[0] < 235 && p[1] < 235 && p[2] < 235),
         "off-home low-opacity dark stroke should be visible in 160x100 thumbnail despite faint white strokes at home"
     );
 
@@ -1341,7 +1341,7 @@ fn probe_3b_thumbnail_off_home_faint_white_vs_dark_contrast() {
     let off_home_cam = coordinates::target(world.canvas, coordinates::point(&RegionKey::default(), [5000.0, -5000.0]).unwrap(), 0, 1.0).unwrap();
     let img = renderer.render(&Viewport { camera: off_home_cam, width: 640, height: 400 }, 0, &mut |_| Ok(vec![])).unwrap();
     let px = rgba8(&img).unwrap();
-    assert!(px.chunks_exact(4).any(|p| p[0] < 230 && p[1] < 230 && p[2] < 230));
+    assert!(px.as_chunks::<4>().0.iter().any(|p| p[0] < 230 && p[1] < 230 && p[2] < 230));
     let _ = (
         AssetHash::new(&"a".repeat(64)).unwrap(),
         Credit { profile: owner(1), label: "x".into() },

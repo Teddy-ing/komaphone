@@ -577,7 +577,7 @@ fn trl01_cancelled_mid_stroke_aborts_and_never_poisons_dynamic_split_cache() {
         let out = compose_layer_group_band(
             &params,
             &plan,
-            b"below-band-v1:",
+            b"below-band-v2:",
             &[0],
             true,
             &mut cache_ref,
@@ -793,6 +793,6 @@ fn trl08_compose_split_bands_caches_below_and_above_before_focus_layer_cancels()
 
     let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
     let mut guard = cache_mutex.lock().unwrap();
-    assert!(is_band_group_warm(&params, &plan, b"below-band-v1:", &[0], &mut guard), "below-band-v1 must be cached before focus layer cancels");
-    assert!(is_band_group_warm(&params, &plan, b"above-band-v1:", &[2], &mut guard), "above-band-v1 must be cached before focus layer cancels");
+    assert!(is_band_group_warm(&params, &plan, b"below-band-v2:", &[0], &mut guard), "below-band-v2 must be cached before focus layer cancels");
+    assert!(is_band_group_warm(&params, &plan, b"above-band-v2:", &[2], &mut guard), "above-band-v2 must be cached before focus layer cancels");
 }

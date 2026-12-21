@@ -2515,7 +2515,27 @@ fn rasterize_with_transform(
 
 /// Composite one finalized `RasterizedBrushStroke` onto a premultiplied `[f32; 4]`
 /// device layer buffer (`width × height` in physical pixels).
-pub fn composite_brush_onto_layer(raster: &RasterizedBrushStroke, layer: &mut [[f32; 4]], width: u32, mut touch: impl FnMut(usize)) {
+///
+/// When `preserve_alpha` is `true`, enforces Lock Transparent Pixels (`source-atop` in
+/// premultiplied space: skips `dst[3] <= 1e-6`, leaves `dst[3]` unchanged, `behind` is a no-op).
+/// Specialized via `const PRESERVE_ALPHA` so `preserve_alpha == false` has zero branch overhead.
+pub fn composite_brush_onto_layer(raster: &RasterizedBrushStroke, layer: &mut [[f32; 4]], width: u32, preserve_alpha: bool, touch: impl FnMut(usize)) {
+    if preserve_alpha {
+        if raster.behind || raster.erase {
+            return;
+        }
+        composite_brush_onto_layer_inner::<true>(raster, layer, width, touch);
+    } else {
+        composite_brush_onto_layer_inner::<false>(raster, layer, width, touch);
+    }
+}
+
+fn composite_brush_onto_layer_inner<const PRESERVE_ALPHA: bool>(
+    raster: &RasterizedBrushStroke,
+    layer: &mut [[f32; 4]],
+    width: u32,
+    mut touch: impl FnMut(usize),
+) {
     let stride = WORLD_BRUSH_TILE as usize;
     let w = width as usize;
     let direct_premul = raster.is_direct_premul();
@@ -2532,9 +2552,12 @@ pub fn composite_brush_onto_layer(raster: &RasterizedBrushStroke, layer: &mut [[
                 let row_base = py.saturating_mul(w);
                 for lx in 0..tile.width as usize {
                     let idx = row_base + tile.x0 as usize + lx;
-                    touch(idx);
                     let Some(dst) = layer.get_mut(idx) else { continue };
-                    composite_single_brush_pixel(raster, direct_premul, src, k, dst);
+                    if PRESERVE_ALPHA && dst[3] <= 1e-6 {
+                        continue;
+                    }
+                    touch(idx);
+                    composite_single_brush_pixel(raster, direct_premul, src, k, PRESERVE_ALPHA, dst);
                 }
             }
             continue;
@@ -2550,18 +2573,24 @@ pub fn composite_brush_onto_layer(raster: &RasterizedBrushStroke, layer: &mut [[
                     if src[3] <= 0.0 {
                         continue;
                     }
-                    touch(idx);
                     let Some(dst) = layer.get_mut(idx) else { continue };
-                    composite_single_brush_pixel(raster, true, src, 0.0, dst);
+                    if PRESERVE_ALPHA && dst[3] <= 1e-6 {
+                        continue;
+                    }
+                    touch(idx);
+                    composite_single_brush_pixel(raster, true, src, 0.0, PRESERVE_ALPHA, dst);
                 } else {
                     let k = tile.mask.get(ti).copied().unwrap_or(0.0);
                     if k <= 0.0 {
                         continue;
                     }
                     let Some(&src_straight) = tile.pixels.get(ti) else { continue };
-                    touch(idx);
                     let Some(dst) = layer.get_mut(idx) else { continue };
-                    composite_single_brush_pixel(raster, false, src_straight, k, dst);
+                    if PRESERVE_ALPHA && dst[3] <= 1e-6 {
+                        continue;
+                    }
+                    touch(idx);
+                    composite_single_brush_pixel(raster, false, src_straight, k, PRESERVE_ALPHA, dst);
                 }
             }
         }
@@ -2569,7 +2598,27 @@ pub fn composite_brush_onto_layer(raster: &RasterizedBrushStroke, layer: &mut [[
 }
 
 #[inline]
-fn composite_single_brush_pixel(raster: &RasterizedBrushStroke, direct_premul: bool, src: [f32; 4], k: f32, dst: &mut [f32; 4]) {
+fn composite_single_brush_pixel(raster: &RasterizedBrushStroke, direct_premul: bool, src: [f32; 4], k: f32, preserve_alpha: bool, dst: &mut [f32; 4]) {
+    if preserve_alpha {
+        let dst_a = dst[3].clamp(0.0, 1.0);
+        if dst_a <= 1e-6 || raster.behind || raster.erase {
+            return;
+        }
+        if direct_premul {
+            // Premultiplied source-atop without dividing by `dst[3]`:
+            // `src` is already `[Cs * eff_a, eff_a]`, `dst` is `[Cb * dst_a, dst_a]`.
+            let keep = (1.0 - src[3]).clamp(0.0, 1.0);
+            for ch in 0..3 {
+                dst[ch] = (src[ch] * dst_a + dst[ch] * keep).clamp(0.0, dst_a);
+            }
+        } else {
+            let inv_a = 1.0 / dst_a;
+            let dst_straight = [(dst[0] * inv_a).clamp(0.0, 1.0), (dst[1] * inv_a).clamp(0.0, 1.0), (dst[2] * inv_a).clamp(0.0, 1.0), dst_a];
+            let out = photocraft_color::blend::composite_atop(raster.mode, dst_straight, src, k);
+            *dst = [(out[0] * dst_a).clamp(0.0, dst_a), (out[1] * dst_a).clamp(0.0, dst_a), (out[2] * dst_a).clamp(0.0, dst_a), dst_a];
+        }
+        return;
+    }
     if direct_premul {
         if raster.erase {
             let keep = (1.0 - src[3]).clamp(0.0, 1.0);
@@ -2645,7 +2694,7 @@ pub fn composite_brush_onto_rgba8_tile(
                 dst[ch] = (src[ch] + dst[ch] * keep).clamp(0.0, 1.0);
             }
         } else {
-            composite_single_brush_pixel(raster, false, src, k, &mut dst);
+            composite_single_brush_pixel(raster, false, src, k, false, &mut dst);
         }
         let d = if all_aliased {
             0.0

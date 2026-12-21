@@ -320,10 +320,10 @@ fn party_vs_world_pixel_parity_across_opacity_overlap_presets_and_modes() {
         let mut live_layer = vec![[0.0f32; 4]; (w * h) as usize];
         let mut full_layer = vec![[0.0f32; 4]; (w * h) as usize];
         if let Some(r) = &live_raster {
-            composite_brush_onto_layer(r, &mut live_layer, w, |_| {});
+            composite_brush_onto_layer(r, &mut live_layer, w, false, |_| {});
         }
         if let Some(r) = &full_raster {
-            composite_brush_onto_layer(r, &mut full_layer, w, |_| {});
+            composite_brush_onto_layer(r, &mut full_layer, w, false, |_| {});
         }
         let (inc_max, _) = max_channel_diff(&live_layer, &full_layer);
         assert!(inc_max < 1e-5, "{label}: LiveWorldBrush diverged from one-shot raster: {inc_max}");

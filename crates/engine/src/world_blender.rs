@@ -139,6 +139,7 @@ pub struct WorldBlenderSession {
     pixel_w: u32,
     pixel_h: u32,
     stroke_opacity: f32,
+    lock_alpha: bool,
     live_premul: Vec<[f32; 4]>,
     live_mask: Vec<f32>,
     session: SmudgeSession,
@@ -268,10 +269,23 @@ impl WorldBlenderSession {
             pixel_w,
             pixel_h,
             stroke_opacity,
+            lock_alpha: false,
             live_premul: vec![[0.0; 4]; expected],
             live_mask: vec![0.0; expected],
             session,
         })
+    }
+
+    /// Configure Lock Transparent Pixels (`preserve_alpha`) for this blender session.
+    /// Applies to both the internal [`SmudgeSession`] and the committed `PatchKind::Blend`.
+    pub fn with_lock_alpha(mut self, lock_alpha: bool) -> Self {
+        self.lock_alpha = lock_alpha;
+        self.session.set_lock_alpha(lock_alpha);
+        self
+    }
+
+    pub fn lock_alpha(&self) -> bool {
+        self.lock_alpha
     }
 
     pub fn layer(&self) -> u8 {
@@ -422,7 +436,7 @@ impl WorldBlenderSession {
             pixel_w: pw,
             pixel_h: ph,
             kind: PatchKind::Blend { asset: rgba_hash, byte_len: rgba_png.len() as u64, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
-            preserve_alpha: false,
+            preserve_alpha: self.lock_alpha,
         };
         patch.validate().map_err(other)?;
         let rgba_frame = Arc::new(RgbaFrame { width: pw, height: ph, rgba: premul_rgba8 });
