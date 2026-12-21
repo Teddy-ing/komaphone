@@ -812,29 +812,39 @@ pub fn select_preset(app: &mut PhotocraftApp, name: &str, ensure_paint_tool: boo
 }
 
 fn reset_saved_brush_for_preset(app: &mut PhotocraftApp, stock: &BrushPreset) {
-    let matches_brush_preset =
-        app.ui.tool_presets.iter().any(|(tool, p)| *tool == Tool::Brush && p.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&stock.name)));
-    if !matches_brush_preset {
+    let matching_tools: Vec<Tool> = app
+        .ui
+        .tool_presets
+        .iter()
+        .filter(|(tool, preset)| *tool != Tool::Eraser && preset.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&stock.name)))
+        .map(|(tool, _)| *tool)
+        .collect();
+    if matching_tools.is_empty() {
         return;
     }
-    if let Some((_, saved)) = app.ui.tool_brushes.iter_mut().find(|(tool, _)| *tool == Tool::Brush) {
-        let mut restored = stock.brush.clone();
-        restored.color = saved.color;
-        restored.background = saved.background;
-        restored.locks = saved.locks.clone();
-        *saved = restored;
+    let mut stock_brush = stock.brush.clone();
+    let _ = app.session.load_brush_tips(&mut stock_brush);
+    for (tool, saved) in &mut app.ui.tool_brushes {
+        if matching_tools.contains(tool) {
+            let mut restored = stock_brush.clone();
+            restored.color = saved.color;
+            restored.background = saved.background;
+            restored.locks = saved.locks.clone();
+            *saved = restored;
+        }
     }
 }
 
-/// Clears any saved override for `name` and immediately restores all 11 stock defaults if `name`
-/// is active (leaving live Eraser settings untouched when Eraser currently owns the session brush).
+/// Clears any saved override for `name`, refreshes any non-Eraser tool's saved brush bound to
+/// `name`, and immediately restores all 11 stock defaults if `name` is active (leaving live
+/// Eraser settings untouched when Eraser currently owns the session brush).
 pub fn reset_preset(app: &mut PhotocraftApp, name: &str) -> bool {
     let removed = app.ui.komaphone.dock.remove_override(name);
     let Some(stock) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && !is_blender_preset(p)).cloned() else {
         return removed;
     };
+    reset_saved_brush_for_preset(app, &stock);
     if is_eraser_editing_session_brush(app) {
-        reset_saved_brush_for_preset(app, &stock);
         return removed;
     }
     let is_active = app.session.tools.current_preset.as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(&stock.name));
@@ -859,18 +869,19 @@ pub fn reset_preset(app: &mut PhotocraftApp, name: &str) -> bool {
     }
 }
 
-/// Clears every saved per-preset override and immediately restores stock defaults for the active
-/// preset if it was modified. Returns how many overrides were cleared.
+/// Clears every saved per-preset override, refreshes any non-Eraser saved tool brushes bound to
+/// those presets, and immediately restores stock defaults for the active preset if it was
+/// modified. Returns how many overrides were cleared.
 pub fn reset_all_overrides(app: &mut PhotocraftApp) -> usize {
     let cleared = app.ui.komaphone.dock.overrides.len();
     let names: Vec<String> = app.ui.komaphone.dock.overrides.keys().cloned().collect();
     app.ui.komaphone.dock.overrides.clear();
-    if is_eraser_editing_session_brush(app) {
-        for name in &names {
-            if let Some(stock) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && !is_blender_preset(p)).cloned() {
-                reset_saved_brush_for_preset(app, &stock);
-            }
+    for name in &names {
+        if let Some(stock) = app.session.tools.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name) && !is_blender_preset(p)).cloned() {
+            reset_saved_brush_for_preset(app, &stock);
         }
+    }
+    if is_eraser_editing_session_brush(app) {
         return cleared;
     }
     if let Some(active) = app.session.tools.current_preset.clone()
@@ -1318,5 +1329,62 @@ mod tests {
         assert!(dock.active_override(hard).is_none());
         assert!(!dock.is_modified(hard));
         assert_eq!(dock.modified_count(&presets, true), 0);
+    }
+
+    #[test]
+    fn tbf03_reset_across_tool_switch_never_resurrects_stale_override() {
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.tool = crate::state::Tool::Brush;
+        app.ui.brush_tool = crate::state::Tool::Brush;
+        let stock_hard = app.session.tools.presets.iter().find(|p| p.name == "Hard Round").unwrap().brush.clone();
+        let stock_soft = app.session.tools.presets.iter().find(|p| p.name == "Soft Round").unwrap().brush.clone();
+
+        // On Brush: modify Hard Round, then switch to Pencil so Brush's modified state is parked in tool_brushes.
+        assert!(select_preset(&mut app, "Hard Round", false));
+        app.run("tools.setBrush", json!({ "brush": { "size": 64.0, "mode": "Multiply", "behind": true } })).unwrap();
+        sync_from_session(&mut app);
+        assert!(app.ui.komaphone.dock.has_override("Hard Round"));
+
+        app.ui.tool = crate::state::Tool::Pencil;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        assert!(select_preset(&mut app, "Soft Round", false));
+        app.run("tools.setBrush", json!({ "brush": { "size": 90.0, "opacity": 0.40 } })).unwrap();
+        sync_from_session(&mut app);
+        assert!(app.ui.komaphone.dock.has_override("Soft Round"));
+
+        // Reset Hard Round while on Pencil -> switching back to Brush must NOT resurrect Multiply/Behind/64px!
+        assert!(reset_preset(&mut app, "Hard Round"));
+        assert!(!app.ui.komaphone.dock.has_override("Hard Round"));
+
+        app.ui.tool = crate::state::Tool::Brush;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        let b = &app.session.tools.brush;
+        assert!((b.size - stock_hard.size).abs() < 1e-2, "stale Brush size resurrected: {}", b.size);
+        assert_eq!(b.mode, stock_hard.mode, "stale Brush mode resurrected");
+        assert_eq!(b.behind, stock_hard.behind, "stale Brush behind resurrected");
+        assert!(!app.ui.komaphone.dock.has_override("Hard Round"));
+
+        // Now reset_all_overrides while on Brush (Pencil's Soft Round override is parked in tool_brushes),
+        // also keep an Eraser brush customized so Eraser stays untouched.
+        app.ui.tool = crate::state::Tool::Eraser;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        assert!(select_preset(&mut app, "Soft Round", false));
+        app.run("tools.setBrush", json!({ "brush": { "size": 120.0 } })).unwrap();
+        app.ui.tool = crate::state::Tool::Brush;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+
+        assert_eq!(reset_all_overrides(&mut app), 1);
+
+        // Switching back to Pencil must receive stock Soft Round, NOT stale 90px / 40%.
+        app.ui.tool = crate::state::Tool::Pencil;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        assert!((app.session.tools.brush.size - stock_soft.size).abs() < 1e-2, "stale Pencil size resurrected");
+        assert!((app.session.tools.brush.opacity - stock_soft.opacity).abs() < 1e-3, "stale Pencil opacity resurrected");
+
+        // Eraser keeps its independent 120px size untouched.
+        app.ui.tool = crate::state::Tool::Eraser;
+        crate::paint_mouse::sync_tool_brush(&mut app);
+        assert!((app.session.tools.brush.size - 120.0).abs() < 1e-2, "Eraser brush must stay untouched");
     }
 }

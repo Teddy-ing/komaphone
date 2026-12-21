@@ -996,16 +996,23 @@ fn preset_tile(
     tokens: &Tokens,
     actions: &mut Vec<PresetAction>,
 ) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(PRESET_CELL_W, PRESET_CELL_H), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, flags.active, &preset.name));
-    let clip = ui.clip_rect();
-    remember_rect(ui.ctx(), clip, &format!("dock.preset.{}", preset.name), rect);
-
     // UDB-11: suppress orphan bottom slivers of scrolled-off tiles so disembodied captions never
-    // dangle at the top edge of the scroll viewport.
+    // dangle at the top edge of the scroll viewport and the blank strip never intercepts pointer
+    // hover, tooltip, click, or context-menu events.
+    let clip = ui.clip_rect();
+    let expected_top = ui.cursor().min.y;
+    let expected_dangling_top_sliver = expected_top < clip.top() && (expected_top + PRESET_CELL_H) - clip.top() < 16.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(PRESET_CELL_W, PRESET_CELL_H), if expected_dangling_top_sliver { Sense::hover() } else { Sense::click() });
     let visible_below_top = rect.bottom() - clip.top();
     let dangling_top_sliver = rect.top() < clip.top() && visible_below_top < 16.0;
-    if ui.is_rect_visible(rect) && !dangling_top_sliver {
+    if dangling_top_sliver {
+        forget_rect(ui.ctx(), &format!("dock.preset.{}", preset.name));
+        return;
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, flags.active, &preset.name));
+    remember_rect(ui.ctx(), clip, &format!("dock.preset.{}", preset.name), rect);
+
+    if ui.is_rect_visible(rect) {
         let (fill, border, border_w, fg_ink, meta_ink, base_bg) = if flags.active {
             let (fg, meta) = tokens.accent_soft_text_pair(tokens.chrome);
             (tokens.accent_soft, tokens.accent, 1.5, fg, meta, composite_over(tokens.accent_soft, tokens.chrome))
@@ -1394,8 +1401,9 @@ mod tests {
     fn modified_badge_colors_meet_wcag_aa_across_all_14_themes() {
         for kind in ThemeKind::ALL {
             let t = Tokens::for_kind(kind);
-            let active_bg = composite_over(t.accent_soft, t.chrome);
-            for bg in [t.chrome, t.field, t.hover, active_bg] {
+            let active_chrome_bg = composite_over(t.accent_soft, t.chrome);
+            let active_card_bg = composite_over(t.accent_soft, t.card);
+            for bg in [t.chrome, t.card, t.field, t.hover, active_chrome_bg, active_card_bg] {
                 let (fill, _border, fg) = modified_badge_colors(&t, bg);
                 assert!(contrast_ratio(fill, bg) >= 3.0, "{kind:?}: badge fill {fill:?} on {bg:?} contrast {:.2}", contrast_ratio(fill, bg));
                 assert!(contrast_ratio(fg, fill) >= 4.5, "{kind:?}: badge text {fg:?} on {fill:?} contrast {:.2}", contrast_ratio(fg, fill));

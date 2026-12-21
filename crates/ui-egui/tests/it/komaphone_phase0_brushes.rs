@@ -317,6 +317,33 @@ fn udb11_top_search_4col_grid_and_no_dangling_top_scroll_captions() {
         }
     }
 
+    // 3b. Clicking or hovering the blank top-sliver area after -44 pt scroll must NOT trigger a
+    // phantom select or tooltip for the suppressed scrolled-off row 0 tile.
+    let mut sliver_h = build_harness(size, ThemeKind::Pro, false, setup_world);
+    assert!(komaphone_presets::select_preset(sliver_h.state_mut(), "Soft Round", false));
+    sliver_h.run_steps(4);
+    let sliver_search = require_rect(&sliver_h.ctx, size, "dock.presets.search");
+    let row0_first = require_rect(&sliver_h.ctx, size, "dock.preset.Hard Round");
+    wheel_points(&mut sliver_h, row0_first.center(), -44.0);
+    assert!(komaphone_workspace::control_rect(&sliver_h.ctx, "dock.preset.Hard Round").is_none());
+    let blank_strip_pt = pos2(row0_first.center().x, sliver_search.bottom() + 6.0);
+    click_pos(&mut sliver_h, blank_strip_pt);
+    sliver_h.run_steps(4);
+    assert_eq!(
+        sliver_h.state().session.tools.current_preset.as_deref(),
+        Some("Soft Round"),
+        "clicking suppressed top-sliver blank strip must not select hidden Hard Round tile"
+    );
+    sliver_h.event(Event::PointerMoved(blank_strip_pt));
+    for _ in 0..25 {
+        sliver_h.step();
+    }
+    let sliver_texts: Vec<String> = collect_visible_text_rects(&sliver_h.output().shapes).into_iter().map(|(t, _, _)| t).collect();
+    assert!(
+        !sliver_texts.iter().any(|t| t.starts_with("Hard Round\n")),
+        "hovering suppressed top-sliver blank strip must not show hidden tile tooltip: {sliver_texts:?}"
+    );
+
     // 4. Typing "grass" in Search immediately surfaces Grass at the top of the grid; clearing restores full list.
     harness.state_mut().ui.komaphone.dock.search = "grass".into();
     harness.run_steps(4);
