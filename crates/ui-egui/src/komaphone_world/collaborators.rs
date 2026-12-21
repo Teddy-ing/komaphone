@@ -1,5 +1,5 @@
 //! Collaborator cursor overlays, off-screen directional edge indicators (`EW-26`),
-//! brief `"away"` grace-period pills (`SK-D11` `#14A`), and active-drawing layer dots (`#6A`).
+//! brief `"away"` grace-period pills (`SK-D11` `#14A`), and active/idle peer layer dots (`S-03b`).
 //!
 //! Kept isolated from `render.rs` so collaborator overlay styling and state never bloat or
 //! conflict with the tile/stroke renderer.
@@ -176,31 +176,103 @@ fn peer_indicator_color(profile: OwnerId, tokens: &Tokens) -> Color32 {
     peer_dot_color(hud::avatar_color(profile), tokens.card, tokens.accent)
 }
 
-/// Remote live peers currently actively drawing on `layer_id` (`peer.stroke.layer`, `#6A`).
-pub(super) fn active_drawing_peers_on_layer(app: &PhotocraftApp, layer_id: u8) -> Vec<(String, Color32)> {
+/// Remote live collaborator indicator for a single layer row (`S-03b`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LayerPeerIndicator {
+    pub(super) name: String,
+    pub(super) color: Color32,
+    pub(super) drawing: bool,
+    pub(super) away: bool,
+}
+
+fn indicator_priority(ind: &LayerPeerIndicator) -> u8 {
+    if ind.drawing {
+        0
+    } else if !ind.away {
+        1
+    } else {
+        2
+    }
+}
+
+/// Remote live peers currently drawing on or targeting `layer_id` (`S-03b`).
+///
+/// - Peers with an active `peer.stroke` appear as `drawing = true` on `s.layer` only.
+/// - Idle peers appear as `drawing = false` on `peer.active_layer`, with `away` derived from
+///   `peer.cursor.is_none()` and `peer_away_phase` hysteresis (`ActiveDwell` stays active;
+///   sustained `None` stays visible dimmed until `PEER_TTL_MS` evicts the peer).
+/// - Multiple devices of the same `OwnerId` on `layer_id` deduplicate into one dot, promoting
+///   `drawing` and clearing `away` if any device is active.
+/// - Ordered `[drawing, idle-active, idle-away]` and capped at 4 dots per row.
+pub(super) fn layer_peer_indicators(app: &PhotocraftApp, now: f64, layer_id: u8) -> Vec<LayerPeerIndicator> {
     let Some(canvas) = app.session.worlds.active.as_ref().map(|a| a.info.canvas) else {
         return Vec::new();
     };
     let my_device = app.session.worlds.account.as_ref().map(|a| a.device);
-    let mut seen: Vec<OwnerId> = Vec::new();
-    let mut out: Vec<(String, Color32)> = Vec::new();
+    let mut entries: Vec<(OwnerId, LayerPeerIndicator)> = Vec::new();
     for peer in &app.session.worlds.peers {
-        if out.len() >= 4 {
-            break;
-        }
         if peer.camera.canvas != canvas || my_device == Some(peer.device) {
             continue;
         }
-        if !peer.stroke.as_ref().is_some_and(|s| s.layer == layer_id) {
-            continue;
+        let (drawing, away) = if let Some(stroke) = &peer.stroke {
+            if stroke.layer != layer_id {
+                continue;
+            }
+            (true, false)
+        } else {
+            if peer.active_layer != layer_id {
+                continue;
+            }
+            let away = peer.cursor.is_none() && !matches!(peer_away_phase(app, peer.device, now), Some(PeerAwayPhase::ActiveDwell { .. }));
+            (false, away)
+        };
+        if let Some((_, existing)) = entries.iter_mut().find(|(profile, _)| *profile == peer.profile) {
+            if drawing {
+                existing.drawing = true;
+                existing.away = false;
+            } else if !away {
+                existing.away = false;
+            }
+        } else {
+            entries.push((
+                peer.profile,
+                LayerPeerIndicator { name: panels::display_name(app, peer.profile).to_owned(), color: hud::avatar_color(peer.profile), drawing, away },
+            ));
         }
-        if seen.contains(&peer.profile) {
-            continue;
-        }
-        seen.push(peer.profile);
-        out.push((panels::display_name(app, peer.profile).to_owned(), hud::avatar_color(peer.profile)));
     }
+    let mut out: Vec<LayerPeerIndicator> = entries.into_iter().map(|(_, ind)| ind).collect();
+    out.sort_by_key(indicator_priority);
+    out.truncate(4);
     out
+}
+
+/// Format tooltip lines splitting actively drawing peers from idle/away peers on the same layer.
+pub(super) fn format_layer_peer_tooltip(peers: &[LayerPeerIndicator]) -> String {
+    let drawing: Vec<&str> = peers.iter().filter(|p| p.drawing).map(|p| p.name.as_str()).collect();
+    let idle: Vec<String> = peers.iter().filter(|p| !p.drawing).map(|p| if p.away { format!("{} (away)", p.name) } else { p.name.clone() }).collect();
+    let mut note = String::new();
+    if !drawing.is_empty() {
+        note.push_str("\nDrawing now: ");
+        note.push_str(&drawing.join(", "));
+    }
+    if !idle.is_empty() {
+        note.push_str("\nOn this layer: ");
+        note.push_str(&idle.join(", "));
+    }
+    note
+}
+
+/// Paint a single peer-activity dot: solid filled (`drawing`), crisp hollow ring (`!drawing && !away`),
+/// or dimmed hollow ring (`!drawing && away`), preserving 14-theme contrast via [`peer_dot_color`].
+pub(super) fn paint_layer_peer_dot(painter: &egui::Painter, center: egui::Pos2, peer: &LayerPeerIndicator, row_bg: Color32, fallback: Color32) {
+    let dot = peer_dot_color(peer.color, row_bg, fallback);
+    if peer.drawing {
+        painter.circle_filled(center, 3.0, dot);
+    } else if !peer.away {
+        painter.circle_stroke(center, 3.0, egui::Stroke::new(1.5, dot));
+    } else {
+        painter.circle_stroke(center, 3.0, egui::Stroke::new(1.25, dot.gamma_multiply(0.5)));
+    }
 }
 
 fn is_within_f64_rect(sx: f64, sy: f64, outer: Rect, inner: Rect) -> bool {
@@ -470,5 +542,147 @@ mod tests {
         // Fallback still applies safely when contrast cannot be reached and `peak == 0` never panics.
         let black_on_dark = peer_dot_color(Color32::BLACK, Color32::from_rgb(30, 30, 30), Color32::WHITE);
         assert!(contrast_ratio(black_on_dark, Color32::from_rgb(30, 30, 30)) >= 3.0);
+    }
+
+    fn make_peer_test_app() -> (PhotocraftApp, CanvasId) {
+        let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+        let owner = OwnerId::new(&"2".repeat(32)).unwrap();
+        let my_dev = DeviceId::new(&"3".repeat(32)).unwrap();
+        let world = std::sync::Arc::new(scene::shared::WorldState::new(canvas, owner, "Peers".into()).unwrap());
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.account = Some(photocraft_engine::worlds::Account { endpoint: "https://example.invalid".into(), profile: owner, device: my_dev });
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                owner,
+                name: world.name.clone(),
+                initial_name: world.name.clone(),
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: std::sync::Arc::clone(&world),
+            display: world,
+            pending: 0,
+            viewer: photocraft_engine::worlds::Viewer {
+                camera: scene::coordinates::home(canvas),
+                bookmarks: vec![],
+                review: None,
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+            notice: None,
+        });
+        (app, canvas)
+    }
+
+    fn make_peer(
+        canvas: CanvasId,
+        profile_n: u128,
+        dev_n: u128,
+        active_layer: u8,
+        cursor: Option<scene::Point>,
+        stroke_layer: Option<u8>,
+    ) -> scene::world_protocol::Peer {
+        let home = scene::coordinates::home(canvas);
+        scene::world_protocol::Peer {
+            profile: OwnerId::new(&format!("a{profile_n:031x}")).unwrap(),
+            device: DeviceId::new(&format!("d{dev_n:031x}")).unwrap(),
+            camera: home.clone(),
+            preview: vec![],
+            cursor,
+            stroke: stroke_layer.map(|layer| scene::world_protocol::PreviewStyle {
+                id: scene::StrokeId::new(&format!("f{dev_n:031x}")).unwrap(),
+                anchor: home.region,
+                width: 4.0,
+                color: scene::Srgba { rgba: [0.2, 0.5, 0.9, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+                layer,
+                preserve_alpha: false,
+            }),
+            expires_at_ms: u64::MAX,
+            active_layer,
+        }
+    }
+
+    #[test]
+    fn s03b_layer_peer_indicators_precedence_dedup_away_and_cap() {
+        let (mut app, canvas) = make_peer_test_app();
+        let home = scene::coordinates::home(canvas);
+        let on_pt = scene::coordinates::center(&home).unwrap();
+
+        let register = |app: &mut PhotocraftApp, n: u128, name: &str| {
+            let profile = OwnerId::new(&format!("a{n:031x}")).unwrap();
+            app.session.worlds.people.push(scene::world_protocol::Person { profile, display_name: name.into() });
+        };
+        register(&mut app, 1, "AwayOne");
+        register(&mut app, 2, "IdleTwo");
+        register(&mut app, 3, "DrawThree");
+        register(&mut app, 4, "MultiDev");
+        register(&mut app, 5, "ExtraIdle");
+        register(&mut app, 6, "ExtraDraw");
+
+        // Multi-device peer #4: first device is idle-away on layer 2, second device is drawing on layer 2 ->
+        // must dedup into a single drawing (!away) entry.
+        // Peer #3 is drawing on layer 2 while `active_layer` is 5 -> must show on layer 2 ONLY, never layer 5!
+        app.session.worlds.peers = vec![
+            make_peer(canvas, 1, 101, 2, None, None),           // idle-away (untracked / sustained None)
+            make_peer(canvas, 2, 102, 2, Some(on_pt), None),    // idle-active
+            make_peer(canvas, 4, 104, 2, None, None),           // away device of MultiDev
+            make_peer(canvas, 5, 105, 2, Some(on_pt), None),    // idle-active
+            make_peer(canvas, 3, 103, 5, Some(on_pt), Some(2)), // drawing on layer 2 (active_layer=5 ignored)
+            make_peer(canvas, 4, 204, 2, Some(on_pt), Some(2)), // drawing device of MultiDev
+            make_peer(canvas, 6, 106, 2, Some(on_pt), Some(2)), // 3rd drawing peer
+        ];
+        // Mark peer #1 as away since t=0.0, check at t=1.0 (ActiveDwell -> !away) vs t=3.0 (Away -> away) vs t=20.0 (still away until TTL).
+        sync_peer_away(&mut app, Some(canvas), 0.0);
+
+        // At t=1.0: peer #1 is in ActiveDwell (< 2.0s), so it is idle-active, not away!
+        let at_dwell = layer_peer_indicators(&app, 1.0, 2);
+        assert_eq!(at_dwell.len(), 4, "capped at 4 dots per row");
+        // First 3 must be the drawing peers (deduped MultiDev promoted to drawing, DrawThree, ExtraDraw).
+        assert!(at_dwell[0].drawing && !at_dwell[0].away);
+        assert!(at_dwell[1].drawing && !at_dwell[1].away);
+        assert!(at_dwell[2].drawing && !at_dwell[2].away);
+        let draw_names: Vec<&str> = at_dwell[0..3].iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(draw_names, vec!["MultiDev", "DrawThree", "ExtraDraw"]);
+        assert!(!at_dwell[3].drawing && !at_dwell[3].away);
+        assert_eq!(at_dwell[3].name, "AwayOne", "ActiveDwell keeps peer active ahead of later away peers");
+
+        // Peer #3 drawing on layer 2 must NOT also show as idle on layer 5.
+        assert!(layer_peer_indicators(&app, 1.0, 5).is_empty(), "drawing peer shows on stroke.layer only");
+
+        // At t=3.0 (past PEER_AWAY_ENTER_SECS): peer #1 becomes away, so idle-active IdleTwo sorts ahead of AwayOne.
+        let at_away = layer_peer_indicators(&app, 3.0, 2);
+        assert_eq!(at_away.len(), 4);
+        assert_eq!(at_away[3].name, "IdleTwo");
+        assert!(!at_away[3].drawing && !at_away[3].away);
+
+        // Remove two drawing peers so AwayOne fits inside the 4-dot cap and remains visible even at t=20.0 (past pill hide grace).
+        app.session
+            .worlds
+            .peers
+            .retain(|p| p.device != DeviceId::new(&format!("d{:031x}", 204u128)).unwrap() && p.device != DeviceId::new(&format!("d{:031x}", 106u128)).unwrap());
+        let at_long_away = layer_peer_indicators(&app, 20.0, 2);
+        let away_one = at_long_away.iter().find(|p| p.name == "AwayOne").expect("live away peer stays visible until PEER_TTL_MS");
+        assert!(!away_one.drawing && away_one.away);
+
+        // Verify dedup clears away when a second device of AwayOne has an active cursor.
+        app.session.worlds.peers.push(make_peer(canvas, 1, 201, 2, Some(on_pt), None));
+        let dedup_active = layer_peer_indicators(&app, 20.0, 2);
+        let cleared = dedup_active.iter().find(|p| p.name == "AwayOne").expect("AwayOne present");
+        assert!(!cleared.drawing && !cleared.away, "active second device clears away flag");
+
+        // Verify tooltip formatting splits `Drawing now:` and `On this layer:` with `(away)` suffix.
+        let tip = format_layer_peer_tooltip(&[
+            LayerPeerIndicator { name: "Alice".into(), color: Color32::RED, drawing: true, away: false },
+            LayerPeerIndicator { name: "Bob".into(), color: Color32::GREEN, drawing: false, away: false },
+            LayerPeerIndicator { name: "Cara".into(), color: Color32::BLUE, drawing: false, away: true },
+        ]);
+        assert_eq!(tip, "\nDrawing now: Alice\nOn this layer: Bob, Cara (away)");
+        assert_eq!(format_layer_peer_tooltip(&[]), "");
     }
 }

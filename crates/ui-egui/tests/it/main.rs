@@ -30,6 +30,7 @@ mod komaphone_batch4_ui;
 mod komaphone_batch7_8_ui;
 mod komaphone_latency;
 mod komaphone_phase0_brushes;
+mod komaphone_phase1_world_ui;
 mod komaphone_rooms;
 mod komaphone_wave1_ui;
 mod komaphone_wave2_ui;

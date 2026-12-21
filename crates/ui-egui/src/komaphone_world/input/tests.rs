@@ -1097,3 +1097,54 @@ fn review_playback_clock_anchors_and_accumulates_across_unsettled_frames() {
     assert_eq!(super::super::hud::format_duration_short(359.0), "6m");
     assert_eq!(super::super::hud::format_duration_short(11_500.0), "3.2h");
 }
+
+#[test]
+fn tbf04_alpha_lock_blocks_eraser_with_cursor_toast_and_stamps_preserve_alpha_on_drafts() {
+    let (mut app, ctx, view) = fixture();
+    {
+        let active = app.session.worlds.active.as_mut().unwrap();
+        let mut w = (*active.display).clone();
+        w.layers[0].lock_alpha = true;
+        active.display = Arc::new(w);
+    }
+    let rect = frame(&mut app, &ctx, &view, 0.0, vec![]);
+    let pos = rect.center();
+
+    // 1. Eraser on alpha-locked layer is blocked with immediate cursor toast and no draft.
+    super::super::select_world_tool(&mut app, crate::Tool::Eraser);
+    frame(&mut app, &ctx, &view, 0.1, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+    assert!(app.ui.world.draft.is_none(), "Eraser must not start a draft on an alpha-locked layer");
+    let toast = app.ui.world.cursor_toast.as_ref().expect("Eraser on alpha-locked layer must show cursor toast");
+    assert_eq!(toast.0, ALPHA_LOCK_ERASER_TOAST);
+    assert_eq!(toast.1, pos);
+
+    // 2. Brush on alpha-locked layer succeeds, clears toast, and stamps `preserve_alpha = true`.
+    super::super::select_world_tool(&mut app, crate::Tool::Brush);
+    frame(&mut app, &ctx, &view, 0.2, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+    let draft = app.ui.world.draft.as_ref().expect("Brush must start a draft on an alpha-locked layer");
+    assert!(draft.preserve_alpha, "Brush draft must stamp preserve_alpha=true");
+    assert!(app.ui.world.cursor_toast.is_none());
+    app.ui.world.draft = None;
+
+    // 3. Line and Shape drafts stamp `preserve_alpha = true`, build patches with `preserve_alpha = true`,
+    //    and append `· Alpha locked` to their rubber-band readout text.
+    super::super::select_world_tool_kind(&mut app, WorldTool::Line);
+    app.ui.world.line.style = super::super::WorldLineStyle::Dashed;
+    frame(&mut app, &ctx, &view, 0.3, vec![egui::Event::PointerMoved(pos), button(pos, true), egui::Event::PointerMoved(pos + egui::vec2(80.0, 0.0))]);
+    let line_draft = app.ui.world.line_draft.as_deref().expect("line draft").clone();
+    assert!(line_draft.preserve_alpha);
+    assert!(super::super::line::line_readout_text(&line_draft, true).ends_with(" · Alpha locked"));
+    let pid = scene::shared::PatchId::new(&"a".repeat(32)).unwrap();
+    let (line_patch, _) = build_line_patch(&line_draft, pid, 1.0).unwrap();
+    assert!(line_patch.preserve_alpha, "dashed line RasterPatch must carry preserve_alpha=true");
+    app.ui.world.line_draft = None;
+
+    super::super::select_world_tool_kind(&mut app, WorldTool::Rectangle);
+    frame(&mut app, &ctx, &view, 0.4, vec![egui::Event::PointerMoved(pos), button(pos, true), egui::Event::PointerMoved(pos + egui::vec2(60.0, 40.0))]);
+    let shape_draft = app.ui.world.shape_draft.as_deref().expect("shape draft").clone();
+    assert!(shape_draft.preserve_alpha);
+    assert!(super::super::shape::shape_readout_text(&shape_draft, shape_draft.effective_rect_screen(), true).ends_with(" · Alpha locked"));
+    let (shape_patch, _) = build_shape_patch(&shape_draft, pid, 1.0).unwrap();
+    assert!(shape_patch.preserve_alpha, "shape RasterPatch must carry preserve_alpha=true");
+    app.ui.world.shape_draft = None;
+}

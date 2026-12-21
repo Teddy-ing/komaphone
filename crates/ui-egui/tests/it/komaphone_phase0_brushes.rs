@@ -182,6 +182,7 @@ fn make_world_stroke(canvas: CanvasId, id: u128, owner: OwnerId, layer: u8, pts:
         brush: Some(Box::new(sb)),
         samples: None,
         layer,
+        preserve_alpha: false,
     }
 }
 

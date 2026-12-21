@@ -206,6 +206,7 @@ pub(crate) struct ShapeDraft {
     pub account: photocraft_engine::worlds::Account,
     pub canvas: CanvasId,
     pub layer: u8,
+    pub preserve_alpha: bool,
     pub kind: WorldShapeKind,
     pub viewport: Viewport,
     /// Anchor and live corner in logical points relative to the `world.drawing` viewport origin.
@@ -458,7 +459,7 @@ pub(crate) fn build_shape_patch(draft: &ShapeDraft, patch_id: PatchId, pixels_pe
         pixel_w: out_w,
         pixel_h: out_h,
         kind: PatchKind::Fill { color: draft.color, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
-        preserve_alpha: false,
+        preserve_alpha: draft.preserve_alpha,
     };
     patch.validate().map_err(|e| e.to_string())?;
     Ok((patch, vec![(mask_hash, mask_png)]))
@@ -590,6 +591,22 @@ pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rec
         painter.circle_stroke(start_pos, 2.5, Stroke::new(1.0, dark));
     }
 
+    let alpha_locked = draft.preserve_alpha || super::layer_meta(app, draft.layer).is_some_and(|l| l.lock_alpha);
+    let text = shape_readout_text(draft, shape_rect, alpha_locked);
+    let safe_bounds = if rect.width() > 24.0 && rect.height() > 24.0 { rect.shrink(6.0) } else { rect };
+    let est_w = if alpha_locked { 296.0 } else { 210.0 };
+    let anchor_pos = (end_pos + vec2(14.0, 16.0)).clamp(safe_bounds.min, (safe_bounds.max - vec2(est_w, 26.0)).max(safe_bounds.min));
+    Area::new(Id::unique(READOUT_AREA_ID)).order(Order::Tooltip).fixed_pos(anchor_pos).interactable(false).constrain_to(safe_bounds).show(ui.ctx(), |ui| {
+        Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, tokens.card_border)).corner_radius(tokens.radius_sm).inner_margin(Margin::symmetric(8, 3)).show(
+            ui,
+            |ui| {
+                ui.add(Label::new(RichText::new(text).font(crate::theme::mono(11.0)).color(tokens.text)).extend().selectable(false));
+            },
+        );
+    });
+}
+
+pub(super) fn shape_readout_text(draft: &ShapeDraft, shape_rect: Option<[f64; 4]>, alpha_locked: bool) -> String {
     let (w_px, h_px) = shape_rect.map_or((0i64, 0i64), |sr| (sr[2].round() as i64, sr[3].round() as i64));
     let mut text = format!("{w_px} \u{00d7} {h_px} px");
     if draft.reposition {
@@ -603,16 +620,10 @@ pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rec
             text.push_str(" \u{00b7} Center");
         }
     }
-    let safe_bounds = if rect.width() > 24.0 && rect.height() > 24.0 { rect.shrink(6.0) } else { rect };
-    let anchor_pos = (end_pos + vec2(14.0, 16.0)).clamp(safe_bounds.min, (safe_bounds.max - vec2(210.0, 26.0)).max(safe_bounds.min));
-    Area::new(Id::unique(READOUT_AREA_ID)).order(Order::Tooltip).fixed_pos(anchor_pos).interactable(false).constrain_to(safe_bounds).show(ui.ctx(), |ui| {
-        Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, tokens.card_border)).corner_radius(tokens.radius_sm).inner_margin(Margin::symmetric(8, 3)).show(
-            ui,
-            |ui| {
-                ui.add(Label::new(RichText::new(text).font(crate::theme::mono(11.0)).color(tokens.text)).extend().selectable(false));
-            },
-        );
-    });
+    if alpha_locked {
+        text.push_str(" \u{00b7} Alpha locked");
+    }
+    text
 }
 
 #[cfg(test)]

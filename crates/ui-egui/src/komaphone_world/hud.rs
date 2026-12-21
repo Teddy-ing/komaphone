@@ -12,7 +12,7 @@ use egui::{
 };
 use photocraft_engine::canvases::Flight;
 use photocraft_engine::scene::shared::{
-    WorldLayer,
+    LayerBlendMode, WorldLayer,
     review::{self, Interval},
     tours::TourPlayback,
 };
@@ -1478,6 +1478,8 @@ fn hud_layers_button(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnapshot, v
     let active_layer = snap.active_layer;
     let layer = snap.layers.get(usize::from(active_layer));
     let locked = layer.is_some_and(|l| l.locked);
+    let lock_alpha = layer.is_some_and(|l| l.lock_alpha);
+    let blend_mode = layer.map_or(LayerBlendMode::Normal, |l| l.blend_mode);
     let active_hidden = is_layer_hidden(snap.hidden_mask, active_layer);
     let short_label = format!("Layer {}", usize::from(active_layer) + 1);
     let text_color = if locked {
@@ -1495,8 +1497,13 @@ fn hud_layers_button(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnapshot, v
         ui.painter().circle_filled(pos2(resp.rect.right() - 4.5, resp.rect.top() + 4.5), 2.5, tokens.warning);
     }
     let layer_name = layer.map_or(short_label.as_str(), |l| l.name.as_str());
-    let tip =
-        format!("Active layer: {layer_name} ({short_label} of 8){}{}", if locked { " - locked" } else { "" }, if active_hidden { " - hidden" } else { "" });
+    let tip = format!(
+        "Active layer: {layer_name} ({short_label} of 8) · {}{}{}{}",
+        blend_mode.label(),
+        if lock_alpha { " · Alpha locked" } else { "" },
+        if locked { " - locked" } else { "" },
+        if active_hidden { " - hidden" } else { "" }
+    );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &short_label));
     let resp = attach_tooltip(resp, &tip, true);
     remember(ui, "world.hud.layer", &resp);
@@ -1519,7 +1526,7 @@ fn hud_layers_button(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnapshot, v
 }
 
 fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnapshot, visual_idle: bool, tokens: &Tokens) {
-    ui.set_min_width(214.0);
+    ui.set_min_width(228.0);
     ui.spacing_mut().item_spacing.y = 2.0;
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(RichText::new("Layers (8)").strong().size(11.5).color(tokens.text)).selectable(false));
@@ -1534,6 +1541,7 @@ fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnaps
     widgets::hairline(ui);
     let mut select_layer: Option<u8> = None;
     let mut toggle_hidden: Option<(u8, bool)> = None;
+    let now = app.ui.world.last_time.unwrap_or_else(|| ui.input(|i| i.time));
     let display_order = app
         .session
         .worlds
@@ -1546,8 +1554,8 @@ fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnaps
         let Some(entry) = snap.layers.get(usize::from(layer_id)) else { continue };
         let flags =
             LayerRowFlags { layer_id, active: layer_id == snap.active_layer, hidden: is_layer_hidden(snap.hidden_mask, layer_id), enabled: visual_idle };
-        let drawing_peers = super::collaborators::active_drawing_peers_on_layer(app, layer_id);
-        let out = paint_hud_layer_row(ui, entry, flags, &drawing_peers, tokens);
+        let peers = super::collaborators::layer_peer_indicators(app, now, layer_id);
+        let out = paint_hud_layer_row(ui, entry, flags, &peers, tokens);
         if out.select.is_some() {
             select_layer = out.select;
         }
@@ -1602,7 +1610,13 @@ struct LayerRowOutput {
     toggle_hidden: Option<(u8, bool)>,
 }
 
-fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, drawing_peers: &[(String, Color32)], tokens: &Tokens) -> LayerRowOutput {
+fn paint_hud_layer_row(
+    ui: &mut Ui,
+    entry: &WorldLayer,
+    flags: LayerRowFlags,
+    peers: &[super::collaborators::LayerPeerIndicator],
+    tokens: &Tokens,
+) -> LayerRowOutput {
     let mut out = LayerRowOutput::default();
     let width = ui.available_width().max(160.0);
     let (row_rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
@@ -1634,9 +1648,33 @@ fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, dr
         };
         icons::paint(ui, eye_rect, if flags.hidden { "eye-off" } else { "eye" }, 12.5, eye_tint);
 
-        let lock_w = if entry.locked { 16.0 } else { 0.0 };
-        let dots_w = if drawing_peers.is_empty() { 0.0 } else { (drawing_peers.len() as f32) * 8.0 + 4.0 };
-        let text_w = (body_rect.width() - lock_w - dots_w - 4.0).max(16.0);
+        let mut right_edge = body_rect.right() - 2.0;
+        if entry.locked {
+            let lock_tint = active_colors.map_or(tokens.warning, |(_, _, lock_active)| lock_active);
+            let lock_rect = Rect::from_min_size(pos2(right_edge - 14.0, row_rect.center().y - 6.0), vec2(12.0, 12.0));
+            icons::paint(ui, lock_rect, "lock", 11.0, lock_tint);
+            right_edge -= 16.0;
+        }
+        if entry.lock_alpha {
+            let alpha_tint = if let Some((fg, meta, _)) = active_colors {
+                if entry.locked { meta } else { fg }
+            } else if entry.locked {
+                tokens.text_faint
+            } else {
+                tokens.text_dim
+            };
+            let alpha_rect = Rect::from_min_size(pos2(right_edge - 13.0, row_rect.center().y - 6.0), vec2(12.0, 12.0));
+            icons::paint(ui, alpha_rect, "grid-3x3", 11.5, alpha_tint);
+            right_edge -= 17.0;
+        }
+        if !entry.blend_mode.is_normal() {
+            let badge_color = active_colors.map_or(tokens.text_dim, |(_, meta, _)| meta);
+            let badge_galley = ui.painter().layout_no_wrap(entry.blend_mode.short_badge().to_owned(), FontId::proportional(10.0), badge_color);
+            let badge_w = badge_galley.size().x;
+            ui.painter().galley(pos2(right_edge - badge_w - 2.0, row_rect.center().y - badge_galley.size().y * 0.5), badge_galley, badge_color);
+            right_edge -= badge_w + 7.0;
+        }
+
         let text_color = if let Some((fg, meta, _)) = active_colors {
             if flags.hidden { meta } else { fg }
         } else if flags.hidden {
@@ -1644,24 +1682,33 @@ fn paint_hud_layer_row(ui: &mut Ui, entry: &WorldLayer, flags: LayerRowFlags, dr
         } else {
             tokens.text_dim
         };
+        let dots_w = if peers.is_empty() { 0.0 } else { (peers.len() as f32) * 8.0 + 6.0 };
+        if !peers.is_empty() {
+            let row_bg = if flags.active { theme::composite_over(tokens.accent_soft, tokens.card) } else { tokens.card };
+            let mut dot_x = right_edge - 5.0;
+            for peer in peers.iter().rev() {
+                super::collaborators::paint_layer_peer_dot(ui.painter(), pos2(dot_x, row_rect.center().y), peer, row_bg, text_color);
+                dot_x -= 8.0;
+            }
+            right_edge -= dots_w;
+        }
+
+        let text_w = (right_edge - body_rect.left() - 2.0).max(16.0);
         let font = if flags.active { theme::semibold(11.5) } else { FontId::proportional(11.5) };
         let galley = crate::tab_strip::elided(ui, &entry.name, font, text_color, text_w);
         ui.painter().galley(pos2(body_rect.left(), row_rect.center().y - galley.size().y * 0.5), galley, text_color);
-        if !drawing_peers.is_empty() {
-            let row_bg = if flags.active { theme::composite_over(tokens.accent_soft, tokens.card) } else { tokens.card };
-            let mut dot_x = body_rect.right() - lock_w - 6.0;
-            for (_, color) in drawing_peers.iter().rev() {
-                let dot = super::collaborators::peer_dot_color(*color, row_bg, text_color);
-                ui.painter().circle_filled(pos2(dot_x, row_rect.center().y), 3.0, dot);
-                dot_x -= 8.0;
-            }
-        }
-        if entry.locked {
-            let lock_tint = active_colors.map_or(tokens.warning, |(_, _, lock_active)| lock_active);
-            let lock_rect = Rect::from_min_size(pos2(body_rect.right() - 16.0, row_rect.center().y - 6.0), vec2(12.0, 12.0));
-            icons::paint(ui, lock_rect, "lock", 11.0, lock_tint);
-        }
     }
+    let pct = (entry.opacity.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let peer_note = super::collaborators::format_layer_peer_tooltip(peers);
+    let tip = format!(
+        "{} · {} · {pct}%{}{}{}{peer_note}",
+        entry.name,
+        entry.blend_mode.label(),
+        if entry.lock_alpha { " · Alpha locked" } else { "" },
+        if entry.locked { " · Locked" } else { "" },
+        if flags.hidden { " · Hidden locally" } else { "" }
+    );
+    let body_resp = body_resp.on_hover_text(tip);
     remember(ui, &format!("world.layer.{}.eye", flags.layer_id), &eye_resp);
     remember(ui, &format!("world.layer.{}.select", flags.layer_id), &body_resp);
     if flags.enabled && eye_resp.clicked() {

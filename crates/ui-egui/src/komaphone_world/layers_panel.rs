@@ -6,11 +6,20 @@ use super::{PhotocraftApp, Tokens, json, remember, reviewing, run};
 use crate::icons;
 use crate::komaphone_workspace::{forget_rect, forget_rects as forget_control_rects};
 use crate::theme::{composite_over, contrast_ratio, mix_color};
-use egui::{Align, CornerRadius, CursorIcon, FontId, Layout, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use photocraft_engine::scene::shared::{LAYER_COUNT, WorldLayer};
+use egui::{Align, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
+use photocraft_engine::scene::shared::{LAYER_COUNT, LayerBlendMode, WorldLayer};
+
+const BLEND_MODE_GROUPS: [&[LayerBlendMode]; 6] = [
+    &[LayerBlendMode::Normal],
+    &[LayerBlendMode::Darken, LayerBlendMode::Multiply, LayerBlendMode::ColorBurn],
+    &[LayerBlendMode::Lighten, LayerBlendMode::Screen, LayerBlendMode::ColorDodge],
+    &[LayerBlendMode::Overlay, LayerBlendMode::SoftLight, LayerBlendMode::HardLight],
+    &[LayerBlendMode::Difference, LayerBlendMode::Exclusion],
+    &[LayerBlendMode::Hue, LayerBlendMode::Saturation, LayerBlendMode::Color, LayerBlendMode::Luminosity],
+];
 
 const MAX_LAYER_NAME_BYTES: usize = 96;
-const LAYER_ROW_HEIGHT: f32 = 26.0;
+const LAYER_ROW_HEIGHT: f32 = 25.0;
 const ICON_BUTTON_SIDE: f32 = 24.0;
 const CHIP_RADIUS: u8 = 3;
 /// Fixed vertical height reserved below the 8-layer stack for the locked/hidden notice so toggling
@@ -20,8 +29,15 @@ const NOTICE_SLOT_HEIGHT: f32 = 20.0;
 /// layer-order edits, preventing rapid drags/clicks from spamming revisions (`SK-D12` `#15A`).
 pub(super) const LAYER_COMMIT_DEBOUNCE_SECS: f64 = 0.30;
 
-const STATIC_CONTROL_IDS: [&str; 5] =
-    ["world.section.layers", "world.layer.opacity", "world.layer.rename", "world.layer.rename.input", "world.hiddenLayersBadge"];
+const STATIC_CONTROL_IDS: [&str; 7] = [
+    "world.section.layers",
+    "world.layer.blendMode",
+    "world.layer.lockAlpha",
+    "world.layer.opacity",
+    "world.layer.rename",
+    "world.layer.rename.input",
+    "world.hiddenLayersBadge",
+];
 
 pub(super) fn forget_rects(ctx: &egui::Context) {
     forget_control_rects(ctx, STATIC_CONTROL_IDS);
@@ -107,14 +123,14 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let can_edit = idle && !reviewing(app);
     let can_dispatch = !app.ui.world.unfinished() && !reviewing(app);
 
+    ui.spacing_mut().item_spacing.y = 3.0;
     let hdr =
         ui.add(egui::Label::new(RichText::new(format!("Layers ({LAYER_COUNT})")).font(crate::theme::semibold(12.0)).color(tokens.text)).selectable(false));
     remember(ui, "world.section.layers", &hdr);
-    ui.add_space(4.0);
 
     if let Some(selected_layer) = layers.get(usize::from(active_layer)) {
+        blend_and_alpha_row(app, ui, canvas, active_layer, selected_layer, can_edit, can_dispatch, &tokens);
         opacity_and_rename_row(app, ui, canvas, active_layer, selected_layer, can_edit, can_dispatch, &tokens);
-        ui.add_space(4.0);
     }
 
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -124,8 +140,10 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     // `below_stack_notices` pinned as a non-scrolling fixed footer directly underneath (`UDB-04`).
     let mut action: Option<LayerRowAction> = None;
     let active_locked = layers.get(usize::from(active_layer)).is_some_and(|l| l.locked);
+    let active_lock_alpha = layers.get(usize::from(active_layer)).is_some_and(|l| l.lock_alpha);
     let active_hidden = layer_is_hidden(hidden_mask, active_layer);
-    let footer_h = 4.0 + NOTICE_SLOT_HEIGHT + if hidden_mask != 0 { 4.0 + 22.0 } else { 0.0 } + 4.0;
+    let now = app.ui.world.last_time.unwrap_or_else(|| ui.input(|i| i.time));
+    let footer_h = 2.0 + NOTICE_SLOT_HEIGHT + if hidden_mask != 0 { 2.0 + 22.0 } else { 0.0 } + 2.0;
     let scroll_max_h = (ui.available_height() - footer_h).max(40.0);
     egui::ScrollArea::vertical()
         .id_salt("world-dock-layers-scroll")
@@ -133,7 +151,7 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         .max_height(scroll_max_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 1.5;
             for (rev_idx, &layer_id) in display_order.iter().rev().enumerate() {
                 let Some(layer) = layers.get(usize::from(layer_id)) else {
                     continue;
@@ -148,15 +166,16 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                     idle,
                     can_edit,
                     can_dispatch,
+                    now,
                 };
                 layer_row(app, ui, layer, state, &tokens, &mut action);
             }
         });
 
-    // Render active-layer lock/hidden notices (in a fixed-height slot) and unhide chip
-    // as a fixed non-scrolling footer below the 8-layer stack so toggling visibility never
+    // Render active-layer lock/hidden/alpha-lock notices (in a fixed-height slot) and unhide chip
+    // as a fixed non-scrolling footer below the 8-layer stack so toggling visibility or lock never
     // shifts rows or clips the badge on compact panes.
-    below_stack_notices(app, ui, active_locked, active_hidden, hidden_mask, idle, &tokens);
+    below_stack_notices(app, ui, active_locked, active_hidden, active_lock_alpha, hidden_mask, idle, &tokens);
 
     if let Some(act) = action {
         let now = ui.input(|i| i.time);
@@ -170,6 +189,171 @@ pub(super) fn resolve_opacity_drag_stop(dragged: Option<f32>, new_val: f32, chan
 
 fn layer_is_hidden(hidden_mask: u8, layer_id: u8) -> bool {
     1u8.checked_shl(u32::from(layer_id)).is_some_and(|bit| (hidden_mask & bit) != 0)
+}
+
+/// Dispatch an immediate `komaphone.world.updateLayer` edit, merging any pending debounced opacity
+/// edit targeting the same `(canvas, layer)` so a just-released opacity drag is never clobbered.
+pub(super) fn dispatch_immediate_layer_update(
+    app: &mut PhotocraftApp,
+    canvas: super::CanvasId,
+    layer: u8,
+    mut fields: serde_json::Map<String, serde_json::Value>,
+) {
+    fields.insert("layer".into(), json!(layer));
+    if let Some((pending_canvas, pending_layer, pending_opacity, _)) = app.ui.world.pending_layer_opacity
+        && pending_canvas == canvas
+        && pending_layer == layer
+    {
+        app.ui.world.pending_layer_opacity = None;
+        fields.insert("opacity".into(), json!(pending_opacity));
+    }
+    run(app, "komaphone.world.updateLayer", serde_json::Value::Object(fields));
+}
+
+/// Theme-token `(fill, border, foreground)` styling for the Alpha Lock toggle chip (`TBF-04`).
+pub(super) fn alpha_lock_chip_colors(
+    tokens: &Tokens,
+    active: bool,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+) -> (egui::Color32, egui::Color32, egui::Color32) {
+    if !enabled {
+        return (tokens.field, tokens.field_border, tokens.text_faint);
+    }
+    if active {
+        let fg = tokens.accent_soft_text_pair(tokens.dock).0;
+        let fill = if pressed {
+            tokens.pressed
+        } else if hovered {
+            mix_color(tokens.accent_soft, tokens.hover, 0.25)
+        } else {
+            tokens.accent_soft
+        };
+        let fg = if pressed && contrast_ratio(fg, fill) < 4.5 { tokens.text } else { fg };
+        return (fill, tokens.accent_border, fg);
+    }
+    let fill = if pressed {
+        tokens.pressed
+    } else if hovered {
+        tokens.hover
+    } else {
+        tokens.field
+    };
+    let border = if hovered { tokens.accent_border } else { tokens.field_border };
+    let fg = if hovered || pressed { tokens.text } else { tokens.accessible_meta_on(fill) };
+    (fill, border, fg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_and_alpha_row(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    canvas: super::CanvasId,
+    active_layer: u8,
+    selected_layer: &WorldLayer,
+    can_edit: bool,
+    can_dispatch: bool,
+    tokens: &Tokens,
+) {
+    let mut chosen_blend: Option<LayerBlendMode> = None;
+    let mut toggle_alpha = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let blend_w = (ui.available_width() - 74.0).clamp(96.0, 136.0);
+        let combo_resp = ui
+            .add_enabled_ui(can_edit, |ui| {
+                craft_ui::ComboBox::from_id_salt("world-layer-blend-mode")
+                    .selected_text(selected_layer.blend_mode.label())
+                    .width(blend_w)
+                    .height(380.0)
+                    .icon(crate::widgets::chevron_icon)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(136.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().button_padding = vec2(6.0, 1.5);
+                        ui.spacing_mut().interact_size.y = 18.0;
+                        for (group_idx, group) in BLEND_MODE_GROUPS.iter().enumerate() {
+                            if group_idx > 0 {
+                                ui.add_space(2.0);
+                                crate::widgets::hairline(ui);
+                                ui.add_space(2.0);
+                            }
+                            for &mode in *group {
+                                let item = ui.selectable_label(mode == selected_layer.blend_mode, mode.label());
+                                if item.clicked() && mode != selected_layer.blend_mode {
+                                    chosen_blend = Some(mode);
+                                }
+                            }
+                        }
+                    })
+                    .response
+            })
+            .inner;
+        let combo_tip = "Shared layer blend mode (visible to everyone)";
+        combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, can_edit, format!("Blend Mode: {}", selected_layer.blend_mode.label())));
+        let combo_resp = combo_resp.on_hover_text(combo_tip).on_disabled_hover_text(combo_tip);
+        remember(ui, "world.layer.blendMode", &combo_resp);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let alpha_enabled = can_edit && !selected_layer.locked;
+            let active_visual = alpha_enabled && selected_layer.lock_alpha;
+            let label = "Alpha";
+            let font = if active_visual { crate::theme::semibold(11.0) } else { FontId::proportional(11.0) };
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), crate::theme::semibold(11.0), tokens.text)
+                .size()
+                .x
+                .max(ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.0), tokens.text).size().x);
+            let icon_side = 12.5_f32;
+            let chip_w = (6.0 + icon_side + 4.0 + text_w + 6.0).ceil().min(ui.available_width().max(48.0));
+            let (rect, chip_resp) = ui.add_enabled_ui(alpha_enabled, |ui| ui.allocate_exact_size(vec2(chip_w, 22.0), Sense::click())).inner;
+            if ui.is_rect_visible(rect) {
+                let (fill, border, fg) = alpha_lock_chip_colors(
+                    tokens,
+                    selected_layer.lock_alpha,
+                    alpha_enabled,
+                    alpha_enabled && chip_resp.hovered(),
+                    alpha_enabled && chip_resp.is_pointer_button_down_on(),
+                );
+                ui.painter().rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+                let icon_rect = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - icon_side * 0.5), vec2(icon_side, icon_side));
+                icons::paint(ui, icon_rect, "grid-3x3", icon_side, fg);
+                let galley = crate::tab_strip::elided(ui, label, font, fg, (rect.width() - icon_side - 14.0).max(8.0));
+                ui.painter().galley(pos2(icon_rect.right() + 4.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+            }
+            chip_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, alpha_enabled, selected_layer.lock_alpha, "Lock transparent pixels"));
+            let alpha_tip = if selected_layer.locked {
+                "Included while full layer lock is active"
+            } else if !can_edit {
+                "Exit playback or finish stroke to change Alpha Lock"
+            } else if selected_layer.lock_alpha {
+                "Alpha lock is on — painting stays inside existing pixels (shared)"
+            } else {
+                "Lock transparent pixels (shared) — paint only inside existing pixels"
+            };
+            let chip_resp = if alpha_enabled { chip_resp.on_hover_cursor(CursorIcon::PointingHand) } else { chip_resp };
+            let chip_resp = chip_resp.on_hover_text(alpha_tip).on_disabled_hover_text(alpha_tip);
+            remember(ui, "world.layer.lockAlpha", &chip_resp);
+            if alpha_enabled && chip_resp.clicked() && can_dispatch {
+                toggle_alpha = true;
+            }
+        });
+    });
+
+    if can_dispatch {
+        if let Some(mode) = chosen_blend {
+            let mut fields = serde_json::Map::new();
+            fields.insert("blend_mode".into(), json!(mode));
+            dispatch_immediate_layer_update(app, canvas, active_layer, fields);
+        } else if toggle_alpha {
+            let mut fields = serde_json::Map::new();
+            fields.insert("lock_alpha".into(), json!(!selected_layer.lock_alpha));
+            dispatch_immediate_layer_update(app, canvas, active_layer, fields);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,6 +473,7 @@ struct RowState {
     idle: bool,
     can_edit: bool,
     can_dispatch: bool,
+    now: f64,
 }
 
 fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, state: RowState, tokens: &Tokens, action: &mut Option<LayerRowAction>) {
@@ -387,6 +572,20 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
                 *action = Some(LayerRowAction::SetLocked { layer: layer_id, locked: !layer.locked });
             }
 
+            if layer.lock_alpha {
+                let alpha_tint = if let Some((fg, _, dimmed, _)) = active_colors {
+                    if layer.locked || !state.can_edit { dimmed } else { fg }
+                } else if layer.locked {
+                    tokens.text_faint
+                } else {
+                    tokens.text_dim
+                };
+                let (alpha_rect, alpha_resp) = ui.allocate_exact_size(vec2(15.0, LAYER_ROW_HEIGHT), Sense::hover());
+                icons::paint(ui, alpha_rect, "grid-3x3", 13.0, alpha_tint);
+                alpha_resp.on_hover_text("Alpha lock is on — painting stays inside existing pixels");
+                ui.add_space(3.0);
+            }
+
             let effective_opacity = app
                 .ui
                 .world
@@ -401,9 +600,17 @@ fn layer_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &WorldLayer, sta
                 let pct_color = active_colors.map_or(tokens.text_faint, |(_, meta, _, _)| meta);
                 ui.add(egui::Label::new(RichText::new(format!("{pct_shown}%")).size(10.0).color(pct_color)).selectable(false));
             }
+            if !layer.blend_mode.is_normal() {
+                if pct_shown < 100 {
+                    ui.add_space(2.0);
+                }
+                let badge_color = active_colors.map_or(tokens.text_dim, |(_, meta, _, _)| meta);
+                ui.add(egui::Label::new(RichText::new(layer.blend_mode.short_badge()).size(10.0).color(badge_color)).selectable(false))
+                    .on_hover_text(format!("Blend mode: {}", layer.blend_mode.label()));
+            }
 
-            let drawing_peers = super::collaborators::active_drawing_peers_on_layer(app, layer_id);
-            layer_row_name(app, ui, layer, state, pct_shown, &drawing_peers, tokens, action);
+            let peer_indicators = super::collaborators::layer_peer_indicators(app, state.now, layer_id);
+            layer_row_name(app, ui, layer, state, pct_shown, &peer_indicators, tokens, action);
         });
     });
 }
@@ -415,7 +622,7 @@ fn layer_row_name(
     layer: &WorldLayer,
     state: RowState,
     pct_shown: u32,
-    drawing_peers: &[(String, egui::Color32)],
+    peer_indicators: &[super::collaborators::LayerPeerIndicator],
     tokens: &Tokens,
     action: &mut Option<LayerRowAction>,
 ) {
@@ -453,29 +660,25 @@ fn layer_row_name(
     } else {
         tokens.text_dim
     };
-    let dots_w = if drawing_peers.is_empty() { 0.0 } else { (drawing_peers.len() as f32) * 8.0 + 4.0 };
+    let dots_w = if peer_indicators.is_empty() { 0.0 } else { (peer_indicators.len() as f32) * 8.0 + 4.0 };
     let font = if state.is_active { crate::theme::semibold(12.0) } else { FontId::proportional(12.0) };
     let galley = crate::tab_strip::elided(ui, &layer.name, font, text_color, (name_w - dots_w - 6.0).max(8.0));
     ui.painter().galley(pos2(label_rect.left() + 4.0, label_rect.center().y - galley.size().y * 0.5), galley, text_color);
-    if !drawing_peers.is_empty() {
+    if !peer_indicators.is_empty() {
         let row_bg = if state.is_active { composite_over(tokens.accent_soft, tokens.dock) } else { tokens.dock };
         let mut dot_x = label_rect.right() - 6.0;
-        for (_, color) in drawing_peers.iter().rev() {
-            let dot = super::collaborators::peer_dot_color(*color, row_bg, text_color);
-            ui.painter().circle_filled(pos2(dot_x, label_rect.center().y), 3.0, dot);
+        for peer in peer_indicators.iter().rev() {
+            super::collaborators::paint_layer_peer_dot(ui.painter(), pos2(dot_x, label_rect.center().y), peer, row_bg, text_color);
             dot_x -= 8.0;
         }
     }
 
-    let drawing_note = if drawing_peers.is_empty() {
-        String::new()
-    } else {
-        let names: Vec<&str> = drawing_peers.iter().map(|(n, _)| n.as_str()).collect();
-        format!("\nDrawing now: {}", names.join(", "))
-    };
+    let peer_note = super::collaborators::format_layer_peer_tooltip(peer_indicators);
     let tip = format!(
-        "{} · {pct_shown}%{}{}{drawing_note}\nClick to select · Double-click to rename",
+        "{} · {} · {pct_shown}%{}{}{}{peer_note}\nClick to select · Double-click to rename",
         layer.name,
+        layer.blend_mode.label(),
+        if layer.lock_alpha { " · Alpha locked" } else { "" },
         if layer.locked { " · Locked" } else { "" },
         if state.is_hidden { " · Hidden locally" } else { "" }
     );
@@ -488,23 +691,36 @@ fn layer_row_name(
     }
 }
 
-fn below_stack_notices(app: &mut PhotocraftApp, ui: &mut egui::Ui, active_locked: bool, active_hidden: bool, hidden_mask: u8, idle: bool, tokens: &Tokens) {
-    ui.add_space(4.0);
-    // Reserve a fixed-height slot so toggling locked/hidden state never shifts the controls below (`EW-28`).
+#[allow(clippy::too_many_arguments)]
+fn below_stack_notices(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    active_locked: bool,
+    active_hidden: bool,
+    active_lock_alpha: bool,
+    hidden_mask: u8,
+    idle: bool,
+    tokens: &Tokens,
+) {
+    // Reserve a fixed-height slot so toggling locked/hidden/alpha-lock state never shifts the controls below (`EW-28`).
     let slot_w = ui.available_width().max(40.0);
     let (slot_rect, _) = ui.allocate_exact_size(vec2(slot_w, NOTICE_SLOT_HEIGHT), Sense::hover());
     let notice = if active_locked {
-        Some("Layer is locked")
+        Some(("Layer is locked", tokens.warning))
     } else if active_hidden {
-        Some("This layer is hidden in your view")
+        Some(("This layer is hidden in your view", tokens.warning))
+    } else if active_lock_alpha {
+        let color = if contrast_ratio(tokens.accent_text, tokens.dock) >= 4.5 { tokens.accent_text } else { tokens.accessible_meta_on(tokens.dock) };
+        Some(("Alpha lock on — painting stays inside existing pixels", color))
     } else {
         None
     };
-    if let Some(text) = notice
+    if let Some((text, color)) = notice
         && ui.is_rect_visible(slot_rect)
     {
-        let galley = crate::tab_strip::elided(ui, text, FontId::proportional(11.5), tokens.warning, (slot_rect.width() - 4.0).max(8.0));
-        ui.painter().galley(pos2(slot_rect.left(), slot_rect.center().y - galley.size().y * 0.5), galley, tokens.warning);
+        let notice_size = if text.len() > 36 { 10.0 } else { 11.5 };
+        let galley = crate::tab_strip::elided(ui, text, FontId::proportional(notice_size), color, (slot_rect.width() - 2.0).max(8.0));
+        ui.painter().galley(pos2(slot_rect.left(), slot_rect.center().y - galley.size().y * 0.5), galley, color);
     }
 
     if hidden_mask == 0 {
@@ -512,7 +728,6 @@ fn below_stack_notices(app: &mut PhotocraftApp, ui: &mut egui::Ui, active_locked
         return;
     }
 
-    ui.add_space(4.0);
     let hidden_count = hidden_mask.count_ones();
     let label = format!("{hidden_count} hidden — Show all");
     let text_color = if idle { tokens.text } else { tokens.text_faint };
@@ -564,7 +779,9 @@ fn apply_action(
             run(app, "komaphone.world.setLayerHidden", json!({ "layer": layer, "hidden": hidden }));
         }
         LayerRowAction::SetLocked { layer, locked } => {
-            run(app, "komaphone.world.updateLayer", json!({ "layer": layer, "locked": locked }));
+            let mut fields = serde_json::Map::new();
+            fields.insert("locked".into(), json!(locked));
+            dispatch_immediate_layer_update(app, canvas, layer, fields);
         }
         LayerRowAction::Reorder { layer, direction } => {
             let mut order = app.ui.world.pending_layer_order.filter(|(c, _, _)| *c == canvas).map_or(*committed_order, |(_, o, _)| o);
@@ -597,7 +814,9 @@ fn apply_action(
             if trimmed.is_empty() || trimmed.len() > MAX_LAYER_NAME_BYTES {
                 app.ui.world.message = Some("Layer name must be 1 to 96 UTF-8 bytes.".into());
             } else if trimmed != previous && can_dispatch {
-                run(app, "komaphone.world.updateLayer", json!({ "layer": layer, "name": trimmed }));
+                let mut fields = serde_json::Map::new();
+                fields.insert("name".into(), json!(trimmed));
+                dispatch_immediate_layer_update(app, canvas, layer, fields);
             }
         }
     }
@@ -640,4 +859,201 @@ enum LayerRowAction {
     StartRename { layer: u8, current: String },
     CancelRename,
     CommitRename { layer: u8, name: String, previous: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeKind;
+    use photocraft_engine::scene::{
+        CanvasId, OwnerId, coordinates,
+        shared::{DeviceId, WorldState},
+        world_protocol::CanvasSummary,
+    };
+    use photocraft_engine::worlds::{Account, Canvas, Viewer};
+    use std::sync::Arc;
+
+    #[test]
+    fn blend_mode_groups_cover_all_16_modes_without_duplicates() {
+        let flat: Vec<LayerBlendMode> = BLEND_MODE_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+        assert_eq!(flat.len(), LayerBlendMode::ALL.len());
+        assert_eq!(flat.as_slice(), &LayerBlendMode::ALL);
+    }
+
+    #[test]
+    fn alpha_lock_chip_colors_maintain_aa_contrast_across_all_14_themes() {
+        for kind in ThemeKind::ALL {
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, kind);
+            let tokens = Tokens::get(&ctx);
+
+            let (active_fill, _, active_fg) = alpha_lock_chip_colors(&tokens, true, true, false, false);
+            let active_bg = composite_over(active_fill, tokens.dock);
+            let active_cr = contrast_ratio(active_fg, active_bg);
+            assert!(active_cr >= 4.5, "{kind:?} active Alpha Lock chip contrast {active_cr:.2} < 4.5");
+
+            let (idle_fill, _, idle_fg) = alpha_lock_chip_colors(&tokens, false, true, false, false);
+            let idle_bg = composite_over(idle_fill, tokens.dock);
+            let idle_cr = contrast_ratio(idle_fg, idle_bg);
+            assert!(idle_cr >= 4.5, "{kind:?} inactive Alpha Lock chip contrast {idle_cr:.2} < 4.5");
+
+            let (dis_fill, dis_border, dis_fg) = alpha_lock_chip_colors(&tokens, true, false, false, false);
+            assert_eq!((dis_fill, dis_border, dis_fg), (tokens.field, tokens.field_border, tokens.text_faint));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn make_sqlite_layers_app() -> (PhotocraftApp, egui::Context, CanvasId, tempfile::TempDir) {
+        let cid = CanvasId::new(&"9".repeat(32)).unwrap();
+        let owner = OwnerId::new(&"8".repeat(32)).unwrap();
+        let dev = DeviceId::new(&"7".repeat(32)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = photocraft_engine::Session::new();
+        session.enable_worlds(tmp.path().join("layers.sqlite"), Default::default()).unwrap();
+        session.world_open(cid).unwrap();
+        let world = Arc::new(WorldState::new(cid, owner, "TBF04 Layers".into()).unwrap());
+        let summary = CanvasSummary {
+            canvas: cid,
+            owner,
+            name: world.name.clone(),
+            initial_name: world.name.clone(),
+            revision: 0,
+            epoch: 1,
+            updated_ms: 0,
+            import_origin: None,
+        };
+        session.worlds.account = Some(Account { endpoint: "https://layers.example.invalid".into(), profile: owner, device: dev });
+        session.worlds.items = vec![summary.clone()];
+        session.worlds.active = Some(Canvas {
+            info: summary,
+            canonical: Arc::clone(&world),
+            display: world,
+            pending: 0,
+            viewer: Viewer { camera: coordinates::home(cid), bookmarks: vec![], review: None, active_layer: 2, hidden_layers: 0 },
+            notice: None,
+        });
+        let mut app = PhotocraftApp::new(session, crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.world.open = true;
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
+        (app, ctx, cid, tmp)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn immediate_blend_and_alpha_lock_merge_pending_opacity_without_clobbering() {
+        let (mut app, _ctx, cid, _tmp) = make_sqlite_layers_app();
+        // Queue a debounced opacity update on layer 2, then immediately change blend_mode on layer 2.
+        app.ui.world.pending_layer_opacity = Some((cid, 2, 0.45, 10.0));
+        let mut blend_fields = serde_json::Map::new();
+        blend_fields.insert("blend_mode".into(), json!(LayerBlendMode::Multiply));
+        dispatch_immediate_layer_update(&mut app, cid, 2, blend_fields);
+        assert!(app.ui.world.pending_layer_opacity.is_none(), "same-layer pending opacity must be consumed & merged");
+        let layer2 = &app.session.worlds.active.as_ref().unwrap().display.layers[2];
+        assert_eq!(layer2.blend_mode, LayerBlendMode::Multiply);
+        assert!((layer2.opacity - 0.45).abs() < 1e-4, "pending opacity must be merged into same updateLayer call, got {}", layer2.opacity);
+
+        // Queue a debounced opacity update on layer 3, then toggle lock_alpha on layer 2: layer 3's pending opacity must remain intact!
+        app.ui.world.pending_layer_opacity = Some((cid, 3, 0.30, 12.0));
+        let mut alpha_fields = serde_json::Map::new();
+        alpha_fields.insert("lock_alpha".into(), json!(true));
+        dispatch_immediate_layer_update(&mut app, cid, 2, alpha_fields);
+        assert_eq!(app.ui.world.pending_layer_opacity, Some((cid, 3, 0.30, 12.0)), "different-layer pending opacity must stay queued");
+        let layer2 = &app.session.worlds.active.as_ref().unwrap().display.layers[2];
+        assert!(layer2.lock_alpha);
+        assert_eq!(layer2.blend_mode, LayerBlendMode::Multiply);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn alpha_lock_disabled_when_full_locked_and_notice_causes_zero_row_shift() {
+        let (mut app, ctx, _cid, _tmp) = make_sqlite_layers_app();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 500.0));
+
+        let run_panel = |app: &mut PhotocraftApp, time: f64, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(app, ui, true);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                visit(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let _ = run_panel(&mut app, 0.0, vec![]);
+        let tops_before: Vec<f32> =
+            (0..LAYER_COUNT).map(|id| crate::komaphone_workspace::control_rect(&ctx, &format!("world.layer.{id}.select")).unwrap().top()).collect();
+        let alpha_rect = crate::komaphone_workspace::control_rect(&ctx, "world.layer.lockAlpha").expect("world.layer.lockAlpha");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.layer.blendMode").is_some());
+
+        // Click Alpha Lock chip while unlocked -> enables lock_alpha and shows notice with ZERO row shift.
+        let _ = run_panel(
+            &mut app,
+            0.1,
+            vec![
+                egui::Event::PointerMoved(alpha_rect.center()),
+                egui::Event::PointerButton { pos: alpha_rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: alpha_rect.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        let out_alpha = run_panel(&mut app, 0.2, vec![]);
+        assert!(app.session.worlds.active.as_ref().unwrap().display.layers[2].lock_alpha);
+        let tops_alpha: Vec<f32> =
+            (0..LAYER_COUNT).map(|id| crate::komaphone_workspace::control_rect(&ctx, &format!("world.layer.{id}.select")).unwrap().top()).collect();
+        assert_eq!(tops_before, tops_alpha, "enabling Alpha Lock notice must cause zero row shift");
+        assert!(
+            collect_texts(&out_alpha.shapes).iter().any(|t| t == "Alpha lock on — painting stays inside existing pixels"),
+            "expected Alpha lock notice below stack"
+        );
+
+        // Full-lock layer 2: clicking Alpha Lock chip must be ignored, and hover tooltip says "Included while full layer lock is active".
+        {
+            let active = app.session.worlds.active.as_mut().unwrap();
+            let mut w = (*active.display).clone();
+            w.layers[2].locked = true;
+            active.display = Arc::new(w);
+        }
+        let _ = run_panel(&mut app, 0.3, vec![]);
+        let _ = run_panel(
+            &mut app,
+            0.4,
+            vec![
+                egui::Event::PointerMoved(alpha_rect.center()),
+                egui::Event::PointerButton { pos: alpha_rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: alpha_rect.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert!(app.session.worlds.active.as_ref().unwrap().display.layers[2].lock_alpha, "disabled Alpha Lock chip must ignore clicks while full-locked");
+        // Move pointer off then back onto the disabled Alpha Lock chip (>0.1s after the click so egui's post-click tooltip suppression clears).
+        let _ = run_panel(&mut app, 0.55, vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]);
+        let alpha_rect_locked = crate::komaphone_workspace::control_rect(&ctx, "world.layer.lockAlpha").expect("world.layer.lockAlpha locked");
+        let _ = run_panel(&mut app, 0.60, vec![egui::Event::PointerMoved(alpha_rect_locked.center())]);
+        let mut found_tip = false;
+        let mut last_texts = Vec::new();
+        for step in 1..=12 {
+            let out = run_panel(&mut app, 0.60 + step as f64 * 0.15, vec![]);
+            last_texts = collect_texts(&out.shapes);
+            if last_texts.iter().any(|t| t.contains("Included while full layer lock is active")) {
+                found_tip = true;
+                break;
+            }
+        }
+        assert!(found_tip, "disabled Alpha Lock chip must show 'Included while full layer lock is active' tooltip; saw: {last_texts:?}");
+    }
 }

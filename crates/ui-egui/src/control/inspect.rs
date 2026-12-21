@@ -245,6 +245,8 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.activeLayerBadge",
         "world.hiddenLayersBadge",
         "world.section.layers",
+        "world.layer.blendMode",
+        "world.layer.lockAlpha",
         "world.layer.opacity",
         "world.layer.rename",
         "world.layer.rename.input",
@@ -602,6 +604,14 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
             "canvas":active.info.canvas,"revision":active.canonical.revision,
             "canonicalHash":world_hash.then(|| active.canonical.canonical_hash().ok()).flatten(),
             "hashIncluded":world_hash,"strokeCount":active.display.strokes.len(),
+            "layers":active.display.layers.iter().map(|layer| json!({
+                "id": layer.id,
+                "name": layer.name,
+                "opacity": layer.opacity,
+                "locked": layer.locked,
+                "blendMode": layer.blend_mode,
+                "lockAlpha": layer.lock_alpha,
+            })).collect::<Vec<_>>(),
             "sampleLimit":128,"strokes":active.display.strokes.values().take(128).map(|stroke|json!({
                 "id":stroke.stroke.id,"owner":stroke.stroke.owner,"device":stroke.device,"samples":stroke.stroke.points.len(),
                 "visible":stroke.visible,"createdRevision":stroke.created_revision,"changedRevision":stroke.changed_revision,

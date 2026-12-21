@@ -421,8 +421,10 @@ fn collaborator_chevron_f64_normalization_away_grace_and_active_layer_dot() {
         expires_at_ms: u64::MAX,
         active_layer: 0,
     });
-    assert_eq!(collaborators::active_drawing_peers_on_layer(&app, 3).len(), 1);
-    assert!(collaborators::active_drawing_peers_on_layer(&app, 0).is_empty());
+    let layer3_peers = collaborators::layer_peer_indicators(&app, 1.0, 3);
+    assert_eq!(layer3_peers.len(), 1);
+    assert!(layer3_peers[0].drawing && !layer3_peers[0].away);
+    assert!(collaborators::layer_peer_indicators(&app, 1.0, 0).is_empty());
 
     // Live cursor -> indicator is not away.
     run_frame(&mut app, &ctx, 1.0, vec![]);

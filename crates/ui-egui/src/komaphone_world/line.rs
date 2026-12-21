@@ -202,6 +202,7 @@ pub(crate) struct LineDraft {
     pub canvas: CanvasId,
     pub id: StrokeId,
     pub layer: u8,
+    pub preserve_alpha: bool,
     pub viewport: Viewport,
     pub anchor: RegionKey,
     /// Endpoints in logical points relative to the `world.drawing` viewport origin.
@@ -531,7 +532,7 @@ pub(crate) fn build_line_patch(draft: &LineDraft, patch_id: PatchId, pixels_per_
         pixel_w: out_w,
         pixel_h: out_h,
         kind: PatchKind::Fill { color: draft.color, mask_asset: mask_hash, mask_byte_len: mask_png.len() as u64 },
-        preserve_alpha: false,
+        preserve_alpha: draft.preserve_alpha,
     };
     patch.validate().map_err(|e| e.to_string())?;
     Ok((patch, vec![(mask_hash, mask_png)]))
@@ -647,16 +648,11 @@ pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rec
         }
     }
 
-    let (len, angle) = draft.length_and_angle_deg();
-    let text = if draft.reposition {
-        format!("{} px \u{00b7} {:.0}\u{00b0} \u{00b7} Moving", len.round() as i64, angle)
-    } else if draft.modifiers.shift {
-        format!("{} px \u{00b7} {:.0}\u{00b0} \u{00b7} Snapped", len.round() as i64, angle)
-    } else {
-        format!("{} px \u{00b7} {:.1}\u{00b0}", len.round() as i64, angle)
-    };
+    let alpha_locked = draft.preserve_alpha || super::layer_meta(app, draft.layer).is_some_and(|l| l.lock_alpha);
+    let text = line_readout_text(draft, alpha_locked);
     let safe_bounds = if rect.width() > 24.0 && rect.height() > 24.0 { rect.shrink(6.0) } else { rect };
-    let anchor_pos = (p1 + vec2(14.0, 16.0)).clamp(safe_bounds.min, (safe_bounds.max - vec2(176.0, 26.0)).max(safe_bounds.min));
+    let est_w = if alpha_locked { 268.0 } else { 176.0 };
+    let anchor_pos = (p1 + vec2(14.0, 16.0)).clamp(safe_bounds.min, (safe_bounds.max - vec2(est_w, 26.0)).max(safe_bounds.min));
     Area::new(Id::unique(READOUT_AREA_ID)).order(Order::Tooltip).fixed_pos(anchor_pos).interactable(false).constrain_to(safe_bounds).show(ui.ctx(), |ui| {
         Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, tokens.card_border)).corner_radius(tokens.radius_sm).inner_margin(Margin::symmetric(8, 3)).show(
             ui,
@@ -665,6 +661,21 @@ pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rec
             },
         );
     });
+}
+
+pub(super) fn line_readout_text(draft: &LineDraft, alpha_locked: bool) -> String {
+    let (len, angle) = draft.length_and_angle_deg();
+    let mut text = if draft.reposition {
+        format!("{} px \u{00b7} {:.0}\u{00b0} \u{00b7} Moving", len.round() as i64, angle)
+    } else if draft.modifiers.shift {
+        format!("{} px \u{00b7} {:.0}\u{00b0} \u{00b7} Snapped", len.round() as i64, angle)
+    } else {
+        format!("{} px \u{00b7} {:.1}\u{00b0}", len.round() as i64, angle)
+    };
+    if alpha_locked {
+        text.push_str(" \u{00b7} Alpha locked");
+    }
+    text
 }
 
 #[cfg(test)]

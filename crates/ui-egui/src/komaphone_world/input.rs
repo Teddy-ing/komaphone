@@ -10,6 +10,7 @@ use scene::coordinates;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static WORLD_BRUSH_RESIZE_KEY: AtomicU64 = AtomicU64::new(0);
+pub(super) const ALPHA_LOCK_ERASER_TOAST: &str = "Alpha lock is on — unlock transparent pixels to erase";
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +58,7 @@ fn begin_world_draft(
     shift_chain: bool,
 ) -> Result<Draft, String> {
     let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
+    let lock_alpha = super::layer_meta(app, layer).is_some_and(|l| l.lock_alpha);
     sync_world_tool(app);
     let tool = active_world_tool(app);
     let mut brush = app.session.tools.brush.clone();
@@ -86,6 +88,10 @@ fn begin_world_draft(
                 brush.mode = photocraft_color::BlendMode::Normal;
             }
         }
+    }
+    if lock_alpha && brush.erase {
+        app.ui.world.cursor_toast = Some((ALPHA_LOCK_ERASER_TOAST.into(), egui::pos2(screen[0] as f32, screen[1] as f32), web_time::Instant::now()));
+        return Err(ALPHA_LOCK_ERASER_TOAST.into());
     }
     let id = photocraft_engine::worlds::new_stroke_id().map_err(|e| e.to_string())?;
     brush.seed = stroke_seed(id);
@@ -138,6 +144,7 @@ fn begin_world_draft(
         account,
         id,
         layer,
+        preserve_alpha: lock_alpha,
         stroke: draft_stroke,
         brush: Some(stroke_brush),
         preview_brush: Some(preview_brush),
@@ -453,10 +460,12 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
             {
                 let canvas = active.info.canvas;
                 let patch = shared.patch.clone();
+                let skip_overlay =
+                    active.display.layers.get(usize::from(patch.layer)).is_some_and(|l| !l.blend_mode.is_normal() || l.lock_alpha) || patch.preserve_alpha;
                 for (hash, _, role) in patch.typed_assets() {
                     if let Some(bytes) = app.session.world_cached_patch_blob(canvas, hash) {
                         app.world_render.register_patch_asset_png(hash, patch.pixel_w, patch.pixel_h, role, &bytes);
-                        if role == scene::shared::PatchAssetRole::Gray8 {
+                        if role == scene::shared::PatchAssetRole::Gray8 && !skip_overlay {
                             app.world_render.record_live_fill_overlay(canvas, &patch, &bytes);
                         }
                     }
@@ -466,7 +475,7 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
             let _ = val;
         }
         Err(error) => {
-            if error.contains("Area isn't closed on screen") {
+            if error.contains("Area isn't closed on screen") || error.contains("Transparent pixels are locked") {
                 app.ui.world.cursor_toast = Some((error.clone(), cursor_pos, web_time::Instant::now()));
             }
             app.ui.world.message = Some(error);
@@ -502,6 +511,7 @@ fn begin_line_draft(
     modifiers: egui::Modifiers,
 ) -> Result<LineDraft, String> {
     let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
+    let preserve_alpha = super::layer_meta(app, layer).is_some_and(|l| l.lock_alpha);
     sync_world_tool(app);
     let mut options = app.ui.world.line;
     options.sanitize();
@@ -532,6 +542,7 @@ fn begin_line_draft(
         canvas: current.camera.canvas,
         id,
         layer,
+        preserve_alpha,
         viewport: current.clone(),
         anchor,
         start_screen: screen,
@@ -640,10 +651,12 @@ fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point
             erase: false,
             warning: None,
         };
+        let preserve_alpha = draft.preserve_alpha || super::layer_meta(app, draft.layer).is_some_and(|l| l.lock_alpha);
         app.ui.world.draft = Some(Box::new(Draft {
             account: draft.account,
             id: draft.id,
             layer: draft.layer,
+            preserve_alpha,
             stroke,
             brush: stroke_brush,
             preview_brush,
@@ -668,6 +681,10 @@ fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point
             return;
         }
     };
+    let mut draft = draft;
+    if super::layer_meta(app, draft.layer).is_some_and(|l| l.lock_alpha) {
+        draft.preserve_alpha = true;
+    }
     let (patch, blobs) = match build_line_patch(&draft, patch_id, pixels_per_point) {
         Ok(built) => built,
         Err(error) => {
@@ -706,6 +723,7 @@ fn begin_shape_draft(
     modifiers: egui::Modifiers,
 ) -> Result<ShapeDraft, String> {
     let layer = active_layer_edit_error(app).map_err(str::to_owned)?;
+    let preserve_alpha = super::layer_meta(app, layer).is_some_and(|l| l.lock_alpha);
     sync_world_tool(app);
     let mut options = app.ui.world.shape;
     options.sanitize();
@@ -736,6 +754,7 @@ fn begin_shape_draft(
         account,
         canvas: current.camera.canvas,
         layer,
+        preserve_alpha,
         kind,
         viewport: current.clone(),
         start_screen: screen,
@@ -774,6 +793,10 @@ fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_poi
             return;
         }
     };
+    let mut draft = draft;
+    if super::layer_meta(app, draft.layer).is_some_and(|l| l.lock_alpha) {
+        draft.preserve_alpha = true;
+    }
     let (patch, blobs) = match build_shape_patch(&draft, patch_id, pixels_per_point) {
         Ok(built) => built,
         Err(error) => {
@@ -782,9 +805,14 @@ fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_poi
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    for (hash, bytes) in &blobs {
-        app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
-        app.world_render.record_live_fill_overlay(draft.canvas, &patch, bytes);
+    {
+        let skip_overlay = super::layer_meta(app, draft.layer).is_some_and(|l| !l.blend_mode.is_normal() || l.lock_alpha) || patch.preserve_alpha;
+        for (hash, bytes) in &blobs {
+            app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
+            if !skip_overlay {
+                app.world_render.record_live_fill_overlay(draft.canvas, &patch, bytes);
+            }
+        }
     }
     match app.session.world_commit_trusted_patch(draft.canvas, patch, blobs) {
         Ok(()) => {
@@ -873,9 +901,15 @@ fn handle_canvas_press(
             Ok(draft) => {
                 app.ui.world.draft = Some(Box::new(draft));
                 app.ui.world.message = None;
+                app.ui.world.cursor_toast = None;
                 moved_draft = true;
             }
-            Err(error) => app.ui.world.message = Some(error),
+            Err(error) => {
+                if error == ALPHA_LOCK_ERASER_TOAST {
+                    app.ui.world.cursor_toast = Some((error.clone(), pos, web_time::Instant::now()));
+                }
+                app.ui.world.message = Some(error);
+            }
         }
     }
     if app.session.worlds.tour_playback.is_some() {
@@ -1290,6 +1324,7 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
         "color": stroke.color,
         "erase": stroke.erase,
         "layer": draft.layer,
+        "preserve_alpha": draft.preserve_alpha,
     });
     if let Some(brush) = &draft.brush {
         payload["brush"] = json!(brush);
@@ -1346,7 +1381,7 @@ fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport)
             brush: draft.preview_brush.clone(),
             samples: preview_samples,
             layer: draft.layer,
-            preserve_alpha: false,
+            preserve_alpha: draft.preserve_alpha,
         });
     } else if let Some(ld) = app.ui.world.line_draft.as_deref()
         && ld.options.uses_stroke()
@@ -1372,9 +1407,11 @@ fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport)
                 brush,
                 samples: None,
                 layer: ld.layer,
-                preserve_alpha: false,
+                preserve_alpha: ld.preserve_alpha,
             });
         }
     }
-    let _ = app.run("komaphone.world.presence", json!({"camera":view.camera,"preview":preview,"cursor":cursor,"stroke":style}));
+    let active_layer = app.session.worlds.active.as_ref().map_or(0, |a| a.viewer.active_layer);
+    let _ = app
+        .run("komaphone.world.presence", json!({"camera": view.camera, "preview": preview, "cursor": cursor, "stroke": style, "active_layer": active_layer}));
 }

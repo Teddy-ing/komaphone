@@ -466,6 +466,7 @@ struct Draft {
     account: photocraft_engine::worlds::Account,
     id: StrokeId,
     layer: u8,
+    preserve_alpha: bool,
     stroke: DraftStroke,
     brush: Option<Box<scene::brush::StrokeBrush>>,
     preview_brush: Option<Box<scene::brush::StrokeBrush>>,
@@ -1267,6 +1268,10 @@ fn advance_review_playback(app: &mut PhotocraftApp, ui: &egui::Ui, ms: u64) {
         }
     }
 }
+pub(super) fn layer_meta(app: &PhotocraftApp, layer: u8) -> Option<&scene::shared::WorldLayer> {
+    app.session.worlds.active.as_ref()?.display.layers.get(usize::from(layer))
+}
+
 pub(super) fn active_layer_edit_error(app: &PhotocraftApp) -> Result<u8, &'static str> {
     let Some(active) = app.session.worlds.active.as_ref() else {
         return Err("Open a shared canvas first");
