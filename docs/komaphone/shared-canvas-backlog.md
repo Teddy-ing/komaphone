@@ -1,6 +1,6 @@
 # Komaphone Shared Canvas — Plain-English Roadmap & Tracked Backlog
 
-*Last updated: 2026-12-21 (Phase 0 & Phase 1 implemented locally on `main`, pending coordinated GCP + Client rollout)*
+*Last updated: 2026-12-21 (post-v0.25.0 / Windows Candidate 20)*
 
 This document is the single living tracker for deferred playtest findings, owner product decisions, and upcoming Shared Canvas milestones. Instead of abandoning deferred items in old audit reports or piling more fragile fallback band-aids onto the flattened CPU tile cache, every future `/run-videos` audit logs new evidence against these entries so recurring pain rises to the top cleanly.
 
@@ -28,17 +28,17 @@ No permanent dual-renderer rollback switch is planned — each phase ships as a 
 
 | ID | Status | Owner Decision / Plan | Playtest Sightings |
 |---|---|---|---|
-| **UDB-11** | **Implemented (local on `main`, pending coordinated GCP + Client rollout)** | Moved the Brush Presets search box + category filter to the **top** of the panel, eliminated dangling top-scroll captions/sliver hits, and kept **4 compact columns** with start-of-name labels (`5a1bfdbc7`, `8997f6584`). | Audit #3 (`2026-12-19`, `57:56–58:39`, 25 s Grass hunt) |
-| **TBF-03-SKIP** | **Implemented — Option B (local on `main`, pending coordinated GCP + Client rollout)** | Preserved all 11 per-preset override fields (`Blend Mode`, `Opacity`, `Behind`, etc.) across preset switches, added a **visible on-tile `Mod` badge**, and added a visible **Reset** action synced cleanly across tools (`5a1bfdbc7`, `8997f6584`). | Audit #3 (`2026-12-19`, `06:48–06:55`, `57:56–58:39`) |
+| **UDB-11** | **Shipped (`v0.25.0` / Candidate 20)** | Moved the Brush Presets search box + category filter to the **top** of the panel, eliminated dangling top-scroll captions/sliver hits, and kept **4 compact columns** with start-of-name labels (`5a1bfdbc7`, `8997f6584`). | Audit #3 (`2026-12-19`, `57:56–58:39`, 25 s Grass hunt) |
+| **TBF-03-SKIP** | **Shipped (`v0.25.0` / Candidate 20 — Option B)** | Preserved all 11 per-preset override fields (`Blend Mode`, `Opacity`, `Behind`, etc.) across preset switches, added a **visible on-tile `Mod` badge**, and added a visible **Reset** action synced cleanly across tools (`5a1bfdbc7`, `8997f6584`). | Audit #3 (`2026-12-19`, `06:48–06:55`, `57:56–58:39`) |
 
 ### B. Multiplayer, Sync & Layer Features (Phase 1 — Server + Client)
 
 | ID | Status | Scope & Plain-English Goal | Playtest Sightings |
 |---|---|---|---|
-| **S-04a** | **Implemented (local on `main`, pending coordinated GCP + Client rollout)** | **Batched fast uploads (`Action::AppendBatch`, world wire v8):** Uploads queued strokes/undos in batches (up to `64` ops / `1 MiB`) with atomic server batch commit and single-op fallback quarantine so 50 rapid Undos upload in one round-trip (`5e96b13ef`, `3a5274d85`). | Audit #3 (`2026-12-19`, `00:40–00:45`, `31:51–32:04`, `51:00–54:00`) |
-| **S-03b** | **Implemented (local on `main`, pending coordinated GCP + Client rollout)** | **Idle peer active-layer dot (`wire::Peer::active_layer`, world wire v8):** Broadcasts each collaborator's selected layer over WS/HTTP presence between strokes and renders solid (drawing), crisp hollow (idle-active), and dimmed hollow (away) layer dots across themes (`5e96b13ef`, `3a5274d85`, `e55cc55b6`). | Audit #3 (`2026-12-19`, `05:46–05:57`, `20:51`, `22:06–22:13`) |
-| **TBF-04** | **Implemented (local on `main`, pending coordinated GCP + Client rollout)** | **Per-layer Blend Modes (`WorldLayer::blend_mode`, 16 modes) & Lock Transparent Pixels (`lock_alpha` / `preserve_alpha`):** Zero-artifact W3C premul compositing, 3-band `DynamicSplitCache` isolation, `HIC-12` engine/server/Paint Bucket alpha-lock enforcement, live preview clipping, grouped 16-mode Blend ComboBox, and Alpha Lock chip/badges (`5e96b13ef`, `3a5274d85`, `e55cc55b6`, `5ca1cc060`, `2253b05e0`). | Audit #3 (`2026-12-19`, `16:36–17:33`) |
-| **S-04b** | **Implemented (local on `main`, pending coordinated GCP + Client rollout)** | **Incremental peer-interleaved sync re-indexing:** Fallible read-only pre-pass `WorldSceneIndex::reconcile_diverged` (`HIC-14`) + prefix-guarded `is_live_undo_or_hide` re-index peer-interleaved optimistic revision shifts without full local renderer rebuilds (`5ca1cc060`). | Audit #3 (`2026-12-19`, `04:21`, `13:33`, `49:13`) |
+| **S-04a** | **Shipped (`v0.25.0` / Candidate 20)** | **Batched fast uploads (`Action::AppendBatch`, world wire v8):** Uploads queued strokes/undos in batches (up to `64` ops / `1 MiB`) with atomic server batch commit and single-op fallback quarantine so 50 rapid Undos upload in one round-trip (`5e96b13ef`, `3a5274d85`). | Audit #3 (`2026-12-19`, `00:40–00:45`, `31:51–32:04`, `51:00–54:00`) |
+| **S-03b** | **Shipped (`v0.25.0` / Candidate 20)** | **Idle peer active-layer dot (`wire::Peer::active_layer`, world wire v8):** Broadcasts each collaborator's selected layer over WS/HTTP presence between strokes and renders solid (drawing), crisp hollow (idle-active), and dimmed hollow (away) layer dots across themes (`5e96b13ef`, `3a5274d85`, `e55cc55b6`). | Audit #3 (`2026-12-19`, `05:46–05:57`, `20:51`, `22:06–22:13`) |
+| **TBF-04** | **Shipped (`v0.25.0` / Candidate 20)** | **Per-layer Blend Modes (`WorldLayer::blend_mode`, 16 modes) & Lock Transparent Pixels (`lock_alpha` / `preserve_alpha`):** Zero-artifact W3C premul compositing, 3-band `DynamicSplitCache` isolation, `HIC-12` engine/server/Paint Bucket alpha-lock enforcement, live preview clipping, grouped 16-mode Blend ComboBox, and Alpha Lock chip/badges (`5e96b13ef`, `3a5274d85`, `e55cc55b6`, `5ca1cc060`, `2253b05e0`). | Audit #3 (`2026-12-19`, `16:36–17:33`) |
+| **S-04b** | **Shipped (`v0.25.0` / Candidate 20)** | **Incremental peer-interleaved sync re-indexing:** Fallible read-only pre-pass `WorldSceneIndex::reconcile_diverged` (`HIC-14`) + prefix-guarded `is_live_undo_or_hide` re-index peer-interleaved optimistic revision shifts without full local renderer rebuilds (`5ca1cc060`). | Audit #3 (`2026-12-19`, `04:21`, `13:33`, `49:13`) |
 
 ### C. Shared Canvas Graphics & GPU Progression (Phases 2–5 — Client-Only)
 
