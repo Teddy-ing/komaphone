@@ -3,7 +3,8 @@ use std::sync::Arc;
 use photocraft_engine::world_media::WorldRenderer;
 use photocraft_engine::world_tiles::compose::{DecodedPatchAsset, GrayFrame, RgbaFrame, TileComposeParams, compose_world_tile};
 use photocraft_engine::world_tiles::index::MAX_DIVERGED_EVENT_WALK;
-use photocraft_engine::world_tiles::{SceneObject, WorldSceneIndex};
+use photocraft_engine::world_tiles::{LayerTileKey, SceneDirtyDelta, SceneObject, WorldSceneIndex};
+use photocraft_scene::LAYER_COUNT;
 use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
 use photocraft_scene::shared::{
     AcceptedOp, DeviceId, Edit, LayerBlendMode, MediaId, OpId, PatchAssetRole, PatchId, PatchKind, RasterPatch, SourceId, WorldOp, WorldState,
@@ -106,7 +107,9 @@ fn assert_index_equivalent(
     let fresh = WorldSceneIndex::new(target).unwrap();
     assert_eq!(reconciled.world(), fresh.world(), "WorldState must match target exactly");
     assert_eq!(reconciled.indexed_references(), fresh.indexed_references(), "indexed_references count must match fresh build");
-    assert_eq!(reconciled.layers_fingerprint(0), fresh.layers_fingerprint(0));
+    assert_eq!(reconciled.world().layers, fresh.world().layers);
+    assert_eq!(reconciled.world().layer_order, fresh.world().layer_order);
+    assert_eq!(reconciled.populated_layer_mask(), fresh.populated_layer_mask());
 
     for &id in target.strokes.keys() {
         let a = reconciled.entry(SceneObject::Stroke(id)).unwrap();
@@ -133,7 +136,15 @@ fn assert_index_equivalent(
         db.sort_unstable();
         assert_eq!(da, db, "direct query mismatch on {tile:?}");
         assert_eq!(qa.summaries.len(), qb.summaries.len(), "summary count mismatch on {tile:?}");
-        assert_eq!(reconciled.tile_content_hash(tile, &qa), fresh.tile_content_hash(tile, &qb), "tile_content_hash mismatch on {tile:?}");
+        for layer in 0..LAYER_COUNT as u8 {
+            let lqa = reconciled.query_tile_layer(tile, layer);
+            let lqb = fresh.query_tile_layer(tile, layer);
+            assert_eq!(
+                reconciled.layer_tile_content_hash(LayerTileKey::new(tile, layer), &lqa),
+                fresh.layer_tile_content_hash(LayerTileKey::new(tile, layer), &lqb),
+                "layer_tile_content_hash mismatch on {tile:?} layer {layer}"
+            );
+        }
 
         let render = |idx: &WorldSceneIndex, resolve: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>| {
             compose_world_tile(
@@ -151,7 +162,6 @@ fn assert_index_equivalent(
                     allow_parallel_brush: false,
                     cancel: None,
                 },
-                None,
                 resolve,
             )
             .unwrap()
@@ -236,8 +246,12 @@ fn reconcile_diverged_peer_interleaved_shifts_undo_hide_and_multi_object_updates
     }
 
     let mut idx = WorldSceneIndex::new(&old).unwrap();
-    let result = idx.reconcile_diverged(&target).unwrap();
-    let dirty_rects = result.expect("bounded diverged history must reconcile incrementally").expect("<= 256 rects and no layer diffs must stay targeted");
+    let delta: SceneDirtyDelta = idx.reconcile_diverged(&target).unwrap().expect("bounded diverged history must reconcile incrementally");
+    assert_eq!(delta.full_layers, 0, "<= 256 rects per layer must stay targeted");
+    for untouched_layer in 1..LAYER_COUNT as u8 {
+        assert!(!delta.affects_layer(untouched_layer), "untouched layer {untouched_layer} must not be dirtied");
+    }
+    let dirty_rects = delta.layer_rects(0).expect("layer 0 must stay targeted");
 
     // Verify dirty_rects contains every changed object rect, is deduplicated, and excludes unrelated far stroke!
     assert!(dirty_rects.iter().any(|r| r.intersects(&peer_s0_rect)));
@@ -268,7 +282,8 @@ fn reconcile_diverged_layer_metadata_diff_and_walk_limit_and_256_rect_fallbacks(
     append(&mut base, 1, 0, Edit::AddStroke { stroke: stroke_at(1, 0, 0, 0, [20.0, 20.0], 20.0, [0.8, 0.2, 0.2, 1.0]) });
     append(&mut base, 2, 0, Edit::AddStroke { stroke: stroke_at(2, 0, 0, 1, [20.0, 20.0], 20.0, [0.2, 0.2, 0.8, 1.0]) });
 
-    // 1. Layer metadata diff (blend_mode / opacity / reorder) in diverged tail -> `Ok(Some(None))` (in-place + full invalidation).
+    // 1. Layer metadata diff (blend_mode / opacity / reorder) in diverged tail -> in-place with ZERO
+    //    tile invalidation for the metadata-only layer (only the shifted stroke on Layer 0 is dirtied!).
     let mut old = base.clone();
     let local_op = append(&mut old, 10, 1, Edit::AddStroke { stroke: stroke_at(10, 1, 0, 0, [60.0, 60.0], 10.0, [0.0, 0.0, 0.0, 1.0]) });
     let mut target_layer = base.clone();
@@ -291,13 +306,24 @@ fn reconcile_diverged_layer_metadata_diff_and_walk_limit_and_256_rect_fallbacks(
     target_layer.apply(&AcceptedOp { revision: target_layer.revision + 1, op: local_op }).unwrap();
 
     let mut idx = WorldSceneIndex::new(&old).unwrap();
-    let layer_res = idx.reconcile_diverged(&target_layer).unwrap();
-    assert_eq!(layer_res, Some(None), "layer metadata diff must reconcile in-place with full invalidation None");
+    let layer_delta = idx.reconcile_diverged(&target_layer).unwrap().expect("layer metadata diff must reconcile in-place");
+    assert_eq!(layer_delta.full_layers, 0, "UpdateLayer must not trigger full_layers invalidation");
+    assert!(!layer_delta.affects_layer(1), "UpdateLayer on layer 1 must emit zero tile invalidations for layer 1");
+    assert!(layer_delta.affects_layer(0), "shifted stroke on layer 0 must still dirty layer 0");
     let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
     let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
     assert_index_equivalent(&idx, &target_layer, &[TileKey::new(lod, 0, 0).unwrap()], None, &mut |_| Ok(None));
 
-    // 2. > 256 distinct dirty rects (still <= MAX_DIVERGED_EVENT_WALK) -> `Ok(Some(None))` and exact equivalence!
+    // Pure metadata-only divergence (no stroke/media/patch changes) must return an empty SceneDirtyDelta.
+    let mut meta_target = base.clone();
+    let lr = meta_target.layers_revision;
+    append(&mut meta_target, 12, 2, Edit::ReorderLayers { order: [1, 0, 2, 3, 4, 5, 6, 7], expected_revision: lr });
+    let mut idx_meta = WorldSceneIndex::new(&base).unwrap();
+    let meta_delta = idx_meta.reconcile_diverged(&meta_target).unwrap().expect("reorder must reconcile in-place");
+    assert!(meta_delta.is_empty(), "pure ReorderLayers divergence must emit an empty SceneDirtyDelta");
+    assert_index_equivalent(&idx_meta, &meta_target, &[TileKey::new(lod, 0, 0).unwrap()], None, &mut |_| Ok(None));
+
+    // 2. > 256 distinct dirty rects on layer 0 (still <= MAX_DIVERGED_EVENT_WALK) -> promotes ONLY layer 0 into full_layers!
     let mut target_270 = base.clone();
     for i in 0..270u128 {
         append(
@@ -308,8 +334,9 @@ fn reconcile_diverged_layer_metadata_diff_and_walk_limit_and_256_rect_fallbacks(
         );
     }
     let mut idx_270 = WorldSceneIndex::new(&old).unwrap();
-    let res_270 = idx_270.reconcile_diverged(&target_270).unwrap();
-    assert_eq!(res_270, Some(None), ">256 distinct dirty rects must coalesce to Ok(Some(None))");
+    let delta_270 = idx_270.reconcile_diverged(&target_270).unwrap().expect(">256 rects must reconcile in-place");
+    assert_eq!(delta_270.full_layers, 1u8 << 0, ">256 distinct dirty rects on layer 0 must promote ONLY layer 0 into full_layers");
+    assert!(!delta_270.affects_layer(1), "layer 0 overflow must not cross-contaminate layer 1");
     assert_index_equivalent(&idx_270, &target_270, &[TileKey::new(lod, 0, 0).unwrap()], None, &mut |_| Ok(None));
 
     // 3. > MAX_DIVERGED_EVENT_WALK (1024) -> `Ok(None)` fallback without mutating index or cloning WorldRenderer!

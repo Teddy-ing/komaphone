@@ -24,12 +24,13 @@ use photocraft_engine::world_brush::{LiveTileBrush, to_stroke_brush};
 use photocraft_engine::world_flood_fill::{build_fill_patch, encode_gray8_png, encode_rgba8_png};
 use photocraft_engine::world_media::{WorldRenderer, export_tour_gif, export_tour_sequence, export_view_png, render_view, rgba8};
 use photocraft_engine::world_tiles::{
-    DecodedPatchAsset, DynamicSplitCache, ScopeKey, TileBudget, TileComposeParams, WorldSceneIndex, WorldTileManager, compose_world_tile,
-    decode_patch_asset_png,
+    DecodedPatchAsset, LayerTileKey, ScopeKey, TileBudget, TileComposeParams, WorldSceneIndex, WorldTileManager, compose_world_tile, decode_patch_asset_png,
+    flatten_layer_tiles_cpu,
 };
 use photocraft_engine::worlds::{Account, Canvas, Viewer};
 use photocraft_engine::{EngineError, Session};
 use photocraft_paint::{BrushSettings, SmudgeMode, SmudgeSettings, StrokePoint, presets};
+use photocraft_scene::LAYER_COUNT;
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::patch::{PatchAssetRole, PatchKind, RasterPatch};
 use photocraft_scene::shared::tours::{ExportSettings, FrozenTour};
@@ -38,6 +39,23 @@ use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey
 use photocraft_scene::world_protocol::CanvasSummary;
 use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, Viewport, coordinates};
 use serde_json::json;
+
+fn flatten_world_layers(world: &WorldState, tile: TileKey, hidden_layers: u8, layer_bufs: &[Option<&[u8]>; LAYER_COUNT]) -> Vec<u8> {
+    let mut stack = Vec::new();
+    for &l in &world.layer_order {
+        if (hidden_layers & (1u8 << l)) != 0 {
+            continue;
+        }
+        let meta = &world.layers[usize::from(l)];
+        if meta.opacity <= 0.0 {
+            continue;
+        }
+        if let Some(px) = layer_bufs[usize::from(l)] {
+            stack.push((meta.blend_mode, meta.opacity, px));
+        }
+    }
+    flatten_layer_tiles_cpu(tile, &stack, false)
+}
 
 fn hex(n: u128) -> String {
     format!("{n:032x}")
@@ -300,11 +318,20 @@ fn probe_2c_personal_hide_zero_op_canonical_invariance_and_author_local_undo_red
         let role = if *hash == blend_rgba_h { PatchAssetRole::Rgba8 } else { PatchAssetRole::Gray8 };
         mgr.register_patch_png(*hash, 16, 16, role, bytes).unwrap();
     }
+    let c0 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut |_| Ok(None)).unwrap();
+    let c1 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 1), 0, &mut |_| Ok(None)).unwrap();
+    let c2 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 2), 0, &mut |_| Ok(None)).unwrap();
+    let bakes_before = mgr.stats().static_tiles_baked_total;
     mgr.set_hidden_layers(active.viewer.hidden_layers);
-    let tile_hidden = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+    let mut slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    slices[0] = c0.rgba8.as_deref().map(Vec::as_slice);
+    slices[1] = c1.rgba8.as_deref().map(Vec::as_slice);
+    slices[2] = c2.rgba8.as_deref().map(Vec::as_slice);
+    let tile_hidden = flatten_world_layers(&world, tile, mgr.hidden_layers(), &slices);
     mgr.set_hidden_layers(0);
-    let tile_all = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
-    assert_ne!(tile_hidden.rgba8, tile_all.rgba8, "personal hidden_layers must visually hide layers in local tiles");
+    let tile_all = flatten_world_layers(&world, tile, mgr.hidden_layers(), &slices);
+    assert_eq!(mgr.stats().static_tiles_baked_total, bakes_before, "toggling hidden_layers must trigger zero re-bakes");
+    assert_ne!(tile_hidden, tile_all, "personal hidden_layers must visually hide layers in local tiles");
 
     // 3. Canonical PNG export, Tour PNG sequence, Tour GIF, and Thumbnail with layers locally hidden MUST BE BIT-IDENTICAL!
     let png_hid = tmp.path().join("hid.png");
@@ -547,7 +574,6 @@ fn probe_3a_four_way_tile_seam_bit_identical_for_blend_and_fill_patches() {
                     allow_parallel_brush: false,
                     cancel: None,
                 },
-                None,
                 &mut |_| Ok(None),
             )
             .unwrap();
@@ -957,7 +983,6 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -968,45 +993,29 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
     }
     let (static_p50, static_p95, static_max) = stats(static_ms);
 
-    // 2. Warm live drawing on Layer 0 underneath Layers 1–7 using Below/Above `DynamicSplitCache`!
-    let mut split_cache = DynamicSplitCache::new(32 * 1024 * 1024);
+    // 2. Warm per-layer live drawing on Layer 0 underneath populated Layers 1–7 via WorldTileManager!
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://probe4.invalid", owner(1).as_str(), dev(1).as_str(), canvas, None), Arc::clone(&index));
+    for (hash, decoded) in &decoded_assets {
+        match decoded {
+            DecodedPatchAsset::Rgba(frame) => mgr.register_decoded_patch_frames(*hash, Arc::clone(frame), None, None),
+            DecodedPatchAsset::Gray(frame) => {
+                mgr.register_decoded_patch_frames(
+                    *hash,
+                    Arc::new(photocraft_engine::world_tiles::RgbaFrame { width: 1, height: 1, rgba: vec![0; 4] }),
+                    Some(*hash),
+                    Some(Arc::clone(frame)),
+                );
+            }
+        }
+    }
+    let l0_static = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut |_| Ok(None)).unwrap();
+    assert_eq!(l0_static.pending_assets, 0);
+
     let mut live_pts = vec![[30.0, 60.0]];
     let mut live_stroke = brush_stroke(canvas, 9_900, 1, 0, [0.05, 0.05, 0.05, 1.0], 0.9, false, BlendMode::Normal, live_pts.clone(), 20.0);
     let mut live_brush = LiveTileBrush::new(&live_stroke, lod).unwrap();
     live_brush.prepare_tiles(&[tile]).unwrap();
-
-    // Warm the Above-L0 and Layer-0 prefix split bands once.
-    {
-        let preview = SharedStroke {
-            stroke: live_stroke.clone(),
-            device: dev(1),
-            provenance: None,
-            visible: true,
-            created_revision: world.revision + 1,
-            changed_revision: world.revision + 1,
-        };
-        let (_, raster) = live_brush.get_prepared_tile(tile).unwrap();
-        let warm_res = compose_world_tile(
-            &TileComposeParams {
-                index: &index,
-                tile,
-                scope_gen: 1,
-                validated_seq: world.revision,
-                elapsed_ms: 0,
-                hidden_layers: 0,
-                previews: std::slice::from_ref(&preview),
-                live_brush: Some((live_stroke.id, raster)),
-                live_blend: None,
-                patch_assets: Some(&patch_resolver),
-                allow_parallel_brush: false,
-                cancel: None,
-            },
-            Some(&mut split_cache),
-            &mut |_| Ok(None),
-        )
-        .unwrap();
-        assert!(warm_res.pending_assets.is_empty());
-    }
 
     let mut draw_ms = Vec::with_capacity(30);
     for step in 1..=30_usize {
@@ -1026,32 +1035,23 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
         live_brush.sync_points(&live_stroke.points, live_stroke.samples.as_deref()).unwrap();
         live_brush.prepare_tiles(&[tile]).unwrap();
         let (_, raster) = live_brush.get_prepared_tile(tile).unwrap();
-        let res = compose_world_tile(
-            &TileComposeParams {
-                index: &index,
-                tile,
-                scope_gen: 1,
-                validated_seq: world.revision,
-                elapsed_ms: 0,
-                hidden_layers: 0,
-                previews: std::slice::from_ref(&preview),
-                live_brush: Some((live_stroke.id, raster)),
-                live_blend: None,
-                patch_assets: Some(&patch_resolver),
-                allow_parallel_brush: false,
-                cancel: None,
-            },
-            Some(&mut split_cache),
-            &mut |_| Ok(None),
-        )
-        .unwrap();
+        let res = mgr
+            .render_live_layer_tiles_nonblocking(
+                0,
+                &[(tile, 0, false, Some((live_stroke.id, raster)))],
+                live_stroke.id,
+                0,
+                std::slice::from_ref(&preview),
+                &mut |_| Ok(None),
+            )
+            .unwrap();
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(res.pending_assets.is_empty());
+        assert_eq!(res.len(), 1);
         draw_ms.push(dt);
     }
     let (draw_p50, draw_p95, draw_max) = stats(draw_ms);
 
-    // 3. Warm live blending on Layer 0 underneath Layers 1–7 using Below/Above `DynamicSplitCache`!
+    // 3. Warm per-layer live blending on Layer 0 underneath populated Layers 1–7!
     let mut renderer = WorldRenderer::new(&world).unwrap();
     let cap_l0 = renderer
         .render_capture_premul(&view, 0, 1u8 << 0, false, false, &mut |frame| {
@@ -1074,59 +1074,20 @@ fn probe_4_release_8_layer_compositing_and_live_draw_blend_benchmark() {
     .unwrap();
     blender.push_screen_points(&[StrokePoint::new(150.0, 160.0, 1.0)]);
 
-    // Warm the split bands once for live_blend on Layer 0.
-    let _ = compose_world_tile(
-        &TileComposeParams {
-            index: &index,
-            tile,
-            scope_gen: 1,
-            validated_seq: world.revision,
-            elapsed_ms: 0,
-            hidden_layers: 0,
-            previews: &[],
-            live_brush: None,
-            live_blend: Some(blender.live_preview()),
-            patch_assets: Some(&patch_resolver),
-            allow_parallel_brush: false,
-            cancel: None,
-        },
-        Some(&mut split_cache),
-        &mut |_| Ok(None),
-    )
-    .unwrap();
-
     let mut blend_ms = Vec::with_capacity(30);
     for step in 1..=30_usize {
         let pt = StrokePoint::new(150.0 + step as f64 * 2.5, 160.0 + ((step as f64 * 0.35).cos() * 10.0), 1.0);
         let t0 = Instant::now();
         blender.push_screen_points(&[pt]);
-        let res = compose_world_tile(
-            &TileComposeParams {
-                index: &index,
-                tile,
-                scope_gen: 1,
-                validated_seq: world.revision,
-                elapsed_ms: 0,
-                hidden_layers: 0,
-                previews: &[],
-                live_brush: None,
-                live_blend: Some(blender.live_preview()),
-                patch_assets: Some(&patch_resolver),
-                allow_parallel_brush: false,
-                cancel: None,
-            },
-            Some(&mut split_cache),
-            &mut |_| Ok(None),
-        )
-        .unwrap();
+        let res = mgr.render_live_blend_layer_tiles(&[tile], 0, &[], blender.live_preview(), &mut |_| Ok(None)).unwrap();
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(res.pending_assets.is_empty());
+        assert_eq!(res.len(), 1);
         blend_ms.push(dt);
     }
     let (blend_p50, blend_p95, blend_max) = stats(blend_ms);
 
     println!(
-        "Probe 4 8-Layer Benchmark ({} mode):\n  static 8-layer tile compose (20 runs): p50={static_p50:.3}ms p95={static_p95:.3}ms max={static_max:.3}ms\n  warm live draw L0 under L1-L7 (30 frames): p50={draw_p50:.3}ms p95={draw_p95:.3}ms max={draw_max:.3}ms\n  warm live blend L0 under L1-L7 (30 frames): p50={blend_p50:.3}ms p95={blend_p95:.3}ms max={blend_max:.3}ms",
+        "Probe 4 8-Layer Benchmark ({} mode):\n  static 8-layer tile compose (20 runs): p50={static_p50:.3}ms p95={static_p95:.3}ms max={static_max:.3}ms\n  per-layer live draw L0 under L1-L7 (30 frames): p50={draw_p50:.3}ms p95={draw_p95:.3}ms max={draw_max:.3}ms\n  per-layer live blend L0 under L1-L7 (30 frames): p50={blend_p50:.3}ms p95={blend_p95:.3}ms max={blend_max:.3}ms",
         if cfg!(debug_assertions) { "debug" } else { "release" }
     );
 

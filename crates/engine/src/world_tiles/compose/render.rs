@@ -1,31 +1,28 @@
-use super::super::index::{ChronologicalKey, SummaryEpoch, SummaryKey};
-use super::{CANCEL_STROKE_STRIDE, DecodedPatchAsset, LiveBlendPreview, PatchAssetResolver, PlanItem, RgbaFrame, SIDE, TILE_PIXELS, TileComposeParams, err};
+use super::super::index::{ChronologicalKey, SummaryEpoch, SummaryKey, WorldSceneIndex};
+use super::{CANCEL_STROKE_STRIDE, DecodedPatchAsset, LiveBlendPreview, PatchAssetResolver, PlanItem, RgbaFrame, SIDE, TILE_PIXELS, err};
 use crate::Result;
 use crate::world_brush::{MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, composite_brush_onto_layer, rasterize_world_stroke_in_tile, to_color_blend_mode};
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{LayerBlendMode, PatchAssetRole, PatchKind, RasterPatch, SharedMedia, SharedPatch};
-use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, pixel_ticks, tile_span};
+use photocraft_scene::shared::{LayerBlendMode, PatchAssetRole, PatchKind, RasterPatch, SharedMedia, SharedPatch, SharedStroke};
+use photocraft_scene::spatial::{TILE_APRON, TILE_PHYSICAL, TileKey, pixel_ticks, tile_span};
 use photocraft_scene::{Double, Srgba, Stroke, StrokeId, coordinates};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[inline]
-pub(super) fn dither_noise(wx: i128, wy: i128, lod: u8) -> f32 {
-    const DITHER_SALT: u64 = 0x0000_6469_7468_6572;
-    let mut h = (wx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= (wy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= ((wx >> 64) as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= ((wy >> 64) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    h ^= u64::from(lod).wrapping_mul(0x517C_C1B7_2722_0A95) ^ DITHER_SALT;
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    ((h >> 40) as f32) * (1.0 / 16_777_216.0)
+pub(super) struct ItemRunCtx<'a> {
+    pub(super) index: &'a WorldSceneIndex,
+    pub(super) tile: TileKey,
+    pub(super) elapsed_ms: u64,
+    pub(super) previews: &'a [SharedStroke],
+    pub(super) live_brush: Option<(StrokeId, &'a RasterizedBrushStroke)>,
+    pub(super) patch_assets: Option<&'a PatchAssetResolver<'a>>,
+    pub(super) allow_parallel_brush: bool,
+    pub(super) cancel: Option<&'a AtomicBool>,
 }
 
 #[inline]
-fn tile_origin_ticks(tile: TileKey) -> (i128, i128, i128) {
+pub(super) fn tile_origin_ticks(tile: TileKey) -> (i128, i128, i128) {
     let pt = pixel_ticks(tile.lod);
     let span = tile_span(tile.lod);
     let apron = pt.saturating_mul(i128::from(TILE_APRON));
@@ -33,8 +30,9 @@ fn tile_origin_ticks(tile: TileKey) -> (i128, i128, i128) {
     let oy = tile.ty.saturating_mul(span).saturating_sub(apron);
     (ox, oy, pt)
 }
+
 pub(super) fn run_plan_items(
-    params: &TileComposeParams<'_>,
+    ctx: &ItemRunCtx<'_>,
     items: &[(ChronologicalKey, PlanItem)],
     layer: &mut [[f32; 4]],
     pending_assets: &mut BTreeSet<AssetHash>,
@@ -43,61 +41,61 @@ pub(super) fn run_plan_items(
     resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
 ) -> Result<bool> {
     for (step, (_, item)) in items.iter().enumerate() {
-        if (step % CANCEL_STROKE_STRIDE) == 0 && params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if (step % CANCEL_STROKE_STRIDE) == 0 && ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(false);
         }
         match item {
             PlanItem::DirectStroke(id) => {
-                if let Some(shared) = params.index.world().strokes.get(id) {
+                if let Some(shared) = ctx.index.world().strokes.get(id) {
                     composite_stroke_in_tile(
                         &shared.stroke,
-                        params.tile,
-                        params.live_brush,
-                        params.allow_parallel_brush,
-                        params.cancel,
+                        ctx.tile,
+                        ctx.live_brush,
+                        ctx.allow_parallel_brush,
+                        ctx.cancel,
                         brush_work,
                         layer,
                         rendered_objects,
                     )?;
-                    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Ok(false);
                     }
                 }
             }
             PlanItem::PreviewStroke(pidx) => {
-                if let Some(shared) = params.previews.get(*pidx) {
+                if let Some(shared) = ctx.previews.get(*pidx) {
                     composite_stroke_in_tile(
                         &shared.stroke,
-                        params.tile,
-                        params.live_brush,
-                        params.allow_parallel_brush,
-                        params.cancel,
+                        ctx.tile,
+                        ctx.live_brush,
+                        ctx.allow_parallel_brush,
+                        ctx.cancel,
                         brush_work,
                         layer,
                         rendered_objects,
                     )?;
-                    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Ok(false);
                     }
                 }
             }
             PlanItem::DirectMedia(id) => {
-                if let Some(shared) = params.index.world().media.get(id) {
-                    composite_media_in_tile(shared, params.tile, params.elapsed_ms, pending_assets, resolve_media, layer, rendered_objects)?;
+                if let Some(shared) = ctx.index.world().media.get(id) {
+                    composite_media_in_tile(shared, ctx.tile, ctx.elapsed_ms, pending_assets, resolve_media, layer, rendered_objects)?;
                 }
             }
             PlanItem::DirectPatch(id) => {
-                if let Some(shared) = params.index.world().patches.get(id) {
-                    composite_patch_in_tile(shared, params.tile, params.patch_assets, pending_assets, layer, rendered_objects)?;
+                if let Some(shared) = ctx.index.world().patches.get(id) {
+                    composite_patch_in_tile(shared, ctx.tile, ctx.patch_assets, pending_assets, layer, rendered_objects)?;
                 }
             }
             PlanItem::Summary(skey, epoch) => {
-                composite_summary_in_tile(*skey, epoch, params.tile, layer);
+                composite_summary_in_tile(*skey, epoch, ctx.tile, layer);
                 *rendered_objects = rendered_objects.saturating_add(1);
             }
         }
     }
-    Ok(!params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
+    Ok(!ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,7 +136,7 @@ fn composite_stroke_in_tile(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn sample_gray8_bilinear(gray: &[u8], w: u32, h: u32, fx: f64, fy: f64) -> f32 {
+pub(super) fn sample_gray8_bilinear(gray: &[u8], w: u32, h: u32, fx: f64, fy: f64) -> f32 {
     if w == 0 || h == 0 {
         return 0.0;
     }
@@ -219,7 +217,7 @@ fn sample_blend_rgba8_bilinear(rgba: &[u8], mask: &[u8], w: u32, h: u32, fx: f64
 
 /// Mask-weighted bilinear sample of a live premultiplied `[f32; 4]` blend buffer + `f32` mask.
 #[inline]
-fn sample_blend_f32_bilinear(buf: &[[f32; 4]], mask: &[f32], w: u32, h: u32, fx: f64, fy: f64) -> Option<([f32; 4], f32)> {
+pub(super) fn sample_blend_f32_bilinear(buf: &[[f32; 4]], mask: &[f32], w: u32, h: u32, fx: f64, fy: f64) -> Option<([f32; 4], f32)> {
     if w == 0 || h == 0 {
         return None;
     }
@@ -269,19 +267,19 @@ fn sample_blend_f32_bilinear(buf: &[[f32; 4]], mask: &[f32], w: u32, h: u32, fx:
     Some(([(acc[0] * inv).clamp(0.0, a), (acc[1] * inv).clamp(0.0, a), (acc[2] * inv).clamp(0.0, a), a], m))
 }
 
-struct PatchTileBounds {
-    start_x: f64,
-    start_y: f64,
-    size_x: f64,
-    size_y: f64,
-    x0: usize,
-    x1: usize,
-    y0: usize,
-    y1: usize,
+pub(super) struct PatchTileBounds {
+    pub(super) start_x: f64,
+    pub(super) start_y: f64,
+    pub(super) size_x: f64,
+    pub(super) size_y: f64,
+    pub(super) x0: usize,
+    pub(super) x1: usize,
+    pub(super) y0: usize,
+    pub(super) y1: usize,
 }
 
 #[inline]
-fn patch_tile_bounds(patch: &RasterPatch, tile: TileKey) -> Result<Option<PatchTileBounds>> {
+pub(super) fn patch_tile_bounds(patch: &RasterPatch, tile: TileKey) -> Result<Option<PatchTileBounds>> {
     let (ox, oy, pt) = tile_origin_ticks(tile);
     let pt_d = Double::integer(pt);
     let p0 = coordinates::point(&patch.anchor, patch.offset).map_err(|e| err(e.to_string()))?;
@@ -306,7 +304,7 @@ fn patch_tile_bounds(patch: &RasterPatch, tile: TileKey) -> Result<Option<PatchT
 }
 
 #[inline]
-fn blend_replace_lerp(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32, preserve_alpha: bool) {
+pub(super) fn blend_replace_lerp(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32, preserve_alpha: bool) {
     let m = mask.clamp(0.0, 1.0);
     if m <= 0.0 {
         return;
@@ -339,7 +337,7 @@ fn blend_replace_lerp(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32, pre
 }
 
 #[inline]
-fn fill_src_over(dst: &mut [f32; 4], color: Srgba, mask: f32, preserve_alpha: bool) {
+pub(super) fn fill_src_over(dst: &mut [f32; 4], color: Srgba, mask: f32, preserve_alpha: bool) {
     let m = mask.clamp(0.0, 1.0);
     let src_a = (color.rgba[3].clamp(0.0, 1.0) * m).clamp(0.0, 1.0);
     if src_a <= 0.0 {
@@ -522,94 +520,6 @@ pub(super) fn composite_live_blend_in_tile(live: &LiveBlendPreview<'_>, tile: Ti
             }
         }
     }
-}
-
-#[inline]
-fn blend_live_onto_opaque_base(dst: &mut [f32; 4], patch_premul: [f32; 4], mask: f32) {
-    let m = mask.clamp(0.0, 1.0);
-    if m <= 0.0 {
-        return;
-    }
-    let pa = patch_premul[3].clamp(0.0, 1.0);
-    let pr = patch_premul[0].clamp(0.0, pa);
-    let pg = patch_premul[1].clamp(0.0, pa);
-    let pb = patch_premul[2].clamp(0.0, pa);
-    let inv_pa = 1.0 - pa;
-    let over_a = (pa + dst[3] * inv_pa).clamp(0.0, 1.0);
-    let over_r = (pr + dst[0] * inv_pa).clamp(0.0, over_a);
-    let over_g = (pg + dst[1] * inv_pa).clamp(0.0, over_a);
-    let over_b = (pb + dst[2] * inv_pa).clamp(0.0, over_a);
-    let inv_m = 1.0 - m;
-    let out_a = (dst[3] * inv_m + over_a * m).clamp(0.0, 1.0);
-    dst[0] = (dst[0] * inv_m + over_r * m).clamp(0.0, out_a);
-    dst[1] = (dst[1] * inv_m + over_g * m).clamp(0.0, out_a);
-    dst[2] = (dst[2] * inv_m + over_b * m).clamp(0.0, out_a);
-    dst[3] = out_a;
-}
-
-/// Immediate non-blocking fallback composite of an active [`LiveBlendPreview`] onto a cached
-/// committed `260×260` RGBA8 base tile using mask-weighted bilinear sampling while split bands warm.
-pub(super) fn composite_live_blend_onto_rgba8(live: &LiveBlendPreview<'_>, tile: TileKey, base_rgba8: &[u8]) -> Vec<u8> {
-    let mut out = if base_rgba8.len() == TILE_PIXELS * 4 { base_rgba8.to_vec() } else { vec![255u8; TILE_PIXELS * 4] };
-    let expected = (live.pixel_w as usize).saturating_mul(live.pixel_h as usize);
-    if live.pixel_w == 0 || live.pixel_h == 0 || live.premul_rgba.len() != expected || live.mask.len() != expected {
-        return out;
-    }
-    let (ox, oy, pt) = tile_origin_ticks(tile);
-    let pt_d = Double::integer(pt);
-    let start_x = Double::integer(live.world_rect.min_x - ox).div(pt_d).value();
-    let start_y = Double::integer(live.world_rect.min_y - oy).div(pt_d).value();
-    let end_x = Double::integer(live.world_rect.max_x - ox).div(pt_d).value();
-    let end_y = Double::integer(live.world_rect.max_y - oy).div(pt_d).value();
-    let size_x = end_x - start_x;
-    let size_y = end_y - start_y;
-    if !size_x.is_finite() || !size_y.is_finite() || size_x <= 0.0 || size_y <= 0.0 {
-        return out;
-    }
-    let x0 = start_x.floor().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
-    let x1 = end_x.ceil().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
-    let y0 = start_y.floor().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
-    let y1 = end_y.ceil().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
-    if x0 >= x1 || y0 >= y1 {
-        return out;
-    }
-    let pw_f = f64::from(live.pixel_w);
-    let ph_f = f64::from(live.pixel_h);
-    let base_wx = tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
-    let base_wy = tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
-    for py in y0..y1 {
-        let v = (py as f64 + 0.5 - start_y) / size_y;
-        if !(0.0..1.0).contains(&v) {
-            continue;
-        }
-        let fy = v * ph_f - 0.5;
-        let wy = base_wy.wrapping_add(py as i128);
-        let row_base = py * SIDE;
-        for px in x0..x1 {
-            let u = (px as f64 + 0.5 - start_x) / size_x;
-            if !(0.0..1.0).contains(&u) {
-                continue;
-            }
-            let fx = u * pw_f - 0.5;
-            let Some((p, m)) = sample_blend_f32_bilinear(live.premul_rgba, live.mask, live.pixel_w, live.pixel_h, fx, fy) else {
-                continue;
-            };
-            let off = (row_base + px) * 4;
-            let Some(slot) = out.get_mut(off..off + 4) else {
-                continue;
-            };
-            let mut dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(slot[3]) / 255.0];
-            blend_live_onto_opaque_base(&mut dst, p, m);
-            let wx = base_wx.wrapping_add(px as i128);
-            let d = (dither_noise(wx, wy, tile.lod) - 0.5) / 255.0;
-            let a = ((dst[3] + d).clamp(0.0, 1.0) * 255.0).round() as u8;
-            slot[0] = (((dst[0] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
-            slot[1] = (((dst[1] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
-            slot[2] = (((dst[2] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
-            slot[3] = a;
-        }
-    }
-    out
 }
 
 /// Exact tile-space antialiased round-capsule rasterizer for legacy (`brush: None`) strokes.
@@ -989,7 +899,7 @@ pub(super) fn src_over_layer_opacity(dst: &mut [[f32; 4]], src: &[[f32; 4]], opa
 /// non-Normal `color_mode` and clamped layer opacity `op` using the W3C premul combine formula.
 /// Skips `eff_a <= 0.0` (and `src[3] <= 1e-6`) so empty layer pixels produce zero artifacts.
 #[inline]
-pub(crate) fn blend_layer_pixel_over(dst: &mut [f32; 4], src: [f32; 4], color_mode: photocraft_color::BlendMode, op: f32) {
+pub fn blend_layer_pixel_over(dst: &mut [f32; 4], src: [f32; 4], color_mode: photocraft_color::BlendMode, op: f32) {
     let eff_a = (src[3] * op).clamp(0.0, 1.0);
     if eff_a <= 0.0 || src[3] <= 1e-6 {
         return;

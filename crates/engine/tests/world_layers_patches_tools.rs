@@ -11,12 +11,13 @@ use photocraft_engine::world_media::{
     WorldRenderer, export_archive, export_tour_gif, export_tour_sequence, export_view_png, inspect_archive_for_upload, read_archive, render_view, rgba8,
 };
 use photocraft_engine::world_tiles::{
-    DecodedPatchAsset, DynamicSplitCache, ScopeKey, TileBudget, TileComposeParams, WorldSceneIndex, WorldTileManager, compose_world_tile,
-    decode_patch_asset_png,
+    DecodedPatchAsset, LayerTileKey, ScopeKey, TileBudget, TileComposeParams, WorldSceneIndex, WorldTileManager, compose_world_tile, decode_patch_asset_png,
+    flatten_layer_tiles_cpu,
 };
 use photocraft_engine::worlds::{Account, Canvas, Viewer};
 use photocraft_engine::{EngineError, Session};
 use photocraft_paint::{BrushSettings, SmudgeMode, SmudgeSettings, StrokePoint, presets};
+use photocraft_scene::LAYER_COUNT;
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::patch::{PatchAssetRole, PatchKind, RasterPatch};
 use photocraft_scene::shared::tours::{ExportSettings, FrozenTour};
@@ -25,6 +26,23 @@ use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey
 use photocraft_scene::world_protocol as wire;
 use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, Viewport, coordinates};
 use serde_json::json;
+
+fn flatten_world_layers(world: &WorldState, tile: TileKey, hidden_layers: u8, layer_bufs: &[Option<&[u8]>; LAYER_COUNT]) -> Vec<u8> {
+    let mut stack = Vec::new();
+    for &l in &world.layer_order {
+        if (hidden_layers & (1u8 << l)) != 0 {
+            continue;
+        }
+        let meta = &world.layers[usize::from(l)];
+        if meta.opacity <= 0.0 {
+            continue;
+        }
+        if let Some(px) = layer_bufs[usize::from(l)] {
+            stack.push((meta.blend_mode, meta.opacity, px));
+        }
+    }
+    flatten_layer_tiles_cpu(tile, &stack, false)
+}
 
 fn hex(n: u128) -> String {
     format!("{n:032x}")
@@ -161,7 +179,6 @@ fn eight_layer_compositing_order_opacity_and_eraser_isolation() {
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -276,19 +293,31 @@ fn personal_hidden_layers_affect_local_tiles_but_never_exports_tours_or_thumbnai
     let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
     let tile = TileKey::new(lod, 0, 0).unwrap();
 
-    // WorldTileManager with personal `hidden_layers = 1 << 1` hides Layer 1 locally (shows red!).
+    // WorldTileManager with personal `hidden_layers = 1 << 1` hides Layer 1 locally (shows red!) with ZERO re-bakes!
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
     mgr.set_scope(ScopeKey::new(1, "https://hide.invalid", owner(0).as_str(), dev(0).as_str(), canvas, None), Arc::new(WorldSceneIndex::new(&world).unwrap()));
+    let k0 = LayerTileKey::new(tile, 0);
+    let k1 = LayerTileKey::new(tile, 1);
+    let c0 = mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    let c1 = mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+    assert_eq!(mgr.stats().static_tiles_baked_total, 2);
+
     mgr.set_hidden_layers(1 << 1);
-    let hidden_tile = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
-    let p_hidden = tile_px(&hidden_tile.rgba8, 4, 4);
+    assert!(mgr.get_valid_layer_tile(k0).is_some() && mgr.get_valid_layer_tile(k1).is_some(), "changing hidden_layers must NOT invalidate cached layer tiles");
+    assert_eq!(mgr.stats().static_tiles_baked_total, 2, "hiding a layer must trigger ZERO bakes");
+    let mut slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    slices[0] = c0.rgba8.as_deref().map(Vec::as_slice);
+    slices[1] = c1.rgba8.as_deref().map(Vec::as_slice);
+    let hidden_flat = flatten_world_layers(&world, tile, mgr.hidden_layers(), &slices);
+    let p_hidden = tile_px(&hidden_flat, 4, 4);
     assert!(p_hidden[0] > 240 && p_hidden[2] < 15, "personal hidden_layers must hide L1 locally, got {p_hidden:?}");
 
-    // Unhiding immediately invalidates cached tile and shows L1 blue!
+    // Unhiding preserves all cached layer tiles with ZERO re-bakes and immediately restores L1 blue!
     mgr.set_hidden_layers(0);
-    assert!(mgr.get_valid_cpu_tile(tile).is_none(), "changing hidden_layers must invalidate cached tiles");
-    let visible_tile = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
-    let p_vis = tile_px(&visible_tile.rgba8, 4, 4);
+    assert!(mgr.get_valid_layer_tile(k0).is_some() && mgr.get_valid_layer_tile(k1).is_some(), "unhiding must preserve cached layer tiles");
+    assert_eq!(mgr.stats().static_tiles_baked_total, 2, "unhiding a layer must trigger ZERO bakes");
+    let visible_flat = flatten_world_layers(&world, tile, mgr.hidden_layers(), &slices);
+    let p_vis = tile_px(&visible_flat, 4, 4);
     assert!(p_vis[2] > 240 && p_vis[0] < 15, "unhiding L1 must restore blue, got {p_vis:?}");
 
     // Canonical PNG export, Tour PNG sequence, and Tour GIF ALWAYS show blue (ignoring personal hide flags)!
@@ -318,9 +347,9 @@ fn personal_hidden_layers_affect_local_tiles_but_never_exports_tours_or_thumbnai
 }
 
 #[test]
-fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matches_single_pass() {
+fn per_layer_live_draw_and_blend_under_higher_layers_matches_single_pass() {
     let canvas = cid(3);
-    let mut world = WorldState::new(canvas, owner(0), "3-Band Split".into()).unwrap();
+    let mut world = WorldState::new(canvas, owner(0), "Per-Layer Live Under Top".into()).unwrap();
     // Layer 0 (below active L1): opaque red bar.
     append_edit(
         &mut world,
@@ -364,7 +393,13 @@ fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matche
     let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
     let tile = TileKey::new(lod, 0, 0).unwrap();
     let index = Arc::new(WorldSceneIndex::new(&world).unwrap());
-    let mut split_cache = DynamicSplitCache::new(32 * 1024 * 1024);
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://blend-layer.invalid", owner(0).as_str(), dev(0).as_str(), canvas, None), Arc::clone(&index));
+    let l0 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut |_| Ok(None)).unwrap();
+    let _l1 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 1), 0, &mut |_| Ok(None)).unwrap();
+    let l2 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 2), 0, &mut |_| Ok(None)).unwrap();
+    let bakes_before_live = mgr.stats().static_tiles_baked_total;
 
     // Test live strokes (Normal, Multiply, Erase) on Layer 1 underneath Layer 2!
     for (idx_id, erase, mode) in [(90u128, false, BlendMode::Normal), (91, false, BlendMode::Multiply), (92, true, BlendMode::Normal)] {
@@ -374,65 +409,60 @@ fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matche
         lb.prepare_tiles(&[tile]).unwrap();
         let (_, raster) = lb.get_prepared_tile(tile).unwrap();
 
-        let params = TileComposeParams {
-            index: &index,
-            tile,
-            scope_gen: 1,
-            validated_seq: world.revision,
-            elapsed_ms: 0,
-            previews: std::slice::from_ref(&preview),
-            live_brush: Some((live.id, raster)),
-            live_blend: None,
-            hidden_layers: 0,
-            patch_assets: None,
-            allow_parallel_brush: false,
-            cancel: None,
-        };
-        let direct = compose_world_tile(&params, None, &mut |_| Ok(None)).unwrap();
-        let cached1 = compose_world_tile(&params, Some(&mut split_cache), &mut |_| Ok(None)).unwrap();
-        let cached2 = compose_world_tile(&params, Some(&mut split_cache), &mut |_| Ok(None)).unwrap();
-        assert_eq!(direct.rgba8, cached1.rgba8, "split cold->warm mismatch for id={idx_id}");
-        assert_eq!(direct.rgba8, cached2.rgba8, "split warm hit mismatch for id={idx_id}");
+        let direct = compose_world_tile(
+            &TileComposeParams {
+                index: &index,
+                tile,
+                scope_gen: 1,
+                validated_seq: world.revision,
+                elapsed_ms: 0,
+                previews: std::slice::from_ref(&preview),
+                live_brush: Some((live.id, raster)),
+                live_blend: None,
+                hidden_layers: 0,
+                patch_assets: None,
+                allow_parallel_brush: false,
+                cancel: None,
+            },
+            &mut |_| Ok(None),
+        )
+        .unwrap();
+        let live_l1 = mgr
+            .render_live_layer_tiles_nonblocking(1, &[(tile, 0, false, Some((live.id, raster)))], live.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None))
+            .unwrap();
+        let mut slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+        slices[0] = l0.rgba8.as_deref().map(Vec::as_slice);
+        slices[1] = live_l1[0].1.rgba8.as_deref();
+        slices[2] = l2.rgba8.as_deref().map(Vec::as_slice);
+        let flat = flatten_world_layers(&world, tile, 0, &slices);
+        let max_d = direct.rgba8.iter().zip(&flat).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_d <= 2, "per-layer live draw mismatch for id={idx_id}: max_diff={max_d}");
+
+        // Hiding Layer 2 at composite time requires ZERO re-bakes and matches hidden_layers oracle!
+        let direct_h = compose_world_tile(
+            &TileComposeParams {
+                index: &index,
+                tile,
+                scope_gen: 1,
+                validated_seq: world.revision,
+                elapsed_ms: 0,
+                previews: std::slice::from_ref(&preview),
+                live_brush: Some((live.id, raster)),
+                live_blend: None,
+                hidden_layers: 1 << 2,
+                patch_assets: None,
+                allow_parallel_brush: false,
+                cancel: None,
+            },
+            &mut |_| Ok(None),
+        )
+        .unwrap();
+        let flat_h = flatten_world_layers(&world, tile, 1 << 2, &slices);
+        let max_dh = direct_h.rgba8.iter().zip(&flat_h).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_dh <= 2, "per-layer hidden top mismatch for id={idx_id}: max_diff={max_dh}");
     }
 
-    // Test changing hidden_layers invalidates split key and never serves stale pixels!
-    let live_norm = brush_stroke_on_layer(canvas, 93, 0, 1, [0.1, 0.85, 0.2, 1.0], 0.8, false, BlendMode::Normal, vec![[50.0, 60.0], [90.0, 60.0]], 24.0);
-    let preview = SharedStroke { stroke: live_norm.clone(), device: dev(0), provenance: None, visible: true, created_revision: 100, changed_revision: 100 };
-    let params_hidden_top = TileComposeParams {
-        index: &index,
-        tile,
-        scope_gen: 1,
-        validated_seq: world.revision,
-        elapsed_ms: 0,
-        previews: std::slice::from_ref(&preview),
-        live_brush: None,
-        live_blend: None,
-        hidden_layers: 1 << 2,
-        patch_assets: None,
-        allow_parallel_brush: false,
-        cancel: None,
-    };
-    let direct_h = compose_world_tile(&params_hidden_top, None, &mut |_| Ok(None)).unwrap();
-    let cached_h = compose_world_tile(&params_hidden_top, Some(&mut split_cache), &mut |_| Ok(None)).unwrap();
-    assert_eq!(direct_h.rgba8, cached_h.rgba8, "split cache must re-key cleanly when hidden_layers changes");
-
-    // Verify WorldTileManager::render_live_blend_tiles + schedule_split_warm_tiles_for_layer under Layer 2!
-    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
-    mgr.set_scope(ScopeKey::new(1, "https://blend-split.invalid", owner(0).as_str(), dev(0).as_str(), canvas, None), Arc::clone(&index));
-    let before_gen = mgr.split_warm_gen();
-    let d0: Arc<[DeviceId]> = Arc::from([dev(0)]);
-    mgr.schedule_split_warm_tiles_for_layer(std::collections::BTreeSet::from([tile]), &[(tile, 77, 0, d0)], &[], 1);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        let _ = mgr.poll_completed();
-        if mgr.split_warm_gen() > before_gen {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(mgr.split_warm_gen() > before_gen, "3-band WarmSplitBands worker must complete for active layer 1");
-
-    // Live blend preview on Layer 1 underneath Layer 2 via WorldTileManager::render_live_blend_tiles!
+    // Live blend preview on Layer 1 underneath Layer 2 via WorldTileManager::render_live_blend_layer_tiles!
     let mut renderer = WorldRenderer::new(&world).unwrap();
     let cap = renderer.render_capture_premul(&view, 0, 1u8 << 1, false, false, &mut |_| Err(EngineError::Other("no media".into()))).unwrap();
     let mut blend_brush = BrushSettings { size: 20.0, hardness: 0.5, spacing: 0.2, opacity: 0.9, flow: 1.0, ..Default::default() };
@@ -452,13 +482,13 @@ fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matche
     let drag: Vec<StrokePoint> = (0..10).map(|i| StrokePoint::new(180.0 + i as f64 * 3.0, 188.0, 1.0)).collect();
     blender.push_screen_points(&drag);
     let live_blend = blender.live_preview();
-    let mgr_blend = mgr.render_live_blend_tiles(&[tile], 0, &[], live_blend, &mut |_| Ok(None)).unwrap();
+    let mgr_blend = mgr.render_live_blend_layer_tiles(&[tile], 0, &[], live_blend, &mut |_| Ok(None)).unwrap();
     let direct_blend = compose_world_tile(
         &TileComposeParams {
             index: &index,
             tile,
             scope_gen: mgr.scope_gen(),
-            validated_seq: mgr.edit_seq(),
+            validated_seq: mgr.layer_edit_seq(1),
             elapsed_ms: 0,
             previews: &[],
             live_brush: None,
@@ -468,11 +498,17 @@ fn dynamic_split_cache_three_band_live_draw_and_blend_under_higher_layers_matche
             allow_parallel_brush: false,
             cancel: None,
         },
-        None,
         &mut |_| Ok(None),
     )
     .unwrap();
-    assert_eq!(mgr_blend[0].1.rgba8, direct_blend.rgba8, "render_live_blend_tiles under Layer 2 must match single-pass bit-identically");
+    let mut slices_blend: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    slices_blend[0] = l0.rgba8.as_deref().map(Vec::as_slice);
+    slices_blend[1] = mgr_blend[0].1.rgba8.as_deref();
+    slices_blend[2] = l2.rgba8.as_deref().map(Vec::as_slice);
+    let flat_blend = flatten_world_layers(&world, tile, 0, &slices_blend);
+    let max_db = flat_blend.iter().zip(&direct_blend.rgba8).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_db <= 2, "render_live_blend_layer_tiles under Layer 2 diverged by {max_db}/255");
+    assert_eq!(mgr.stats().static_tiles_baked_total, bakes_before_live, "live draw/blend must not re-bake static layers");
 }
 
 #[test]
@@ -523,7 +559,6 @@ fn sparse_per_layer_micro_summaries_isolate_subpixel_eraser_across_layers() {
             allow_parallel_brush: false,
             cancel: None,
         },
-        None,
         &mut |_| Ok(None),
     )
     .unwrap();
@@ -651,7 +686,6 @@ fn blend_and_fill_patches_match_bit_identically_across_4way_tile_seams_and_expor
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -701,22 +735,47 @@ fn blend_and_fill_patches_match_bit_identically_across_4way_tile_seams_and_expor
         }
     }
 
+    verify_missing_patch_assets_and_register_flow(canvas, &world, &index, &view, lod, &raw_map, &br);
+}
+
+fn verify_missing_patch_assets_and_register_flow(
+    canvas: CanvasId,
+    world: &WorldState,
+    index: &Arc<WorldSceneIndex>,
+    view: &Viewport,
+    lod: u8,
+    raw_map: &BTreeMap<AssetHash, Vec<u8>>,
+    br: &[u8],
+) {
     // WorldTileManager missing_patch_assets_in_rect & register_patch_png flow!
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
-    mgr.set_scope(ScopeKey::new(1, "https://patch.invalid", owner(0).as_str(), dev(0).as_str(), canvas, None), Arc::clone(&index));
-    let rect = photocraft_scene::spatial::viewport_world_rect(&view).unwrap();
+    mgr.set_scope(ScopeKey::new(1, "https://patch.invalid", owner(0).as_str(), dev(0).as_str(), canvas, None), Arc::clone(index));
+    let rect = photocraft_scene::spatial::viewport_world_rect(view).unwrap();
     let missing = mgr.missing_patch_assets_in_rect(rect);
     assert_eq!(missing.len(), 3, "should report all 3 missing patch blobs");
-    let br_pending = mgr.render_static_tile_blocking(TileKey::new(lod, 0, 0).unwrap(), 0, &mut |_| Ok(None)).unwrap();
-    assert!(br_pending.pending_assets > 0);
+    let br_tile = TileKey::new(lod, 0, 0).unwrap();
+    let k0 = LayerTileKey::new(br_tile, 0);
+    let k1 = LayerTileKey::new(br_tile, 1);
+    let br_pending_l0 = mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    let br_pending_l1 = mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+    assert!(br_pending_l0.pending_assets > 0);
+    assert!(br_pending_l1.pending_assets > 0);
     for (h, _, w, h_px, role) in missing {
         mgr.register_patch_png(h, w, h_px, role, &raw_map[&h]).unwrap();
     }
     assert!(mgr.missing_patch_assets_in_rect(rect).is_empty());
-    assert!(mgr.get_valid_cpu_tile(TileKey::new(lod, 0, 0).unwrap()).is_none(), "registering patch PNG must evict pending tile");
-    let br_done = mgr.render_static_tile_blocking(TileKey::new(lod, 0, 0).unwrap(), 0, &mut |_| Ok(None)).unwrap();
-    assert_eq!(br_done.pending_assets, 0);
-    assert_eq!(*br_done.rgba8, br);
+    assert!(mgr.get_valid_layer_tile(k0).is_none(), "registering patch PNG must evict pending layer 0 tile");
+    assert!(mgr.get_valid_layer_tile(k1).is_none(), "registering patch PNG must evict pending layer 1 tile");
+    let br_done_l0 = mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    let br_done_l1 = mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+    assert_eq!(br_done_l0.pending_assets, 0);
+    assert_eq!(br_done_l1.pending_assets, 0);
+    let mut slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    slices[0] = br_done_l0.rgba8.as_deref().map(Vec::as_slice);
+    slices[1] = br_done_l1.rgba8.as_deref().map(Vec::as_slice);
+    let br_flat = flatten_world_layers(world, br_tile, 0, &slices);
+    let max_d = br_flat.iter().zip(br).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_d <= 2, "per-layer flattened patch tile diverged from oracle by {max_d}/255");
 }
 
 #[test]
@@ -843,7 +902,6 @@ fn world_blender_session_live_preview_matches_committed_patch_for_single_and_all
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -888,7 +946,6 @@ fn world_blender_session_live_preview_matches_committed_patch_for_single_and_all
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -1287,9 +1344,13 @@ fn step_review_to_handles_multipage_forward_and_rewind_batches() {
     let mut incremental = WorldRenderer::new(&world.replay_to(0).unwrap()).unwrap();
     let mut no_media = |_: &MediaFrame| -> photocraft_engine::Result<Vec<u8>> { Err(photocraft_engine::EngineError::Other("unexpected media".into())) };
 
-    // Jump forward >2x MAX_EVENT_PAGE (256) in a single batched call and coalesce dirty rects.
+    // Jump forward >2x MAX_EVENT_PAGE (256) in a single batched call and coalesce dirty rects per layer.
     let dirty_fwd = incremental.step_review_to(&world, 600).unwrap();
-    assert!(dirty_fwd.len() <= 256, "dirty rects must stay bounded, got {}", dirty_fwd.len());
+    for layer in 0..LAYER_COUNT as u8 {
+        if let Some(rects) = dirty_fwd.layer_rects(layer) {
+            assert!(rects.len() <= 256, "layer {layer} dirty rects must stay bounded, got {}", rects.len());
+        }
+    }
     assert_eq!(
         rgba8(&incremental.render(&view, 0, &mut no_media).unwrap()).unwrap(),
         rgba8(&render_view(&world.replay_to(600).unwrap(), &view, 0, &mut no_media).unwrap()).unwrap(),
@@ -1299,7 +1360,11 @@ fn step_review_to_handles_multipage_forward_and_rewind_batches() {
     // Finish to 650, then rewind > MAX_EVENT_PAGE (650 -> 200) in a single call.
     incremental.step_review_to(&world, 650).unwrap();
     let dirty_rew = incremental.step_review_to(&world, 200).unwrap();
-    assert!(dirty_rew.len() <= 256, "rewind dirty rects must stay bounded, got {}", dirty_rew.len());
+    for layer in 0..LAYER_COUNT as u8 {
+        if let Some(rects) = dirty_rew.layer_rects(layer) {
+            assert!(rects.len() <= 256, "layer {layer} rewind dirty rects must stay bounded, got {}", rects.len());
+        }
+    }
     assert_eq!(
         rgba8(&incremental.render(&view, 0, &mut no_media).unwrap()).unwrap(),
         rgba8(&render_view(&world.replay_to(200).unwrap(), &view, 0, &mut no_media).unwrap()).unwrap(),

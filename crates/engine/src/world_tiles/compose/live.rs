@@ -1,462 +1,325 @@
-use super::super::index::{SceneObject, TileQuery, WorldSceneIndex};
-use super::render::{composite_live_blend_onto_rgba8, compute_legacy_stroke_coverage, dither_noise, rasterize_legacy_stroke_in_tile, src_over_layer};
-use super::split_cache::{DynamicSplitCache, SplitCacheRef, take_warm_split_snapshot};
-use super::{
-    BAND_BYTES, PlanItem, RgbaFrame, SIDE, TILE_PIXELS, TileComposeParams, TileComposeResult, build_layered_plan, compose_layers_with_split_cache,
-    compose_world_tile_inner, compose_world_tile_with_focus,
+//! Isolated transparent-layer RGBA8 live compositors for brushes, blender previews,
+//! committed fill-patch handoffs, and peer stroke previews on a single `(tile, layer)`.
+//!
+//! Because every cached tile stores raw transparent premultiplied Layer-L pixels (no
+//! layer opacity, blend mode, or white paper baked in), all live tools composite
+//! directly onto Layer L in ~0.1 ms on Frame 0 with exact alpha-lock, erase, behind,
+//! and multi-layer z-order/blend-mode fidelity.
+use super::super::LayerTileKey;
+use super::super::index::{ChronologicalKey, LayerTileQuery, SceneObject, TileQuery, WorldSceneIndex};
+use super::render::{
+    PatchTileBounds, blend_replace_lerp, compute_legacy_stroke_coverage, fill_src_over, patch_tile_bounds, sample_blend_f32_bilinear, sample_gray8_bilinear,
+    tile_origin_ticks,
 };
+use super::{GrayFrame, LiveBlendPreview, SIDE, TILE_PIXELS, err};
 use crate::Result;
 use crate::world_brush::{
-    MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, WORLD_BRUSH_TILE, composite_brush_onto_rgba8_tile, pack_world_tile_rgba8, rasterize_world_stroke_in_tile,
+    MAX_BRUSH_WORK_SAMPLES, RasterizedBrushStroke, composite_brush_onto_layer_rgba8_tile, rasterize_world_stroke_in_tile, world_layer_dither_noise,
 };
-use photocraft_scene::shared::SharedStroke;
-use photocraft_scene::shared::media::MediaFrame;
-use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey};
-use photocraft_scene::{LAYER_COUNT, Stroke, StrokeId};
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use photocraft_scene::shared::{PatchKind, RasterPatch, SharedStroke};
+use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, stroke_world_rect};
+use photocraft_scene::{Double, Stroke, StrokeId};
 
-/// Cached committed RGBA8 tile passed into non-blocking UI-thread live-brush composition so
-/// cold tiles never block the UI thread rasterizing thousands of committed strokes.
-#[derive(Clone, Copy)]
-pub struct LiveColdBase<'a> {
-    pub rgba8: Option<&'a [u8]>,
-    pub is_exact_anim: bool,
-    pub is_exact_static: bool,
+#[inline]
+fn has_nonzero_alpha(buf: &[u8]) -> bool {
+    buf.as_chunks::<4>().0.iter().any(|p| p[3] > 0)
 }
 
-/// UI-thread non-blocking live-brush and live-blend composition:
-/// - Fast path A: associative `SrcOver` (`Normal`/`Dissolve`, non-`Behind`) or `erase: true`
-///   with no visible layers above active layer `L`, `layers[L].opacity == 1.0`, no visible layers
-///   below `L` when erasing, no `live_blend`, and no other peer previews composites directly onto
-///   `base.rgba8` in `~0.1 ms` without touching `DynamicSplitCache`.
-/// - Fast path B: when Below-L, Layer-L prefix, and Above-L bands in `DynamicSplitCache` are warm,
-///   runs bit-exact `[f32; 4]` 8-layer composition in `~0.5–1.5 ms`.
-/// - Cold path C: never rasterizes committed static bands on the UI thread; returns an immediate
-///   non-blocking preview (`used_cold_split_fallback = true`, compositing `live_blend` or the
-///   live brush directly onto `base.rgba8`) while `WarmSplitBands` populates the exact Below-L /
-///   Layer-L / Above-L `[f32; 4]` bands off-thread.
-pub(crate) fn compose_world_tile_nonblocking_live(
-    params: &TileComposeParams<'_>,
-    local_stroke_id: StrokeId,
-    base: LiveColdBase<'_>,
-    split_cache: &std::sync::Mutex<DynamicSplitCache>,
-    resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
-) -> Result<TileComposeResult> {
-    let query = params.index.query_tile(params.tile);
-    let tile_rect = params.tile.physical_rect();
-    let plan = build_layered_plan(params, &query, tile_rect, true)?;
-    let device_layers = plan.count_distinct_devices();
-    let any_committed =
-        plan.active_order.iter().any(|&l| plan.layers[usize::from(l)].items.iter().any(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_))));
-    let base_is_exact_static = base.is_exact_static || (!any_committed && base.rgba8.is_none());
-    let world = params.index.world();
-
-    if let Some(live) = params.live_blend {
-        let live_hidden = usize::from(live.layer) >= LAYER_COUNT
-            || (params.hidden_layers & (1u8 << live.layer)) != 0
-            || world.layers.get(usize::from(live.layer)).is_none_or(|l| l.opacity <= 0.0);
-        if live_hidden || !live.world_rect.intersects(&tile_rect) {
-            let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
-            return Ok(TileComposeResult {
-                rgba8,
-                pending_assets: BTreeSet::new(),
-                device_layers,
-                rendered_objects: 0,
-                cancelled: false,
-                used_stale_anim_cache: !base.is_exact_anim,
-                used_cold_split_fallback: false,
-                used_stale_base: !base_is_exact_static,
-            });
-        }
-        let focus = Some(live.layer);
-        let (cache_disabled, snapshot) = {
-            let mut guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let disabled = guard.max_bytes() < BAND_BYTES;
-            let snap = if disabled {
-                None
-            } else if !any_committed {
-                Some(DynamicSplitCache::new(usize::MAX))
-            } else {
-                take_warm_split_snapshot(params, &plan, focus, &mut guard)
-            };
-            (disabled, snap)
-        };
-        if let Some(mut snap) = snapshot {
-            return compose_world_tile_with_focus(params, Some(SplitCacheRef::Direct(&mut snap)), true, focus, resolve_media);
-        }
-        if cache_disabled {
-            return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
-        }
-        let live_layer_meta = world.layers.get(usize::from(live.layer));
-        if live_layer_meta.is_some_and(|l| !l.blend_mode.is_normal() || l.lock_alpha) {
-            let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
-            return Ok(TileComposeResult {
-                rgba8,
-                pending_assets: BTreeSet::new(),
-                device_layers,
-                rendered_objects: 0,
-                cancelled: false,
-                used_stale_anim_cache: !base.is_exact_anim,
-                used_cold_split_fallback: true,
-                used_stale_base: !base_is_exact_static,
-            });
-        }
-        let base_bytes = base.rgba8.unwrap_or(&[]);
-        let rgba8 = composite_live_blend_onto_rgba8(&live, params.tile, base_bytes);
-        return Ok(TileComposeResult {
-            rgba8,
-            pending_assets: BTreeSet::new(),
-            device_layers,
-            rendered_objects: 1,
-            cancelled: false,
-            used_stale_anim_cache: !base.is_exact_anim,
-            used_cold_split_fallback: true,
-            used_stale_base: !base_is_exact_static,
-        });
+#[inline]
+fn pack_layer_pixel(slot: &mut [u8], dst: [f32; 4], world_xy: (i128, i128), key: LayerTileKey, locked_alpha: Option<u8>, aliased: bool) {
+    if dst[3] <= 0.0 {
+        slot.copy_from_slice(&[0, 0, 0, 0]);
+        return;
     }
-
-    let Some(local_shared) = params.previews.iter().find(|p| p.visible && p.stroke.id == local_stroke_id) else {
-        let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
-        return Ok(TileComposeResult {
-            rgba8,
-            pending_assets: BTreeSet::new(),
-            device_layers,
-            rendered_objects: 0,
-            cancelled: false,
-            used_stale_anim_cache: !base.is_exact_anim,
-            used_cold_split_fallback: false,
-            used_stale_base: !base_is_exact_static,
-        });
-    };
-
-    let local_layer = local_shared.stroke.layer;
-    let local_hidden = usize::from(local_layer) >= LAYER_COUNT
-        || (params.hidden_layers & (1u8 << local_layer)) != 0
-        || world.layers.get(usize::from(local_layer)).is_none_or(|l| l.opacity <= 0.0);
-    if local_hidden {
-        let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
-        return Ok(TileComposeResult {
-            rgba8,
-            pending_assets: BTreeSet::new(),
-            device_layers,
-            rendered_objects: 0,
-            cancelled: false,
-            used_stale_anim_cache: !base.is_exact_anim,
-            used_cold_split_fallback: false,
-            used_stale_base: !base_is_exact_static,
-        });
+    let d = if aliased { 0.0 } else { (world_layer_dither_noise(world_xy.0, world_xy.1, key.tile.lod, key.layer) - 0.5) / 255.0 };
+    let a = locked_alpha.unwrap_or_else(|| ((dst[3] + d).clamp(0.0, 1.0) * 255.0).round() as u8);
+    if a == 0 {
+        slot.copy_from_slice(&[0, 0, 0, 0]);
+        return;
     }
-
-    let has_other_previews = plan.active_order.iter().any(|&l| {
-        plan.layers[usize::from(l)]
-            .items
-            .iter()
-            .any(|(_, item)| matches!(item, PlanItem::PreviewStroke(pidx) if params.previews.get(*pidx).is_some_and(|p| p.stroke.id != local_stroke_id)))
-    });
-    let focus_pos = plan.active_order.iter().position(|&l| l == local_layer);
-    let has_layers_above = focus_pos.is_some_and(|pos| pos + 1 < plan.active_order.len());
-    let has_layers_below = focus_pos.is_some_and(|pos| pos > 0);
-    let local_layer_meta = world.layers.get(usize::from(local_layer));
-    let local_opacity = local_layer_meta.map_or(1.0, |l| l.opacity);
-    let local_normal_blend = local_layer_meta.is_none_or(|l| l.blend_mode.is_normal());
-    let unit_opacity = (local_opacity - 1.0).abs() <= 1e-6;
-    let stroke_is_fast_op =
-        local_shared.stroke.erase
-            || local_shared.stroke.brush.as_deref().is_none_or(|b| {
-                !b.behind && matches!(b.mode, photocraft_scene::brush::BrushBlendMode::Normal | photocraft_scene::brush::BrushBlendMode::Dissolve)
-            });
-    let is_fast_path_a = stroke_is_fast_op
-        && local_normal_blend
-        && !local_shared.stroke.preserve_alpha
-        && !has_other_previews
-        && !has_layers_above
-        && unit_opacity
-        && (!local_shared.stroke.erase || !has_layers_below);
-    let all_aliased = is_tile_all_aliased(params.index, &query, params.previews, params.live_blend.is_some());
-
-    // Exact no-op erase or preserve_alpha paint when active layer has no committed content and no other previews.
-    let local_has_committed = plan.layers[usize::from(local_layer)].items.iter().any(|(_, item)| !matches!(item, PlanItem::PreviewStroke(_)));
-    if (local_shared.stroke.erase || local_shared.stroke.preserve_alpha) && !local_has_committed && !has_other_previews {
-        if base.is_exact_static
-            && let Some(base_bytes) = base.rgba8
-        {
-            return Ok(TileComposeResult {
-                rgba8: base_bytes.to_vec(),
-                pending_assets: BTreeSet::new(),
-                device_layers,
-                rendered_objects: 0,
-                cancelled: false,
-                used_stale_anim_cache: !base.is_exact_anim,
-                used_cold_split_fallback: false,
-                used_stale_base: !base_is_exact_static,
-            });
-        }
-        if !any_committed && base.rgba8.is_none() {
-            return Ok(TileComposeResult {
-                rgba8: vec![255u8; TILE_PIXELS * 4],
-                pending_assets: BTreeSet::new(),
-                device_layers,
-                rendered_objects: 0,
-                cancelled: false,
-                used_stale_anim_cache: !base.is_exact_anim,
-                used_cold_split_fallback: false,
-                used_stale_base: !base_is_exact_static,
-            });
-        }
-    }
-
-    if is_fast_path_a {
-        let base_bytes = base.rgba8.unwrap_or(&[]);
-        let rgba8 = if local_shared.stroke.erase {
-            composite_live_erase_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
-        } else {
-            composite_live_stroke_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
-        };
-        return Ok(TileComposeResult {
-            rgba8,
-            pending_assets: BTreeSet::new(),
-            device_layers,
-            rendered_objects: 1,
-            cancelled: false,
-            used_stale_anim_cache: !base.is_exact_anim,
-            used_cold_split_fallback: false,
-            used_stale_base: !base_is_exact_static,
-        });
-    }
-
-    // Atomically probe, LRU-refresh, and snapshot Below-L, Layer-L prefix, and Above-L bands
-    // under a single mutex acquisition to eliminate the TOCTOU eviction race on the UI thread.
-    let focus = Some(local_layer);
-    let (cache_disabled, snapshot) = {
-        let mut guard = split_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let disabled = guard.max_bytes() < BAND_BYTES;
-        let snap = if disabled {
-            None
-        } else if !any_committed {
-            Some(DynamicSplitCache::new(usize::MAX))
-        } else {
-            take_warm_split_snapshot(params, &plan, focus, &mut guard)
-        };
-        (disabled, snap)
-    };
-    if let Some(mut snap) = snapshot {
-        return compose_world_tile_with_focus(params, Some(SplitCacheRef::Direct(&mut snap)), true, focus, resolve_media);
-    }
-    if cache_disabled {
-        return compose_world_tile_inner(params, Some(SplitCacheRef::Shared(split_cache)), true, resolve_media);
-    }
-
-    // Cold tile requiring split-band isolation: never block UI thread rasterizing committed bands.
-    // Hold `base.rgba8` until `WarmSplitBands` finishes whenever compositing onto flattened opaque
-    // `base.rgba8` would produce an inaccurate flash (erasing over lower layers, `preserve_alpha`
-    // needing Layer L's alpha mask, or a non-Normal layer blend mode).
-    if (local_shared.stroke.erase && has_layers_below) || local_shared.stroke.preserve_alpha || !local_normal_blend {
-        let rgba8 = base.rgba8.map_or_else(|| vec![255u8; TILE_PIXELS * 4], |b| b.to_vec());
-        return Ok(TileComposeResult {
-            rgba8,
-            pending_assets: BTreeSet::new(),
-            device_layers,
-            rendered_objects: 0,
-            cancelled: false,
-            used_stale_anim_cache: !base.is_exact_anim,
-            used_cold_split_fallback: true,
-            used_stale_base: !base_is_exact_static,
-        });
-    }
-    let base_bytes = base.rgba8.unwrap_or(&[]);
-    let rgba8 = if local_shared.stroke.erase {
-        composite_live_erase_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
-    } else {
-        composite_live_stroke_onto_rgba8(params.tile, &local_shared.stroke, params.live_brush, base_bytes, all_aliased)?
-    };
-    Ok(TileComposeResult {
-        rgba8,
-        pending_assets: BTreeSet::new(),
-        device_layers,
-        rendered_objects: 1,
-        cancelled: false,
-        used_stale_anim_cache: !base.is_exact_anim,
-        used_cold_split_fallback: true,
-        used_stale_base: !base_is_exact_static,
-    })
+    slot[0] = (((dst[0] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+    slot[1] = (((dst[1] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+    slot[2] = (((dst[2] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+    slot[3] = a;
 }
 
-/// Populate `DynamicSplitCache` (Below-L, Layer-L prefix, Above-L) off-thread so live drawing
-/// or blending on `active_layer` hits warm split bands immediately.
-pub(crate) fn warm_dynamic_split_bands(
-    params: &TileComposeParams<'_>,
-    active_layer: u8,
-    split_cache: &std::sync::Mutex<DynamicSplitCache>,
-    resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
-) -> Result<bool> {
-    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Ok(false);
-    }
-    let query = params.index.query_tile(params.tile);
-    let tile_rect = params.tile.physical_rect();
-    let plan = build_layered_plan(params, &query, tile_rect, true)?;
-    if plan.active_order.is_empty() {
-        return Ok(true);
-    }
-    let mut cache_ref = SplitCacheRef::Shared(split_cache);
-    let mut used_stale = false;
-    let mut pending_assets = BTreeSet::new();
-    let mut rendered_objects = 0usize;
-    let mut brush_work = 0u64;
-    let out = compose_layers_with_split_cache(
-        params,
-        &plan,
-        Some(active_layer),
-        &mut cache_ref,
-        false,
-        &mut used_stale,
-        &mut pending_assets,
-        &mut rendered_objects,
-        &mut brush_work,
-        resolve_media,
-    )?;
-    Ok(!out.is_empty() && !params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
-}
-
-fn composite_live_erase_onto_rgba8(
-    tile: TileKey,
+/// Composite one live brush or legacy stroke onto an isolated transparent premultiplied `260×260`
+/// RGBA8 tile for `key` (`None` base = transparent empty layer).
+/// Handles Normal, Erase, Behind, Dissolve, `preserve_alpha`, and all brush blend modes directly.
+/// Returns `Ok(None)` when the resulting tile has zero opaque/translucent pixels.
+pub fn composite_live_brush_onto_layer_rgba8(
+    key: LayerTileKey,
     stroke: &Stroke,
     live_brush: Option<(StrokeId, &RasterizedBrushStroke)>,
-    base_rgba8: &[u8],
+    base_rgba8: Option<&[u8]>,
     all_aliased: bool,
-) -> Result<Vec<u8>> {
-    let mut out = if base_rgba8.len() == TILE_PIXELS * 4 { base_rgba8.to_vec() } else { vec![255u8; TILE_PIXELS * 4] };
-    let base_wx = tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
-    let base_wy = tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
-    let erase_px = |px: usize, py: usize, e: f32, out: &mut [u8]| {
-        if px >= SIDE || py >= SIDE || e <= 0.0 {
-            return;
-        }
-        let e = e.clamp(0.0, 1.0);
-        let inv = 1.0 - e;
-        let off = (py * SIDE + px) * 4;
-        let Some(slot) = out.get_mut(off..off + 4) else { return };
-        let dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(slot[3]) / 255.0];
-        let d = if all_aliased {
-            0.0
-        } else {
-            let wx = base_wx.wrapping_add(px as i128);
-            let wy = base_wy.wrapping_add(py as i128);
-            (dither_noise(wx, wy, tile.lod) - 0.5) / 255.0
-        };
-        let a = (((dst[3] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8;
-        slot[0] = ((((dst[0] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
-        slot[1] = ((((dst[1] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
-        slot[2] = ((((dst[2] * inv + e) + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
-        slot[3] = a;
-    };
+) -> Result<Option<Vec<u8>>> {
+    let byte_len = TILE_PIXELS * 4;
+    let valid_base = base_rgba8.filter(|b| b.len() == byte_len);
 
-    if stroke.brush.is_some() {
-        let owned;
-        let raster = if let Some((live_id, live_raster)) = live_brush
-            && live_id == stroke.id
-            && live_raster.phys_w == TILE_PHYSICAL
-            && live_raster.phys_h == TILE_PHYSICAL
-        {
-            live_raster
-        } else {
-            let mut work = 0u64;
-            let Some(r) = rasterize_world_stroke_in_tile(stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None)? else {
-                return Ok(out);
-            };
-            owned = r;
-            &owned
-        };
-        let stride = WORLD_BRUSH_TILE as usize;
-        let direct_premul = raster.is_direct_premul();
-        for bt in &raster.tiles {
-            if let Some((src, k)) = bt.uniform_pixel {
-                let e = if direct_premul { src[3] } else { k * src[3] };
-                if e <= 0.0 {
-                    continue;
-                }
-                for ly in 0..bt.height as usize {
-                    let py = bt.y0 as usize + ly;
-                    for lx in 0..bt.width as usize {
-                        erase_px(bt.x0 as usize + lx, py, e, &mut out);
-                    }
-                }
-                continue;
-            }
-            for ly in 0..bt.height as usize {
-                let py = bt.y0 as usize + ly;
-                for lx in 0..bt.width as usize {
-                    let ti = ly * stride + lx;
-                    let e = if direct_premul {
-                        bt.pixels.get(ti).map_or(0.0, |s| s[3])
-                    } else {
-                        let k = bt.mask.get(ti).copied().unwrap_or(0.0);
-                        let sa = bt.pixels.get(ti).map_or(0.0, |s| s[3]);
-                        k * sa
-                    };
-                    if e > 0.0 {
-                        erase_px(bt.x0 as usize + lx, py, e, &mut out);
-                    }
-                }
-            }
-        }
-        return Ok(out);
-    }
-
-    if let Some(cov) = compute_legacy_stroke_coverage(stroke, tile)? {
-        for py in 0..SIDE {
-            let row = py * SIDE;
-            for px in 0..SIDE {
-                let c = cov.get(row + px).copied().unwrap_or(0.0);
-                if c > 0.0 {
-                    erase_px(px, py, c, &mut out);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn composite_live_stroke_onto_rgba8(
-    tile: TileKey,
-    stroke: &Stroke,
-    live_brush: Option<(StrokeId, &RasterizedBrushStroke)>,
-    base_rgba8: &[u8],
-    all_aliased: bool,
-) -> Result<Vec<u8>> {
     if stroke.brush.is_some() {
         if let Some((live_id, live_raster)) = live_brush
             && live_id == stroke.id
             && live_raster.phys_w == TILE_PHYSICAL
             && live_raster.phys_h == TILE_PHYSICAL
         {
-            return Ok(composite_brush_onto_rgba8_tile(tile, live_raster, base_rgba8, all_aliased));
+            return Ok(composite_brush_onto_layer_rgba8_tile(key.tile, key.layer, live_raster, valid_base, stroke.preserve_alpha, all_aliased));
         }
         let mut work = 0u64;
-        if let Some(raster) = rasterize_world_stroke_in_tile(stroke, tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None)? {
-            return Ok(composite_brush_onto_rgba8_tile(tile, &raster, base_rgba8, all_aliased));
+        if let Some(raster) = rasterize_world_stroke_in_tile(stroke, key.tile, &mut work, MAX_BRUSH_WORK_SAMPLES, false, None)? {
+            return Ok(composite_brush_onto_layer_rgba8_tile(key.tile, key.layer, &raster, valid_base, stroke.preserve_alpha, all_aliased));
         }
-        return Ok(if base_rgba8.len() == TILE_PIXELS * 4 { base_rgba8.to_vec() } else { vec![255u8; TILE_PIXELS * 4] });
+        return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
     }
-    let mut layer = vec![[0.0f32; 4]; TILE_PIXELS];
-    if !rasterize_legacy_stroke_in_tile(stroke, tile, &mut layer)? {
-        return Ok(if base_rgba8.len() == TILE_PIXELS * 4 { base_rgba8.to_vec() } else { vec![255u8; TILE_PIXELS * 4] });
+
+    if valid_base.is_none() && (stroke.erase || stroke.preserve_alpha) {
+        return Ok(None);
     }
-    let mut out = if base_rgba8.len() == TILE_PIXELS * 4 {
-        base_rgba8
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, f32::from(c[3]) / 255.0])
-            .collect::<Vec<_>>()
-    } else {
-        vec![[1.0f32; 4]; TILE_PIXELS]
+    if stroke.preserve_alpha && stroke.erase {
+        return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
+    }
+    let Some(cov) = compute_legacy_stroke_coverage(stroke, key.tile)? else {
+        return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
     };
-    src_over_layer(&mut out, &layer);
-    Ok(pack_world_tile_rgba8(tile, &out, all_aliased))
+    let mut out = match valid_base {
+        Some(b) => b.to_vec(),
+        None => vec![0u8; byte_len],
+    };
+    let color = stroke.color.rgba;
+    let preserve_alpha = stroke.preserve_alpha;
+    let base_wx = key.tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let base_wy = key.tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+
+    for py in 0..SIDE {
+        let wy = base_wy.wrapping_add(py as i128);
+        let row = py * SIDE;
+        for px in 0..SIDE {
+            let c = cov.get(row + px).copied().unwrap_or(0.0);
+            if c <= 0.0 {
+                continue;
+            }
+            let off = (row + px) * 4;
+            let Some(slot) = out.get_mut(off..off + 4) else {
+                continue;
+            };
+            let orig_a = slot[3];
+            if preserve_alpha && orig_a == 0 {
+                continue;
+            }
+            let mut dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(orig_a) / 255.0];
+            if stroke.erase {
+                let inv = (1.0 - c).clamp(0.0, 1.0);
+                for ch in &mut dst {
+                    *ch *= inv;
+                }
+            } else if preserve_alpha {
+                let dst_a = dst[3].clamp(0.0, 1.0);
+                let a = (c * color[3]).clamp(0.0, 1.0);
+                let inv = 1.0 - a;
+                dst[0] = ((color[0] * dst_a) * a + dst[0] * inv).clamp(0.0, dst_a);
+                dst[1] = ((color[1] * dst_a) * a + dst[1] * inv).clamp(0.0, dst_a);
+                dst[2] = ((color[2] * dst_a) * a + dst[2] * inv).clamp(0.0, dst_a);
+            } else {
+                let a = (c * color[3]).clamp(0.0, 1.0);
+                let inv = 1.0 - a;
+                let out_a = (a + dst[3] * inv).clamp(0.0, 1.0);
+                dst[0] = (color[0] * a + dst[0] * inv).clamp(0.0, out_a);
+                dst[1] = (color[1] * a + dst[1] * inv).clamp(0.0, out_a);
+                dst[2] = (color[2] * a + dst[2] * inv).clamp(0.0, out_a);
+                dst[3] = out_a;
+            }
+            let wx = base_wx.wrapping_add(px as i128);
+            pack_layer_pixel(slot, dst, (wx, wy), key, preserve_alpha.then_some(orig_a), all_aliased);
+        }
+    }
+    Ok(has_nonzero_alpha(&out).then_some(out))
 }
+
+/// Composite an active [`LiveBlendPreview`] directly onto an isolated transparent premultiplied
+/// `260×260` RGBA8 tile for `key` using exact mask-weighted bilinear sampling and `blend_replace_lerp`
+/// (with `preserve_alpha = layer.lock_alpha`).
+pub fn composite_live_blend_onto_layer_rgba8(
+    key: LayerTileKey,
+    live: &LiveBlendPreview<'_>,
+    base_rgba8: Option<&[u8]>,
+    preserve_alpha: bool,
+) -> Option<Vec<u8>> {
+    let byte_len = TILE_PIXELS * 4;
+    let valid_base = base_rgba8.filter(|b| b.len() == byte_len);
+    let expected = (live.pixel_w as usize).saturating_mul(live.pixel_h as usize);
+    if live.layer != key.layer || live.pixel_w == 0 || live.pixel_h == 0 || live.premul_rgba.len() != expected || live.mask.len() != expected {
+        return valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec()));
+    }
+    if valid_base.is_none() && preserve_alpha {
+        return None;
+    }
+    let (ox, oy, pt) = tile_origin_ticks(key.tile);
+    let pt_d = Double::integer(pt);
+    let start_x = Double::integer(live.world_rect.min_x - ox).div(pt_d).value();
+    let start_y = Double::integer(live.world_rect.min_y - oy).div(pt_d).value();
+    let end_x = Double::integer(live.world_rect.max_x - ox).div(pt_d).value();
+    let end_y = Double::integer(live.world_rect.max_y - oy).div(pt_d).value();
+    let size_x = end_x - start_x;
+    let size_y = end_y - start_y;
+    if !size_x.is_finite() || !size_y.is_finite() || size_x <= 0.0 || size_y <= 0.0 {
+        return valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec()));
+    }
+    let x0 = start_x.floor().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
+    let x1 = end_x.ceil().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
+    let y0 = start_y.floor().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
+    let y1 = end_y.ceil().clamp(0.0, f64::from(TILE_PHYSICAL)) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec()));
+    }
+
+    let mut out = match valid_base {
+        Some(b) => b.to_vec(),
+        None => vec![0u8; byte_len],
+    };
+    let pw_f = f64::from(live.pixel_w);
+    let ph_f = f64::from(live.pixel_h);
+    let base_wx = key.tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let base_wy = key.tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+
+    for py in y0..y1 {
+        let v = (py as f64 + 0.5 - start_y) / size_y;
+        if !(0.0..1.0).contains(&v) {
+            continue;
+        }
+        let fy = v * ph_f - 0.5;
+        let wy = base_wy.wrapping_add(py as i128);
+        let row_base = py * SIDE;
+        for px in x0..x1 {
+            let u = (px as f64 + 0.5 - start_x) / size_x;
+            if !(0.0..1.0).contains(&u) {
+                continue;
+            }
+            let fx = u * pw_f - 0.5;
+            let Some((p, m)) = sample_blend_f32_bilinear(live.premul_rgba, live.mask, live.pixel_w, live.pixel_h, fx, fy) else {
+                continue;
+            };
+            let off = (row_base + px) * 4;
+            let Some(slot) = out.get_mut(off..off + 4) else {
+                continue;
+            };
+            let orig_a = slot[3];
+            if preserve_alpha && orig_a == 0 {
+                continue;
+            }
+            let mut dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(orig_a) / 255.0];
+            blend_replace_lerp(&mut dst, p, m, preserve_alpha);
+            let wx = base_wx.wrapping_add(px as i128);
+            pack_layer_pixel(slot, dst, (wx, wy), key, preserve_alpha.then_some(orig_a), false);
+        }
+    }
+    has_nonzero_alpha(&out).then_some(out)
+}
+
+/// Stamp a newly committed `PatchKind::Fill` directly onto an isolated transparent premultiplied
+/// `260×260` RGBA8 tile for `key` (exact `fill_src_over` + `patch.preserve_alpha`) for zero-latency
+/// Frame-0 Paint Bucket handoff at the exact layer z-index, opacity, and blend mode.
+pub fn composite_fill_patch_onto_layer_rgba8(key: LayerTileKey, patch: &RasterPatch, mask: &GrayFrame, base_rgba8: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    let byte_len = TILE_PIXELS * 4;
+    let valid_base = base_rgba8.filter(|b| b.len() == byte_len);
+    let PatchKind::Fill { color, .. } = patch.kind else {
+        return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
+    };
+    if patch.layer != key.layer || mask.width != patch.pixel_w || mask.height != patch.pixel_h || patch.pixel_w == 0 || patch.pixel_h == 0 {
+        return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
+    }
+    if valid_base.is_none() && patch.preserve_alpha {
+        return Ok(None);
+    }
+    let Some(PatchTileBounds { start_x, start_y, size_x, size_y, x0, x1, y0, y1 }) = patch_tile_bounds(patch, key.tile)? else {
+        return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
+    };
+    let mut out = match valid_base {
+        Some(b) => b.to_vec(),
+        None => vec![0u8; byte_len],
+    };
+    let pw_f = f64::from(patch.pixel_w);
+    let ph_f = f64::from(patch.pixel_h);
+    let base_wx = key.tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let base_wy = key.tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+
+    for py in y0..y1 {
+        let v = (py as f64 + 0.5 - start_y) / size_y;
+        if !(0.0..1.0).contains(&v) {
+            continue;
+        }
+        let fy = v * ph_f - 0.5;
+        let wy = base_wy.wrapping_add(py as i128);
+        let row_base = py * SIDE;
+        for px in x0..x1 {
+            let u = (px as f64 + 0.5 - start_x) / size_x;
+            if !(0.0..1.0).contains(&u) {
+                continue;
+            }
+            let fx = u * pw_f - 0.5;
+            let m = sample_gray8_bilinear(&mask.gray, mask.width, mask.height, fx, fy);
+            if m <= 0.0 {
+                continue;
+            }
+            let off = (row_base + px) * 4;
+            let Some(slot) = out.get_mut(off..off + 4) else {
+                continue;
+            };
+            let orig_a = slot[3];
+            if patch.preserve_alpha && orig_a == 0 {
+                continue;
+            }
+            let mut dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(orig_a) / 255.0];
+            fill_src_over(&mut dst, color, m, patch.preserve_alpha);
+            let wx = base_wx.wrapping_add(px as i128);
+            pack_layer_pixel(slot, dst, (wx, wy), key, patch.preserve_alpha.then_some(orig_a), false);
+        }
+    }
+    Ok(has_nonzero_alpha(&out).then_some(out))
+}
+
+/// Fast path compositing visible local/peer stroke previews on `key.layer` directly onto an
+/// isolated transparent premultiplied `260×260` RGBA8 base tile (zero committed-stroke replay!).
+/// Returns `(Option<rgba8>, rendered_preview_count)`.
+pub fn composite_previews_onto_layer_rgba8(
+    key: LayerTileKey,
+    previews: &[SharedStroke],
+    live_brush: Option<(StrokeId, &RasterizedBrushStroke)>,
+    base_rgba8: Option<&[u8]>,
+    all_aliased: bool,
+) -> Result<(Option<Vec<u8>>, usize)> {
+    let tile_rect = key.tile.physical_rect();
+    let mut matching: Vec<(ChronologicalKey, usize)> = Vec::new();
+    for (idx, shared) in previews.iter().enumerate() {
+        if !shared.visible || shared.stroke.layer != key.layer {
+            continue;
+        }
+        let rect = stroke_world_rect(&shared.stroke).map_err(|e| err(e.to_string()))?;
+        if !rect.intersects(&tile_rect) {
+            continue;
+        }
+        matching.push((ChronologicalKey::preview(shared.created_revision, shared.device, shared.stroke.id), idx));
+    }
+    if matching.is_empty() {
+        let valid_base = base_rgba8.filter(|b| b.len() == TILE_PIXELS * 4 && has_nonzero_alpha(b));
+        return Ok((valid_base.map(<[u8]>::to_vec), 0));
+    }
+    matching.sort_unstable_by_key(|(ckey, _)| *ckey);
+
+    let mut current: Option<Vec<u8>> = None;
+    let mut has_owned = false;
+    let mut rendered = 0usize;
+    for (_, idx) in matching {
+        let Some(shared) = previews.get(idx) else {
+            continue;
+        };
+        let input_base = if has_owned { current.as_deref() } else { base_rgba8 };
+        current = composite_live_brush_onto_layer_rgba8(key, &shared.stroke, live_brush, input_base, all_aliased)?;
+        has_owned = true;
+        rendered = rendered.saturating_add(1);
+    }
+    Ok((current, rendered))
+}
+
 pub(super) fn is_tile_all_aliased(index: &WorldSceneIndex, query: &TileQuery, previews: &[SharedStroke], has_live_blend: bool) -> bool {
     if has_live_blend {
         return false;
@@ -480,6 +343,41 @@ pub(super) fn is_tile_all_aliased(index: &WorldSceneIndex, query: &TileQuery, pr
     }
     for p in previews {
         if let Some(b) = p.stroke.brush.as_deref() {
+            has_any_brush = true;
+            if !b.aliased {
+                return false;
+            }
+        }
+    }
+    has_any_brush
+}
+
+pub(super) fn is_layer_tile_all_aliased(index: &WorldSceneIndex, query: &LayerTileQuery, previews: &[SharedStroke], layer: u8, has_live_blend: bool) -> bool {
+    if has_live_blend {
+        return false;
+    }
+    let mut has_any_brush = false;
+    for &obj in &query.direct {
+        match obj {
+            SceneObject::Stroke(id) => {
+                if let Some(shared) = index.world().strokes.get(&id)
+                    && let Some(b) = shared.stroke.brush.as_deref()
+                {
+                    has_any_brush = true;
+                    if !b.aliased {
+                        return false;
+                    }
+                }
+            }
+            SceneObject::Patch(_) => return false,
+            SceneObject::Media(_) => {}
+        }
+    }
+    for p in previews {
+        if p.visible
+            && p.stroke.layer == layer
+            && let Some(b) = p.stroke.brush.as_deref()
+        {
             has_any_brush = true;
             if !b.aliased {
                 return false;

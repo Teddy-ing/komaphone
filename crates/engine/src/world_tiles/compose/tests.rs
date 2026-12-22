@@ -1,12 +1,13 @@
+use super::super::LayerTileKey;
 use super::super::index::WorldSceneIndex;
 use super::*;
 use photocraft_color::BlendMode;
 use photocraft_paint::presets;
-use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, WorldState};
+use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, LayerBlendMode, OpId, PatchId, PatchKind, RasterPatch, WorldOp, WorldState};
 use photocraft_scene::spatial::{TILE_APRON, TileKey, select_target_lod};
 use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, Viewport, coordinates};
 
-use crate::world_brush::to_stroke_brush;
+use crate::world_brush::{LiveTileBrush, to_stroke_brush};
 
 fn hex(n: u128) -> String {
     format!("{n:032x}")
@@ -100,7 +101,6 @@ fn multi_author_chronological_order_and_shared_eraser_undo_restore() {
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -124,7 +124,6 @@ fn multi_author_chronological_order_and_shared_eraser_undo_restore() {
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -147,7 +146,6 @@ fn multi_author_chronological_order_and_shared_eraser_undo_restore() {
                 allow_parallel_brush: false,
                 cancel: None,
             },
-            None,
             &mut |_| Ok(None),
         )
         .unwrap();
@@ -157,13 +155,10 @@ fn multi_author_chronological_order_and_shared_eraser_undo_restore() {
 
 #[test]
 fn blend_patch_mask_weighted_bilinear_avoids_dark_fringe_at_non_unit_zoom() {
-    use photocraft_scene::shared::PatchId;
     use photocraft_scene::shared::media::AssetHash;
-    use photocraft_scene::shared::patch::{PatchAssetRole, PatchKind, RasterPatch};
+    use photocraft_scene::shared::patch::PatchAssetRole;
 
     let mut world = WorldState::new(cid(), owner(0), "BlendFringe".into()).unwrap();
-    // Draw a uniform bright yellow opaque stroke covering the tile, then apply a uniform bright yellow
-    // Blend patch whose left half has mask=255 and right half has mask=0 (untouched [0,0,0,0]) at 1.11x scale.
     let bg = brush_stroke(1, 0, 0, [1.0, 1.0, 0.0, 1.0], false, BlendMode::Normal, vec![[0.0, 50.0], [200.0, 50.0]], 200.0);
     append(&mut world, 0, Edit::AddStroke { stroke: bg });
 
@@ -179,7 +174,6 @@ fn blend_patch_mask_weighted_bilinear_avoids_dark_fringe_at_non_unit_zoom() {
     }
     let rgba_hash = AssetHash::new(&format!("{:064x}", 11u128)).unwrap();
     let mask_hash = AssetHash::new(&format!("{:064x}", 12u128)).unwrap();
-    // Place patch at 1.11x scale (`width = 64 * 1.11 = 71.04`) so the mask edge lands mid-texel!
     let patch = RasterPatch {
         id: PatchId::new(&hex(55)).unwrap(),
         canvas: cid(),
@@ -226,12 +220,10 @@ fn blend_patch_mask_weighted_bilinear_avoids_dark_fringe_at_non_unit_zoom() {
             allow_parallel_brush: false,
             cancel: None,
         },
-        None,
         &mut |_| Ok(None),
     )
     .unwrap();
 
-    // Scan horizontally right across the mask edge (around x = 10 + 32*1.11 ≈ 45.5): zero dark drop!
     for x in 15..75 {
         let p = tile_px(&composed.rgba8, x, 45);
         assert!(p[0] >= 253 && p[1] >= 253 && p[2] <= 2 && p[3] == 255, "dark fringe at x={x}: {p:?}");
@@ -242,10 +234,8 @@ fn blend_patch_mask_weighted_bilinear_avoids_dark_fringe_at_non_unit_zoom() {
 fn world_blender_sync_live_rect_matches_extract_blend_patch_at_low_alpha() {
     use crate::world_blender::WorldBlenderSession;
     use photocraft_paint::{BrushSettings, SmudgeMode, SmudgeSettings, StrokePoint};
-    use photocraft_scene::shared::PatchId;
 
     let view = Viewport { camera: coordinates::home(cid()), width: 64, height: 64 };
-    // Start with a colored gradient buffer so un-lerp vs patch_accum would diverge on low-alpha dabs.
     let mut initial = vec![[0.0f32; 4]; 64 * 64];
     for y in 0..64 {
         for x in 0..64 {
@@ -278,7 +268,6 @@ fn world_blender_sync_live_rect_matches_extract_blend_patch_at_low_alpha() {
         panic!("expected gray");
     };
 
-    // Map patch crop back to capture coordinates via `coordinates::point_to_screen`.
     let origin_pt = photocraft_scene::coordinates::point(&patch.anchor, patch.offset).unwrap();
     let [sx0, sy0] = photocraft_scene::coordinates::point_to_screen(&view, origin_pt).unwrap();
     let x0 = sx0.round() as usize;
@@ -306,29 +295,80 @@ fn world_blender_sync_live_rect_matches_extract_blend_patch_at_low_alpha() {
 }
 
 #[test]
-fn live_blend_cold_split_bands_renders_preview_immediately() {
-    let mut world = WorldState::new(cid(), owner(0), "ColdLiveBlend".into()).unwrap();
-    // Layer 0: committed red stroke around (40, 40); Layer 1: committed blue stroke elsewhere so
-    // split-band isolation is required around focus Layer 0.
-    let s0 = brush_stroke(1, 0, 0, [1.0, 0.0, 0.0, 1.0], false, BlendMode::Normal, vec![[20.0, 40.0], [60.0, 40.0]], 24.0);
-    let s1 = brush_stroke(2, 0, 1, [0.0, 0.0, 1.0, 1.0], false, BlendMode::Normal, vec![[120.0, 120.0], [160.0, 120.0]], 24.0);
-    append(&mut world, 0, Edit::AddStroke { stroke: s0 });
-    append(&mut world, 0, Edit::AddStroke { stroke: s1 });
+fn per_layer_compose_and_flatten_matches_cpu_oracle_across_all_16_blend_modes() {
+    let all_modes = [
+        LayerBlendMode::Normal,
+        LayerBlendMode::Multiply,
+        LayerBlendMode::Screen,
+        LayerBlendMode::Overlay,
+        LayerBlendMode::Darken,
+        LayerBlendMode::Lighten,
+        LayerBlendMode::ColorDodge,
+        LayerBlendMode::ColorBurn,
+        LayerBlendMode::HardLight,
+        LayerBlendMode::SoftLight,
+        LayerBlendMode::Difference,
+        LayerBlendMode::Exclusion,
+        LayerBlendMode::Hue,
+        LayerBlendMode::Saturation,
+        LayerBlendMode::Color,
+        LayerBlendMode::Luminosity,
+    ];
 
-    let idx = WorldSceneIndex::new(&world).unwrap();
     let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
     let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
     let tile = TileKey::new(lod, 0, 0).unwrap();
 
-    // Base static tile before live blend.
-    let base_res = compose_world_tile(
-        &TileComposeParams {
-            index: &idx,
-            tile,
+    // Build base 3-layer artwork once; per-layer tiles NEVER need re-baking as blend modes change!
+    let mut world = WorldState::new(cid(), owner(0), "16-Mode Oracle".into()).unwrap();
+    append(
+        &mut world,
+        0,
+        Edit::AddStroke { stroke: brush_stroke(1, 0, 0, [0.85, 0.35, 0.25, 0.80], false, BlendMode::Normal, vec![[20.0, 40.0], [110.0, 40.0]], 40.0) },
+    );
+    append(
+        &mut world,
+        0,
+        Edit::AddStroke { stroke: brush_stroke(2, 0, 1, [0.25, 0.70, 0.90, 0.65], false, BlendMode::Normal, vec![[50.0, 15.0], [50.0, 95.0]], 38.0) },
+    );
+    append(
+        &mut world,
+        0,
+        Edit::AddStroke { stroke: brush_stroke(3, 0, 2, [0.95, 0.80, 0.15, 0.55], false, BlendMode::Normal, vec![[25.0, 20.0], [95.0, 80.0]], 34.0) },
+    );
+
+    let idx0 = WorldSceneIndex::new(&world).unwrap();
+    let baked_layers: Vec<Vec<u8>> = (0..3u8)
+        .map(|l| {
+            compose_world_layer_tile(
+                &LayerTileComposeParams {
+                    index: &idx0,
+                    key: LayerTileKey::new(tile, l),
+                    scope_gen: 1,
+                    validated_seq: 1,
+                    elapsed_ms: 0,
+                    previews: &[],
+                    live_brush: None,
+                    live_blend: None,
+                    patch_assets: None,
+                    allow_parallel_brush: false,
+                    cancel: None,
+                },
+                &mut |_| Ok(None),
+            )
+            .unwrap()
+            .rgba8
+            .expect("populated layer must produce non-empty bytes")
+        })
+        .collect();
+    // Unpopulated layer 4 must produce `None` (verified empty).
+    let empty_l4 = compose_world_layer_tile(
+        &LayerTileComposeParams {
+            index: &idx0,
+            key: LayerTileKey::new(tile, 4),
             scope_gen: 1,
-            validated_seq: world.revision,
+            validated_seq: 1,
             elapsed_ms: 0,
-            hidden_layers: 0,
             previews: &[],
             live_brush: None,
             live_blend: None,
@@ -336,401 +376,135 @@ fn live_blend_cold_split_bands_renders_preview_immediately() {
             allow_parallel_brush: false,
             cancel: None,
         },
-        None,
         &mut |_| Ok(None),
     )
     .unwrap();
+    assert!(empty_l4.rgba8.is_none());
 
-    // Active green live blend preview over an empty area (70..90, 70..90) on Layer 0.
-    let (pw, ph) = (32u32, 32u32);
-    let premul_rgba = vec![[0.0f32, 0.85, 0.15, 1.0]; (pw * ph) as usize];
-    let mask = vec![1.0f32; (pw * ph) as usize];
-    let p0 = coordinates::point(&RegionKey::default(), [68.0, 68.0]).unwrap();
+    for mode in all_modes {
+        let lr = world.layers_revision;
+        append(
+            &mut world,
+            0,
+            Edit::UpdateLayer { layer: 1, name: "Layer 2".into(), opacity: 0.72, locked: false, blend_mode: mode, lock_alpha: false, expected_revision: lr },
+        );
+        let lr = world.layers_revision;
+        append(
+            &mut world,
+            0,
+            Edit::UpdateLayer { layer: 2, name: "Layer 3".into(), opacity: 0.64, locked: false, blend_mode: mode, lock_alpha: false, expected_revision: lr },
+        );
+        let idx = WorldSceneIndex::new(&world).unwrap();
+        let oracle = compose_world_tile(
+            &TileComposeParams {
+                index: &idx,
+                tile,
+                scope_gen: 1,
+                validated_seq: world.revision,
+                elapsed_ms: 0,
+                hidden_layers: 0,
+                previews: &[],
+                live_brush: None,
+                live_blend: None,
+                patch_assets: None,
+                allow_parallel_brush: false,
+                cancel: None,
+            },
+            &mut |_| Ok(None),
+        )
+        .unwrap();
+        let flattened = flatten_layer_tiles_cpu(
+            tile,
+            &[(LayerBlendMode::Normal, 1.0, &baked_layers[0]), (mode, 0.72, &baked_layers[1]), (mode, 0.64, &baked_layers[2])],
+            false,
+        );
+        let max_diff = oracle.rgba8.iter().zip(&flattened).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        // ColorDodge/ColorBurn can amplify 1/255 intermediate quantization near 0/1 singularities up to ~3 LSB.
+        let tol = if matches!(mode, LayerBlendMode::ColorDodge | LayerBlendMode::ColorBurn) { 4 } else { 2 };
+        assert!(max_diff <= tol, "mode {mode:?}: flatten_layer_tiles_cpu diverged from single-pass f32 oracle by {max_diff}/255 (tol {tol})");
+    }
+}
+
+#[test]
+fn isolated_live_brush_blend_and_fill_handoff_respect_alpha_lock_and_erase() {
+    let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
+    let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
+    let tile = TileKey::new(lod, 0, 0).unwrap();
+    let lkey = LayerTileKey::new(tile, 1);
+
+    // 1. Paint red stroke onto transparent empty Layer 1.
+    let base_stroke = brush_stroke(1, 0, 1, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[30.0, 40.0], [80.0, 40.0]], 20.0);
+    let mut lb0 = LiveTileBrush::new(&base_stroke, lod).unwrap();
+    lb0.prepare_tiles(&[tile]).unwrap();
+    let base_bytes = composite_live_brush_onto_layer_rgba8(lkey, &base_stroke, lb0.get_prepared_tile(tile).map(|(_, r)| (base_stroke.id, r)), None, false)
+        .unwrap()
+        .expect("painted stroke must be non-empty");
+    assert_eq!(tile_px(&base_bytes, 10, 10), [0, 0, 0, 0], "unpainted pixels must stay transparent zero");
+    assert!(tile_px(&base_bytes, 50, 40)[0] > 200 && tile_px(&base_bytes, 50, 40)[3] == 255);
+
+    // 2. Alpha-locked blue stroke across both painted (50, 40) and transparent (10, 10):
+    //    painted pixel turns blue with identical alpha; transparent pixel stays [0,0,0,0]!
+    let mut locked_stroke = brush_stroke(2, 0, 1, [0.1, 0.2, 0.95, 1.0], false, BlendMode::Normal, vec![[5.0, 10.0], [60.0, 45.0]], 28.0);
+    locked_stroke.preserve_alpha = true;
+    let locked_bytes = composite_live_brush_onto_layer_rgba8(lkey, &locked_stroke, None, Some(&base_bytes), false).unwrap().unwrap();
+    assert_eq!(tile_px(&locked_bytes, 10, 10), [0, 0, 0, 0], "preserve_alpha must leave transparent pixels untouched");
+    let recolored = tile_px(&locked_bytes, 50, 40);
+    assert!(recolored[2] > 200 && recolored[0] < 40 && recolored[3] == tile_px(&base_bytes, 50, 40)[3]);
+
+    // 3. Alpha-locked live blend preview preserves transparent [0,0,0,0] while recoloring painted area!
+    let p0 = coordinates::point(&RegionKey::default(), [0.0, 0.0]).unwrap();
     let p1 = coordinates::point(&RegionKey::default(), [100.0, 100.0]).unwrap();
     let live_blend = LiveBlendPreview {
-        layer: 0,
+        layer: 1,
         world_rect: WorldRect::new(p0.x.0, p0.y.0, p1.x.0, p1.y.0),
-        pixel_w: pw,
-        pixel_h: ph,
-        premul_rgba: &premul_rgba,
-        mask: &mask,
+        pixel_w: 32,
+        pixel_h: 32,
+        premul_rgba: &vec![[0.0, 0.9, 0.1, 1.0]; 32 * 32],
+        mask: &vec![1.0; 32 * 32],
     };
+    let blended = composite_live_blend_onto_layer_rgba8(lkey, &live_blend, Some(&base_bytes), true).unwrap();
+    assert_eq!(tile_px(&blended, 10, 10), [0, 0, 0, 0], "alpha-locked live blend must leave transparent pixels zero");
+    assert!(tile_px(&blended, 50, 40)[1] > 200 && tile_px(&blended, 50, 40)[3] == 255);
 
-    // Cold split cache (64 MiB capacity, 0 entries warmed).
-    let split_cache = std::sync::Mutex::new(DynamicSplitCache::new(64 * 1024 * 1024));
-    let params = TileComposeParams {
-        index: &idx,
-        tile,
-        scope_gen: 1,
-        validated_seq: world.revision,
-        elapsed_ms: 0,
-        hidden_layers: 0,
-        previews: &[],
-        live_brush: None,
-        live_blend: Some(live_blend),
-        patch_assets: None,
-        allow_parallel_brush: false,
-        cancel: None,
+    // 4. Alpha-locked Fill patch handoff recolors painted area and skips transparent pixels!
+    let fill_patch = RasterPatch {
+        id: PatchId::new(&hex(88)).unwrap(),
+        canvas: cid(),
+        owner: owner(0),
+        layer: 1,
+        anchor: RegionKey::default(),
+        offset: [0.0, 0.0],
+        width: 100.0,
+        height: 100.0,
+        pixel_w: 16,
+        pixel_h: 16,
+        kind: PatchKind::Fill {
+            color: Srgba { rgba: [0.9, 0.8, 0.1, 1.0] },
+            mask_asset: photocraft_scene::shared::media::AssetHash::new(&"a".repeat(64)).unwrap(),
+            mask_byte_len: 16,
+        },
+        preserve_alpha: true,
     };
-    let base = LiveColdBase { rgba8: Some(&base_res.rgba8), is_exact_anim: true, is_exact_static: true };
-    let dummy_stroke_id = StrokeId::new(&hex(999)).unwrap();
-    let cold_res = compose_world_tile_nonblocking_live(&params, dummy_stroke_id, base, &split_cache, &mut |_| Ok(None)).unwrap();
+    let mask = GrayFrame { width: 16, height: 16, gray: vec![255u8; 256] };
+    let filled = composite_fill_patch_onto_layer_rgba8(lkey, &fill_patch, &mask, Some(&base_bytes)).unwrap().unwrap();
+    assert_eq!(tile_px(&filled, 10, 10), [0, 0, 0, 0], "alpha-locked fill patch must leave transparent pixels zero");
+    assert!(tile_px(&filled, 50, 40)[0] > 200 && tile_px(&filled, 50, 40)[1] > 180);
 
-    assert!(cold_res.used_cold_split_fallback, "cold cache must flag fallback so WarmSplitBands schedules");
-    assert_eq!(cold_res.rendered_objects, 1);
-    let px_cold = tile_px(&cold_res.rgba8, 84, 84);
-    assert!(px_cold[1] > 200 && px_cold[0] < 10 && px_cold[3] == 255, "cold fallback must render live blend immediately, got {px_cold:?}");
-    assert_ne!(cold_res.rgba8, base_res.rgba8);
-
-    // Warm the split bands, then verify exact warm composition matches `compose_world_tile`.
-    let warm_params = TileComposeParams { live_blend: None, ..params };
-    assert!(warm_dynamic_split_bands(&warm_params, 0, &split_cache, &mut |_| Ok(None)).unwrap());
-    let warm_res = compose_world_tile_nonblocking_live(&params, dummy_stroke_id, base, &split_cache, &mut |_| Ok(None)).unwrap();
-    assert!(!warm_res.used_cold_split_fallback, "warm split cache must render exact 8-layer split path");
-    let oracle = compose_world_tile(&params, None, &mut |_| Ok(None)).unwrap();
-    assert_eq!(warm_res.rgba8, oracle.rgba8);
+    // 5. Full eraser wipes every pixel on Layer 1 -> returns None (verified empty)!
+    let wipe = brush_stroke(3, 0, 1, [0.0, 0.0, 0.0, 1.0], true, BlendMode::Normal, vec![[30.0, 40.0], [80.0, 40.0]], 64.0);
+    let wiped = composite_live_brush_onto_layer_rgba8(lkey, &wipe, None, Some(&base_bytes), false).unwrap();
+    assert!(wiped.is_none(), "erasing all pixels on isolated layer must return None (verified transparent empty)");
 }
 
 #[test]
-fn cold_live_erase_with_layers_below_returns_unmodified_base_and_flags_fallback() {
-    let mut world = WorldState::new(cid(), owner(0), "ColdErase".into()).unwrap();
-    let base_stroke = brush_stroke(1, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [100.0, 100.0]], 80.0);
-    let top_stroke = brush_stroke(2, 0, 1, [0.1, 0.2, 0.9, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [100.0, 100.0]], 80.0);
-    append(&mut world, 0, Edit::AddStroke { stroke: base_stroke });
-    append(&mut world, 0, Edit::AddStroke { stroke: top_stroke });
-    let idx = WorldSceneIndex::new(&world).unwrap();
-    let view = Viewport { camera: coordinates::home(cid()), width: 256, height: 256 };
-    let lod = select_target_lod(&view, 1.0, 64, None).unwrap();
-    let tile = TileKey::new(lod, 0, 0).unwrap();
-
-    let base_params = TileComposeParams {
-        index: &idx,
-        tile,
-        scope_gen: 1,
-        validated_seq: 1,
-        elapsed_ms: 0,
-        hidden_layers: 0,
-        previews: &[],
-        live_brush: None,
-        live_blend: None,
-        patch_assets: None,
-        allow_parallel_brush: false,
-        cancel: None,
-    };
-    let base_res = compose_world_tile(&base_params, None, &mut |_| Ok(None)).unwrap();
-
-    let erase = brush_stroke(3, 0, 1, [1.0, 1.0, 1.0, 1.0], true, BlendMode::Normal, vec![[20.0, 20.0], [90.0, 90.0]], 80.0);
-    let erase_id = erase.id;
-    let preview = SharedStroke { stroke: erase, device: dev(0), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
-    let cold_cache = std::sync::Mutex::new(DynamicSplitCache::new(64 * 1024 * 1024));
-    let params = TileComposeParams { previews: std::slice::from_ref(&preview), ..base_params };
-    let base = LiveColdBase { rgba8: Some(&base_res.rgba8), is_exact_anim: true, is_exact_static: true };
-
-    let cold_res = compose_world_tile_nonblocking_live(&params, erase_id, base, &cold_cache, &mut |_| Ok(None)).unwrap();
-    assert!(cold_res.used_cold_split_fallback, "cold erase over lower layer must flag used_cold_split_fallback");
-    assert_eq!(cold_res.rendered_objects, 0, "cold erase fallback must not claim rendered erase objects");
-    assert_eq!(cold_res.rgba8, base_res.rgba8, "cold erase over lower layer must return unmodified base instead of washing toward white");
-}
-
-#[test]
-fn split_cache_warm_probe_refreshes_lru_and_snapshot_avoids_toctou() {
-    use super::split_cache::{SplitBandKey, all_required_split_bands_warm, take_warm_split_snapshot};
-
-    let mut world = WorldState::new(cid(), owner(0), "SplitLru".into()).unwrap();
-    let s0 = brush_stroke(10, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 40.0);
-    let s1 = brush_stroke(11, 0, 1, [0.1, 0.9, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 40.0);
-    append(&mut world, 0, Edit::AddStroke { stroke: s0 });
-    append(&mut world, 0, Edit::AddStroke { stroke: s1 });
-    let idx = WorldSceneIndex::new(&world).unwrap();
-    let tile = TileKey::new(94, 0, 0).unwrap();
-    let erase = brush_stroke(12, 0, 1, [1.0, 1.0, 1.0, 1.0], true, BlendMode::Normal, vec![[20.0, 20.0], [50.0, 50.0]], 30.0);
-    let preview = SharedStroke { stroke: erase, device: dev(0), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
-
-    // Capacity fits 3 bands (below + focus = 2 bands for tile, plus 1 extra filler band).
-    let cache_mutex = std::sync::Mutex::new(DynamicSplitCache::new(BAND_BYTES * 3));
-    let warm_params = TileComposeParams {
-        index: &idx,
-        tile,
-        scope_gen: 1,
-        validated_seq: 1,
-        elapsed_ms: 0,
-        hidden_layers: 0,
-        previews: &[],
-        live_brush: None,
-        live_blend: None,
-        patch_assets: None,
-        allow_parallel_brush: false,
-        cancel: None,
-    };
-    assert!(warm_dynamic_split_bands(&warm_params, 1, &cache_mutex, &mut |_| Ok(None)).unwrap());
-    let live_params = TileComposeParams { previews: std::slice::from_ref(&preview), ..warm_params };
-    let plan = build_layered_plan(&live_params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
-
-    // Insert filler A (fills 3rd slot), probe tile (must refresh both tile bands past filler A),
-    // then insert filler B (must evict filler A, keeping tile bands warm!).
-    let filler_a = SplitBandKey { scope_gen: 1, tile: TileKey::new(94, 9, 9).unwrap(), band_hash: [0xAA; 32] };
-    let filler_b = SplitBandKey { scope_gen: 1, tile: TileKey::new(94, 9, 10).unwrap(), band_hash: [0xBB; 32] };
-    let mut snap = {
-        let mut guard = cache_mutex.lock().unwrap();
-        guard.insert(filler_a.clone(), Arc::new(vec![[0.0; 4]; TILE_PIXELS]));
-        assert!(all_required_split_bands_warm(&live_params, &plan, Some(1), &mut guard));
-        guard.insert(filler_b, Arc::new(vec![[0.0; 4]; TILE_PIXELS]));
-        assert!(guard.get(&filler_a).is_none(), "LRU-refreshed tile bands must cause older filler_a to be evicted first");
-        take_warm_split_snapshot(&live_params, &plan, Some(1), &mut guard).expect("tile bands must remain warm and snapshottable")
-    };
-    // Clear the shared cache (simulating concurrent worker eviction) — snapshot still holds the Arcs!
-    cache_mutex.lock().unwrap().clear();
-    assert!(all_required_split_bands_warm(&live_params, &plan, Some(1), &mut snap));
-    let out = compose_world_tile_with_focus(&live_params, Some(SplitCacheRef::Direct(&mut snap)), true, Some(1), &mut |_| Ok(None)).unwrap();
-    let oracle = compose_world_tile(&live_params, None, &mut |_| Ok(None)).unwrap();
-    assert_eq!(out.rgba8, oracle.rgba8);
-}
-
-#[test]
-fn trl01_cancelled_mid_stroke_aborts_and_never_poisons_dynamic_split_cache() {
+fn compose_world_layer_tile_cancel_aborts_cleanly_and_erased_tile_returns_none() {
     use photocraft_scene::shared::SourceId;
     use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
     use std::sync::atomic::AtomicBool;
 
-    let make_media = |id: u128, layer: u8, frame_hashes: &[u128]| -> Box<MediaPlacement> {
-        let mid = MediaId::new(&hex(id)).unwrap();
-        let frames = frame_hashes
-            .iter()
-            .map(|&fh| MediaFrame { hash: AssetHash::new(&format!("{fh:064x}")).unwrap(), byte_len: 16, width: 2, height: 2, duration_ms: 100 })
-            .collect();
-        Box::new(MediaPlacement {
-            id: mid,
-            canvas: cid(),
-            owner: owner(0),
-            layer,
-            anchor: RegionKey::default(),
-            offset: [10.0, 10.0],
-            width: 32.0,
-            height: 32.0,
-            frames,
-            looping: true,
-            provenance: Provenance {
-                source: MediaSource::Gallery { entry: SourceId::new(&hex(900 + id)).unwrap(), room: None, game: None, chain: 0, frame: None },
-                source_revision: 1,
-                artifact_hash: AssetHash::new(&format!("{:064x}", 1900 + id)).unwrap(),
-                authors: vec![Credit { profile: owner(0), label: "A0".into() }],
-            },
-            preserve_alpha: false,
-        })
-    };
-    let solid_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: vec![255u8; 16] });
-    let tile = TileKey::new(94, 0, 0).unwrap();
-
-    // 1. run_plan_items (<32 items) + compose_layer_group_band: cancel flips after media item before brush stroke.
-    {
-        let mut world = WorldState::new(cid(), owner(0), "TRL01-GroupBand".into()).unwrap();
-        let trigger_hash = AssetHash::new(&format!("{:064x}", 101u128)).unwrap();
-        append(&mut world, 0, Edit::PlaceMedia { media: make_media(101, 0, &[101]) });
-        append(
-            &mut world,
-            0,
-            Edit::AddStroke { stroke: brush_stroke(102, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [80.0, 80.0]], 20.0) },
-        );
-        append(
-            &mut world,
-            0,
-            Edit::AddStroke { stroke: brush_stroke(103, 0, 1, [0.1, 0.1, 0.9, 1.0], false, BlendMode::Normal, vec![[15.0, 15.0], [85.0, 85.0]], 20.0) },
-        );
-        let idx = WorldSceneIndex::new(&world).unwrap();
-        let cancel = AtomicBool::new(false);
-        let params = TileComposeParams {
-            index: &idx,
-            tile,
-            scope_gen: 1,
-            validated_seq: 1,
-            elapsed_ms: 0,
-            hidden_layers: 0,
-            previews: &[],
-            live_brush: None,
-            live_blend: None,
-            patch_assets: None,
-            allow_parallel_brush: false,
-            cancel: Some(&cancel),
-        };
-        let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
-        assert!(plan.layers[0].items.len() < CANCEL_STROKE_STRIDE);
-
-        // Direct run_plan_items check: cancel flips during step 0 media -> step 1 brush stroke returns Ok(None) -> Ok(false).
-        let mut buf = vec![[0.0f32; 4]; TILE_PIXELS];
-        let mut pending = BTreeSet::new();
-        let mut rendered = 0usize;
-        let mut work = 0u64;
-        let ok = run_plan_items(&params, &plan.layers[0].items, &mut buf, &mut pending, &mut rendered, &mut work, &mut |frame| {
-            if frame.hash == trigger_hash {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            Ok(Some(Arc::clone(&solid_frame)))
-        })
-        .unwrap();
-        assert!(!ok, "run_plan_items must abort with Ok(false) when cancel flips on a <32-item band");
-
-        // compose_layer_group_band must record 0 DynamicSplitCache insertions on cancel.
-        cancel.store(false, Ordering::Relaxed);
-        let mut cache = DynamicSplitCache::new(BAND_BYTES * 8);
-        let mut cache_ref = SplitCacheRef::Direct(&mut cache);
-        let mut stale = false;
-        let out = compose_layer_group_band(
-            &params,
-            &plan,
-            b"below-band-v2:",
-            &[0],
-            true,
-            &mut cache_ref,
-            false,
-            &mut stale,
-            &mut pending,
-            &mut rendered,
-            &mut work,
-            &mut |frame| {
-                if frame.hash == trigger_hash {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                Ok(Some(Arc::clone(&solid_frame)))
-            },
-        )
-        .unwrap();
-        assert!(out.is_empty(), "cancelled compose_layer_group_band must return empty buffer");
-        assert_eq!(cache.used_bytes(), 0, "cancelled compose_layer_group_band must never insert into DynamicSplitCache");
-    }
-
-    // 2. compose_single_layer_with_splits (prefix path): cancel flips mid-prefix -> 0 cache insertions.
-    {
-        let mut world = WorldState::new(cid(), owner(0), "TRL01-Prefix".into()).unwrap();
-        let trigger_hash = AssetHash::new(&format!("{:064x}", 201u128)).unwrap();
-        append(&mut world, 0, Edit::PlaceMedia { media: make_media(201, 0, &[201]) });
-        append(
-            &mut world,
-            0,
-            Edit::AddStroke { stroke: brush_stroke(202, 0, 0, [0.8, 0.2, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 20.0) },
-        );
-        let idx = WorldSceneIndex::new(&world).unwrap();
-        let cancel = AtomicBool::new(false);
-        let params = TileComposeParams {
-            index: &idx,
-            tile,
-            scope_gen: 1,
-            validated_seq: 1,
-            elapsed_ms: 0,
-            hidden_layers: 0,
-            previews: &[],
-            live_brush: None,
-            live_blend: None,
-            patch_assets: None,
-            allow_parallel_brush: false,
-            cancel: Some(&cancel),
-        };
-        let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
-        let mut cache = DynamicSplitCache::new(BAND_BYTES * 8);
-        let mut cache_ref = SplitCacheRef::Direct(&mut cache);
-        let mut stale = false;
-        let mut pending = BTreeSet::new();
-        let mut rendered = 0usize;
-        let mut work = 0u64;
-        let out = compose_single_layer_with_splits(
-            &params,
-            0,
-            &plan.layers[0],
-            &mut cache_ref,
-            false,
-            &mut stale,
-            &mut pending,
-            &mut rendered,
-            &mut work,
-            &mut |frame| {
-                if frame.hash == trigger_hash {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                Ok(Some(Arc::clone(&solid_frame)))
-            },
-        )
-        .unwrap();
-        assert!(out.is_empty());
-        assert_eq!(cache.used_bytes(), 0, "cancelled prefix compose must never poison DynamicSplitCache");
-    }
-
-    // 3. run_suffix_with_associative_cache + anim_accepted: animated media followed by >= 8 static items
-    // (1 static media + 8 strokes, < 32 total) where cancel flips on the static media -> 0 cache insertions.
-    {
-        let mut world = WorldState::new(cid(), owner(0), "TRL01-Suffix".into()).unwrap();
-        let trigger_hash = AssetHash::new(&format!("{:064x}", 303u128)).unwrap();
-        append(&mut world, 0, Edit::PlaceMedia { media: make_media(301, 0, &[301, 302]) });
-        append(&mut world, 0, Edit::PlaceMedia { media: make_media(303, 0, &[303]) });
-        for i in 0u128..8 {
-            append(
-                &mut world,
-                0,
-                Edit::AddStroke {
-                    stroke: brush_stroke(310 + i, 0, 0, [0.2, 0.7, 0.2, 1.0], false, BlendMode::Normal, vec![[10.0 + i as f64, 10.0], [50.0, 50.0]], 12.0),
-                },
-            );
-        }
-        let idx = WorldSceneIndex::new(&world).unwrap();
-        let cancel = AtomicBool::new(false);
-        let params = TileComposeParams {
-            index: &idx,
-            tile,
-            scope_gen: 1,
-            validated_seq: 1,
-            elapsed_ms: 0,
-            hidden_layers: 0,
-            previews: &[],
-            live_brush: None,
-            live_blend: None,
-            patch_assets: None,
-            allow_parallel_brush: false,
-            cancel: Some(&cancel),
-        };
-        let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
-        let mut cache = DynamicSplitCache::new(BAND_BYTES * 8);
-        let mut cache_ref = SplitCacheRef::Direct(&mut cache);
-        let mut stale = false;
-        let mut pending = BTreeSet::new();
-        let mut rendered = 0usize;
-        let mut work = 0u64;
-        let out = compose_single_layer_with_splits(
-            &params,
-            0,
-            &plan.layers[0],
-            &mut cache_ref,
-            false,
-            &mut stale,
-            &mut pending,
-            &mut rendered,
-            &mut work,
-            &mut |frame| {
-                if frame.hash == trigger_hash {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                Ok(Some(Arc::clone(&solid_frame)))
-            },
-        )
-        .unwrap();
-        assert!(out.is_empty());
-        assert_eq!(cache.used_bytes(), 0, "cancelled suffix/anim_accepted compose must never poison DynamicSplitCache");
-    }
-}
-
-#[test]
-fn trl08_compose_split_bands_caches_below_and_above_before_focus_layer_cancels() {
-    use super::split_cache::is_band_group_warm;
-    use photocraft_scene::shared::SourceId;
-    use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
-    use std::sync::atomic::AtomicBool;
-
-    let mut world = WorldState::new(cid(), owner(0), "TRL08-Order".into()).unwrap();
-    // Layer 0 (below), Layer 1 (focus, contains media that triggers cancel), Layer 2 (above).
-    append(
-        &mut world,
-        0,
-        Edit::AddStroke { stroke: brush_stroke(401, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [60.0, 60.0]], 24.0) },
-    );
-    let focus_hash = AssetHash::new(&format!("{:064x}", 402u128)).unwrap();
-    let mid = MediaId::new(&hex(402)).unwrap();
+    let mut world = WorldState::new(cid(), owner(0), "CancelLayer".into()).unwrap();
+    let trigger_hash = AssetHash::new(&format!("{:064x}", 101u128)).unwrap();
+    let mid = MediaId::new(&hex(101)).unwrap();
     append(
         &mut world,
         0,
@@ -739,17 +513,17 @@ fn trl08_compose_split_bands_caches_below_and_above_before_focus_layer_cancels()
                 id: mid,
                 canvas: cid(),
                 owner: owner(0),
-                layer: 1,
+                layer: 0,
                 anchor: RegionKey::default(),
                 offset: [10.0, 10.0],
                 width: 32.0,
                 height: 32.0,
-                frames: vec![MediaFrame { hash: focus_hash, byte_len: 16, width: 2, height: 2, duration_ms: 100 }],
+                frames: vec![MediaFrame { hash: trigger_hash, byte_len: 16, width: 2, height: 2, duration_ms: 100 }],
                 looping: true,
                 provenance: Provenance {
-                    source: MediaSource::Gallery { entry: SourceId::new(&hex(9402)).unwrap(), room: None, game: None, chain: 0, frame: None },
+                    source: MediaSource::Gallery { entry: SourceId::new(&hex(9101)).unwrap(), room: None, game: None, chain: 0, frame: None },
                     source_revision: 1,
-                    artifact_hash: AssetHash::new(&format!("{:064x}", 9402u128)).unwrap(),
+                    artifact_hash: AssetHash::new(&format!("{:064x}", 9101u128)).unwrap(),
                     authors: vec![Credit { profile: owner(0), label: "A0".into() }],
                 },
                 preserve_alpha: false,
@@ -759,40 +533,59 @@ fn trl08_compose_split_bands_caches_below_and_above_before_focus_layer_cancels()
     append(
         &mut world,
         0,
-        Edit::AddStroke { stroke: brush_stroke(403, 0, 2, [0.1, 0.1, 0.9, 1.0], false, BlendMode::Normal, vec![[20.0, 20.0], [70.0, 70.0]], 24.0) },
+        Edit::AddStroke { stroke: brush_stroke(102, 0, 0, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[10.0, 10.0], [80.0, 80.0]], 20.0) },
     );
 
     let idx = WorldSceneIndex::new(&world).unwrap();
     let tile = TileKey::new(94, 0, 0).unwrap();
     let cancel = AtomicBool::new(false);
-    let params = TileComposeParams {
-        index: &idx,
-        tile,
-        scope_gen: 1,
-        validated_seq: 1,
-        elapsed_ms: 0,
-        hidden_layers: 0,
-        previews: &[],
-        live_brush: None,
-        live_blend: None,
-        patch_assets: None,
-        allow_parallel_brush: false,
-        cancel: Some(&cancel),
-    };
     let solid_frame = Arc::new(RgbaFrame { width: 2, height: 2, rgba: vec![255u8; 16] });
-    let cache_mutex = std::sync::Mutex::new(DynamicSplitCache::new(BAND_BYTES * 8));
-
-    let ok = warm_dynamic_split_bands(&params, 1, &cache_mutex, &mut |frame| {
-        if frame.hash == focus_hash {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        Ok(Some(Arc::clone(&solid_frame)))
-    })
+    let res = compose_world_layer_tile(
+        &LayerTileComposeParams {
+            index: &idx,
+            key: LayerTileKey::new(tile, 0),
+            scope_gen: 1,
+            validated_seq: 1,
+            elapsed_ms: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: Some(&cancel),
+        },
+        &mut |frame| {
+            if frame.hash == trigger_hash {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(Some(Arc::clone(&solid_frame)))
+        },
+    )
     .unwrap();
-    assert!(!ok, "warm_dynamic_split_bands must report cancelled when focus layer cancels");
+    assert!(res.cancelled, "compose_world_layer_tile must abort cleanly when cancel flips mid-item");
+    assert!(res.rgba8.is_none());
 
-    let plan = build_layered_plan(&params, &idx.query_tile(tile), tile.physical_rect(), true).unwrap();
-    let mut guard = cache_mutex.lock().unwrap();
-    assert!(is_band_group_warm(&params, &plan, b"below-band-v2:", &[0], &mut guard), "below-band-v2 must be cached before focus layer cancels");
-    assert!(is_band_group_warm(&params, &plan, b"above-band-v2:", &[2], &mut guard), "above-band-v2 must be cached before focus layer cancels");
+    // Stroke completely erased on Layer 2 must produce verified-empty `rgba8: None`.
+    append(&mut world, 0, Edit::AddStroke { stroke: brush_stroke(201, 0, 2, [0.9, 0.1, 0.1, 1.0], false, BlendMode::Normal, vec![[40.0, 40.0]], 12.0) });
+    append(&mut world, 0, Edit::AddStroke { stroke: brush_stroke(202, 0, 2, [0.0, 0.0, 0.0, 1.0], true, BlendMode::Normal, vec![[40.0, 40.0]], 40.0) });
+    let idx2 = WorldSceneIndex::new(&world).unwrap();
+    let erased_l2 = compose_world_layer_tile(
+        &LayerTileComposeParams {
+            index: &idx2,
+            key: LayerTileKey::new(tile, 2),
+            scope_gen: 1,
+            validated_seq: 2,
+            elapsed_ms: 0,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: None,
+        },
+        &mut |_| Ok(None),
+    )
+    .unwrap();
+    assert!(!erased_l2.cancelled);
+    assert!(erased_l2.rgba8.is_none(), "fully erased layer tile must pack to verified-empty None");
 }

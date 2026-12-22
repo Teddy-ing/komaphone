@@ -10,7 +10,7 @@ use photocraft_scene::{StrokeId, Viewport, coordinates, render, round};
 use sha2::{Digest, Sha256};
 
 use super::{RenderStats, WorldImage};
-use crate::world_tiles::{ChronologicalKey, SceneObject, SummaryEpoch, SummaryKey, WorldSceneIndex};
+use crate::world_tiles::{ChronologicalKey, SceneDirtyDelta, SceneObject, SummaryEpoch, SummaryKey, WorldSceneIndex};
 use crate::{EngineError, Result};
 
 mod exports;
@@ -77,13 +77,13 @@ impl WorldRenderer {
         &self.index
     }
 
-    /// Incrementally apply one accepted event in O(1), returning its dirty world rect.
-    pub fn apply_accepted(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
+    /// Incrementally apply one accepted event in O(1), returning its per-layer dirty delta.
+    pub fn apply_accepted(&mut self, event: &AcceptedOp) -> Result<SceneDirtyDelta> {
         Arc::make_mut(&mut self.index).apply_accepted(event)
     }
 
     /// Incrementally advance or rewind this renderer to `target_rev` relative to `canonical`.
-    pub fn step_review_to(&mut self, canonical: &WorldState, target_rev: u64) -> Result<Vec<WorldRect>> {
+    pub fn step_review_to(&mut self, canonical: &WorldState, target_rev: u64) -> Result<SceneDirtyDelta> {
         Arc::make_mut(&mut self.index).step_review_to(canonical, target_rev)
     }
 
@@ -91,7 +91,7 @@ impl WorldRenderer {
     /// without rebuilding unaffected spatial buckets or summary pyramid nodes.
     /// Runs the fallible read-only pre-pass before cloning `Arc<WorldSceneIndex>` so
     /// `Ok(None)` fallback and `Err(_)` avoid cloning or partial mutation (`HIC-14`).
-    pub fn reconcile_diverged(&mut self, target: &WorldState) -> Result<Option<Option<Vec<WorldRect>>>> {
+    pub fn reconcile_diverged(&mut self, target: &WorldState) -> Result<Option<SceneDirtyDelta>> {
         let Some(plan) = self.index.plan_reconcile_diverged(target)? else {
             return Ok(None);
         };
@@ -1202,7 +1202,6 @@ mod tests {
                     allow_parallel_brush: false,
                     cancel: None,
                 },
-                None,
                 &mut |_| Ok(None),
             )
             .unwrap();

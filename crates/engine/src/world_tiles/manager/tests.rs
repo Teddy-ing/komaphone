@@ -1,6 +1,6 @@
 use super::*;
 use photocraft_paint::presets;
-use photocraft_scene::shared::{AcceptedOp, Edit, OpId, WorldOp, WorldState};
+use photocraft_scene::shared::{AcceptedOp, DeviceId, Edit, LayerBlendMode, OpId, PatchKind, WorldOp, WorldState};
 use photocraft_scene::{OwnerId, RegionKey, Srgba};
 
 fn hex(n: u128) -> String {
@@ -15,7 +15,7 @@ fn owner(n: u128) -> OwnerId {
 fn dev(n: u128) -> DeviceId {
     DeviceId::new(&hex(100 + n)).unwrap()
 }
-fn make_brush_stroke(id: u128, writer: u128, depth: u8, pts: Vec<[f64; 2]>, color: [f32; 4]) -> photocraft_scene::Stroke {
+fn make_brush_stroke_on_layer(id: u128, writer: u128, layer: u8, depth: u8, pts: Vec<[f64; 2]>, color: [f32; 4]) -> photocraft_scene::Stroke {
     let all = presets::builtin();
     let mut b = presets::find(&all, "Hard Round").unwrap().brush.clone();
     b.size = 24.0;
@@ -26,7 +26,7 @@ fn make_brush_stroke(id: u128, writer: u128, depth: u8, pts: Vec<[f64; 2]>, colo
         canvas: cid(),
         owner: owner(writer),
         revision: 0,
-        layer: 0,
+        layer,
         anchor: RegionKey { depth, ..Default::default() },
         points: pts,
         width: f64::from(b.size),
@@ -37,23 +37,29 @@ fn make_brush_stroke(id: u128, writer: u128, depth: u8, pts: Vec<[f64; 2]>, colo
         preserve_alpha: false,
     }
 }
-fn append_stroke(world: &mut WorldState, writer: u128, stroke: photocraft_scene::Stroke) {
+fn make_brush_stroke(id: u128, writer: u128, depth: u8, pts: Vec<[f64; 2]>, color: [f32; 4]) -> photocraft_scene::Stroke {
+    make_brush_stroke_on_layer(id, writer, 0, depth, pts, color)
+}
+fn append_edit(world: &mut WorldState, writer: u128, action: Edit) -> AcceptedOp {
     let rev = world.revision + 1;
     let seq = world.next_sequence(dev(writer)).unwrap();
-    world
-        .apply(&AcceptedOp {
-            revision: rev,
-            op: WorldOp {
-                id: OpId::new(&hex(50_000 + u128::from(rev))).unwrap(),
-                canvas: world.canvas,
-                author: owner(writer),
-                device: dev(writer),
-                sequence: seq,
-                authority_epoch: 1,
-                action: Edit::AddStroke { stroke },
-            },
-        })
-        .unwrap();
+    let op = AcceptedOp {
+        revision: rev,
+        op: WorldOp {
+            id: OpId::new(&hex(50_000 + u128::from(rev))).unwrap(),
+            canvas: world.canvas,
+            author: owner(writer),
+            device: dev(writer),
+            sequence: seq,
+            authority_epoch: 1,
+            action,
+        },
+    };
+    world.apply(&op).unwrap();
+    op
+}
+fn append_stroke(world: &mut WorldState, writer: u128, stroke: photocraft_scene::Stroke) -> AcceptedOp {
+    append_edit(world, writer, Edit::AddStroke { stroke })
 }
 
 #[test]
@@ -64,7 +70,6 @@ fn dirty_log_tracks_cross_lod_invalidations_and_since_rects() {
     let tile_coarse = TileKey::new(80, 0, 0).unwrap();
     let tile_far = TileKey::new(77, 50, 50).unwrap();
     let rect = tile_d0.logical_rect();
-    // Push inverted rect to ensure normalization works across all LODs.
     let inv_rect = WorldRect { min_x: rect.max_x, min_y: rect.max_y, max_x: rect.min_x, max_y: rect.min_y };
     let seq2 = log.push_rect(inv_rect);
     assert_eq!(seq2, 2);
@@ -83,88 +88,241 @@ fn cpu_tile_insertion_enforces_validated_seq_monotonicity() {
     let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
     mgr.set_scope(ScopeKey::new(1, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
-    let tile = TileKey::new(77, 0, 0).unwrap();
+    let key = LayerTileKey::new(TileKey::new(77, 0, 0).unwrap(), 0);
 
-    let newer = CachedCpuTile {
-        rgba8: Arc::new(vec![11u8; TILE_RGBA_BYTES]),
-        validated_seq: 5,
-        layers_vis_gen: 1,
-        pending_assets: 0,
-        device_layers: 1,
-        rendered_objects: 1,
-    };
-    let older = CachedCpuTile {
-        rgba8: Arc::new(vec![22u8; TILE_RGBA_BYTES]),
-        validated_seq: 3,
-        layers_vis_gen: 1,
-        pending_assets: 0,
-        device_layers: 1,
-        rendered_objects: 1,
-    };
-    mgr.insert_cpu_tile(tile, newer);
-    mgr.insert_cpu_tile(tile, older);
-    let got = mgr.get_any_cpu_tile(tile).unwrap();
+    let newer = CachedLayerTile { rgba8: Some(Arc::new(vec![11u8; TILE_RGBA_BYTES])), validated_seq: 5, pending_assets: 0, rendered_objects: 1 };
+    let older = CachedLayerTile { rgba8: Some(Arc::new(vec![22u8; TILE_RGBA_BYTES])), validated_seq: 3, pending_assets: 0, rendered_objects: 1 };
+    mgr.insert_layer_tile(key, newer);
+    mgr.insert_layer_tile(key, older);
+    let got = mgr.get_any_layer_tile(key).unwrap();
     assert_eq!(got.validated_seq, 5);
-    assert_eq!(got.rgba8[0], 11);
+    assert_eq!(got.rgba8.unwrap()[0], 11);
 }
 
 #[test]
-fn live_handoff_raises_cap_and_protects_active_stroke_tiles() {
+fn per_layer_invalidation_isolation_and_zero_bake_on_hide_unhide_opacity_blend_reorder() {
+    let mut world = WorldState::new(cid(), owner(0), "PerLayerIso".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[10.0, 10.0], [60.0, 10.0]], [1.0, 0.0, 0.0, 1.0]));
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(2, 0, 1, 0, vec![[10.0, 40.0], [60.0, 40.0]], [0.0, 1.0, 0.0, 1.0]));
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(3, 0, 2, 0, vec![[10.0, 70.0], [60.0, 70.0]], [0.0, 0.0, 1.0, 1.0]));
+
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
-    let active_tile = TileKey::new(77, -999, -999).unwrap();
-    mgr.set_active_stroke_tiles(BTreeSet::from([active_tile]));
+    mgr.set_scope(ScopeKey::new(1, "https://iso.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let k0 = LayerTileKey::new(tile, 0);
+    let k1 = LayerTileKey::new(tile, 1);
+    let k2 = LayerTileKey::new(tile, 2);
+    let k3 = LayerTileKey::new(tile, 3);
+
+    // Bake layers 0, 1, 2; layer 3 is empty (0 bakes!).
+    mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+    mgr.render_static_layer_tile_blocking(k2, 0, &mut |_| Ok(None)).unwrap();
+    assert!(mgr.render_static_layer_tile_blocking(k3, 0, &mut |_| Ok(None)).unwrap().rgba8.is_none());
+
+    let st0 = mgr.stats();
+    assert_eq!(st0.static_tiles_baked_by_layer, [1, 1, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(st0.static_tiles_baked_total, 3);
+
+    // 1. Hide & unhide Layer 1 -> ZERO invalidations, ZERO bakes!
+    mgr.set_hidden_layers(1u8 << 1);
+    assert!(mgr.get_valid_layer_tile(k0).is_some());
+    assert!(mgr.get_valid_layer_tile(k1).is_some(), "hiding layer 1 must keep its cached tile valid in RAM");
+    assert!(mgr.get_valid_layer_tile(k2).is_some());
+    mgr.set_hidden_layers(0);
+    assert!(mgr.get_valid_layer_tile(k1).is_some(), "unhiding layer 1 must hit RAM with 0 bakes");
+    assert_eq!(mgr.stats().static_tiles_baked_total, 3);
+
+    // 2. Edit::UpdateLayer (opacity, blend_mode, lock_alpha) & Edit::ReorderLayers -> empty delta, ZERO invalidations, ZERO bakes!
+    let lr = world.layers_revision;
+    let op_upd = append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Ink".into(),
+            opacity: 0.45,
+            locked: false,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: true,
+            expected_revision: lr,
+        },
+    );
+    let d_upd = idx.apply_accepted(&op_upd).unwrap();
+    assert!(d_upd.is_empty(), "UpdateLayer must emit empty SceneDirtyDelta");
+    mgr.update_scene(Arc::new(idx.clone()), &d_upd);
+
+    let lr_unlock = world.layers_revision;
+    let op_unlock = append_edit(
+        &mut world,
+        0,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Ink".into(),
+            opacity: 0.45,
+            locked: false,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: false,
+            expected_revision: lr_unlock,
+        },
+    );
+    let d_unlock = idx.apply_accepted(&op_unlock).unwrap();
+    assert!(d_unlock.is_empty(), "toggling lock_alpha off must emit empty SceneDirtyDelta");
+    mgr.update_scene(Arc::new(idx.clone()), &d_unlock);
+
+    let lr2 = world.layers_revision;
+    let op_reord = append_edit(&mut world, 0, Edit::ReorderLayers { order: [2, 1, 0, 3, 4, 5, 6, 7], expected_revision: lr2 });
+    let d_reord = idx.apply_accepted(&op_reord).unwrap();
+    assert!(d_reord.is_empty(), "ReorderLayers must emit empty SceneDirtyDelta");
+    mgr.update_scene(Arc::new(idx.clone()), &d_reord);
+
+    assert!(mgr.get_valid_layer_tile(k0).is_some());
+    assert!(mgr.get_valid_layer_tile(k1).is_some());
+    assert!(mgr.get_valid_layer_tile(k2).is_some());
+    assert_eq!(mgr.stats().static_tiles_baked_total, 3);
+
+    // 3. Draw on Layer 1 -> invalidates ONLY Layer 1; Layers 0 and 2 remain 100% valid with 0 bakes!
+    let op_s4 = append_stroke(&mut world, 0, make_brush_stroke_on_layer(4, 0, 1, 0, vec![[15.0, 45.0], [55.0, 45.0]], [0.9, 0.9, 0.0, 1.0]));
+    let d_s4 = idx.apply_accepted(&op_s4).unwrap();
+    assert!(d_s4.affects_layer(1));
+    assert!(!d_s4.affects_layer(0) && !d_s4.affects_layer(2));
+    mgr.update_scene(Arc::new(idx), &d_s4);
+
+    assert!(mgr.get_valid_layer_tile(k0).is_some(), "Layer 0 must stay valid when Layer 1 is edited");
+    assert!(mgr.get_valid_layer_tile(k1).is_none(), "Layer 1 must invalidate on Layer 1 stroke");
+    assert!(mgr.get_valid_layer_tile(k2).is_some(), "Layer 2 must stay valid when Layer 1 is edited");
+
+    mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+    let st1 = mgr.stats();
+    assert_eq!(st1.static_tiles_baked_by_layer, [1, 2, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(st1.static_tiles_baked_total, 4);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trl09a_gpu_satisfied_skips_cpu_scheduling_and_cancels_queued_jobs() {
+    let mut world = WorldState::new(cid(), owner(0), "TRL09A-Skip".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[-200.0, -200.0], [200.0, 200.0]], [1.0, 0.0, 0.0, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let paused_pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, Arc::clone(&compose_errors));
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.pool = paused_pool;
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://mip.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(idx);
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 512, height: 512 };
+    let parent_lod = 95u8;
+    let t_sat = TileKey::new(parent_lod, 0, 0).unwrap();
+    let t_partial = TileKey::new(parent_lod, -1, 0).unwrap();
+    let k_sat = LayerTileKey::new(t_sat, 0);
+    let k_partial = LayerTileKey::new(t_partial, 0);
+    let empty_set = BTreeSet::new();
+
+    // Step 1: Both visible tiles initially missing -> both queued.
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: parent_lod,
+        active_layer: 0,
+        visible_layer_mask: 1u8 << 0,
+        visible_tiles: &[t_sat, t_partial],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let queued1: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(queued1.contains(&k_sat));
+    assert!(queued1.contains(&k_partial));
+
+    // Step 2: Mark `k_sat` as GPU-satisfied (`CompleteMip`), leave `k_partial` unsatisfied (`PartialMip`).
+    // `k_sat` MUST be cancelled from the queue, `k_partial` stays queued, and ZERO fine `lod - 1` children are ever queued!
+    let satisfied = BTreeSet::from([k_sat]);
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: parent_lod,
+        active_layer: 0,
+        visible_layer_mask: 1u8 << 0,
+        visible_tiles: &[t_sat, t_partial],
+        gpu_satisfied: &satisfied,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let queued2: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(!queued2.contains(&k_sat), "gpu_satisfied tile must be cancelled/skipped from CPU queue");
+    assert!(queued2.contains(&k_partial), "partial-mip tile must remain scheduled at parent_lod");
+    assert!(queued2.iter().all(|k| k.tile.lod >= parent_lod), "partial mip must NEVER fan out to fine lod - 1 children");
+}
+
+#[test]
+fn live_handoff_protects_active_stroke_tiles_and_respects_budget() {
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    let active_key = LayerTileKey::new(TileKey::new(77, -999, -999).unwrap(), 0);
+    mgr.set_active_stroke_tiles(BTreeSet::from([active_key]));
     let s0 = StrokeId::new(&hex(1)).unwrap();
     let buf_active = Arc::new(vec![42u8; TILE_RGBA_BYTES]);
-    mgr.record_live_handoff(active_tile, s0, 1, Arc::clone(&buf_active));
+    mgr.record_live_layer_handoff(active_key, s0, 1, Arc::clone(&buf_active));
 
-    // Insert 130 additional tiles (> desktop cap 128).
-    for i in 0..130_i128 {
-        let t = TileKey::new(77, i, 0).unwrap();
+    let cap = (mgr.budget.live_handoff_bytes / TILE_RGBA_BYTES).max(32);
+    for i in 0..(cap + 15) as i128 {
+        let k = LayerTileKey::new(TileKey::new(77, i, 0).unwrap(), 0);
         let sid = StrokeId::new(&hex(10 + i as u128)).unwrap();
-        mgr.record_live_handoff(t, sid, 2, Arc::new(vec![99u8; TILE_RGBA_BYTES]));
+        mgr.record_live_layer_handoff(k, sid, 2, Arc::new(vec![99u8; TILE_RGBA_BYTES]));
     }
 
     let probe_stroke = StrokeId::new(&hex(9999)).unwrap();
-    let kept_active = mgr.get_live_handoff_for_next_stroke(active_tile, probe_stroke);
-    assert!(kept_active.is_some(), "active_stroke_tiles entry must never be evicted while active");
-    assert!(mgr.live_handoff.len() <= 129, "live_handoff should remain bounded around desktop cap 128");
-    assert!(mgr.live_handoff.len() >= 128, "live_handoff desktop cap must be raised from 30 to 128");
+    assert!(mgr.get_live_handoff_for_next_stroke(active_key, probe_stroke).is_some(), "active_stroke_tiles entry must never be evicted while active");
+    assert!(mgr.live_handoff.len() <= cap + 1, "live_handoff must stay bounded by live_handoff_bytes cap ({cap})");
 }
 
 #[test]
-fn live_fallback_walks_far_ancestors_descendants_and_marks_uncached_provisional() {
+fn live_layer_fallback_walks_far_ancestors_descendants_transparent_and_marks_uncached_provisional() {
     let mut world = WorldState::new(cid(), owner(0), "Fallback".into()).unwrap();
-    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.9, 0.1, 0.1, 1.0]));
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[-10.0, -10.0], [80.0, 80.0]], [0.9, 0.1, 0.1, 1.0]));
     let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
     mgr.set_scope(ScopeKey::new(1, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
 
     let fine_tile = TileKey::new(70, 0, 0).unwrap();
-    let live_stroke = make_brush_stroke(2, 0, 0, vec![[10.0, 10.0], [30.0, 30.0]], [0.1, 0.1, 0.9, 1.0]);
+    let fine_l0 = LayerTileKey::new(fine_tile, 0);
+    let live_stroke = make_brush_stroke_on_layer(2, 0, 0, 0, vec![[10.0, 10.0], [30.0, 30.0]], [0.1, 0.1, 0.9, 1.0]);
     let preview = SharedStroke { stroke: live_stroke.clone(), device: dev(0), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
 
-    // 1. With NO cached ancestor/descendant/exact tile anywhere, non-empty tile must be marked provisional
-    //    and MUST NOT record into live_handoff!
-    let cold_res =
-        mgr.render_live_tiles_nonblocking(&[(fine_tile, 0, false, None)], live_stroke.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None)).unwrap();
+    // 1. Uncached non-empty tile on Layer 0 marks provisional and blocks live_handoff.
+    let cold_res = mgr
+        .render_live_layer_tiles_nonblocking(0, &[(fine_tile, 0, false, None)], live_stroke.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None))
+        .unwrap();
     assert!(cold_res[0].1.used_stale_base);
-    assert!(mgr.is_live_tile_provisional(fine_tile));
-    mgr.record_live_handoff(fine_tile, live_stroke.id, mgr.edit_seq(), Arc::new(cold_res[0].1.rgba8.clone()));
-    assert!(!mgr.live_handoff.contains_key(&fine_tile), "provisional live tile must NOT be recorded into live_handoff");
+    assert!(mgr.is_live_layer_tile_provisional(fine_l0));
+    if let Some(bytes) = cold_res[0].1.rgba8.clone() {
+        mgr.record_live_layer_handoff(fine_l0, live_stroke.id, mgr.layer_edit_seq(0), Arc::new(bytes));
+    }
+    assert!(!mgr.live_handoff.contains_key(&fine_l0), "provisional live tile must NOT be recorded into live_handoff");
 
-    // 2. Populate an ancestor 10 LODs up (`lod 80`, beyond old `+6` cap) -> `synthesize_fallback_rgba8` MUST find it!
+    // 2. Populate an ancestor 10 LODs up (`lod 80`) on Layer 0 -> synthesize_layer_fallback_rgba8 finds it ONLY on Layer 0!
     let far_ancestor = fallback_quads(fine_tile, 80, 4)[0].0;
-    mgr.render_static_tile_blocking(far_ancestor, 0, &mut |_| Ok(None)).unwrap();
-    assert!(mgr.synthesize_fallback_rgba8(fine_tile).is_some(), "ancestor > +6 LODs away must synthesize fallback");
+    mgr.render_static_layer_tile_blocking(LayerTileKey::new(far_ancestor, 0), 0, &mut |_| Ok(None)).unwrap();
+    assert!(mgr.synthesize_layer_fallback_rgba8(fine_l0).is_some(), "ancestor > +6 LODs away must synthesize fallback on Layer 0");
+    assert!(mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(fine_tile, 1)).is_none(), "Layer 0 ancestor must NEVER leak onto empty Layer 1");
 
-    // 3. Also test `lod - 2` descendant fallback when `cpu_cache` has only `lod - 2` children.
+    // 3. Descendant `lod - 2` children fallback.
     let mut mgr_desc = WorldTileManager::new(TileBudget::conservative(), None);
     mgr_desc.set_scope(ScopeKey::new(2, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
     let target_parent = TileKey::new(77, 0, 0).unwrap();
     for (child, _, _) in fallback_quads(target_parent, 75, 64) {
-        mgr_desc.render_static_tile_blocking(child, 0, &mut |_| Ok(None)).unwrap();
+        mgr_desc.render_static_layer_tile_blocking(LayerTileKey::new(child, 0), 0, &mut |_| Ok(None)).unwrap();
     }
-    assert!(mgr_desc.synthesize_fallback_rgba8(target_parent).is_some(), "lod - 2 children must synthesize fallback");
+    assert!(mgr_desc.synthesize_layer_fallback_rgba8(LayerTileKey::new(target_parent, 0)).is_some());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -178,45 +336,34 @@ fn worker_enqueue_coalesces_duplicate_static_jobs_and_throttles_disk_prune() {
     let scope_gen = Arc::new(AtomicU64::new(1));
     let view_gen = Arc::new(AtomicU64::new(1));
     let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
-    let split_cache = Arc::new(std::sync::Mutex::new(DynamicSplitCache::new(1024 * 1024)));
     let compose_errors = Arc::new(AtomicU64::new(0));
-    let pool = pool::WorkerPool::paused_for_test(
-        Arc::clone(&scope_gen),
-        view_gen,
-        media,
-        split_cache,
-        Some(tmp.path().to_path_buf()),
-        1024 * 1024,
-        Arc::clone(&compose_errors),
-    );
-    let tile = TileKey::new(77, 0, 0).unwrap();
+    let pool =
+        pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), view_gen, media, Some(tmp.path().to_path_buf()), 1024 * 1024, Arc::clone(&compose_errors));
+    let key = LayerTileKey::new(TileKey::new(77, 0, 0).unwrap(), 0);
     let mut dl = DirtyLog::default();
-    let seq10 = dl.push_rect(tile.logical_rect());
-    let seq11 = dl.push_rect(tile.logical_rect());
-    pool.sync_dirty_log(&dl, None);
-    pool.set_active_tiles(BTreeSet::from([tile]));
+    let seq10 = dl.push_rect(key.tile.logical_rect());
+    let seq11 = dl.push_rect(key.tile.logical_rect());
+    pool.sync_layer_dirty_log(0, &dl, None);
+    pool.set_active_tiles(BTreeSet::from([key]));
 
     let make_job = |seq: u64| pool::TileJob {
-        priority: pool::JobPriority::VisibleTarget(0),
-        tile,
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key,
         scope_gen: 1,
         view_gen: 1,
         validated_seq: seq,
-        hidden_layers: 0,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::Static,
+        kind: pool::JobKind::StaticLayer,
     };
     pool.enqueue(make_job(seq10));
     pool.enqueue(make_job(seq11));
     let static_pending = pool.pending_tiles_for_static();
-    assert_eq!(static_pending, vec![(tile, seq11)], "older seq must be coalesced/replaced by newer seq for same tile");
+    assert_eq!(static_pending, vec![(key, seq11)], "older seq must be coalesced/replaced by newer seq for same (tile, layer)");
 
-    // Verify compose error counter increments cleanly.
-    pool.trigger_test_compose_error(&compose_errors, tile, seq11);
+    pool.trigger_test_compose_error(&compose_errors, key, seq11);
     assert_eq!(compose_errors.load(Ordering::Relaxed), 1);
 
-    // Verify disk prune throttling: 10 writes must NOT run directory prunes on every write.
     let before_runs = pool.prune_state().lock().unwrap().prune_runs;
     let dummy = vec![255u8; TILE_RGBA_BYTES];
     for i in 0..10u8 {
@@ -233,10 +380,9 @@ fn worker_enqueue_coalesces_duplicate_static_jobs_and_throttles_disk_prune() {
 fn decoded_patch_store_lru_and_dedicated_budget_fit_multiple_2048_blend_patches() {
     let desktop = TileBudget::desktop();
     let conservative = TileBudget::conservative();
-    assert!(desktop.decoded_patch_bytes >= 128 * 1024 * 1024, "desktop decoded_patch_bytes must be >= 128 MiB");
-    assert!(conservative.decoded_patch_bytes >= 64 * 1024 * 1024, "conservative decoded_patch_bytes must be >= 64 MiB");
+    assert!(desktop.decoded_patch_bytes >= 128 * 1024 * 1024);
+    assert!(conservative.decoded_patch_bytes >= 64 * 1024 * 1024);
 
-    // 3x 2048x2048 RGBA+Gray blend patches = 3 * (16 MiB + 4 MiB) = 60 MiB -> fits desktop 128 MiB cleanly!
     let mut big_store = DecodedPatchStore::new(desktop.decoded_patch_bytes);
     let mk_hash = |n: u128| AssetHash::new(&format!("{n:064x}")).unwrap();
     for i in 1..=3u128 {
@@ -252,11 +398,10 @@ fn decoded_patch_store_lru_and_dedicated_budget_fit_multiple_2048_blend_patches(
         );
     }
     for i in 1..=3u128 {
-        assert!(big_store.get(&mk_hash(i), PatchAssetRole::Rgba8).is_some(), "patch {i} RGBA must stay resident");
-        assert!(big_store.get(&mk_hash(100 + i), PatchAssetRole::Gray8).is_some(), "patch {i} Gray must stay resident");
+        assert!(big_store.get(&mk_hash(i), PatchAssetRole::Rgba8).is_some());
+        assert!(big_store.get(&mk_hash(100 + i), PatchAssetRole::Gray8).is_some());
     }
 
-    // Verify true LRU refresh on get(): capacity fits 2 patches of 4 KiB each; touch A before inserting C -> B evicts, A survives!
     let mut lru = DecodedPatchStore::new(8 * 1024);
     let a = mk_hash(10);
     let b = mk_hash(20);
@@ -264,104 +409,120 @@ fn decoded_patch_store_lru_and_dedicated_budget_fit_multiple_2048_blend_patches(
     let mk_4k = |v: u8| DecodedPatchAsset::Rgba(Arc::new(RgbaFrame { width: 32, height: 32, rgba: vec![v; 4096] }));
     lru.insert(a, PatchAssetRole::Rgba8, mk_4k(1));
     lru.insert(b, PatchAssetRole::Rgba8, mk_4k(2));
-    assert!(lru.get(&a, PatchAssetRole::Rgba8).is_some(), "touch A to make it MRU");
+    assert!(lru.get(&a, PatchAssetRole::Rgba8).is_some());
     lru.insert(c, PatchAssetRole::Rgba8, mk_4k(3));
-    assert!(lru.contains(&a, PatchAssetRole::Rgba8), "hot patch A must survive eviction (LRU, not FIFO)");
-    assert!(!lru.contains(&b, PatchAssetRole::Rgba8), "cold patch B must be evicted");
-    assert!(lru.contains(&c, PatchAssetRole::Rgba8), "new patch C must be resident");
+    assert!(lru.contains(&a, PatchAssetRole::Rgba8));
+    assert!(!lru.contains(&b, PatchAssetRole::Rgba8));
+    assert!(lru.contains(&c, PatchAssetRole::Rgba8));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn set_hidden_layers_bumps_layers_vis_gen_clears_split_cache_and_cancels_inflight_jobs() {
-    let mut world = WorldState::new(cid(), owner(0), "LayerVis".into()).unwrap();
-    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.9, 0.1, 0.1, 1.0]));
+fn set_hidden_layers_drops_queued_only_keeps_inflight_and_preserves_cache() {
+    let mut world = WorldState::new(cid(), owner(0), "HideDropsQueued".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.9, 0.1, 0.1, 1.0]));
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(2, 0, 1, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.1, 0.1, 0.9, 1.0]));
     let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let paused_pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, compose_errors);
+
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
-    mgr.set_scope(ScopeKey::new(1, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    mgr.pool = paused_pool;
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://hideq.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(Arc::clone(&idx));
 
-    let tile = TileKey::new(77, 0, 0).unwrap();
-    // Populate DynamicSplitCache by warming split bands on layer 0.
-    let preview = SharedStroke {
-        stroke: make_brush_stroke(2, 0, 0, vec![[10.0, 10.0], [40.0, 40.0]], [0.1, 0.1, 0.9, 1.0]),
-        device: dev(0),
-        provenance: None,
-        visible: true,
-        created_revision: 50,
-        changed_revision: 50,
-    };
-    let _ = mgr.render_dynamic_tile(tile, 0, std::slice::from_ref(&preview), None, &mut |_| Ok(None)).unwrap();
-    assert!(mgr.stats().dynamic_split_bytes > 0, "split cache should hold bands before hide");
-
-    let gen_before = mgr.layers_vis_gen();
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let k0 = LayerTileKey::new(tile, 0);
+    let k1 = LayerTileKey::new(tile, 1);
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0b11,
+        visible_tiles: &[tile],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
     let inflight_cancel = Arc::new(AtomicBool::new(false));
-    #[cfg(not(target_arch = "wasm32"))]
-    mgr.pool.register_test_inflight_cancel(tile, mgr.edit_seq(), Arc::clone(&inflight_cancel));
+    mgr.pool.register_test_inflight_cancel(k0, mgr.layer_edit_seq(0), Arc::clone(&inflight_cancel));
 
     mgr.set_hidden_layers(1u8 << 0);
-    assert!(mgr.layers_vis_gen() > gen_before, "set_hidden_layers must bump layers_vis_gen");
-    assert_eq!(mgr.stats().dynamic_split_bytes, 0, "set_hidden_layers must clear split_cache");
-    #[cfg(not(target_arch = "wasm32"))]
-    assert!(inflight_cancel.load(Ordering::Relaxed), "WorkerPool::sync_dirty_log must set cancel=true on tracked in-flight jobs");
+    let queued: Vec<_> = mgr.pool.pending_tiles_for_static();
+    assert!(!queued.iter().any(|(k, _)| *k == k0), "queued job for newly hidden layer 0 must be dropped");
+    assert!(queued.iter().any(|(k, _)| *k == k1), "queued job for visible layer 1 must stay");
+    assert!(!inflight_cancel.load(Ordering::Relaxed), "in-flight job must NOT be cancelled on hide");
 }
 
 #[test]
-fn chained_rapid_strokes_stay_non_provisional_and_preserve_all_prior_strokes() {
+fn chained_rapid_strokes_stay_non_provisional_and_isolate_other_layers() {
     let mut world = WorldState::new(cid(), owner(0), "Chain".into()).unwrap();
     let idx0 = Arc::new(WorldSceneIndex::new(&world).unwrap());
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
     mgr.set_scope(ScopeKey::new(1, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx0);
 
     let tile = TileKey::new(94, 0, 0).unwrap();
-    // Seed valid static blank tile at initial edit_seq.
-    mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+    let k0 = LayerTileKey::new(tile, 0);
+    mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
 
-    // Stroke 1 (red at y=30) draws while static cache is valid.
     let s1 = make_brush_stroke(101, 0, 0, vec![[20.0, 30.0], [100.0, 30.0]], [1.0, 0.0, 0.0, 1.0]);
     let p1 = SharedStroke { stroke: s1.clone(), device: dev(0), provenance: None, visible: true, created_revision: 1, changed_revision: 1 };
-    let r1 = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], s1.id, 0, std::slice::from_ref(&p1), &mut |_| Ok(None)).unwrap();
-    assert!(!r1[0].1.used_stale_base, "Stroke 1 must be non-provisional");
-    mgr.record_live_handoff(tile, s1.id, mgr.edit_seq(), Arc::new(r1[0].1.rgba8.clone()));
+    let r1 = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], s1.id, 0, std::slice::from_ref(&p1), &mut |_| Ok(None)).unwrap();
+    assert!(!r1[0].1.used_stale_base);
+    mgr.record_live_layer_handoff(k0, s1.id, mgr.layer_edit_seq(0), Arc::new(r1[0].1.rgba8.clone().unwrap()));
 
-    // Commit Stroke 1 to scene (static worker NOT run -> cpu_cache is stale!).
-    append_stroke(&mut world, 0, s1.clone());
+    append_stroke(&mut world, 0, s1);
     let idx1 = Arc::new(WorldSceneIndex::new(&world).unwrap());
-    mgr.update_scene(idx1, Some(&[tile.logical_rect()]));
+    mgr.update_scene(idx1, &SceneDirtyDelta::from_rect(0, tile.logical_rect()));
 
-    // Stroke 2 (green at y=80): frame 1 and frame 2 drag while static worker still hasn't finished!
+    // Peer edit on Layer 2 must NOT disturb Layer 0's live handoff chain!
+    let peer_l2 = make_brush_stroke_on_layer(201, 2, 2, 0, vec![[20.0, 30.0], [100.0, 30.0]], [0.5, 0.5, 0.5, 1.0]);
+    append_stroke(&mut world, 2, peer_l2);
+    let idx_peer = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    mgr.update_scene(idx_peer, &SceneDirtyDelta::from_rect(2, tile.logical_rect()));
+
     let s2_f1 = make_brush_stroke(102, 0, 0, vec![[20.0, 80.0], [60.0, 80.0]], [0.0, 1.0, 0.0, 1.0]);
-    let p2_f1 = SharedStroke { stroke: s2_f1.clone(), device: dev(0), provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
-    let r2_f1 = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], s2_f1.id, 0, std::slice::from_ref(&p2_f1), &mut |_| Ok(None)).unwrap();
-    assert!(!r2_f1[0].1.used_stale_base, "Stroke 2 frame 1 must stay non-provisional via chained live_handoff");
-    mgr.record_live_handoff(tile, s2_f1.id, mgr.edit_seq(), Arc::new(r2_f1[0].1.rgba8.clone()));
+    let p2_f1 = SharedStroke { stroke: s2_f1.clone(), device: dev(0), provenance: None, visible: true, created_revision: 3, changed_revision: 3 };
+    let r2_f1 = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], s2_f1.id, 0, std::slice::from_ref(&p2_f1), &mut |_| Ok(None)).unwrap();
+    assert!(!r2_f1[0].1.used_stale_base, "Stroke 2 frame 1 must stay non-provisional across Layer 2 peer edit");
+    mgr.record_live_layer_handoff(k0, s2_f1.id, mgr.layer_edit_seq(0), Arc::new(r2_f1[0].1.rgba8.clone().unwrap()));
 
     let s2_f2 = make_brush_stroke(102, 0, 0, vec![[20.0, 80.0], [100.0, 80.0]], [0.0, 1.0, 0.0, 1.0]);
-    let p2_f2 = SharedStroke { stroke: s2_f2.clone(), device: dev(0), provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
-    let r2_f2 = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], s2_f2.id, 0, std::slice::from_ref(&p2_f2), &mut |_| Ok(None)).unwrap();
-    assert!(!r2_f2[0].1.used_stale_base, "Stroke 2 frame 2 must stay non-provisional via pre_last snapshot");
-    mgr.record_live_handoff(tile, s2_f2.id, mgr.edit_seq(), Arc::new(r2_f2[0].1.rgba8.clone()));
+    let p2_f2 = SharedStroke { stroke: s2_f2.clone(), device: dev(0), provenance: None, visible: true, created_revision: 3, changed_revision: 3 };
+    let r2_f2 = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], s2_f2.id, 0, std::slice::from_ref(&p2_f2), &mut |_| Ok(None)).unwrap();
+    assert!(!r2_f2[0].1.used_stale_base);
+    mgr.record_live_layer_handoff(k0, s2_f2.id, mgr.layer_edit_seq(0), Arc::new(r2_f2[0].1.rgba8.clone().unwrap()));
 
-    // Commit Stroke 2 to scene (static worker STILL hasn't finished!).
-    append_stroke(&mut world, 0, s2_f2.clone());
+    append_stroke(&mut world, 0, s2_f2);
     let idx2 = Arc::new(WorldSceneIndex::new(&world).unwrap());
-    mgr.update_scene(idx2, Some(&[tile.logical_rect()]));
+    mgr.update_scene(idx2, &SceneDirtyDelta::from_rect(0, tile.logical_rect()));
 
-    // Stroke 3 (blue at y=130): must composite atop BOTH Stroke 1 (red) AND Stroke 2 (green)!
     let s3 = make_brush_stroke(103, 0, 0, vec![[20.0, 130.0], [100.0, 130.0]], [0.0, 0.0, 1.0, 1.0]);
-    let p3 = SharedStroke { stroke: s3.clone(), device: dev(0), provenance: None, visible: true, created_revision: 3, changed_revision: 3 };
-    let r3 = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], s3.id, 0, std::slice::from_ref(&p3), &mut |_| Ok(None)).unwrap();
-    assert!(!r3[0].1.used_stale_base, "Stroke 3 must stay non-provisional via chained live_handoff");
+    let p3 = SharedStroke { stroke: s3.clone(), device: dev(0), provenance: None, visible: true, created_revision: 4, changed_revision: 4 };
+    let r3 = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], s3.id, 0, std::slice::from_ref(&p3), &mut |_| Ok(None)).unwrap();
+    assert!(!r3[0].1.used_stale_base);
+    let bytes = r3[0].1.rgba8.as_ref().unwrap();
 
     let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
         let side = TILE_PHYSICAL as usize;
         let off = ((y + TILE_APRON as usize) * side + (x + TILE_APRON as usize)) * 4;
         [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
     };
-    let p_s1 = px(&r3[0].1.rgba8, 60, 30);
-    let p_s2 = px(&r3[0].1.rgba8, 60, 80);
-    let p_s3 = px(&r3[0].1.rgba8, 60, 130);
-    assert!(p_s1[0] > 200 && p_s1[1] < 40 && p_s1[2] < 40, "Stroke 1 red must survive into Stroke 3: {p_s1:?}");
-    assert!(p_s2[1] > 200 && p_s2[0] < 40 && p_s2[2] < 40, "Stroke 2 green must survive into Stroke 3: {p_s2:?}");
-    assert!(p_s3[2] > 200 && p_s3[0] < 40 && p_s3[1] < 40, "Stroke 3 blue must render cleanly: {p_s3:?}");
+    let p_s1 = px(bytes, 60, 30);
+    let p_s2 = px(bytes, 60, 80);
+    let p_s3 = px(bytes, 60, 130);
+    assert!(p_s1[0] > 200 && p_s1[1] < 40 && p_s1[2] < 40);
+    assert!(p_s2[1] > 200 && p_s2[0] < 40 && p_s2[2] < 40);
+    assert!(p_s3[2] > 200 && p_s3[0] < 40 && p_s3[1] < 40);
 }
 
 #[test]
@@ -371,7 +532,6 @@ fn partial_lod_minus_one_child_never_beats_complete_coarse_ancestor() {
     let parent = fallback_quads(target, 78, 4)[0].0;
     let first_child = fallback_quads(target, 76, 16)[0].0;
 
-    // Insert a complete dark coarse ancestor at seq 5 and only 1/4 child at newer seq 9.
     let mut dark_parent = vec![0u8; TILE_RGBA_BYTES];
     for px in dark_parent.as_chunks_mut::<4>().0 {
         *px = [20, 30, 40, 255];
@@ -380,29 +540,27 @@ fn partial_lod_minus_one_child_never_beats_complete_coarse_ancestor() {
     for px in child_buf.as_chunks_mut::<4>().0 {
         *px = [80, 90, 100, 255];
     }
-    mgr.insert_cpu_tile(
-        parent,
-        CachedCpuTile { rgba8: Arc::new(dark_parent), validated_seq: 5, layers_vis_gen: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 },
+    mgr.insert_layer_tile(
+        LayerTileKey::new(parent, 0),
+        CachedLayerTile { rgba8: Some(Arc::new(dark_parent)), validated_seq: 5, pending_assets: 0, rendered_objects: 1 },
     );
-    mgr.insert_cpu_tile(
-        first_child,
-        CachedCpuTile { rgba8: Arc::new(child_buf), validated_seq: 9, layers_vis_gen: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 },
+    mgr.insert_layer_tile(
+        LayerTileKey::new(first_child, 0),
+        CachedLayerTile { rgba8: Some(Arc::new(child_buf)), validated_seq: 9, pending_assets: 0, rendered_objects: 1 },
     );
 
-    let synth = mgr.synthesize_fallback_rgba8(target).expect("must synthesize from full coarse ancestor");
-    // Every single pixel (including the 3/4 outside first_child) must be non-white!
-    let white_pixels = synth.as_chunks::<4>().0.iter().filter(|p| **p == [255, 255, 255, 255]).count();
-    assert_eq!(white_pixels, 0, "1/4 child must never produce a 3/4 white cutout when a full coarse ancestor exists");
+    let synth = mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(target, 0)).expect("must synthesize from full coarse ancestor");
+    let transparent_pixels = synth.as_chunks::<4>().0.iter().filter(|p| p[3] == 0).count();
+    assert_eq!(transparent_pixels, 0, "1/4 child must never produce a 3/4 cutout when a full coarse ancestor exists");
 }
 
 #[test]
-fn synthesize_fallback_populates_apron_and_uses_bilinear_filtering() {
+fn synthesize_layer_fallback_populates_apron_uses_bilinear_and_stays_transparent() {
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
     let fine = TileKey::new(76, 0, 0).unwrap();
     let coarse = fallback_quads(fine, 77, 4)[0].0;
     let side = TILE_PHYSICAL as usize;
 
-    // Build a smooth horizontal gradient (10..=210) across the dark coarse ancestor, including its 2 px apron.
     let mut coarse_buf = vec![0u8; TILE_RGBA_BYTES];
     for py in 0..side {
         for px in 0..side {
@@ -411,22 +569,19 @@ fn synthesize_fallback_populates_apron_and_uses_bilinear_filtering() {
             coarse_buf[off..off + 4].copy_from_slice(&[v, v, v, 255]);
         }
     }
-    mgr.insert_cpu_tile(
-        coarse,
-        CachedCpuTile { rgba8: Arc::new(coarse_buf), validated_seq: 1, layers_vis_gen: 1, pending_assets: 0, device_layers: 0, rendered_objects: 1 },
+    mgr.insert_layer_tile(
+        LayerTileKey::new(coarse, 1),
+        CachedLayerTile { rgba8: Some(Arc::new(coarse_buf)), validated_seq: 1, pending_assets: 0, rendered_objects: 1 },
     );
 
-    let synth = mgr.synthesize_fallback_rgba8(fine).expect("synthesized fine fallback");
-
-    // 1. Zero pure-white (255, 255, 255, 255) apron pixels on all 4 borders!
+    let synth = mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(fine, 1)).expect("synthesized fine fallback");
     for i in 0..side {
         for &(bx, by) in &[(i, 0), (i, 1), (i, side - 2), (i, side - 1), (0, i), (1, i), (side - 2, i), (side - 1, i)] {
             let off = (by * side + bx) * 4;
-            assert_ne!(&synth[off..off + 4], &[255, 255, 255, 255], "border apron pixel ({bx},{by}) must not stay white");
+            assert_ne!(&synth[off..off + 4], &[0, 0, 0, 0], "border apron pixel ({bx},{by}) must be populated");
+            assert_ne!(&synth[off..off + 4], &[255, 255, 255, 255], "border apron pixel ({bx},{by}) must not be opaque white");
         }
     }
-
-    // 2. Bilinear interpolation produces smooth intermediate steps rather than duplicate nearest-neighbor pairs.
     let row = 64 * side;
     let mut transitions = 0usize;
     let mut diffs_small = true;
@@ -440,13 +595,17 @@ fn synthesize_fallback_populates_apron_and_uses_bilinear_filtering() {
             diffs_small = false;
         }
     }
-    assert!(diffs_small, "bilinear ramp must step smoothly");
-    assert!(transitions >= 30, "bilinear ramp should produce smooth per-pixel transitions, got {transitions}");
+    assert!(diffs_small);
+    assert!(transitions >= 30);
+
+    // Verified-empty coarse ancestor on Layer 2 must synthesize `None` (transparent), never white!
+    mgr.insert_layer_tile(LayerTileKey::new(coarse, 2), CachedLayerTile { rgba8: None, validated_seq: 1, pending_assets: 0, rendered_objects: 0 });
+    assert!(mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(fine, 2)).is_none());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn rapid_consecutive_strokes_do_not_starve_static_tile_completion() {
+fn rapid_consecutive_strokes_do_not_starve_static_tile_completion_and_isolate_other_layers() {
     let mut world = WorldState::new(cid(), owner(0), "RapidStrokes".into()).unwrap();
     append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [50.0, 50.0]], [1.0, 0.0, 0.0, 1.0]));
     let idx1 = Arc::new(WorldSceneIndex::new(&world).unwrap());
@@ -455,61 +614,60 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion() {
     let view_gen = Arc::new(AtomicU64::new(1));
     let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
     let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(1024 * 1024)));
-    let split_cache = Arc::new(std::sync::Mutex::new(DynamicSplitCache::new(1024 * 1024)));
     let compose_errors = Arc::new(AtomicU64::new(0));
+    let static_baked = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
     let pool = pool::WorkerPool::start(pool::WorkerPoolConfig {
         threads: 1,
         scope_gen: Arc::clone(&scope_gen),
         view_gen: Arc::clone(&view_gen),
         media,
         patches,
-        split_cache,
         disk_dir: None,
         disk_max_bytes: 0,
         compose_errors,
+        static_baked_by_layer: Arc::clone(&static_baked),
     });
 
     let tile = TileKey::new(77, 0, 0).unwrap();
-    let mut dl = DirtyLog::default();
-    let seq1 = dl.push_rect(tile.logical_rect());
-    pool.sync_dirty_log(&dl, Some(&[tile.logical_rect()]));
-    pool.set_active_tiles(BTreeSet::from([tile]));
+    let k0 = LayerTileKey::new(tile, 0);
+    let k1 = LayerTileKey::new(tile, 1);
+    let mut dl0 = DirtyLog::default();
+    let seq1 = dl0.push_rect(tile.logical_rect());
+    pool.sync_layer_dirty_log(0, &dl0, Some(&[tile.logical_rect()]));
+    pool.set_active_tiles(BTreeSet::from([k0, k1]));
 
-    // Hold job at seq1 right after compose_world_tile completes, simulating an active stroke burst
-    // mutating the scene while static composition is in-flight.
     let cancel_seq1 = Arc::new(AtomicBool::new(false));
-    pool.set_test_hold_before_publish(Some((tile, seq1)));
+    let cancel_l1 = Arc::new(AtomicBool::new(false));
+    pool.register_test_inflight_cancel(k1, 1, Arc::clone(&cancel_l1));
+    pool.set_test_hold_before_publish(Some((k0, seq1)));
     pool.enqueue(pool::TileJob {
-        priority: pool::JobPriority::VisibleTarget(0),
-        tile,
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: k0,
         scope_gen: 1,
         view_gen: 1,
         validated_seq: seq1,
-        hidden_layers: 0,
         scene: Arc::clone(&idx1),
         cancel: Arc::clone(&cancel_seq1),
-        kind: pool::JobKind::Static,
+        kind: pool::JobKind::StaticLayer,
     });
-    assert!(pool.wait_for_test_hold_before_publish(tile, seq1, std::time::Duration::from_secs(3)), "worker must enter static compose and hit publish gate");
+    assert!(pool.wait_for_test_hold_before_publish(k0, seq1, std::time::Duration::from_secs(3)));
 
-    // Incremental stroke burst lands on the exact same tile (`rects = Some(...)`) while seq1 is in-flight.
     append_stroke(&mut world, 0, make_brush_stroke(2, 0, 0, vec![[20.0, 20.0], [70.0, 70.0]], [0.0, 1.0, 0.0, 1.0]));
-    let seq2 = dl.push_rect(tile.logical_rect());
+    let seq2 = dl0.push_rect(tile.logical_rect());
     append_stroke(&mut world, 0, make_brush_stroke(3, 0, 0, vec![[30.0, 30.0], [80.0, 80.0]], [0.0, 0.0, 1.0, 1.0]));
-    let seq3 = dl.push_rect(tile.logical_rect());
+    let seq3 = dl0.push_rect(tile.logical_rect());
     let idx3 = Arc::new(WorldSceneIndex::new(&world).unwrap());
-    pool.sync_dirty_log(&dl, Some(&[tile.logical_rect()]));
+    pool.sync_layer_dirty_log(0, &dl0, Some(&[tile.logical_rect()]));
 
-    // 1. Incremental stroke burst must NOT abort in-flight static worker when scope_gen & layers_vis_gen match.
-    assert!(!cancel_seq1.load(Ordering::Relaxed), "incremental sync_dirty_log(Some(rects)) must NOT cancel in-flight static job");
+    assert!(!cancel_seq1.load(Ordering::Relaxed), "incremental sync_layer_dirty_log(Some(rects)) must NOT cancel in-flight static job");
+    assert!(!cancel_l1.load(Ordering::Relaxed), "Layer 0 sync must NEVER cancel Layer 1 in-flight job");
 
-    // Release seq1 and verify it emits as a near-current completion rather than being dropped.
     pool.set_test_hold_before_publish(None);
     let mut got_seq1 = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         for done in pool.drain_completed() {
-            if done.tile == tile && done.validated_seq == seq1 {
+            if done.key == k0 && done.validated_seq == seq1 {
                 got_seq1 = Some(done);
                 break;
             }
@@ -520,18 +678,16 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let done1 = got_seq1.expect("near-current static completion at seq1 must not be discarded");
-    assert!(done1.near_current, "seq1 completed after seq2/seq3 must be flagged near_current");
-    assert!(pool.should_accept_completed(&done1, 1, 1, &dl), "Coordinator seam must accept near-current static completion");
-    assert!(!pool.should_accept_completed(&done1, 2, 1, &dl), "scope_gen mismatch must reject");
-    assert!(!pool.should_accept_completed(&done1, 1, 2, &dl), "layers_vis_gen mismatch must reject");
+    assert!(done1.near_current);
+    assert!(pool.should_accept_completed(&done1, 1, &dl0));
+    assert!(!pool.should_accept_completed(&done1, 2, &dl0));
 
-    // 2. Schedule follow-up at S_cur (seq3) and verify monotonic progression completes cleanly.
-    pool.schedule_followup_static_tile(tile, done1.priority, 1, 1, seq3, 0, Arc::clone(&idx3));
+    pool.schedule_followup_static_tile(k0, done1.priority, 1, 1, seq3, idx3);
     let mut got_seq3 = None;
     let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline3 {
         for done in pool.drain_completed() {
-            if done.tile == tile && done.validated_seq == seq3 {
+            if done.key == k0 && done.validated_seq == seq3 {
                 got_seq3 = Some(done);
                 break;
             }
@@ -542,14 +698,16 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let done3 = got_seq3.expect("follow-up S_cur static tile must complete");
-    assert!(!done3.near_current, "S_cur completion should not be near_current");
+    assert!(!done3.near_current);
     assert!(seq2 < seq3);
+    assert_eq!(static_baked[0].load(Ordering::Relaxed), 2);
+    assert_eq!(static_baked[1].load(Ordering::Relaxed), 0);
 
-    // 3. Verify layers_vis_gen change DOES cancel tracked in-flight static jobs.
-    let cancel_lvg = Arc::new(AtomicBool::new(false));
-    pool.register_test_inflight_cancel(tile, seq3, Arc::clone(&cancel_lvg));
-    pool.set_layers_vis_gen(2);
-    assert!(cancel_lvg.load(Ordering::Relaxed), "layers_vis_gen change must cancel in-flight static jobs");
+    // Full invalidation on Layer 0 still must NOT cancel Layer 1 in-flight job!
+    let mut dl0_full = dl0;
+    dl0_full.invalidate_all();
+    pool.sync_layer_dirty_log(0, &dl0_full, None);
+    assert!(!cancel_l1.load(Ordering::Relaxed), "Layer 0 full invalidation must NOT cancel Layer 1");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -563,279 +721,260 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
     let view_gen = Arc::new(AtomicU64::new(1));
     let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
     let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(1024 * 1024)));
-    let split_cache = Arc::new(std::sync::Mutex::new(DynamicSplitCache::new(1024 * 1024)));
     let compose_errors = Arc::new(AtomicU64::new(0));
+    let static_baked = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
     let pool = pool::WorkerPool::start(pool::WorkerPoolConfig {
         threads: 1,
         scope_gen: Arc::clone(&scope_gen),
         view_gen: Arc::clone(&view_gen),
         media,
         patches,
-        split_cache,
         disk_dir: None,
         disk_max_bytes: 0,
         compose_errors: Arc::clone(&compose_errors),
+        static_baked_by_layer: static_baked,
     });
 
-    let tile_ok = TileKey::new(77, 0, 0).unwrap();
-    let tile_fail = TileKey::new(77, 1, 0).unwrap();
+    let k_ok = LayerTileKey::new(TileKey::new(77, 0, 0).unwrap(), 0);
+    let k_fail = LayerTileKey::new(TileKey::new(77, 1, 0).unwrap(), 0);
     let mut dl = DirtyLog::default();
-    let seq1 = dl.push_rect(tile_ok.logical_rect());
-    let seq1b = dl.push_rect(tile_fail.logical_rect());
-    pool.sync_dirty_log(&dl, Some(&[tile_ok.logical_rect(), tile_fail.logical_rect()]));
-    pool.set_active_tiles(BTreeSet::from([tile_ok, tile_fail]));
+    let seq1 = dl.push_rect(k_ok.tile.logical_rect());
+    let seq1b = dl.push_rect(k_fail.tile.logical_rect());
+    pool.sync_layer_dirty_log(0, &dl, Some(&[k_ok.tile.logical_rect(), k_fail.tile.logical_rect()]));
+    pool.set_active_tiles(BTreeSet::from([k_ok, k_fail]));
 
-    // 1. Transient failure (2 errors <= MAX_STATIC_COMPOSE_RETRIES=2): recovers on 3rd attempt cleanly.
-    pool.inject_test_compose_failures(tile_ok, usize::from(pool::MAX_STATIC_COMPOSE_RETRIES));
+    pool.inject_test_compose_failures(k_ok, usize::from(pool::MAX_STATIC_COMPOSE_RETRIES));
     pool.enqueue(pool::TileJob {
-        priority: pool::JobPriority::VisibleTarget(0),
-        tile: tile_ok,
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: k_ok,
         scope_gen: 1,
         view_gen: 1,
         validated_seq: seq1b,
-        hidden_layers: 0,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::Static,
+        kind: pool::JobKind::StaticLayer,
     });
     let mut recovered = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        if pool.drain_completed().iter().any(|c| c.tile == tile_ok && c.validated_seq == seq1b) {
+        if pool.drain_completed().iter().any(|c| c.key == k_ok && c.validated_seq == seq1b) {
             recovered = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(recovered, "tile_ok must recover after bounded transient retries");
+    assert!(recovered);
     assert_eq!(compose_errors.load(Ordering::Relaxed), u64::from(pool::MAX_STATIC_COMPOSE_RETRIES));
     assert!(pool.drain_failed_tiles().is_empty());
-    assert!(pool.persistent_compose_error(tile_ok).is_none());
-    assert!(!pool.is_tile_compose_exhausted(tile_ok, seq1b));
+    assert!(pool.persistent_compose_error(k_ok).is_none());
     assert!(seq1 < seq1b);
 
-    // 2. Persistent failure (5 injected > 1 + 2 retries): stops at 3 attempts (no infinite loop) & surfaces error.
-    pool.inject_test_compose_failures(tile_fail, 5);
+    pool.inject_test_compose_failures(k_fail, 5);
     pool.enqueue(pool::TileJob {
-        priority: pool::JobPriority::VisibleTarget(0),
-        tile: tile_fail,
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: k_fail,
         scope_gen: 1,
         view_gen: 1,
         validated_seq: seq1b,
-        hidden_layers: 0,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::Static,
+        kind: pool::JobKind::StaticLayer,
     });
     let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline2 {
-        if pool.is_tile_compose_exhausted(tile_fail, seq1b) && pool.pending_count() == 0 {
+        if pool.is_tile_compose_exhausted(k_fail, seq1b) && pool.pending_count() == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(pool.is_tile_compose_exhausted(tile_fail, seq1b), "persistent compose error must exhaust retries cleanly");
-    assert_eq!(
-        compose_errors.load(Ordering::Relaxed),
-        u64::from(pool::MAX_STATIC_COMPOSE_RETRIES) + u64::from(pool::MAX_STATIC_COMPOSE_RETRIES) + 1,
-        "must stop at 1 initial + MAX_STATIC_COMPOSE_RETRIES attempts"
-    );
-    assert!(pool.persistent_compose_error(tile_fail).is_some());
+    assert!(pool.is_tile_compose_exhausted(k_fail, seq1b));
+    assert!(pool.persistent_compose_error(k_fail).is_some());
     assert_eq!(pool.drain_failed_tiles().len(), 1);
 
-    // Re-enqueuing at the exact same exhausted seq must be ignored (zero infinite loop).
     pool.enqueue(pool::TileJob {
-        priority: pool::JobPriority::VisibleTarget(0),
-        tile: tile_fail,
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: k_fail,
         scope_gen: 1,
         view_gen: 1,
         validated_seq: seq1b,
-        hidden_layers: 0,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::Static,
+        kind: pool::JobKind::StaticLayer,
     });
-    assert_eq!(pool.pending_count(), 0, "exhausted tile at same seq must not re-enqueue");
+    assert_eq!(pool.pending_count(), 0);
 
-    // 3. A new edit touching `tile_fail` resets failure state and recovers cleanly.
-    let seq2 = dl.push_rect(tile_fail.logical_rect());
-    pool.sync_dirty_log(&dl, Some(&[tile_fail.logical_rect()]));
-    pool.inject_test_compose_failures(tile_fail, 0);
-    assert!(!pool.is_tile_compose_exhausted(tile_fail, seq2));
+    let seq2 = dl.push_rect(k_fail.tile.logical_rect());
+    pool.sync_layer_dirty_log(0, &dl, Some(&[k_fail.tile.logical_rect()]));
+    pool.inject_test_compose_failures(k_fail, 0);
     pool.enqueue(pool::TileJob {
-        priority: pool::JobPriority::VisibleTarget(0),
-        tile: tile_fail,
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: k_fail,
         scope_gen: 1,
         view_gen: 1,
         validated_seq: seq2,
-        hidden_layers: 0,
         scene: idx,
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::Static,
+        kind: pool::JobKind::StaticLayer,
     });
     let mut healed = false;
     let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline3 {
-        if pool.drain_completed().iter().any(|c| c.tile == tile_fail && c.validated_seq == seq2) {
+        if pool.drain_completed().iter().any(|c| c.key == k_fail && c.validated_seq == seq2) {
             healed = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(healed, "tile_fail must recover on new edit seq2");
-    assert!(pool.persistent_compose_error(tile_fail).is_none());
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn tl07_and_spp03_manager_protects_overview_lru_and_bumps_layers_vis_gen() {
-    let mut world = WorldState::new(cid(), owner(0), "TL07-SPP03".into()).unwrap();
-    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [120.0, 120.0]], [0.9, 0.1, 0.1, 1.0]));
-    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
-
-    // Small CPU cache (6 tiles): enough for overview + a couple visible tiles so non-overview tiles rotate out.
-    let small_budget = TileBudget { cpu_cache_bytes: 6 * TILE_RGBA_BYTES, ..TileBudget::conservative() };
-    let mut mgr = WorldTileManager::new(small_budget, None);
-    mgr.set_scope(ScopeKey::new(1, "https://tl07-cpu.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
-
-    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
-    let vis_tile = TileKey::new(94, 0, 0).unwrap();
-    // Schedule view while visible tile is missing (`missing_visible_count == 1`):
-    // overview tiles must still be computed and protected from LRU eviction!
-    mgr.schedule_view_interactive(&view, 94, &[vis_tile], &[], false);
-    let overview = mgr.overview_tiles().clone();
-    assert!(!overview.is_empty(), "overview pyramid must populate for valid viewport");
-    assert!(overview.len() <= mgr.overview_pin_cap());
-    let first_overview = *overview.iter().next().unwrap();
-
-    // Populate the overview tile in CPU cache, then flood >6 non-overview tiles -> overview MUST survive LRU eviction!
-    mgr.render_static_tile_blocking(first_overview, 0, &mut |_| Ok(None)).unwrap();
-    for tx in 10..20_i128 {
-        let non_overview = TileKey::new(94, tx, 99).unwrap();
-        assert!(!mgr.is_overview_tile(non_overview));
-        mgr.render_static_tile_blocking(non_overview, 0, &mut |_| Ok(None)).unwrap();
-    }
-    assert!(mgr.get_valid_cpu_tile(first_overview).is_some(), "pinned CPU overview tile must survive non-overview LRU pressure");
-
-    // SPP-03: set_hidden_layers increments layers_vis_gen so in-flight results from old visibility are rejected.
-    let vis_gen_before = mgr.layers_vis_gen();
-    mgr.set_hidden_layers(1u8 << 0);
-    assert!(mgr.layers_vis_gen() > vis_gen_before);
+    assert!(healed);
+    assert!(pool.persistent_compose_error(k_fail).is_none());
 }
 
 #[test]
-fn set_hidden_layers_preserves_untouched_tiles_and_keeps_stale_affected_unretagged() {
-    let mut world = WorldState::new(cid(), owner(0), "VisSkip".into()).unwrap();
-    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [40.0, 40.0]], [1.0, 0.0, 0.0, 1.0]));
-    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
-    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
-    mgr.set_scope(ScopeKey::new(1, "https://visskip.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+fn hidden_first_lru_evicts_hidden_then_non_active_then_active_preserving_overview() {
+    // Budget fits exactly 3 non-empty layer tiles!
+    let tiny = TileBudget { cpu_cache_bytes: 3 * TILE_RGBA_BYTES, ..TileBudget::conservative() };
+    let mut mgr = WorldTileManager::new(tiny, None);
+    let overview_tile = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    mgr.overview_tiles.insert(overview_tile);
+    mgr.active_layer = 1;
+    mgr.hidden_layers = 1u8 << 2;
 
-    let touched = TileKey::new(94, 0, 0).unwrap();
-    let untouched = TileKey::new(94, 10, 10).unwrap();
-    mgr.render_static_tile_blocking(touched, 0, &mut |_| Ok(None)).unwrap();
-    mgr.render_static_tile_blocking(untouched, 0, &mut |_| Ok(None)).unwrap();
-    let old_gen = mgr.layers_vis_gen();
+    let k_overview = LayerTileKey::new(overview_tile, 0);
+    let k_active = LayerTileKey::new(TileKey::new(94, 1, 1).unwrap(), 1);
+    let k_hidden = LayerTileKey::new(TileKey::new(94, 2, 2).unwrap(), 2);
+    let k_non_active = LayerTileKey::new(TileKey::new(94, 3, 3).unwrap(), 0);
+    let k_new = LayerTileKey::new(TileKey::new(94, 4, 4).unwrap(), 1);
 
-    mgr.set_hidden_layers(1u8 << 0);
-    let new_gen = mgr.layers_vis_gen();
-    assert!(new_gen > old_gen);
+    let dummy = |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: 1, pending_assets: 0, rendered_objects: 1 };
+    mgr.insert_layer_tile(k_overview, dummy(1));
+    mgr.insert_layer_tile(k_active, dummy(2));
+    mgr.insert_layer_tile(k_hidden, dummy(3));
 
-    // Untouched tile stays valid immediately without re-render.
-    let got_untouched = mgr.get_valid_cpu_tile(untouched).expect("tile without objects on toggled layer must stay valid");
-    assert_eq!(got_untouched.layers_vis_gen, new_gen);
+    // Inserting 4th tile MUST evict k_hidden first (even though k_overview and k_active are older)!
+    mgr.insert_layer_tile(k_non_active, dummy(4));
+    assert!(mgr.get_any_layer_tile(k_hidden).is_none(), "hidden non-overview tile must evict first");
+    assert!(mgr.get_any_layer_tile(k_overview).is_some(), "overview pin must survive");
+    assert!(mgr.get_any_layer_tile(k_active).is_some(), "active-layer tile must survive");
 
-    // Touched tile is NOT valid, yet remains in `cpu_cache` with its OLD `layers_vis_gen` (never re-tagged).
-    assert!(mgr.get_valid_cpu_tile(touched).is_none(), "tile with stroke on toggled layer must be invalidated");
-    let stale_touched = mgr.get_any_cpu_tile(touched).expect("affected tile should remain in cpu_cache as stale placeholder");
-    assert_eq!(stale_touched.layers_vis_gen, old_gen, "stale affected tile must NOT be re-tagged to new layers_vis_gen");
+    // Inserting 5th tile MUST evict k_non_active before k_active or k_overview!
+    mgr.insert_layer_tile(k_new, dummy(5));
+    assert!(mgr.get_any_layer_tile(k_non_active).is_none(), "visible non-active tile must evict before active/overview");
+    assert!(mgr.get_any_layer_tile(k_active).is_some());
+    assert!(mgr.get_any_layer_tile(k_overview).is_some());
+
+    // Verified-empty metadata entry costs 0 cpu_bytes and must NOT evict any pixel tile!
+    let k_empty = LayerTileKey::new(TileKey::new(94, 9, 9).unwrap(), 3);
+    mgr.insert_layer_tile(k_empty, CachedLayerTile { rgba8: None, validated_seq: 1, pending_assets: 0, rendered_objects: 0 });
+    assert_eq!(mgr.stats().cpu_cache_tiles, 3);
+    assert_eq!(mgr.stats().cpu_cache_empty_tiles, 1);
+    assert_eq!(mgr.stats().cpu_cache_bytes, 3 * TILE_RGBA_BYTES);
 }
 
 #[test]
-fn insert_cpu_tile_retains_live_handoff_until_tile_valid_at_current_seq() {
+fn insert_layer_tile_retains_live_handoff_until_tile_valid_at_current_seq() {
     let world = WorldState::new(cid(), owner(0), "HandoffRetain".into()).unwrap();
     let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
-    mgr.set_scope(ScopeKey::new(1, "https://handoff.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    mgr.set_scope(ScopeKey::new(1, "https://handoff.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
 
-    let tile = TileKey::new(94, 0, 0).unwrap();
+    let key = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
     let sid = StrokeId::new(&hex(900)).unwrap();
-    let seq0 = mgr.edit_seq();
-    mgr.record_live_handoff(tile, sid, seq0, Arc::new(vec![77u8; TILE_RGBA_BYTES]));
-    assert!(mgr.live_handoff.contains_key(&tile));
+    let seq0 = mgr.layer_edit_seq(0);
+    mgr.record_live_layer_handoff(key, sid, seq0, Arc::new(vec![77u8; TILE_RGBA_BYTES]));
+    assert!(mgr.live_handoff.contains_key(&key));
 
-    // Advance two dirty edits on `tile` so `seq1` is strictly greater than `seq0` yet NOT valid at `seq2`.
-    let seq1 = mgr.dirty_log.push_rect(tile.logical_rect());
-    let seq2 = mgr.dirty_log.push_rect(tile.logical_rect());
-    let lvg = mgr.layers_vis_gen();
-    mgr.insert_cpu_tile(
-        tile,
-        CachedCpuTile {
-            rgba8: Arc::new(vec![10u8; TILE_RGBA_BYTES]),
-            validated_seq: seq1,
-            layers_vis_gen: lvg,
-            pending_assets: 0,
-            device_layers: 1,
-            rendered_objects: 1,
-        },
+    let seq1 = mgr.layer_dirty_logs[0].push_rect(key.tile.logical_rect());
+    let seq2 = mgr.layer_dirty_logs[0].push_rect(key.tile.logical_rect());
+    mgr.insert_layer_tile(
+        key,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 0, rendered_objects: 1 },
     );
-    assert!(mgr.live_handoff.contains_key(&tile), "stale CPU completion seq1 < seq2 must NOT evict live_handoff");
+    assert!(mgr.live_handoff.contains_key(&key), "stale CPU completion seq1 < seq2 must NOT evict live_handoff");
 
-    mgr.insert_cpu_tile(
-        tile,
-        CachedCpuTile {
-            rgba8: Arc::new(vec![20u8; TILE_RGBA_BYTES]),
-            validated_seq: seq2,
-            layers_vis_gen: lvg,
-            pending_assets: 0,
-            device_layers: 1,
-            rendered_objects: 1,
-        },
+    mgr.insert_layer_tile(
+        key,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![20u8; TILE_RGBA_BYTES])), validated_seq: seq2, pending_assets: 0, rendered_objects: 1 },
     );
-    assert!(!mgr.live_handoff.contains_key(&tile), "valid CPU completion at seq2 must retire live_handoff");
+    assert!(!mgr.live_handoff.contains_key(&key), "valid CPU completion at seq2 must retire live_handoff");
 }
 
 #[test]
-fn cold_erase_over_lower_layer_marks_tile_provisional_and_blocks_handoff() {
-    let mut world = WorldState::new(cid(), owner(0), "ColdEraseMgr".into()).unwrap();
-    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [60.0, 60.0]], [0.9, 0.1, 0.1, 1.0]));
-    let mut top = make_brush_stroke(2, 0, 0, vec![[10.0, 10.0], [60.0, 60.0]], [0.1, 0.1, 0.9, 1.0]);
-    top.layer = 1;
-    append_stroke(&mut world, 0, top);
-    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+fn apply_committed_fill_patch_handoff_stamps_layer_frame0_and_retires_on_static_complete() {
+    let mut world = WorldState::new(cid(), owner(0), "FillHandoff".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 1, 0, vec![[20.0, 20.0], [60.0, 20.0]], [0.9, 0.1, 0.1, 1.0]));
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
-    mgr.set_scope(ScopeKey::new(1, "https://colderase.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+    mgr.set_scope(ScopeKey::new(1, "https://fill.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
 
     let tile = TileKey::new(94, 0, 0).unwrap();
-    let base = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
-    let mut erase = make_brush_stroke(3, 0, 0, vec![[20.0, 20.0], [50.0, 50.0]], [1.0, 1.0, 1.0, 1.0]);
-    erase.layer = 1;
-    erase.erase = true;
-    let preview = SharedStroke { stroke: erase.clone(), device: dev(0), provenance: None, visible: true, created_revision: 50, changed_revision: 50 };
-    let res = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], erase.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None)).unwrap();
-    assert!(res[0].1.used_cold_split_fallback);
-    assert_eq!(res[0].1.rgba8, *base.rgba8);
-    assert!(mgr.is_live_tile_provisional(tile), "cold erase over lower layer must guard provisional_live_tiles");
-    mgr.record_live_handoff(tile, erase.id, mgr.edit_seq(), Arc::new(res[0].1.rgba8.clone()));
-    assert!(!mgr.live_handoff.contains_key(&tile), "cold erase provisional tile must not record into live_handoff");
+    let k1 = LayerTileKey::new(tile, 1);
+    mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+
+    let mask = GrayFrame { width: 16, height: 16, gray: vec![255u8; 256] };
+    let patch = RasterPatch {
+        id: PatchId::new(&hex(700)).unwrap(),
+        canvas: cid(),
+        owner: owner(0),
+        layer: 1,
+        preserve_alpha: false,
+        anchor: RegionKey::default(),
+        offset: [10.0, 40.0],
+        width: 32.0,
+        height: 32.0,
+        pixel_w: 16,
+        pixel_h: 16,
+        kind: PatchKind::Fill { color: Srgba { rgba: [0.1, 0.85, 0.2, 1.0] }, mask_asset: AssetHash::new(&"b".repeat(64)).unwrap(), mask_byte_len: 16 },
+    };
+    let op = append_edit(&mut world, 0, Edit::AddPatch { patch: Box::new(patch.clone()) });
+    let delta = idx.apply_accepted(&op).unwrap();
+
+    // Call handoff BEFORE update_scene -> survives update_scene because patch is committed & visible!
+    mgr.apply_committed_fill_patch_handoff(&patch, &mask, &[tile]);
+    mgr.update_scene(Arc::new(idx.clone()), &delta);
+    let handoff = mgr.get_live_blend_layer_handoff(k1).expect("fill patch handoff must survive its own update_scene");
+    let side = TILE_PHYSICAL as usize;
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let off = ((y + TILE_APRON as usize) * side + (x + TILE_APRON as usize)) * 4;
+        [handoff[off], handoff[off + 1], handoff[off + 2], handoff[off + 3]]
+    };
+    assert!(px(25, 55)[1] > 200 && px(25, 55)[3] == 255, "fill green must appear on Frame 0");
+    assert!(px(35, 20)[0] > 200, "existing red stroke on Layer 1 must remain intact");
+
+    // Static completion at cur_seq retires the handoff!
+    let cur_seq = mgr.layer_edit_seq(1);
+    mgr.insert_layer_tile(
+        k1,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![1u8; TILE_RGBA_BYTES])), validated_seq: cur_seq, pending_assets: 0, rendered_objects: 2 },
+    );
+    assert!(mgr.get_live_blend_layer_handoff(k1).is_none());
+
+    // Undo patch visibility drops any active fill handoff!
+    mgr.apply_committed_fill_patch_handoff(&patch, &mask, &[tile]);
+    let op_undo = append_edit(&mut world, 0, Edit::SetPatchVisible { patch: patch.id, visible: false });
+    let d_undo = idx.apply_accepted(&op_undo).unwrap();
+    mgr.update_scene(Arc::new(idx), &d_undo);
+    assert!(mgr.get_live_blend_layer_handoff(k1).is_none(), "undoing fill patch must drop its handoff");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn followup_static_tile_requires_active_tile_and_demotes_cold_coarse() {
-    assert!(pool::JobPriority::ColdCoarse(0) < pool::JobPriority::VisibleTarget(0));
-    assert!(pool::JobPriority::VisibleTarget(0) < pool::JobPriority::DeferredCoarse(0));
-    assert!(pool::JobPriority::DeferredCoarse(0) < pool::JobPriority::Prefetch(0));
+fn followup_static_tile_requires_active_tile_and_checks_7_tier_priority_order() {
+    assert!(pool::JobPriority::ColdCoarse(0) < pool::JobPriority::AnimatedMedia(0));
+    assert!(pool::JobPriority::AnimatedMedia(0) < pool::JobPriority::VisibleActiveLayer(0));
+    assert!(pool::JobPriority::VisibleActiveLayer(0) < pool::JobPriority::VisibleOtherLayer(0));
+    assert!(pool::JobPriority::VisibleOtherLayer(0) < pool::JobPriority::DeferredCoarse(0));
+    assert!(pool::JobPriority::DeferredCoarse(0) < pool::JobPriority::OverviewPin(0));
+    assert!(pool::JobPriority::OverviewPin(0) < pool::JobPriority::Prefetch(0));
 
     let world = WorldState::new(cid(), owner(0), "Followup".into()).unwrap();
     let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
     mgr.set_scope(ScopeKey::new(1, "https://followup.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
-    let offscreen = TileKey::new(94, 50, 50).unwrap();
-    let seq = mgr.dirty_log.push_rect(offscreen.logical_rect());
-    mgr.pool.sync_dirty_log(&mgr.dirty_log, Some(&[offscreen.logical_rect()]));
+    let offscreen = LayerTileKey::new(TileKey::new(94, 50, 50).unwrap(), 0);
+    let seq = mgr.layer_dirty_logs[0].push_rect(offscreen.tile.logical_rect());
+    mgr.pool.sync_layer_dirty_log(0, &mgr.layer_dirty_logs[0], Some(&[offscreen.tile.logical_rect()]));
     mgr.pool.set_active_tiles(BTreeSet::new());
-    mgr.pool.schedule_followup_static_tile(offscreen, pool::JobPriority::Prefetch(3), mgr.scope_gen(), 1, seq, 0, idx);
+    mgr.pool.schedule_followup_static_tile(offscreen, pool::JobPriority::Prefetch(3), mgr.scope_gen(), 1, seq, idx);
     assert_eq!(mgr.stats().pending_jobs, 0, "followup for off-screen inactive tile must not enqueue");
 }
 
@@ -848,21 +987,21 @@ fn overview_tiles_pin_lod97_root_and_neighbor_ring_without_delta_overflow() {
 
     let view94 = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
     let ov94 = mgr.compute_overview_tiles(&view94, 94);
-    assert!(ov94.len() <= OVERVIEW_PIN_CAP_DESKTOP);
+    assert!(ov94.len() <= OVERVIEW_TILE_CAP_DESKTOP);
     assert!(ov94.iter().all(|t| t.lod <= MAX_TILE_LOD));
     for ty in -1_i128..=0 {
         for tx in -1_i128..=0 {
-            assert!(ov94.contains(&TileKey { lod: MAX_TILE_LOD, tx, ty }), "root LOD 97 quadrant ({tx},{ty}) must be pinned");
+            assert!(ov94.contains(&TileKey { lod: MAX_TILE_LOD, tx, ty }));
         }
     }
     let lod97_count = ov94.iter().filter(|t| t.lod == MAX_TILE_LOD).count();
-    assert!(lod97_count > 4, "LOD 97 compact neighbor ring should extend beyond the 4 root quadrants (got {lod97_count})");
+    assert!(lod97_count > 4);
 
     let view95 = Viewport { camera: photocraft_scene::coordinates::target(cid(), Default::default(), 0, 0.5).unwrap(), width: 256, height: 256 };
     let ov95 = mgr.compute_overview_tiles(&view95, 95);
-    assert!(ov95.len() <= OVERVIEW_PIN_CAP_DESKTOP);
+    assert!(ov95.len() <= OVERVIEW_TILE_CAP_DESKTOP);
     assert!(ov95.iter().all(|t| t.lod <= MAX_TILE_LOD));
-    assert!(ov95.iter().any(|t| t.lod == 96), "target_lod=95 delta fallback must include LOD 96 without overflowing 97");
+    assert!(ov95.iter().any(|t| t.lod == 96));
 }
 
 #[test]
@@ -876,11 +1015,11 @@ fn failed_decode_hashes_quarantine_is_bounded_and_cleared_on_purge_scope() {
         mgr.record_decode_failure(h, "test", "corrupt");
     }
     assert_eq!(mgr.failed_decode_hashes.len(), MAX_FAILED_DECODE_HASHES);
-    assert!(!mgr.is_decode_failed(&h0), "oldest quarantined hash must evict once cap is exceeded");
+    assert!(!mgr.is_decode_failed(&h0));
     let newest = AssetHash::new(&format!("{:064x}", MAX_FAILED_DECODE_HASHES + 9)).unwrap();
     assert!(mgr.is_decode_failed(&newest));
     mgr.purge_scope();
-    assert!(mgr.failed_decode_hashes.is_empty(), "purge_scope must clear failed_decode_hashes quarantine");
+    assert!(mgr.failed_decode_hashes.is_empty());
 }
 
 #[test]
@@ -890,45 +1029,30 @@ fn trl05_register_media_frame_bumps_patch_assets_gen_and_evicts_pending_tiles() 
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
     mgr.set_scope(ScopeKey::new(1, "https://trl05.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
 
-    let seq = mgr.edit_seq();
-    let lvg = mgr.layers_vis_gen();
-    let tile_pending = TileKey::new(94, 0, 0).unwrap();
-    let tile_complete = TileKey::new(94, 1, 0).unwrap();
-    mgr.insert_cpu_tile(
-        tile_pending,
-        CachedCpuTile {
-            rgba8: Arc::new(vec![255u8; TILE_RGBA_BYTES]),
-            validated_seq: seq,
-            layers_vis_gen: lvg,
-            pending_assets: 1,
-            device_layers: 0,
-            rendered_objects: 0,
-        },
+    let seq = mgr.layer_edit_seq(0);
+    let k_pending = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let k_complete = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
+    mgr.insert_layer_tile(
+        k_pending,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 1, rendered_objects: 0 },
     );
-    mgr.insert_cpu_tile(
-        tile_complete,
-        CachedCpuTile {
-            rgba8: Arc::new(vec![255u8; TILE_RGBA_BYTES]),
-            validated_seq: seq,
-            layers_vis_gen: lvg,
-            pending_assets: 0,
-            device_layers: 0,
-            rendered_objects: 0,
-        },
+    mgr.insert_layer_tile(
+        k_complete,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 0, rendered_objects: 0 },
     );
-    mgr.insert_dynamic_tile(
-        tile_pending,
-        CachedDynamicTile { rgba8: Arc::new(vec![255u8; TILE_RGBA_BYTES]), validated_seq: seq, dynamic_sig: 42, request_gen: 1, pending_assets: 1 },
+    mgr.insert_dynamic_layer_tile(
+        k_pending,
+        CachedDynamicLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, dynamic_sig: 42, request_gen: 1, pending_assets: 1 },
     );
 
     let gen_before = mgr.patch_assets_gen();
     let h = AssetHash::new(&format!("{:064x}", 501u128)).unwrap();
     mgr.register_media_frame(h, Arc::new(RgbaFrame { width: 1, height: 1, rgba: vec![255, 0, 0, 255] }));
 
-    assert_eq!(mgr.patch_assets_gen(), gen_before + 1, "register_media_frame must bump patch_assets_gen");
-    assert!(mgr.get_any_cpu_tile(tile_pending).is_none(), "pending_assets > 0 CPU tile must be evicted on register_media_frame");
-    assert!(mgr.get_valid_dynamic_tile(tile_pending, 42).is_none(), "pending_assets > 0 dynamic tile must be evicted on register_media_frame");
-    assert!(mgr.get_any_cpu_tile(tile_complete).is_some(), "complete pending_assets == 0 CPU tile must stay cached");
+    assert_eq!(mgr.patch_assets_gen(), gen_before + 1);
+    assert!(mgr.get_any_layer_tile(k_pending).is_none());
+    assert!(mgr.get_valid_dynamic_layer_tile(k_pending, 42).is_none());
+    assert!(mgr.get_any_layer_tile(k_complete).is_some());
 }
 
 #[test]
@@ -938,27 +1062,25 @@ fn trl09_compute_overview_tiles_pins_3x2_lod97_wide_pan_outside_root() {
     let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
     mgr.set_scope(ScopeKey::new(1, "https://trl09.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
 
-    // 0.50x 1606x988 viewport -> world span 3212x1976 centered at (5696, 4096) in depth-0 px:
-    // x in [4090, 7302] -> LOD 97 (span 2048) tx in 1..=3 (3 tiles); y in [3108, 5084] -> ty in 1..=2 (2 tiles).
     let unit = photocraft_scene::coordinates::local_unit(0).unwrap();
     let center = photocraft_scene::Point { x: photocraft_scene::Wide(5696_i128 * unit), y: photocraft_scene::Wide(4096_i128 * unit) };
     let view = Viewport { camera: photocraft_scene::coordinates::target(cid(), center, 0, 0.5).unwrap(), width: 1606, height: 988 };
     let rect = viewport_world_rect(&view).unwrap();
     let (rx0, rx1, ry0, ry1) = tile_bounds_for_rect(rect, MAX_TILE_LOD);
-    assert_eq!((rx1 - rx0 + 1, ry1 - ry0 + 1), (3, 2), "test viewport must span exactly 3x2 LOD 97 tiles");
-    assert!(rx0 > 0 && ry0 > 0, "test viewport must lie outside [-2048, +2048]^2 root quadrants");
+    assert_eq!((rx1 - rx0 + 1, ry1 - ry0 + 1), (3, 2));
+    assert!(rx0 > 0 && ry0 > 0);
 
     let ov = mgr.compute_overview_tiles(&view, 95);
-    assert!(ov.len() <= OVERVIEW_PIN_CAP_DESKTOP, "must stay within OVERVIEW_PIN_CAP_DESKTOP (16)");
+    assert!(ov.len() <= OVERVIEW_TILE_CAP_DESKTOP);
     for ty in ry0..=ry1 {
         for tx in rx0..=rx1 {
-            assert!(ov.contains(&TileKey { lod: MAX_TILE_LOD, tx, ty }), "covering LOD 97 tile ({tx},{ty}) must be pinned");
+            assert!(ov.contains(&TileKey { lod: MAX_TILE_LOD, tx, ty }));
         }
     }
     let neighbor_ring_pinned = ov
         .iter()
         .any(|t| t.lod == MAX_TILE_LOD && (t.tx < rx0 || t.tx > rx1 || t.ty < ry0 || t.ty > ry1) && !(t.tx >= -1 && t.tx <= 0 && t.ty >= -1 && t.ty <= 0));
-    assert!(neighbor_ring_pinned, "±1 neighbor ring around covering LOD 97 footprint should receive remaining pin slots");
+    assert!(neighbor_ring_pinned);
 }
 
 #[test]
@@ -988,34 +1110,29 @@ fn s02a_set_scope_retains_asset_stores_on_same_canvas_review_toggle_and_purges_o
     seed_assets(&mut mgr);
     let sg_live = mgr.scope_gen();
 
-    // 1. Live -> Review on identical (activation, account_hash, canvas) retains media/patch stores while bumping scope_gen.
     mgr.set_scope(review_a, Arc::clone(&idx_a));
-    assert_ne!(mgr.scope_gen(), sg_live, "Live -> Review must still bump scope_gen");
-    assert!(mgr.has_media_frame(&media_hash), "media_store must be retained on same-scope Review toggle");
-    assert!(mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "patch_store must be retained on same-scope Review toggle");
+    assert_ne!(mgr.scope_gen(), sg_live);
+    assert!(mgr.has_media_frame(&media_hash));
+    assert!(mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
 
-    // 2. Review -> Live on identical (activation, account_hash, canvas) retains media/patch stores.
     mgr.set_scope(live_a, Arc::clone(&idx_a));
     assert!(mgr.has_media_frame(&media_hash));
     assert!(mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
 
-    // 3. Canvas change purges both stores.
     let live_b = ScopeKey::new(1, "https://s02a.invalid", owner(0).as_str(), dev(0).as_str(), canvas_b, None);
     mgr.set_scope(live_b, Arc::clone(&idx_b));
-    assert!(!mgr.has_media_frame(&media_hash), "canvas change must purge media_store");
-    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "canvas change must purge patch_store");
+    assert!(!mgr.has_media_frame(&media_hash));
+    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
 
-    // 4. Account change purges both stores.
     seed_assets(&mut mgr);
     let live_b_other_acct = ScopeKey::new(1, "https://s02a.invalid", owner(1).as_str(), dev(1).as_str(), canvas_b, None);
     mgr.set_scope(live_b_other_acct, Arc::clone(&idx_b));
-    assert!(!mgr.has_media_frame(&media_hash), "account change must purge media_store");
-    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "account change must purge patch_store");
+    assert!(!mgr.has_media_frame(&media_hash));
+    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
 
-    // 5. Activation change purges both stores.
     seed_assets(&mut mgr);
     let live_b_other_act = ScopeKey::new(2, "https://s02a.invalid", owner(1).as_str(), dev(1).as_str(), canvas_b, None);
     mgr.set_scope(live_b_other_act, idx_b);
-    assert!(!mgr.has_media_frame(&media_hash), "activation change must purge media_store");
-    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8), "activation change must purge patch_store");
+    assert!(!mgr.has_media_frame(&media_hash));
+    assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
 }

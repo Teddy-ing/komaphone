@@ -11,8 +11,9 @@ use photocraft_scene::shared::{
     AcceptedOp, DeviceId, Edit, MAX_EVENT_PAGE, MediaId, PatchId, PatchKind, SharedMedia, SharedPatch, SharedStroke, WorldLayer, WorldState,
 };
 use photocraft_scene::spatial::{TILE_LOGICAL, TileKey, WorldRect, media_world_rect, patch_world_rect, pixel_ticks, stroke_world_rect};
-use photocraft_scene::{LAYER_COUNT, StrokeId, coordinates};
+use photocraft_scene::{LAYER_COUNT, StrokeId};
 
+use super::{LayerTileKey, SceneDirtyDelta};
 use crate::{EngineError, Result};
 
 /// Maximum sparse summary level (`cell_span(32) = 1 << 99`, covering up to depth-0 overview).
@@ -22,26 +23,19 @@ pub const MAX_SUMMARY_NODES_PER_TILE: usize = 512;
 /// Maximum interleaved sub-pixel objects expanded when a coarse direct stroke
 /// from any device straddles a summary epoch on the same layer.
 pub const MAX_INTERLEAVED_EXPAND: usize = 256;
-/// Maximum individual dirty rects returned by a single batched review step
-/// before coalescing to a full-world invalidation rect.
-const MAX_REVIEW_DIRTY_RECTS: usize = 256;
 /// Maximum combined diverged tail events (`old_tail + new_tail`) walked by
 /// [`WorldSceneIndex::reconcile_diverged`] before returning `Ok(None)` for full rebuild.
 pub const MAX_DIVERGED_EVENT_WALK: u64 = 1024;
+/// Number of tracked extent octaves (`0..=119`).
+const EXTENT_BIT_COUNT: usize = 120;
 
 pub(crate) struct ReconcilePlan {
     remove_objects: Vec<SceneObject>,
     insert_entries: Vec<IndexedEntry>,
-    layers_changed: bool,
 }
 
 fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
-}
-
-fn full_world_rect() -> Result<WorldRect> {
-    let limit = coordinates::extent().map_err(|e| err(e.to_string()))?;
-    Ok(WorldRect { min_x: -limit, min_y: -limit, max_x: limit - 1, max_y: limit - 1 })
 }
 
 fn validate_layer(layer: u8) -> Result<u8> {
@@ -279,6 +273,21 @@ pub struct TileQuery {
     pub summary_nodes_visited: usize,
 }
 
+/// Resolved direct objects and sub-pixel micro-summaries intersecting one `(tile, layer)`.
+pub struct LayerTileQuery {
+    pub layer: u8,
+    pub direct: Vec<SceneObject>,
+    pub summaries: Vec<(SummaryKey, SummaryEpoch)>,
+    pub summary_nodes_visited: usize,
+}
+
+impl LayerTileQuery {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.direct.is_empty() && self.summaries.is_empty()
+    }
+}
+
 #[inline]
 fn floor_log2_u128(v: u128) -> u8 {
     let bit = 127u32.saturating_sub(v.max(1).leading_zeros());
@@ -314,7 +323,13 @@ pub struct WorldSceneIndex {
     entries: BTreeMap<SceneObject, IndexedEntry>,
     /// Octave-bucketed direct spatial grid: `(extent_bit, gx, gy) -> objects`.
     direct_grid: BTreeMap<(u8, i128, i128), Vec<SceneObject>>,
-    /// Bit `b` set iff `direct_grid` has any visible object at `extent_bit == b`.
+    /// Exact count of visible indexed objects per layer (`0..LAYER_COUNT`).
+    layer_object_counts: [usize; LAYER_COUNT],
+    /// Exact count of visible indexed objects per `(layer, extent_bit)` so bits clear cleanly on undo.
+    layer_bit_counts: [[u32; EXTENT_BIT_COUNT]; LAYER_COUNT],
+    /// Per-layer populated extent-bit mask: bit `b` set iff `layer_bit_counts[L][b] > 0`.
+    layer_populated_bits: [u128; LAYER_COUNT],
+    /// Union populated extent-bit mask across all layers.
     populated_bits: u128,
     /// Sparse `8×8` per-layer micro-summary tree across levels `0..=MAX_SUMMARY_LEVEL`.
     summary_nodes: BTreeMap<SummaryKey, SummaryNode>,
@@ -330,6 +345,9 @@ impl WorldSceneIndex {
             world: world.clone(),
             entries: BTreeMap::new(),
             direct_grid: BTreeMap::new(),
+            layer_object_counts: [0; LAYER_COUNT],
+            layer_bit_counts: [[0; EXTENT_BIT_COUNT]; LAYER_COUNT],
+            layer_populated_bits: [0; LAYER_COUNT],
             populated_bits: 0,
             summary_nodes: BTreeMap::new(),
             dirty_summary: BTreeMap::new(),
@@ -368,18 +386,20 @@ impl WorldSceneIndex {
         self.world.layers_revision
     }
 
-    /// Stable hash of shared layer order, all 8 layer blend modes & opacities, and personal
-    /// `hidden_layers`. Intentionally omits `lock_alpha` so toggling Alpha Lock causes zero tile invalidation.
-    pub fn layers_fingerprint(&self, hidden_layers: u8) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"komaphone-layers-fp-v2:");
-        h.update(&[hidden_layers]);
-        h.update(&self.world.layer_order);
-        for layer in &self.world.layers {
-            h.update(&[layer.id, layer.blend_mode.as_u8()]);
-            h.update(&layer.opacity.to_bits().to_le_bytes());
+    /// Exact count of currently visible indexed objects (strokes, media, patches) on `layer`.
+    pub fn layer_object_count(&self, layer: u8) -> usize {
+        self.layer_object_counts.get(usize::from(layer)).copied().unwrap_or(0)
+    }
+
+    /// Bitmask of layers that currently contain at least one visible indexed object anywhere on the canvas.
+    pub fn populated_layer_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (l, &cnt) in self.layer_object_counts.iter().enumerate() {
+            if cnt > 0 {
+                mask |= 1u8 << l;
+            }
         }
-        *h.finalize().as_bytes()
+        mask
     }
 
     pub fn indexed_references(&self) -> usize {
@@ -407,8 +427,9 @@ impl WorldSceneIndex {
 
     /// Incrementally apply one `AcceptedOp` in O(1), updating direct cells and
     /// dirtying only `<= 33` summary ancestor cells on the affected layer.
-    /// Returns the dirty world rect if visible art or layer presentation changed.
-    pub fn apply_accepted(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
+    /// Returns per-layer dirty delta; `Edit::UpdateLayer` and `Edit::ReorderLayers`
+    /// emit an empty [`SceneDirtyDelta`] (zero tile invalidations).
+    pub fn apply_accepted(&mut self, event: &AcceptedOp) -> Result<SceneDirtyDelta> {
         let dirty = self.apply_accepted_deferred(event)?;
         if !self.dirty_summary.is_empty() {
             self.rebuild_dirty_summaries();
@@ -416,72 +437,67 @@ impl WorldSceneIndex {
         Ok(dirty)
     }
 
-    fn apply_accepted_deferred(&mut self, event: &AcceptedOp) -> Result<Option<WorldRect>> {
-        let old_layer_visual = match &event.op.action {
-            Edit::UpdateLayer { layer, .. } => self.world.layers.get(usize::from(*layer)).map(|l| (l.opacity, l.blend_mode)),
-            _ => None,
-        };
-        let old_order = self.world.layer_order;
+    fn apply_accepted_deferred(&mut self, event: &AcceptedOp) -> Result<SceneDirtyDelta> {
         self.world.apply(event).map_err(|e| err(e.to_string()))?;
-        let dirty = match &event.op.action {
+        let mut delta = SceneDirtyDelta::default();
+        match &event.op.action {
             Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
                 if let Some(shared) = self.world.strokes.get(&stroke.id).cloned() {
-                    let rect = self.index_stroke(stroke.id, &shared)?;
-                    Some(rect)
-                } else {
-                    None
+                    let (layer, rect, visible) = self.index_stroke(stroke.id, &shared)?;
+                    if visible {
+                        delta.push_rect(layer, rect);
+                    }
                 }
             }
-            Edit::SetStrokeVisible { stroke, visible } => self.set_object_visible(SceneObject::Stroke(*stroke), *visible, event.revision),
+            Edit::SetStrokeVisible { stroke, visible } => {
+                if let Some((layer, rect)) = self.set_object_visible(SceneObject::Stroke(*stroke), *visible, event.revision) {
+                    delta.push_rect(layer, rect);
+                }
+            }
             Edit::PlaceMedia { media } => {
                 if let Some(shared) = self.world.media.get(&media.id).cloned() {
-                    let rect = self.index_media(media.id, &shared)?;
-                    Some(rect)
-                } else {
-                    None
+                    let (layer, rect, visible) = self.index_media(media.id, &shared)?;
+                    if visible {
+                        delta.push_rect(layer, rect);
+                    }
                 }
             }
-            Edit::SetMediaVisible { media, visible } => self.set_object_visible(SceneObject::Media(*media), *visible, event.revision),
+            Edit::SetMediaVisible { media, visible } => {
+                if let Some((layer, rect)) = self.set_object_visible(SceneObject::Media(*media), *visible, event.revision) {
+                    delta.push_rect(layer, rect);
+                }
+            }
             Edit::AddPatch { patch } => {
                 if let Some(shared) = self.world.patches.get(&patch.id).cloned() {
-                    let rect = self.index_patch(patch.id, &shared)?;
-                    Some(rect)
-                } else {
-                    None
+                    let (layer, rect, visible) = self.index_patch(patch.id, &shared)?;
+                    if visible {
+                        delta.push_rect(layer, rect);
+                    }
                 }
             }
-            Edit::SetPatchVisible { patch, visible } => self.set_object_visible(SceneObject::Patch(*patch), *visible, event.revision),
-            Edit::UpdateLayer { opacity, blend_mode, .. } => {
-                if old_layer_visual.is_none_or(|(prev_op, prev_mode)| prev_op.to_bits() != opacity.to_bits() || prev_mode != *blend_mode) {
-                    Some(full_world_rect()?)
-                } else {
-                    None
+            Edit::SetPatchVisible { patch, visible } => {
+                if let Some((layer, rect)) = self.set_object_visible(SceneObject::Patch(*patch), *visible, event.revision) {
+                    delta.push_rect(layer, rect);
                 }
             }
-            Edit::ReorderLayers { order, .. } => {
-                if old_order != *order {
-                    Some(full_world_rect()?)
-                } else {
-                    None
-                }
-            }
-            Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => None,
-        };
-        Ok(dirty)
+            // Per-layer GPU/CPU compositing applies opacity, blend mode, lock_alpha, and layer_order
+            // at composite time: zero tile invalidation and zero CPU rasterizations!
+            Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
+        }
+        Ok(delta)
     }
 
     /// Incrementally advance or rewind this index to `target_rev` relative to `canonical`,
-    /// returning all affected `WorldRect`s (powering catch-up playback without O(N) rebuilds).
-    pub fn step_review_to(&mut self, canonical: &WorldState, target_rev: u64) -> Result<Vec<WorldRect>> {
+    /// returning per-layer dirty rects (powering catch-up playback without O(N) rebuilds).
+    pub fn step_review_to(&mut self, canonical: &WorldState, target_rev: u64) -> Result<SceneDirtyDelta> {
         if canonical.canvas != self.world.canvas || target_rev > canonical.revision {
             return Err(err("Invalid incremental review target"));
         }
-        let mut dirty = Vec::new();
+        let mut delta = SceneDirtyDelta::default();
         if target_rev == self.world.revision {
-            return Ok(dirty);
+            return Ok(delta);
         }
         if target_rev > self.world.revision {
-            let mut full_invalidation = false;
             let res: Result<()> = (|| {
                 while self.world.revision < target_rev {
                     let remaining = target_rev - self.world.revision;
@@ -491,16 +507,8 @@ impl WorldSceneIndex {
                         return Err(err("Review history missing expected events"));
                     }
                     for event in slice {
-                        if let Some(rect) = self.apply_accepted_deferred(event)?
-                            && !full_invalidation
-                        {
-                            if dirty.len() >= MAX_REVIEW_DIRTY_RECTS {
-                                dirty.clear();
-                                full_invalidation = true;
-                            } else {
-                                dirty.push(rect);
-                            }
-                        }
+                        let ev_delta = self.apply_accepted_deferred(event)?;
+                        delta.merge(ev_delta);
                     }
                 }
                 Ok(())
@@ -509,10 +517,7 @@ impl WorldSceneIndex {
                 self.rebuild_dirty_summaries();
             }
             res?;
-            if full_invalidation {
-                dirty.push(full_world_rect()?);
-            }
-            return Ok(dirty);
+            return Ok(delta);
         }
         // Rewind: only undo the exact events in `target_rev..self.world.revision` if small,
         // or rebuild cleanly if rewinding a huge jump.
@@ -520,15 +525,13 @@ impl WorldSceneIndex {
         if steps > 1024 {
             let replayed = canonical.replay_to(target_rev).map_err(|e| err(e.to_string()))?;
             *self = Self::new(&replayed)?;
-            dirty.push(full_world_rect()?);
-            return Ok(dirty);
+            return Ok(SceneDirtyDelta::full_all_layers());
         }
         let prev_rev = self.world.revision;
         let replayed = canonical.replay_to(target_rev).map_err(|e| err(e.to_string()))?;
         let mut touched_strokes = BTreeSet::new();
         let mut touched_media = BTreeSet::new();
         let mut touched_patches = BTreeSet::new();
-        let mut layers_changed = false;
         let mut cursor = target_rev;
         while cursor < prev_rev {
             let step = usize::try_from((prev_rev - cursor).min(MAX_EVENT_PAGE as u64)).unwrap_or(MAX_EVENT_PAGE);
@@ -556,65 +559,59 @@ impl WorldSceneIndex {
                     Edit::SetPatchVisible { patch, .. } => {
                         touched_patches.insert(*patch);
                     }
-                    Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
-                        layers_changed = true;
-                    }
-                    Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
+                    Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
                 }
             }
             cursor = cursor.saturating_add(undone.len() as u64);
         }
         self.world = replayed;
-        let mut full_invalidation = layers_changed;
-        let mut record_dirty = |rect: WorldRect| {
-            if !full_invalidation {
-                if dirty.len() >= MAX_REVIEW_DIRTY_RECTS {
-                    dirty.clear();
-                    full_invalidation = true;
-                } else {
-                    dirty.push(rect);
-                }
-            }
-        };
         for id in touched_strokes {
             let obj = SceneObject::Stroke(id);
             if let Some(old) = self.entries.get(&obj).copied() {
-                record_dirty(old.rect);
+                if old.visible {
+                    delta.push_rect(old.layer, old.rect);
+                }
                 self.remove_entry(obj);
             }
             if let Some(shared) = self.world.strokes.get(&id).cloned() {
-                let rect = self.index_stroke(id, &shared)?;
-                record_dirty(rect);
+                let (layer, rect, visible) = self.index_stroke(id, &shared)?;
+                if visible {
+                    delta.push_rect(layer, rect);
+                }
             }
         }
         for id in touched_media {
             let obj = SceneObject::Media(id);
             if let Some(old) = self.entries.get(&obj).copied() {
-                record_dirty(old.rect);
+                if old.visible {
+                    delta.push_rect(old.layer, old.rect);
+                }
                 self.remove_entry(obj);
             }
             if let Some(shared) = self.world.media.get(&id).cloned() {
-                let rect = self.index_media(id, &shared)?;
-                record_dirty(rect);
+                let (layer, rect, visible) = self.index_media(id, &shared)?;
+                if visible {
+                    delta.push_rect(layer, rect);
+                }
             }
         }
         for id in touched_patches {
             let obj = SceneObject::Patch(id);
             if let Some(old) = self.entries.get(&obj).copied() {
-                record_dirty(old.rect);
+                if old.visible {
+                    delta.push_rect(old.layer, old.rect);
+                }
                 self.remove_entry(obj);
             }
             if let Some(shared) = self.world.patches.get(&id).cloned() {
-                let rect = self.index_patch(id, &shared)?;
-                record_dirty(rect);
+                let (layer, rect, visible) = self.index_patch(id, &shared)?;
+                if visible {
+                    delta.push_rect(layer, rect);
+                }
             }
         }
-        if full_invalidation {
-            dirty.clear();
-            dirty.push(full_world_rect()?);
-        }
         self.rebuild_dirty_summaries();
-        Ok(dirty)
+        Ok(delta)
     }
 
     /// Incrementally reconcile a diverged history (e.g. peer-interleaved optimistic revision
@@ -623,11 +620,10 @@ impl WorldSceneIndex {
     ///
     /// - Returns `Ok(None)` when the diff cannot be walked within [`MAX_DIVERGED_EVENT_WALK`] or
     ///   crosses a canvas/owner/checkpoint boundary (caller should fall back to `Self::new(target)`).
-    /// - Returns `Ok(Some(None))` when reconciled in-place with full invalidation required
-    ///   (layer metadata/order changed or `> 256` distinct dirty rects).
-    /// - Returns `Ok(Some(Some(rects)))` when reconciled in-place with deduplicated targeted rects.
+    /// - Returns `Ok(Some(delta))` when reconciled in-place with exact per-layer dirty rects
+    ///   (layer metadata/order-only changes produce an empty [`SceneDirtyDelta`]).
     /// - Returns `Err(_)` without mutating `self` if `target` fails validation (`HIC-14`).
-    pub fn reconcile_diverged(&mut self, target: &WorldState) -> Result<Option<Option<Vec<WorldRect>>>> {
+    pub fn reconcile_diverged(&mut self, target: &WorldState) -> Result<Option<SceneDirtyDelta>> {
         let Some(plan) = self.plan_reconcile_diverged(target)? else {
             return Ok(None);
         };
@@ -687,7 +683,7 @@ impl WorldSceneIndex {
                     && self.world.point_count() == target.point_count())
             {
                 target.validate().map_err(|e| err(e.to_string()))?;
-                return Ok(Some(ReconcilePlan { remove_objects: Vec::new(), insert_entries: Vec::new(), layers_changed: false }));
+                return Ok(Some(ReconcilePlan { remove_objects: Vec::new(), insert_entries: Vec::new() }));
             }
             return Ok(None);
         }
@@ -702,7 +698,6 @@ impl WorldSceneIndex {
         let mut touched_strokes = BTreeSet::new();
         let mut touched_media = BTreeSet::new();
         let mut touched_patches = BTreeSet::new();
-        let mut layers_changed = self.world.layers != target.layers || self.world.layer_order != target.layer_order;
         let mut collect_tail = |state: &WorldState| -> Option<()> {
             let mut pos = start_after;
             while pos < state.revision {
@@ -731,10 +726,7 @@ impl WorldSceneIndex {
                         Edit::SetPatchVisible { patch, .. } => {
                             touched_patches.insert(*patch);
                         }
-                        Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => {
-                            layers_changed = true;
-                        }
-                        Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
+                        Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {}
                     }
                 }
                 pos = pos.saturating_add(page.len() as u64);
@@ -767,64 +759,57 @@ impl WorldSceneIndex {
                 insert_entries.push(build_patch_entry(id, shared)?);
             }
         }
-        Ok(Some(ReconcilePlan { remove_objects, insert_entries, layers_changed }))
+        Ok(Some(ReconcilePlan { remove_objects, insert_entries }))
     }
 
-    pub(crate) fn apply_reconcile_plan(&mut self, plan: ReconcilePlan, target: &WorldState) -> Option<Vec<WorldRect>> {
+    pub(crate) fn apply_reconcile_plan(&mut self, plan: ReconcilePlan, target: &WorldState) -> SceneDirtyDelta {
         self.world = target.clone();
-        let mut dirty_rects = Vec::new();
-        let mut overflow = plan.layers_changed;
-        let mut record_rect = |rect: WorldRect| {
-            if !overflow && !dirty_rects.contains(&rect) {
-                if dirty_rects.len() >= MAX_REVIEW_DIRTY_RECTS {
-                    dirty_rects.clear();
-                    overflow = true;
-                } else {
-                    dirty_rects.push(rect);
-                }
-            }
-        };
+        let mut delta = SceneDirtyDelta::default();
         for obj in plan.remove_objects {
             if let Some(old) = self.entries.get(&obj).copied() {
                 if old.visible {
-                    record_rect(old.rect);
+                    delta.push_rect(old.layer, old.rect);
                 }
                 self.remove_entry(obj);
             }
         }
         for entry in plan.insert_entries {
             if entry.visible {
-                record_rect(entry.rect);
+                delta.push_rect(entry.layer, entry.rect);
             }
             self.insert_entry(entry);
         }
         self.rebuild_dirty_summaries();
-        if overflow { None } else { Some(dirty_rects) }
+        delta
     }
 
-    fn index_stroke(&mut self, id: StrokeId, shared: &SharedStroke) -> Result<WorldRect> {
+    fn index_stroke(&mut self, id: StrokeId, shared: &SharedStroke) -> Result<(u8, WorldRect, bool)> {
         let entry = build_stroke_entry(id, shared)?;
-        let rect = entry.rect;
+        let out = (entry.layer, entry.rect, entry.visible);
         self.insert_entry(entry);
-        Ok(rect)
+        Ok(out)
     }
 
-    fn index_media(&mut self, id: MediaId, shared: &SharedMedia) -> Result<WorldRect> {
+    fn index_media(&mut self, id: MediaId, shared: &SharedMedia) -> Result<(u8, WorldRect, bool)> {
         let entry = build_media_entry(id, shared)?;
-        let rect = entry.rect;
+        let out = (entry.layer, entry.rect, entry.visible);
         self.insert_entry(entry);
-        Ok(rect)
+        Ok(out)
     }
 
-    fn index_patch(&mut self, id: PatchId, shared: &SharedPatch) -> Result<WorldRect> {
+    fn index_patch(&mut self, id: PatchId, shared: &SharedPatch) -> Result<(u8, WorldRect, bool)> {
         let entry = build_patch_entry(id, shared)?;
-        let rect = entry.rect;
+        let out = (entry.layer, entry.rect, entry.visible);
         self.insert_entry(entry);
-        Ok(rect)
+        Ok(out)
     }
 
     fn insert_entry(&mut self, entry: IndexedEntry) {
-        self.entries.insert(entry.object, entry);
+        if let Some(old) = self.entries.insert(entry.object, entry)
+            && old.visible
+        {
+            self.remove_from_grids(&old);
+        }
         if entry.visible {
             self.add_to_grids(&entry);
         }
@@ -838,7 +823,7 @@ impl WorldSceneIndex {
         }
     }
 
-    fn set_object_visible(&mut self, obj: SceneObject, visible: bool, rev: u64) -> Option<WorldRect> {
+    fn set_object_visible(&mut self, obj: SceneObject, visible: bool, rev: u64) -> Option<(u8, WorldRect)> {
         let mut entry = self.entries.get(&obj).copied()?;
         if entry.visible == visible {
             entry.changed_rev = rev;
@@ -854,7 +839,7 @@ impl WorldSceneIndex {
         if visible {
             self.add_to_grids(&entry);
         }
-        Some(entry.rect)
+        Some((entry.layer, entry.rect))
     }
 
     fn add_to_grids(&mut self, entry: &IndexedEntry) {
@@ -865,8 +850,17 @@ impl WorldSceneIndex {
                 self.total_references = self.total_references.saturating_add(1);
             }
         }
-        if entry.extent_bit < 128 {
-            self.populated_bits |= 1_u128 << entry.extent_bit;
+        let l = usize::from(entry.layer);
+        let b = usize::from(entry.extent_bit);
+        if let Some(cnt) = self.layer_object_counts.get_mut(l) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if let Some(bc) = self.layer_bit_counts.get_mut(l).and_then(|arr| arr.get_mut(b)) {
+            *bc = bc.saturating_add(1);
+            if let Some(mask) = self.layer_populated_bits.get_mut(l) {
+                *mask |= 1_u128 << b;
+            }
+            self.populated_bits |= 1_u128 << b;
         }
         let leaf_key = summary_cell_for_rect(entry.rect, entry.leaf_level);
         if let Some(slot) = self.summary_nodes.entry(leaf_key).or_default().ensure_slot(entry.layer) {
@@ -888,6 +882,22 @@ impl WorldSceneIndex {
                     if vec.is_empty() {
                         self.direct_grid.remove(&key);
                     }
+                }
+            }
+        }
+        let l = usize::from(entry.layer);
+        let b = usize::from(entry.extent_bit);
+        if let Some(cnt) = self.layer_object_counts.get_mut(l) {
+            *cnt = cnt.saturating_sub(1);
+        }
+        if let Some(bc) = self.layer_bit_counts.get_mut(l).and_then(|arr| arr.get_mut(b)) {
+            *bc = bc.saturating_sub(1);
+            if *bc == 0 {
+                if let Some(mask) = self.layer_populated_bits.get_mut(l) {
+                    *mask &= !(1_u128 << b);
+                }
+                if self.layer_populated_bits.iter().all(|m| (m & (1_u128 << b)) == 0) {
+                    self.populated_bits &= !(1_u128 << b);
                 }
             }
         }
@@ -1198,46 +1208,202 @@ impl WorldSceneIndex {
         self.query_rect_at_pitch(tile.physical_rect(), pixel_ticks(tile.lod))
     }
 
-    /// Return `true` if `tile.physical_rect()` contains any visible direct object or sub-pixel
-    /// summary on any layer whose bit is set in `layer_mask`.
-    pub fn tile_intersects_layer_mask(&self, tile: TileKey, layer_mask: u8) -> bool {
-        if layer_mask == 0 {
-            return false;
-        }
-        let query = self.query_tile(tile);
-        for obj in query.direct {
-            if let Some(e) = self.entries.get(&obj)
-                && e.visible
-                && usize::from(e.layer) < LAYER_COUNT
-                && (layer_mask & (1u8 << e.layer)) != 0
-            {
-                return true;
+    /// Return a bitmask of layers (`1 << layer`) that contain at least one visible direct object
+    /// or sub-pixel summary intersecting `tile.physical_rect()`.
+    pub fn tile_populated_layer_mask(&self, tile: TileKey) -> u8 {
+        let mut mask = 0u8;
+        for (l, &cnt) in self.layer_object_counts.iter().enumerate() {
+            if cnt > 0 && self.layer_tile_has_content(LayerTileKey::new(tile, l as u8)) {
+                mask |= 1u8 << l;
             }
         }
-        for (_, epoch) in query.summaries {
-            if usize::from(epoch.layer) < LAYER_COUNT && (layer_mask & (1u8 << epoch.layer)) != 0 {
-                return true;
+        mask
+    }
+
+    /// Return `true` iff `key.tile.physical_rect()` contains any visible direct object or sub-pixel
+    /// micro-summary on `key.layer`. Short-circuits on the first hit with zero wasted work on other layers.
+    pub fn layer_tile_has_content(&self, key: LayerTileKey) -> bool {
+        let l = usize::from(key.layer);
+        if l >= LAYER_COUNT || self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
+            return false;
+        }
+        let rect = key.tile.physical_rect();
+        let tile_bit = floor_log2_u128(pixel_ticks(key.tile.lod).max(1) as u128);
+        let cut_level = (tile_bit / 3).min(MAX_SUMMARY_LEVEL);
+        let direct_min_bit = cut_level.saturating_mul(3);
+
+        let mut bits = self.layer_populated_bits.get(l).copied().unwrap_or(0) >> direct_min_bit;
+        let mut bit = direct_min_bit;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as u8;
+            bit = bit.saturating_add(tz);
+            bits >>= tz;
+            let (gx0, gx1, gy0, gy1) = direct_cell_range(rect, bit);
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    if let Some(list) = self.direct_grid.get(&(bit, gx, gy)) {
+                        for &obj in list {
+                            if let Some(e) = self.entries.get(&obj)
+                                && e.visible
+                                && e.layer == key.layer
+                                && e.rect.intersects(&rect)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            bits >>= 1;
+            bit = bit.saturating_add(1);
+        }
+
+        if cut_level == 0 || self.summary_nodes.is_empty() {
+            return false;
+        }
+        let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
+        let span = SummaryKey::cell_span(start_level);
+        let cx0 = rect.min_x.div_euclid(span);
+        let cx1 = rect.max_x.div_euclid(span);
+        let cy0 = rect.min_y.div_euclid(span);
+        let cy1 = rect.max_y.div_euclid(span);
+        let mut frontier = VecDeque::new();
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                let skey = SummaryKey { level: start_level, cx, cy };
+                if self.summary_nodes.get(&skey).and_then(|n| n.slot(key.layer)).is_some() {
+                    frontier.push_back(skey);
+                }
+            }
+        }
+        let mut visited = 0usize;
+        while let Some(skey) = frontier.pop_front() {
+            let Some(slot) = self.summary_nodes.get(&skey).and_then(|n| n.slot(key.layer)) else {
+                continue;
+            };
+            visited += 1;
+            if skey.level == cut_level || visited + frontier.len() >= MAX_SUMMARY_NODES_PER_TILE {
+                if skey.level == cut_level {
+                    if slot.children_summary.as_ref().is_some_and(|ep| !ep.cells.is_empty()) {
+                        return true;
+                    }
+                } else if self.has_capped_subpixel_summary_for_layer(skey, cut_level, key.layer) {
+                    return true;
+                }
+                continue;
+            }
+            let mut m = slot.child_mask;
+            while m != 0 {
+                let sub = m.trailing_zeros() as u8;
+                m &= m - 1;
+                if let Some(child) = skey.child(sub)
+                    && child.world_rect().intersects(&rect)
+                    && self.summary_nodes.get(&child).and_then(|n| n.slot(key.layer)).is_some()
+                {
+                    frontier.push_back(child);
+                }
             }
         }
         false
     }
 
-    /// Collect world rects of all visible indexed objects on layers in `layer_mask`, returning
-    /// `None` if more than `cap` objects match so callers can fall back cleanly without unbounded work.
-    pub fn layer_mask_dirty_rects(&self, layer_mask: u8, cap: usize) -> Option<Vec<WorldRect>> {
-        if layer_mask == 0 {
-            return Some(Vec::new());
+    /// Query direct objects AND bounded sub-pixel micro-summaries for ONE specific `layer`
+    /// intersecting `tile.physical_rect()`, skipping all other layers completely.
+    pub fn query_tile_layer(&self, tile: TileKey, layer: u8) -> LayerTileQuery {
+        let l = usize::from(layer);
+        if l >= LAYER_COUNT || self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
+            return LayerTileQuery { layer, direct: Vec::new(), summaries: Vec::new(), summary_nodes_visited: 0 };
         }
-        let mut rects = Vec::new();
-        for entry in self.entries.values() {
-            if entry.visible && usize::from(entry.layer) < LAYER_COUNT && (layer_mask & (1u8 << entry.layer)) != 0 {
-                if rects.len() >= cap {
-                    return None;
+        let rect = tile.physical_rect();
+        let tile_bit = floor_log2_u128(pixel_ticks(tile.lod).max(1) as u128);
+        let cut_level = (tile_bit / 3).min(MAX_SUMMARY_LEVEL);
+        let direct_min_bit = cut_level.saturating_mul(3);
+
+        let mut seen = BTreeSet::new();
+        let mut direct = Vec::new();
+        let mut bits = self.layer_populated_bits.get(l).copied().unwrap_or(0) >> direct_min_bit;
+        let mut bit = direct_min_bit;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as u8;
+            bit = bit.saturating_add(tz);
+            bits >>= tz;
+            let (gx0, gx1, gy0, gy1) = direct_cell_range(rect, bit);
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    if let Some(list) = self.direct_grid.get(&(bit, gx, gy)) {
+                        for &obj in list {
+                            if let Some(e) = self.entries.get(&obj)
+                                && e.visible
+                                && e.layer == layer
+                                && e.rect.intersects(&rect)
+                                && seen.insert(obj)
+                            {
+                                direct.push(obj);
+                            }
+                        }
+                    }
                 }
-                rects.push(entry.rect);
+            }
+            bits >>= 1;
+            bit = bit.saturating_add(1);
+        }
+
+        let mut summaries = Vec::new();
+        let mut summary_nodes_visited = 0usize;
+        if cut_level > 0 && !self.summary_nodes.is_empty() {
+            let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
+            let span = SummaryKey::cell_span(start_level);
+            let cx0 = rect.min_x.div_euclid(span);
+            let cx1 = rect.max_x.div_euclid(span);
+            let cy0 = rect.min_y.div_euclid(span);
+            let cy1 = rect.max_y.div_euclid(span);
+            let mut frontier = VecDeque::new();
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    let skey = SummaryKey { level: start_level, cx, cy };
+                    if self.summary_nodes.get(&skey).and_then(|n| n.slot(layer)).is_some() {
+                        frontier.push_back(skey);
+                    }
+                }
+            }
+            while let Some(skey) = frontier.pop_front() {
+                let Some(slot) = self.summary_nodes.get(&skey).and_then(|n| n.slot(layer)) else {
+                    continue;
+                };
+                summary_nodes_visited += 1;
+                if skey.level == cut_level || summary_nodes_visited + frontier.len() >= MAX_SUMMARY_NODES_PER_TILE {
+                    if skey.level == cut_level {
+                        if let Some(epoch) = &slot.children_summary
+                            && !epoch.cells.is_empty()
+                        {
+                            summaries.push((skey, epoch.clone()));
+                        }
+                    } else {
+                        self.collect_capped_subpixel_summary_for_layer(skey, cut_level, layer, &mut summaries);
+                    }
+                    continue;
+                }
+                let mut m = slot.child_mask;
+                while m != 0 {
+                    let sub = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    if let Some(child) = skey.child(sub)
+                        && child.world_rect().intersects(&rect)
+                        && self.summary_nodes.get(&child).and_then(|n| n.slot(layer)).is_some()
+                    {
+                        frontier.push_back(child);
+                    }
+                }
             }
         }
-        Some(rects)
+
+        LayerTileQuery { layer, direct, summaries, summary_nodes_visited }
+    }
+
+    /// Return `true` if `tile.physical_rect()` contains any visible direct object or sub-pixel
+    /// summary on any layer whose bit is set in `layer_mask`.
+    pub fn tile_intersects_layer_mask(&self, tile: TileKey, layer_mask: u8) -> bool {
+        (self.tile_populated_layer_mask(tile) & layer_mask) != 0
     }
 
     /// Query all direct objects AND bounded sub-pixel per-layer micro-summaries intersecting `rect`
@@ -1344,35 +1510,69 @@ impl WorldSceneIndex {
             return;
         }
         // Build sparse per-layer 8×8 summaries over `key` using only children whose subtree contains `< cut_level` objects.
-        for (layer_idx, slot_opt) in node.layers.iter().enumerate() {
-            let Some(slot) = slot_opt.as_deref() else { continue };
-            let layer = layer_idx as u8;
-            let mut min_rev = u64::MAX;
-            let mut max_rev = 0u64;
-            let mut object_count = 0u32;
-            let mut cells = Vec::new();
-            let mut m = slot.child_mask;
-            while m != 0 {
-                let sub = m.trailing_zeros() as u8;
-                m &= m - 1;
-                let Some(child) = key.child(sub) else { continue };
-                let Some(cslot) = self.summary_nodes.get(&child).and_then(|n| n.slot(layer)) else {
-                    continue;
-                };
-                if let Some(epoch) = &cslot.children_summary {
-                    let px = epoch.average_pixel();
-                    if px[3] > 0.0 {
-                        min_rev = min_rev.min(epoch.min_rev);
-                        max_rev = max_rev.max(epoch.max_rev);
-                        object_count = object_count.saturating_add(epoch.object_count);
-                        cells.push((sub, px));
-                    }
+        for layer_idx in 0..LAYER_COUNT {
+            self.collect_capped_subpixel_summary_for_layer(key, cut_level, layer_idx as u8, out);
+        }
+    }
+
+    fn collect_capped_subpixel_summary_for_layer(&self, key: SummaryKey, cut_level: u8, layer: u8, out: &mut Vec<(SummaryKey, SummaryEpoch)>) {
+        let Some(slot) = self.summary_nodes.get(&key).and_then(|n| n.slot(layer)) else {
+            return;
+        };
+        if key.level <= cut_level {
+            if let Some(epoch) = &slot.children_summary
+                && !epoch.cells.is_empty()
+            {
+                out.push((key, epoch.clone()));
+            }
+            return;
+        }
+        let mut min_rev = u64::MAX;
+        let mut max_rev = 0u64;
+        let mut object_count = 0u32;
+        let mut cells = Vec::new();
+        let mut m = slot.child_mask;
+        while m != 0 {
+            let sub = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let Some(child) = key.child(sub) else { continue };
+            let Some(cslot) = self.summary_nodes.get(&child).and_then(|n| n.slot(layer)) else {
+                continue;
+            };
+            if let Some(epoch) = &cslot.children_summary {
+                let px = epoch.average_pixel();
+                if px[3] > 0.0 {
+                    min_rev = min_rev.min(epoch.min_rev);
+                    max_rev = max_rev.max(epoch.max_rev);
+                    object_count = object_count.saturating_add(epoch.object_count);
+                    cells.push((sub, px));
                 }
             }
-            if !cells.is_empty() {
-                out.push((key, SummaryEpoch { layer, min_rev, max_rev, object_count, cells }));
+        }
+        if !cells.is_empty() {
+            out.push((key, SummaryEpoch { layer, min_rev, max_rev, object_count, cells }));
+        }
+    }
+
+    fn has_capped_subpixel_summary_for_layer(&self, key: SummaryKey, cut_level: u8, layer: u8) -> bool {
+        let Some(slot) = self.summary_nodes.get(&key).and_then(|n| n.slot(layer)) else {
+            return false;
+        };
+        if key.level <= cut_level {
+            return slot.children_summary.as_ref().is_some_and(|ep| !ep.cells.is_empty());
+        }
+        let mut m = slot.child_mask;
+        while m != 0 {
+            let sub = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let Some(child) = key.child(sub) else { continue };
+            if let Some(epoch) = self.summary_nodes.get(&child).and_then(|n| n.slot(layer)).and_then(|s| s.children_summary.as_ref())
+                && epoch.average_pixel()[3] > 0.0
+            {
+                return true;
             }
         }
+        false
     }
 
     /// Split a layer-0 summary cell's sub-pixel objects around `split_revs`.
@@ -1485,58 +1685,67 @@ impl WorldSceneIndex {
         out
     }
 
-    /// Compute a stable content fingerprint for one world tile with canonical layer visibility (`hidden_layers = 0`).
-    pub fn tile_content_hash(&self, tile: TileKey, query: &TileQuery) -> [u8; 32] {
-        self.tile_content_hash_for_view(tile, query, 0)
-    }
-
-    /// Compute a stable content fingerprint for one world tile including shared layer order/opacities
-    /// and personal `hidden_layers` (used to key the optional local disk tile cache).
-    pub fn tile_content_hash_for_view(&self, tile: TileKey, query: &TileQuery, hidden_layers: u8) -> [u8; 32] {
+    /// Compute a stable per-layer content fingerprint for one `(tile, layer)` tile (used to key
+    /// the local per-layer disk cache `KLTIL01\0`).
+    ///
+    /// Direct items are sorted by [`ChronologicalKey`] so hash stability is immune to
+    /// `direct_grid::swap_remove` order changes. Explicitly omits `hidden_layers`, `opacity`,
+    /// `blend_mode`, `lock_alpha`, `locked`, `name`, `layer_order`, and all other layers `j != layer`.
+    pub fn layer_tile_content_hash(&self, key: LayerTileKey, query: &LayerTileQuery) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"komaphone-world-tile-v4:");
+        h.update(b"komaphone-layer-tile-v1:");
         h.update(self.world.canvas.as_str().as_bytes());
-        h.update(&[tile.lod]);
-        h.update(&tile.tx.to_le_bytes());
-        h.update(&tile.ty.to_le_bytes());
+        h.update(&[key.layer, key.tile.lod]);
+        h.update(&key.tile.tx.to_le_bytes());
+        h.update(&key.tile.ty.to_le_bytes());
         h.update(&(TILE_LOGICAL).to_le_bytes());
-        h.update(&self.layers_fingerprint(hidden_layers));
+
+        let mut direct_items: Vec<(ChronologicalKey, SceneObject, u64)> = Vec::with_capacity(query.direct.len());
         for &obj in &query.direct {
-            if let Some(e) = self.entries.get(&obj) {
-                if (hidden_layers & (1u8 << e.layer)) != 0 {
-                    continue;
-                }
-                match obj {
-                    SceneObject::Stroke(id) => {
-                        h.update(&[1u8, e.layer]);
-                        h.update(id.as_str().as_bytes());
-                    }
-                    SceneObject::Media(id) => {
-                        h.update(&[2u8, e.layer]);
-                        h.update(id.as_str().as_bytes());
-                    }
-                    SceneObject::Patch(id) => {
-                        h.update(&[4u8, e.layer]);
-                        h.update(id.as_str().as_bytes());
-                    }
-                }
-                h.update(&e.changed_rev.to_le_bytes());
+            if let Some(e) = self.entries.get(&obj)
+                && e.visible
+                && e.layer == key.layer
+            {
+                direct_items.push((ChronologicalKey::entry(e), obj, e.changed_rev));
             }
         }
-        for (skey, epoch) in &query.summaries {
-            if usize::from(epoch.layer) >= LAYER_COUNT || (hidden_layers & (1u8 << epoch.layer)) != 0 {
-                continue;
+        direct_items.sort_unstable_by_key(|(ckey, _, _)| *ckey);
+        for (ckey, obj, changed_rev) in direct_items {
+            match obj {
+                SceneObject::Stroke(id) => {
+                    h.update(&[1u8]);
+                    h.update(id.as_str().as_bytes());
+                }
+                SceneObject::Media(id) => {
+                    h.update(&[2u8]);
+                    h.update(id.as_str().as_bytes());
+                }
+                SceneObject::Patch(id) => {
+                    h.update(&[4u8]);
+                    h.update(id.as_str().as_bytes());
+                }
             }
-            h.update(&[3u8, epoch.layer, skey.level]);
-            h.update(&skey.cx.to_le_bytes());
-            h.update(&skey.cy.to_le_bytes());
-            h.update(&epoch.min_rev.to_le_bytes());
-            h.update(&epoch.max_rev.to_le_bytes());
-            h.update(&epoch.object_count.to_le_bytes());
-            for &(idx, px) in &epoch.cells {
-                h.update(&[idx]);
-                for ch in px {
-                    h.update(&ch.to_bits().to_le_bytes());
+            h.update(&ckey.created_rev.to_le_bytes());
+            h.update(&changed_rev.to_le_bytes());
+        }
+
+        let mut summary_indices: Vec<usize> = (0..query.summaries.len()).collect();
+        summary_indices.sort_unstable_by_key(|&i| query.summaries.get(i).map(|(sk, ep)| (*sk, ep.min_rev, ep.max_rev)));
+        for i in summary_indices {
+            if let Some((skey, epoch)) = query.summaries.get(i)
+                && epoch.layer == key.layer
+            {
+                h.update(&[3u8, skey.level]);
+                h.update(&skey.cx.to_le_bytes());
+                h.update(&skey.cy.to_le_bytes());
+                h.update(&epoch.min_rev.to_le_bytes());
+                h.update(&epoch.max_rev.to_le_bytes());
+                h.update(&epoch.object_count.to_le_bytes());
+                for &(idx, px) in &epoch.cells {
+                    h.update(&[idx]);
+                    for ch in px {
+                        h.update(&ch.to_bits().to_le_bytes());
+                    }
                 }
             }
         }
@@ -1603,7 +1812,7 @@ mod tests {
     use super::*;
     use photocraft_scene::shared::{OpId, WorldOp};
     use photocraft_scene::spatial::select_target_lod;
-    use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, Viewport};
+    use photocraft_scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, Viewport, coordinates};
 
     fn hex(n: u128) -> String {
         format!("{n:032x}")

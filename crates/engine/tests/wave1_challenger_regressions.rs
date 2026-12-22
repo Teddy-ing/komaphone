@@ -14,6 +14,7 @@ use photocraft_engine::worlds::{Account, Canvas, Viewer};
 use photocraft_engine::{
     Session,
     paint::presets,
+    scene::LAYER_COUNT,
     scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance},
     scene::shared::{AcceptedOp, DeviceId, Edit, MediaId, OpId, SharedStroke, SourceId, WorldOp, WorldState},
     scene::spatial::{TILE_APRON, TILE_PHYSICAL, TileKey, WorldRect, select_target_lod},
@@ -21,11 +22,31 @@ use photocraft_engine::{
     scene::{CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, Viewport, coordinates},
     world_brush::{LiveTileBrush, to_stroke_brush},
     world_media::{WorldRenderer, render_view, rgba8},
-    world_tiles::{DirtyLog, DynamicSplitCache, RgbaFrame, ScopeKey, TileBudget, TileComposeParams, WorldSceneIndex, WorldTileManager, compose_world_tile},
+    world_tiles::{
+        DirtyLog, LayerTileComposeParams, LayerTileKey, RgbaFrame, SceneDirtyDelta, ScopeKey, TileBudget, TileComposeParams, WorldSceneIndex, WorldTileManager,
+        compose_world_layer_tile, compose_world_tile, flatten_layer_tiles_cpu,
+    },
 };
 use photocraft_party::protocol::RpcResponse;
 use photocraft_room_client::world_worker::{Command, Event, WorldAccess, WorldWorker};
 use photocraft_room_client::{CredentialStore, Outbox};
+
+fn flatten_world_layers(world: &WorldState, tile: TileKey, hidden_layers: u8, layer_bufs: &[Option<&[u8]>; LAYER_COUNT]) -> Vec<u8> {
+    let mut stack = Vec::new();
+    for &l in &world.layer_order {
+        if (hidden_layers & (1u8 << l)) != 0 {
+            continue;
+        }
+        let meta = &world.layers[usize::from(l)];
+        if meta.opacity <= 0.0 {
+            continue;
+        }
+        if let Some(px) = layer_bufs[usize::from(l)] {
+            stack.push((meta.blend_mode, meta.opacity, px));
+        }
+    }
+    flatten_layer_tiles_cpu(tile, &stack, false)
+}
 
 fn hex(n: u128) -> String {
     format!("{n:032x}")
@@ -957,10 +978,29 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
                 allow_parallel_brush: false,
                 cancel: None,
             };
-            let uncached = compose_world_tile(&params, None, &mut no_media).unwrap();
-            let mut split_cache = DynamicSplitCache::new(64 * 1024 * 1024);
-            let split_cached = compose_world_tile(&params, Some(&mut split_cache), &mut no_media).unwrap();
-            assert_eq!(uncached.rgba8, split_cached.rgba8, "{label}: DynamicSplitCache mismatch");
+            let uncached = compose_world_tile(&params, &mut no_media).unwrap();
+            let l0 = compose_world_layer_tile(
+                &LayerTileComposeParams {
+                    index: &idx,
+                    key: LayerTileKey::new(tile, 0),
+                    scope_gen: 1,
+                    validated_seq: w.revision,
+                    elapsed_ms: 0,
+                    previews: &[],
+                    live_brush: None,
+                    live_blend: None,
+                    patch_assets: None,
+                    allow_parallel_brush: false,
+                    cancel: None,
+                },
+                &mut no_media,
+            )
+            .unwrap();
+            let mut layer_slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+            layer_slices[0] = l0.rgba8.as_deref();
+            let flattened = flatten_world_layers(w, tile, 0, &layer_slices);
+            let max_flat_d = uncached.rgba8.iter().zip(&flattened).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_flat_d <= 2, "{label}: per-layer compose + flatten diverged from oracle by {max_flat_d}/255");
 
             let exported = rgba8(&render_view(w, &view, 0, &mut |_| Err(photocraft_engine::EngineError::Other("no media".into()))).unwrap()).unwrap();
             for y in 15..95 {
@@ -985,13 +1025,13 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
         let center_off = ((128 + 50) * 256 + (128 + 65)) * 4;
         assert_eq!(&center_export[center_off..center_off + 4], &[255, 255, 255, 255]);
 
-        // Test live Fast Path A parity (`render_live_tiles_nonblocking`) for BOTH Normal 50% stroke and Erase stroke!
+        // Test live per-layer parity (`render_live_layer_tiles_nonblocking`) for BOTH Normal 50% stroke and Erase stroke!
         let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
         mgr.set_scope(
             ScopeKey::new(1, "https://fast-path.invalid", owner(10 + dev_a).as_str(), dev(100 + dev_a).as_str(), cid(1), None),
             Arc::new(WorldSceneIndex::new(&world).unwrap()),
         );
-        mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+        mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut |_| Ok(None)).unwrap();
 
         for live_stroke in [
             make_brush_stroke(901, dev_a, [0.1, 0.8, 0.2, 1.0], 0.50, false, false, BlendMode::Normal, vec![[50.0, 40.0], [80.0, 60.0]], 16.0),
@@ -1009,9 +1049,8 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
             lb.prepare_tiles(&[tile]).unwrap();
             let raster_arg = lb.get_prepared_tile(tile).map(|(_, r)| (live_stroke.id, r));
             let live_res = mgr
-                .render_live_tiles_nonblocking(&[(tile, 0, false, raster_arg)], live_stroke.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None))
+                .render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, raster_arg)], live_stroke.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None))
                 .unwrap();
-            assert!(!live_res[0].1.used_cold_split_fallback, "Fast Path A must handle Normal and Erase without cold split fallback");
             let oracle = compose_world_tile(
                 &TileComposeParams {
                     index: mgr.scene().unwrap(),
@@ -1027,12 +1066,14 @@ fn probe_2a_shared_paper_differential_across_device_orders_blends_eraser_and_und
                     allow_parallel_brush: false,
                     cancel: None,
                 },
-                None,
                 &mut |_| Ok(None),
             )
             .unwrap();
-            let max_d = live_res[0].1.rgba8.iter().zip(&oracle.rgba8).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-            assert!(max_d <= 2, "Fast Path A diverged from full chronological compose by {max_d}/255");
+            let mut layer_slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+            layer_slices[0] = live_res[0].1.rgba8.as_deref();
+            let flattened = flatten_world_layers(&world, tile, 0, &layer_slices);
+            let max_d = flattened.iter().zip(&oracle.rgba8).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_d <= 2, "Per-layer live compose diverged from full chronological compose by {max_d}/255");
         }
 
         // Undo shared eraser -> restores all underlying marks; Redo shared eraser -> erases again!
@@ -1105,7 +1146,7 @@ fn probe_2b_benchmark_fast_path_a_lower_vs_higher_device_id() {
             ScopeKey::new(1, "https://bench.invalid", owner(10 + writer).as_str(), dev(100 + writer).as_str(), world.canvas, None),
             Arc::clone(&index),
         );
-        mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+        mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut |_| Ok(None)).unwrap();
 
         b.color = [0.1, 0.9, 0.2, 1.0];
         let sb = to_stroke_brush(&b, 1.0, false).unwrap();
@@ -1141,9 +1182,9 @@ fn probe_2b_benchmark_fast_path_a_lower_vs_higher_device_id() {
             lb.sync_points(&live_stroke.points, None).unwrap();
             lb.prepare_tiles(&[tile]).unwrap();
             let arg = lb.get_prepared_tile(tile).map(|(_, r)| (stroke_id, r));
-            let res = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, arg)], stroke_id, 0, &[preview], &mut |_| Ok(None)).unwrap();
+            let res = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, arg)], stroke_id, 0, &[preview], &mut |_| Ok(None)).unwrap();
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
-            assert!(!res[0].1.used_cold_split_fallback);
+            assert_eq!(res.len(), 1);
             times_ms.push(dt);
         }
         times_ms.sort_by(|a, b| a.total_cmp(b));
@@ -1172,12 +1213,12 @@ fn probe_3a_wide_brush_over_35_tiles_live_handoff_no_eviction_seam_mismatch() {
     // Record 42 distinct tiles (> 35 tiles) in live_handoff for stroke_1 (red background).
     let s1 = sid(1);
     let tiles: Vec<TileKey> = (0..42_i128).map(|i| TileKey::new(lod, i, 0).unwrap()).collect();
-    mgr.set_active_stroke_tiles(tiles.iter().copied().collect());
+    mgr.set_active_stroke_tiles(tiles.iter().map(|&t| LayerTileKey::new(t, 0)).collect());
     let byte_len = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
     let red_tile = Arc::new([200u8, 20, 20, 255].into_iter().cycle().take(byte_len).collect::<Vec<u8>>());
-    let seq = mgr.edit_seq();
+    let seq = mgr.layer_edit_seq(0);
     for &t in &tiles {
-        mgr.record_live_handoff(t, s1, seq, Arc::clone(&red_tile));
+        mgr.record_live_layer_handoff(LayerTileKey::new(t, 0), s1, seq, Arc::clone(&red_tile));
     }
 
     // Now start stroke_2 (blue dot in corner) BEFORE stroke_1's static tiles finish (cpu_cache is empty!).
@@ -1204,12 +1245,13 @@ fn probe_3a_wide_brush_over_35_tiles_live_handoff_no_eviction_seam_mismatch() {
     };
     let p2 = SharedStroke { stroke: s2.clone(), device: dev(1), provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
     let items: Vec<_> = tiles.iter().map(|&t| (t, 0u64, false, None)).collect();
-    let out = mgr.render_live_tiles_nonblocking(&items, s2.id, 0, &[p2], &mut |_| Ok(None)).unwrap();
+    let out = mgr.render_live_layer_tiles_nonblocking(0, &items, s2.id, 0, &[p2], &mut |_| Ok(None)).unwrap();
     assert_eq!(out.len(), 42);
     for (tile, res) in out {
-        // Sample pixel at (130, 130) inside tile (away from (5,5) blue dot): MUST be red [200, 20, 20, 255], never white [255, 255, 255, 255]!
+        // Sample pixel at (130, 130) inside tile (away from (5,5) blue dot): MUST be red [200, 20, 20, 255], never empty [0, 0, 0, 0]!
         let off = (130 * TILE_PHYSICAL as usize + 130) * 4;
-        assert_eq!(&res.rgba8[off..off + 4], &[200, 20, 20, 255], "tile {tile:?} evicted from live_handoff causing seam mismatch");
+        let rgba = res.rgba8.as_deref().expect("handoff tile must remain non-empty");
+        assert_eq!(&rgba[off..off + 4], &[200, 20, 20, 255], "tile {tile:?} evicted from live_handoff causing seam mismatch");
     }
     let _ = &mut world;
 }
@@ -1382,7 +1424,7 @@ fn probe_3c_eraser_over_live_handoff_before_commit_must_erase_handoff_ink() {
     let s1 = sid(1);
     let byte_len = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
     let red_tile = Arc::new([220u8, 20, 20, 255].into_iter().cycle().take(byte_len).collect::<Vec<u8>>());
-    mgr.record_live_handoff(tile, s1, mgr.edit_seq(), red_tile);
+    mgr.record_live_layer_handoff(LayerTileKey::new(tile, 0), s1, mgr.layer_edit_seq(0), red_tile);
 
     // Immediately start Stroke 2 (Eraser) at (50, 50) BEFORE Stroke 1 commits to WorldSceneIndex!
     let all = presets::builtin();
@@ -1409,12 +1451,18 @@ fn probe_3c_eraser_over_live_handoff_before_commit_must_erase_handoff_ink() {
     let mut lb = LiveTileBrush::new(&s2, lod).unwrap();
     lb.prepare_tiles(&[tile]).unwrap();
     let arg = lb.get_prepared_tile(tile).map(|(_, r)| (s2.id, r));
-    let out = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, arg)], s2.id, 0, &[p2], &mut |_| Ok(None)).unwrap();
+    let out = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, arg)], s2.id, 0, &[p2], &mut |_| Ok(None)).unwrap();
 
-    // At (50, 50), the eraser MUST erase the red live_handoff pixels back to white [255, 255, 255, 255]!
+    // At (50, 50), the eraser MUST erase the red live_handoff pixels back to transparent [0, 0, 0, 0]
+    // on Layer 0 (which flattens to pure white [255, 255, 255, 255] over paper)!
     let off = ((50 + TILE_APRON as usize) * TILE_PHYSICAL as usize + (50 + TILE_APRON as usize)) * 4;
-    let center = &out[0].1.rgba8[off..off + 4];
-    assert_eq!(center, &[255, 255, 255, 255], "live eraser on live_handoff tile failed to erase pre-commit ink: got {center:?}");
+    let rgba = out[0].1.rgba8.as_deref().expect("erased red tile still has red outside eraser circle");
+    let center = &rgba[off..off + 4];
+    assert_eq!(center, &[0, 0, 0, 0], "live eraser on live_handoff tile failed to erase pre-commit ink: got {center:?}");
+    let mut layer_slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    layer_slices[0] = Some(rgba);
+    let flat = flatten_world_layers(&world, tile, 0, &layer_slices);
+    assert_eq!(&flat[off..off + 4], &[255, 255, 255, 255]);
 }
 
 #[test]
@@ -1470,18 +1518,19 @@ fn probe_3d_dirty_log_burst_scope_isolation_and_handoff_invalidation() {
 
     let byte_len = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
     let red = Arc::new([220u8, 20, 20, 255].into_iter().cycle().take(byte_len).collect::<Vec<u8>>());
-    mgr.record_live_handoff(tile, s1, mgr.edit_seq(), red);
+    mgr.record_live_layer_handoff(LayerTileKey::new(tile, 0), s1, mgr.layer_edit_seq(0), red);
 
     // Switching live -> review scope must purge live_handoff cleanly.
     mgr.set_scope(scope_review, Arc::clone(&idx1));
-    let out_review = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], sid(99), 0, &[], &mut |_| Ok(None)).unwrap();
+    let out_review = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], sid(99), 0, &[], &mut |_| Ok(None)).unwrap();
     let off = (120 * TILE_PHYSICAL as usize + 120) * 4;
-    assert_eq!(&out_review[0].1.rgba8[off..off + 4], &[255, 255, 255, 255], "review scope inherited live_handoff from live scope");
+    let review_px = out_review[0].1.rgba8.as_deref().map_or([0, 0, 0, 0], |b| [b[off], b[off + 1], b[off + 2], b[off + 3]]);
+    assert_eq!(review_px, [0, 0, 0, 0], "review scope inherited live_handoff from live scope");
 
-    // Re-enter live scope, record handoff, then undo visibility -> update_scene(Some(rect)) invalidates stale handoff!
+    // Re-enter live scope, record handoff, then undo visibility -> update_scene(&delta) invalidates stale handoff!
     mgr.set_scope(scope_live, idx1);
     let red2 = Arc::new([220u8, 20, 20, 255].into_iter().cycle().take(byte_len).collect::<Vec<u8>>());
-    mgr.record_live_handoff(tile, s1, mgr.edit_seq(), red2);
+    mgr.record_live_layer_handoff(LayerTileKey::new(tile, 0), s1, mgr.layer_edit_seq(0), red2);
     let seq2 = world.next_sequence(dev(1)).unwrap();
     world
         .apply(&AcceptedOp {
@@ -1498,7 +1547,8 @@ fn probe_3d_dirty_log_burst_scope_isolation_and_handoff_invalidation() {
         })
         .unwrap();
     let idx2 = Arc::new(WorldSceneIndex::new(&world).unwrap());
-    mgr.update_scene(idx2, Some(&[tile.physical_rect()]));
-    let out_undone = mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], sid(100), 0, &[], &mut |_| Ok(None)).unwrap();
-    assert_eq!(&out_undone[0].1.rgba8[off..off + 4], &[255, 255, 255, 255], "undone stroke remained in live_handoff after update_scene");
+    mgr.update_scene(idx2, &SceneDirtyDelta::from_rect(0, tile.physical_rect()));
+    let out_undone = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], sid(100), 0, &[], &mut |_| Ok(None)).unwrap();
+    let undone_px = out_undone[0].1.rgba8.as_deref().map_or([0, 0, 0, 0], |b| [b[off], b[off + 1], b[off + 2], b[off + 3]]);
+    assert_eq!(undone_px, [0, 0, 0, 0], "undone stroke remained in live_handoff after update_scene");
 }

@@ -2321,6 +2321,23 @@ fn world_dither_noise(wx: i128, wy: i128, lod: u8) -> f32 {
     ((h >> 40) as f32) * (1.0 / 16_777_216.0)
 }
 
+/// Deterministic layer-salted world-pixel hash in `[0, 1)` anchored to exact `i128` world-tile
+/// pixel coordinates so adjacent tiles on layer `layer` share identical dithering at their seams
+/// while stacked layers remain statistically uncorrelated.
+#[inline]
+pub fn world_layer_dither_noise(wx: i128, wy: i128, lod: u8, layer: u8) -> f32 {
+    let mut h = (wx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (wy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= ((wx >> 64) as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= ((wy >> 64) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= u64::from(lod).wrapping_mul(0x517C_C1B7_2722_0A95) ^ DITHER_SALT;
+    h ^= u64::from(layer).wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    ((h >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
 /// Pack a `260×260` premultiplied `[f32; 4]` world tile into `260 * 260 * 4`
 /// premultiplied `Rgba8Unorm` bytes with world-anchored seam-free dithering.
 pub fn pack_world_tile_rgba8(tile: photocraft_scene::spatial::TileKey, pixels: &[[f32; 4]], aliased: bool) -> Vec<u8> {
@@ -2349,6 +2366,43 @@ pub fn pack_world_tile_rgba8(tile: photocraft_scene::spatial::TileKey, pixels: &
         }
     }
     out
+}
+
+/// Pack an isolated `260×260` premultiplied `[f32; 4]` per-layer tile into premultiplied
+/// `Rgba8Unorm` bytes with layer-salted world-anchored dithering.
+/// Transparent pixels (`px[3] <= 0.0`) remain exact `[0, 0, 0, 0]`, `rgb <= a` is enforced,
+/// and `None` is returned when all `260×260` pixels quantize to `alpha == 0`.
+pub fn pack_world_layer_tile_rgba8(tile: photocraft_scene::spatial::TileKey, layer: u8, pixels: &[[f32; 4]], aliased: bool) -> Option<Vec<u8>> {
+    use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL};
+    let side = TILE_PHYSICAL as usize;
+    let mut out = vec![0u8; side * side * 4];
+    let mut any_nonzero = false;
+    let base_wx = tile.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let base_wy = tile.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    for (ly, (src_row, dst_row)) in pixels.chunks_exact(side).zip(out.chunks_exact_mut(side * 4)).take(side).enumerate() {
+        let wy = base_wy.wrapping_add(ly as i128);
+        for (lx, (px_val, slot)) in src_row.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()).enumerate() {
+            if px_val[3] <= 0.0 {
+                continue;
+            }
+            let d = if aliased {
+                0.0
+            } else {
+                let wx = base_wx.wrapping_add(lx as i128);
+                (world_layer_dither_noise(wx, wy, tile.lod, layer) - 0.5) / 255.0
+            };
+            let a = ((px_val[3] + d).clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a == 0 {
+                continue;
+            }
+            any_nonzero = true;
+            slot[0] = (((px_val[0] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+            slot[1] = (((px_val[1] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+            slot[2] = (((px_val[2] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+            slot[3] = a;
+        }
+    }
+    any_nonzero.then_some(out)
 }
 
 fn rasterize_with_transform(
@@ -2744,4 +2798,107 @@ pub fn composite_brush_onto_rgba8_tile(
         }
     }
     out
+}
+
+/// Fast UI-thread live-stroke compositing onto an isolated transparent premultiplied `260×260`
+/// RGBA8 per-layer tile (`None` base = transparent `[0, 0, 0, 0]`).
+/// Handles Normal, Erase, Behind, Dissolve, `preserve_alpha` (Lock Transparent Pixels), and all
+/// brush blend modes directly on Layer `layer` without touching any other layer or split bands.
+/// Returns `None` when the resulting tile is completely transparent (`all alpha == 0`).
+pub fn composite_brush_onto_layer_rgba8_tile(
+    tile_key: photocraft_scene::spatial::TileKey,
+    layer: u8,
+    raster: &RasterizedBrushStroke,
+    base_rgba8: Option<&[u8]>,
+    preserve_alpha: bool,
+    all_aliased: bool,
+) -> Option<Vec<u8>> {
+    use photocraft_scene::spatial::{TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL};
+    let side = TILE_PHYSICAL as usize;
+    let byte_len = side * side * 4;
+    let valid_base = base_rgba8.filter(|b| b.len() == byte_len);
+    if valid_base.is_none() && (raster.tiles.is_empty() || raster.erase || preserve_alpha) {
+        return None;
+    }
+    if raster.tiles.is_empty() || (preserve_alpha && (raster.behind || raster.erase)) {
+        return valid_base.and_then(|b| b.as_chunks::<4>().0.iter().any(|p| p[3] > 0).then(|| b.to_vec()));
+    }
+    let mut out = match valid_base {
+        Some(b) => b.to_vec(),
+        None => vec![0u8; byte_len],
+    };
+    let stride = WORLD_BRUSH_TILE as usize;
+    let direct_premul = raster.is_direct_premul();
+    let base_wx = tile_key.tx.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let base_wy = tile_key.ty.wrapping_mul(i128::from(TILE_LOGICAL)).wrapping_sub(i128::from(TILE_APRON));
+    let blend_px = |px: usize, py: usize, src: [f32; 4], k: f32, out: &mut [u8]| {
+        if px >= side || py >= side {
+            return;
+        }
+        let off = (py * side + px) * 4;
+        let Some(slot) = out.get_mut(off..off + 4) else {
+            return;
+        };
+        let orig_a = slot[3];
+        if preserve_alpha && orig_a == 0 {
+            return;
+        }
+        let mut dst = [f32::from(slot[0]) / 255.0, f32::from(slot[1]) / 255.0, f32::from(slot[2]) / 255.0, f32::from(orig_a) / 255.0];
+        composite_single_brush_pixel(raster, direct_premul, src, k, preserve_alpha, &mut dst);
+        if dst[3] <= 0.0 {
+            slot.copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        let d = if all_aliased {
+            0.0
+        } else {
+            let wx = base_wx.wrapping_add(px as i128);
+            let wy = base_wy.wrapping_add(py as i128);
+            (world_layer_dither_noise(wx, wy, tile_key.lod, layer) - 0.5) / 255.0
+        };
+        let a = if preserve_alpha { orig_a } else { ((dst[3] + d).clamp(0.0, 1.0) * 255.0).round() as u8 };
+        if a == 0 {
+            slot.copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        slot[0] = (((dst[0] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        slot[1] = (((dst[1] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        slot[2] = (((dst[2] + d).clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        slot[3] = a;
+    };
+    for tile in &raster.tiles {
+        if let Some((src, k)) = tile.uniform_pixel {
+            if (direct_premul && src[3] <= 0.0) || (!direct_premul && k <= 0.0) {
+                continue;
+            }
+            for ly in 0..tile.height as usize {
+                let py = tile.y0 as usize + ly;
+                for lx in 0..tile.width as usize {
+                    blend_px(tile.x0 as usize + lx, py, src, k, &mut out);
+                }
+            }
+            continue;
+        }
+        for ly in 0..tile.height as usize {
+            let py = tile.y0 as usize + ly;
+            for lx in 0..tile.width as usize {
+                let ti = ly * stride + lx;
+                if direct_premul {
+                    let Some(&src) = tile.pixels.get(ti) else { continue };
+                    if src[3] <= 0.0 {
+                        continue;
+                    }
+                    blend_px(tile.x0 as usize + lx, py, src, 0.0, &mut out);
+                } else {
+                    let k = tile.mask.get(ti).copied().unwrap_or(0.0);
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let Some(&src) = tile.pixels.get(ti) else { continue };
+                    blend_px(tile.x0 as usize + lx, py, src, k, &mut out);
+                }
+            }
+        }
+    }
+    out.as_chunks::<4>().0.iter().any(|p| p[3] > 0).then_some(out)
 }

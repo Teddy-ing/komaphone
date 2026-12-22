@@ -8,9 +8,10 @@ use photocraft_engine::world_flood_fill::{
     flood_fill_world_layer,
 };
 use photocraft_engine::world_media::{WorldRenderer, render_view, rgba8};
-use photocraft_engine::world_tiles::compose::{DecodedPatchAsset, DynamicSplitCache, GrayFrame, RgbaFrame, TileComposeParams, compose_world_tile};
-use photocraft_engine::world_tiles::{ScopeKey, TileBudget, WorldSceneIndex, WorldTileManager};
+use photocraft_engine::world_tiles::compose::{DecodedPatchAsset, GrayFrame, RgbaFrame, TileComposeParams, compose_world_tile, flatten_layer_tiles_cpu};
+use photocraft_engine::world_tiles::{LayerTileKey, ScopeKey, TileBudget, WorldSceneIndex, WorldTileManager};
 use photocraft_paint::{BrushSettings, SmudgeMode, SmudgeSettings, StrokePoint, presets};
+use photocraft_scene::LAYER_COUNT;
 use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaPlacement, MediaSource, Provenance};
 use photocraft_scene::shared::{
     AcceptedOp, DeviceId, Edit, LayerBlendMode, MediaId, OpId, PatchAssetRole, PatchId, PatchKind, RasterPatch, SharedStroke, SourceId, WorldOp, WorldState,
@@ -138,7 +139,6 @@ fn compose_tile(
     index: &WorldSceneIndex,
     tile: TileKey,
     previews: &[SharedStroke],
-    split_cache: Option<&mut DynamicSplitCache>,
     patch_assets: Option<&photocraft_engine::world_tiles::PatchAssetResolver<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
 ) -> Vec<u8> {
@@ -157,7 +157,6 @@ fn compose_tile(
             allow_parallel_brush: false,
             cancel: None,
         },
-        split_cache,
         resolve_media,
     )
     .unwrap()
@@ -249,7 +248,7 @@ fn layer_blend_modes_zero_neon_empty_artifacts_no_double_blend_and_export_parity
         );
 
         let index = WorldSceneIndex::new(&world).unwrap();
-        let tiled = compose_tile(&index, tile, &[], None, None, &mut |_| Ok(None));
+        let tiled = compose_tile(&index, tile, &[], None, &mut |_| Ok(None));
 
         // 1. Empty area outside both layers MUST remain pure white paper [255, 255, 255, 255].
         assert_eq!(tile_px(&tiled, 180, 180), [255, 255, 255, 255], "{mode:?}: empty canvas had neon/non-white artifact");
@@ -289,10 +288,27 @@ fn layer_blend_modes_zero_neon_empty_artifacts_no_double_blend_and_export_parity
     }
 }
 
+fn flatten_world_layers(world: &WorldState, tile: TileKey, hidden_layers: u8, layer_bufs: &[Option<&[u8]>; LAYER_COUNT]) -> Vec<u8> {
+    let mut stack = Vec::new();
+    for &l in &world.layer_order {
+        if (hidden_layers & (1u8 << l)) != 0 {
+            continue;
+        }
+        let meta = &world.layers[usize::from(l)];
+        if meta.opacity <= 0.0 {
+            continue;
+        }
+        if let Some(px) = layer_bufs[usize::from(l)] {
+            stack.push((meta.blend_mode, meta.opacity, px));
+        }
+    }
+    flatten_layer_tiles_cpu(tile, &stack, false)
+}
+
 #[test]
-fn dynamic_split_cache_with_non_normal_above_layer_matches_static_tile_pixel_for_pixel() {
+fn per_layer_live_compose_with_non_normal_above_layer_matches_static_oracle_on_frame_zero() {
     for above_mode in [LayerBlendMode::Multiply, LayerBlendMode::Overlay, LayerBlendMode::Luminosity, LayerBlendMode::Screen] {
-        let mut world = WorldState::new(cid(), owner(0), format!("SplitAbove-{above_mode:?}")).unwrap();
+        let mut world = WorldState::new(cid(), owner(0), format!("PerLayerAbove-{above_mode:?}")).unwrap();
         // Layer 0 (below/focus): warm orange base stroke.
         append(
             &mut world,
@@ -319,36 +335,44 @@ fn dynamic_split_cache_with_non_normal_above_layer_matches_static_tile_pixel_for
         let index = WorldSceneIndex::new(&world).unwrap();
         let tile = tile_0_0();
 
-        // Live preview stroke drawn on Layer 0 UNDERNEATH non-Normal Layer 1 + Normal Layer 2!
-        let live_stroke = brush_stroke(99, 1, 0, [0.15, 0.85, 0.25, 0.9], BlendMode::Normal, false, false, vec![[40.0, 50.0], [100.0, 80.0]], 24.0);
-        let preview = SharedStroke { stroke: live_stroke.clone(), device: dev(1), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
-
-        // 1. Direct single-pass oracle (no split cache).
-        let oracle = compose_tile(&index, tile, std::slice::from_ref(&preview), None, None, &mut |_| Ok(None));
-
-        // 2. DynamicSplitCache path (cold -> populates per-layer above prefixes -> second call hits cache!).
-        let mut split_cache = DynamicSplitCache::new(32 * 1024 * 1024);
-        let split_pass_1 = compose_tile(&index, tile, std::slice::from_ref(&preview), Some(&mut split_cache), None, &mut |_| Ok(None));
-        assert_eq!(split_pass_1, oracle, "{above_mode:?}: split pass 1 diverged from static oracle");
-        assert!(split_cache.used_bytes() > 0, "split cache must populate per-layer above prefixes");
-
-        let split_pass_2 = compose_tile(&index, tile, std::slice::from_ref(&preview), Some(&mut split_cache), None, &mut |_| Ok(None));
-        assert_eq!(split_pass_2, oracle, "{above_mode:?}: warm split pass 2 diverged from static oracle");
-
-        // 3. Non-blocking live tile path via WorldTileManager: cold holds base with used_cold_split_fallback,
-        //    then after WarmSplitBands settles it matches oracle bit-identically!
         let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
         mgr.set_scope(ScopeKey::new(1, "https://tbf04.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(index.clone()));
-        let static_base = mgr.render_static_tile_blocking(tile, 0, &mut |_| Ok(None)).unwrap();
+        let static_l0 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut |_| Ok(None)).unwrap();
+        let static_l1 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 1), 0, &mut |_| Ok(None)).unwrap();
+        let static_l2 = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 2), 0, &mut |_| Ok(None)).unwrap();
 
-        // Test cold hold for a live stroke on Layer 1 (non-Normal) as well!
+        // 1. Live preview stroke drawn on Layer 0 UNDERNEATH non-Normal Layer 1 + Normal Layer 2 — Frame-0 exact!
+        let live_stroke = brush_stroke(99, 1, 0, [0.15, 0.85, 0.25, 0.9], BlendMode::Normal, false, false, vec![[40.0, 50.0], [100.0, 80.0]], 24.0);
+        let preview = SharedStroke { stroke: live_stroke.clone(), device: dev(1), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
+        let oracle_l0 = compose_tile(&index, tile, std::slice::from_ref(&preview), None, &mut |_| Ok(None));
+
+        let live_l0 = mgr
+            .render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], live_stroke.id, 0, std::slice::from_ref(&preview), &mut |_| Ok(None))
+            .unwrap();
+        let mut layers_l0: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+        layers_l0[0] = live_l0[0].1.rgba8.as_deref();
+        layers_l0[1] = static_l1.rgba8.as_deref().map(Vec::as_slice);
+        layers_l0[2] = static_l2.rgba8.as_deref().map(Vec::as_slice);
+        let flat_l0 = flatten_world_layers(&world, tile, 0, &layers_l0);
+        let max_d0 = flat_l0.iter().zip(&oracle_l0).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_d0 <= 3, "{above_mode:?}: live L0 + per-layer flatten diverged from oracle by {max_d0}/255");
+
+        // 2. Live preview stroke drawn directly on non-Normal Layer 1 — Frame-0 exact with zero cold fallback!
         let live_on_l1 = brush_stroke(100, 1, 1, [0.9, 0.8, 0.1, 1.0], BlendMode::Normal, false, false, vec![[50.0, 60.0], [85.0, 60.0]], 20.0);
         let preview_l1 =
             SharedStroke { stroke: live_on_l1.clone(), device: dev(1), provenance: None, visible: true, created_revision: 100, changed_revision: 100 };
-        let cold_l1 =
-            mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], live_on_l1.id, 0, std::slice::from_ref(&preview_l1), &mut |_| Ok(None)).unwrap();
-        assert!(cold_l1[0].1.used_cold_split_fallback, "{above_mode:?}: cold non-Normal live brush must flag fallback");
-        assert_eq!(cold_l1[0].1.rgba8, *static_base.rgba8, "{above_mode:?}: cold non-Normal live brush must hold base.rgba8 without unblended flash");
+        let oracle_l1 = compose_tile(&index, tile, std::slice::from_ref(&preview_l1), None, &mut |_| Ok(None));
+
+        let live_l1 = mgr
+            .render_live_layer_tiles_nonblocking(1, &[(tile, 0, false, None)], live_on_l1.id, 0, std::slice::from_ref(&preview_l1), &mut |_| Ok(None))
+            .unwrap();
+        let mut layers_l1: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+        layers_l1[0] = static_l0.rgba8.as_deref().map(Vec::as_slice);
+        layers_l1[1] = live_l1[0].1.rgba8.as_deref();
+        layers_l1[2] = static_l2.rgba8.as_deref().map(Vec::as_slice);
+        let flat_l1 = flatten_world_layers(&world, tile, 0, &layers_l1);
+        let max_d1 = flat_l1.iter().zip(&oracle_l1).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_d1 <= 3, "{above_mode:?}: live L1 + per-layer flatten diverged from oracle by {max_d1}/255");
     }
 }
 
@@ -362,19 +386,23 @@ fn preserve_alpha_clips_brush_legacy_fill_blend_media_smudge_and_survives_lock_a
     //         while `lock_alpha == false`.
     append(&mut world, 0, Edit::AddStroke { stroke: brush_stroke(1, 0, 0, [1.0, 0.0, 0.0, 0.5], BlendMode::Normal, false, false, vec![[64.0, 64.0]], 40.0) });
     let idx_initial = WorldSceneIndex::new(&world).unwrap();
-    let fp_unlocked = idx_initial.layers_fingerprint(0);
-    let initial_tile = compose_tile(&idx_initial, tile, &[], None, None, &mut |_| Ok(None));
+    let hash_unlocked = idx_initial.layer_tile_content_hash(LayerTileKey::new(tile, 0), &idx_initial.query_tile_layer(tile, 0));
+    let initial_tile = compose_tile(&idx_initial, tile, &[], None, &mut |_| Ok(None));
 
     // Step 2: Toggle `lock_alpha = true`.
-    //         - Must NOT change `layers_fingerprint` (zero tile invalidation).
-    //         - `apply_accepted` must return `Ok(None)`.
+    //         - Must NOT change `layer_tile_content_hash` (zero tile invalidation).
+    //         - `apply_accepted` must return an empty `SceneDirtyDelta`.
     //         - Must NOT erase the prior stroke!
     let mut idx_inc = idx_initial.clone();
     let lock_op = update_layer(&mut world, 0, LayerBlendMode::Normal, 1.0, true);
     let lock_dirty = idx_inc.apply_accepted(&lock_op).unwrap();
-    assert!(lock_dirty.is_none(), "toggling lock_alpha alone must not invalidate tiles");
-    assert_eq!(idx_inc.layers_fingerprint(0), fp_unlocked, "layers_fingerprint must omit lock_alpha");
-    let after_lock_tile = compose_tile(&idx_inc, tile, &[], None, None, &mut |_| Ok(None));
+    assert!(lock_dirty.is_empty(), "toggling lock_alpha alone must not invalidate tiles");
+    assert_eq!(
+        idx_inc.layer_tile_content_hash(LayerTileKey::new(tile, 0), &idx_inc.query_tile_layer(tile, 0)),
+        hash_unlocked,
+        "layer_tile_content_hash must omit lock_alpha"
+    );
+    let after_lock_tile = compose_tile(&idx_inc, tile, &[], None, &mut |_| Ok(None));
     assert_eq!(after_lock_tile, initial_tile, "toggling lock_alpha ON must never erase prior strokes");
 
     // Step 3: While `lock_alpha == true`, paint:
@@ -395,14 +423,14 @@ fn preserve_alpha_clips_brush_legacy_fill_blend_media_smudge_and_survives_lock_a
         Edit::AddStroke { stroke: brush_stroke(3, 0, 0, [0.5, 1.0, 0.5, 1.0], BlendMode::Multiply, false, true, vec![[20.0, 64.0], [110.0, 64.0]], 8.0) },
     );
     let idx_before_behind = WorldSceneIndex::new(&world).unwrap();
-    let tile_before_behind = compose_tile(&idx_before_behind, tile, &[], None, None, &mut |_| Ok(None));
+    let tile_before_behind = compose_tile(&idx_before_behind, tile, &[], None, &mut |_| Ok(None));
     append(
         &mut world,
         0,
         Edit::AddStroke { stroke: brush_stroke(4, 0, 0, [0.0, 1.0, 0.0, 1.0], BlendMode::Normal, true, true, vec![[20.0, 64.0], [110.0, 64.0]], 30.0) },
     );
     let idx_after_behind = WorldSceneIndex::new(&world).unwrap();
-    let tile_after_behind = compose_tile(&idx_after_behind, tile, &[], None, None, &mut |_| Ok(None));
+    let tile_after_behind = compose_tile(&idx_after_behind, tile, &[], None, &mut |_| Ok(None));
     assert_eq!(tile_after_behind, tile_before_behind, "behind brush with preserve_alpha=true must be a complete no-op");
 
     append(&mut world, 0, Edit::AddStroke { stroke: legacy_stroke(5, 0, 0, [0.0, 1.0, 0.0, 1.0], true, vec![[20.0, 72.0], [110.0, 72.0]], 6.0) });
@@ -514,7 +542,7 @@ fn preserve_alpha_clips_brush_legacy_fill_blend_media_smudge_and_survives_lock_a
     };
 
     let idx_locked = WorldSceneIndex::new(&world).unwrap();
-    let locked_tile = compose_tile(&idx_locked, tile, &[], None, Some(&lookup), &mut resolve_tile_media);
+    let locked_tile = compose_tile(&idx_locked, tile, &[], Some(&lookup), &mut resolve_tile_media);
 
     // Every pixel outside the original red circle (e.g. x=24, x=104 across y=54, 64, 72, 76) MUST remain pure white!
     for y in [55usize, 64, 72, 76] {
@@ -566,7 +594,7 @@ fn preserve_alpha_clips_brush_legacy_fill_blend_media_smudge_and_survives_lock_a
     // Step 4: Toggle `lock_alpha` back OFF -> MUST NOT unclip any prior `preserve_alpha = true` objects!
     update_layer(&mut world, 0, LayerBlendMode::Normal, 1.0, false);
     let idx_unlocked_again = WorldSceneIndex::new(&world).unwrap();
-    let after_unlock_tile = compose_tile(&idx_unlocked_again, tile, &[], None, Some(&lookup), &mut resolve_tile_media);
+    let after_unlock_tile = compose_tile(&idx_unlocked_again, tile, &[], Some(&lookup), &mut resolve_tile_media);
     assert_eq!(after_unlock_tile, locked_tile, "toggling lock_alpha OFF must NEVER unclip prior preserve_alpha objects");
 
     // Step 5: Verify `AsyncWorldBlender` reads `world.layers[layer].lock_alpha` internally and stamps `patch.preserve_alpha = true`,
@@ -620,8 +648,8 @@ fn preserve_alpha_clips_brush_legacy_fill_blend_media_smudge_and_survives_lock_a
     assert!(sess.push_capture_points(&[StrokePoint::new(16.0, 32.0, 1.0), StrokePoint::new(48.0, 32.0, 1.0)]).is_none());
     assert!(sess.finish(PatchId::new(&hex(41)).unwrap(), cid(), owner(0)).unwrap().is_none());
 
-    // Step 6: Cold live brush with `preserve_alpha = true` holds `base.rgba8` with `used_cold_split_fallback = true`
-    //         instead of flashing unclipped paint onto transparent areas!
+    // Step 6: Per-layer live brush with `preserve_alpha = true` operates directly on Layer 0's isolated
+    //         transparent premul RGBA8 tile on Frame 0 (zero cold fallback, zero bleed into transparent pixels!).
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
     let idx_live = Arc::new(WorldSceneIndex::new(&world).unwrap());
     mgr.set_scope(ScopeKey::new(2, "https://tbf04-alpha.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx_live));
@@ -633,16 +661,26 @@ fn preserve_alpha_clips_brush_legacy_fill_blend_media_smudge_and_survives_lock_a
         Some(fill_mask_hash),
         Some(Arc::clone(&fill_gray)),
     );
-    let static_base = mgr.render_static_tile_blocking(tile, 0, &mut resolve_tile_media).unwrap();
+    let static_base = mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, 0), 0, &mut resolve_tile_media).unwrap();
     assert_eq!(static_base.pending_assets, 0, "static base must have all assets resolved and be cached");
+    let static_rgba = static_base.rgba8.as_ref().expect("Layer 0 must be non-empty");
 
     let live_locked = brush_stroke(120, 1, 0, [0.9, 0.1, 0.9, 1.0], BlendMode::Normal, false, true, vec![[20.0, 64.0], [110.0, 64.0]], 24.0);
     let live_preview =
         SharedStroke { stroke: live_locked.clone(), device: dev(1), provenance: None, visible: true, created_revision: 120, changed_revision: 120 };
-    let cold_alpha =
-        mgr.render_live_tiles_nonblocking(&[(tile, 0, false, None)], live_locked.id, 0, std::slice::from_ref(&live_preview), &mut resolve_tile_media).unwrap();
-    assert!(cold_alpha[0].1.used_cold_split_fallback, "cold tile with preserve_alpha=true must flag fallback");
-    assert_eq!(cold_alpha[0].1.rgba8, *static_base.rgba8, "cold tile with preserve_alpha=true must hold base.rgba8 to avoid unclipped paint flash");
+    let live_alpha = mgr
+        .render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], live_locked.id, 0, std::slice::from_ref(&live_preview), &mut resolve_tile_media)
+        .unwrap();
+    let live_rgba = live_alpha[0].1.rgba8.as_deref().expect("alpha-locked live stroke on inked circle must stay non-empty");
+    assert_eq!(tile_px(live_rgba, 24, 64), [0, 0, 0, 0], "live preserve_alpha must not bleed into transparent left side");
+    assert_eq!(tile_px(live_rgba, 104, 64), [0, 0, 0, 0], "live preserve_alpha must not bleed into transparent right side");
+    assert_eq!(tile_px(live_rgba, 64, 64)[3], tile_px(static_rgba, 64, 64)[3], "live preserve_alpha must keep exact backdrop alpha at circle center");
+    let oracle_live = compose_tile(&idx_live, tile, std::slice::from_ref(&live_preview), Some(&lookup), &mut resolve_tile_media);
+    let mut layer_slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    layer_slices[0] = Some(live_rgba);
+    let flat_live = flatten_world_layers(&world, tile, 0, &layer_slices);
+    let max_d = flat_live.iter().zip(&oracle_live).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_d <= 2, "live preserve_alpha per-layer flatten diverged from oracle by {max_d}/255");
 }
 
 #[test]
@@ -736,16 +774,54 @@ fn flood_fill_on_alpha_locked_layer_rejects_empty_pixel_and_clips_tight_bbox() {
 }
 
 #[test]
-fn blend_mode_change_invalidates_tiles_and_changes_layers_fingerprint() {
-    let mut world = WorldState::new(cid(), owner(0), "BlendInvalidation".into()).unwrap();
+fn blend_mode_opacity_and_reorder_trigger_zero_tile_invalidations_and_zero_bakes() {
+    let mut world = WorldState::new(cid(), owner(0), "BlendZeroBake".into()).unwrap();
+    append(&mut world, 0, Edit::AddStroke { stroke: brush_stroke(1, 0, 0, [0.9, 0.3, 0.2, 1.0], BlendMode::Normal, false, false, vec![[60.0, 60.0]], 30.0) });
+    append(&mut world, 0, Edit::AddStroke { stroke: brush_stroke(2, 0, 1, [0.2, 0.5, 0.9, 1.0], BlendMode::Normal, false, false, vec![[60.0, 60.0]], 30.0) });
     let mut idx = WorldSceneIndex::new(&world).unwrap();
-    let fp_normal = idx.layers_fingerprint(0);
     let tile = tile_0_0();
-    let h_normal = idx.tile_content_hash(tile, &idx.query_tile(tile));
+    let k0 = LayerTileKey::new(tile, 0);
+    let k1 = LayerTileKey::new(tile, 1);
+    let h0_before = idx.layer_tile_content_hash(k0, &idx.query_tile_layer(tile, 0));
+    let h1_before = idx.layer_tile_content_hash(k1, &idx.query_tile_layer(tile, 1));
 
-    let op = update_layer(&mut world, 0, LayerBlendMode::Multiply, 1.0, false);
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(3, "https://tbf04-zero.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
+    let c0 = mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    let c1 = mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap();
+    let bakes_initial = mgr.stats().static_tiles_baked_total;
+    assert_eq!(bakes_initial, 2);
+
+    // Changing blend_mode and opacity MUST emit empty SceneDirtyDelta and trigger ZERO re-bakes.
+    let op = update_layer(&mut world, 1, LayerBlendMode::Multiply, 0.65, false);
     let dirty = idx.apply_accepted(&op).unwrap();
-    assert!(dirty.is_some(), "changing layer blend_mode must return full-world dirty rect");
-    assert_ne!(idx.layers_fingerprint(0), fp_normal, "layers_fingerprint must change when blend_mode changes");
-    assert_ne!(idx.tile_content_hash(tile, &idx.query_tile(tile)), h_normal, "tile_content_hash must change when blend_mode changes");
+    assert!(dirty.is_empty(), "changing layer blend_mode/opacity must emit empty SceneDirtyDelta");
+    assert_eq!(idx.layer_tile_content_hash(k0, &idx.query_tile_layer(tile, 0)), h0_before);
+    assert_eq!(idx.layer_tile_content_hash(k1, &idx.query_tile_layer(tile, 1)), h1_before);
+    mgr.update_scene(Arc::new(idx.clone()), &dirty);
+    assert!(mgr.get_valid_layer_tile(k0).is_some());
+    assert!(mgr.get_valid_layer_tile(k1).is_some());
+    assert_eq!(mgr.stats().static_tiles_baked_total, bakes_initial);
+
+    let mut slices: [Option<&[u8]>; LAYER_COUNT] = [None; LAYER_COUNT];
+    slices[0] = c0.rgba8.as_deref().map(Vec::as_slice);
+    slices[1] = c1.rgba8.as_deref().map(Vec::as_slice);
+    let flat_mul = flatten_world_layers(&world, tile, 0, &slices);
+    let oracle_mul = compose_tile(&idx, tile, &[], None, &mut |_| Ok(None));
+    let max_d = flat_mul.iter().zip(&oracle_mul).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_d <= 2, "flattened cached tiles with Multiply diverged from oracle by {max_d}/255");
+
+    // Reordering layers MUST also emit empty SceneDirtyDelta and trigger ZERO re-bakes.
+    let lr = world.layers_revision;
+    let reorder_op = append(&mut world, 0, Edit::ReorderLayers { order: [1, 0, 2, 3, 4, 5, 6, 7], expected_revision: lr });
+    let reorder_dirty = idx.apply_accepted(&reorder_op).unwrap();
+    assert!(reorder_dirty.is_empty(), "ReorderLayers must emit empty SceneDirtyDelta");
+    mgr.update_scene(Arc::new(idx.clone()), &reorder_dirty);
+    assert!(mgr.get_valid_layer_tile(k0).is_some());
+    assert!(mgr.get_valid_layer_tile(k1).is_some());
+    assert_eq!(mgr.stats().static_tiles_baked_total, bakes_initial);
+    let flat_reordered = flatten_world_layers(&world, tile, 0, &slices);
+    let oracle_reordered = compose_tile(&idx, tile, &[], None, &mut |_| Ok(None));
+    let max_d_reordered = flat_reordered.iter().zip(&oracle_reordered).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_d_reordered <= 2, "flattened cached tiles after ReorderLayers diverged from oracle by {max_d_reordered}/255");
 }
