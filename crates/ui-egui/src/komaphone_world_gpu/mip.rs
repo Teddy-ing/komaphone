@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use photocraft_engine::scene::spatial::TileKey;
+use photocraft_engine::scene::spatial::{MAX_TILE_LOD, TileKey};
 
 use super::atlas::{LayerTileSlotKey, PerLayerTileAtlas, SlotOrigin};
 use super::compositor_shader::{MipDyadicDispatch, MipQuadrantInput};
@@ -91,8 +91,9 @@ pub(crate) const fn child_mip_depth(origin: SlotOrigin) -> Option<u8> {
 ///
 /// `is_tile_valid_at_seq(layer_id, tile, seq)` returns `true` when `tile` on `layer_id` has had
 /// zero edits after `seq` (i.e. pixels rendered at `seq` remain exact at `required_seq`).
-/// This enables both reusing unmodified resident children and surgical untouched-sibling
-/// promotion from an already-resident parent `seed_slot`.
+/// This enables reusing unmodified resident children, surgical untouched-sibling promotion from an
+/// already-resident parent `seed_slot`, and treating untouched children of a previously-empty
+/// parent (`atlas.empty_seq(layer_id, parent)` at `scope_gen`) as known `Empty`.
 pub(crate) fn plan_parent_mip<F>(
     atlas: &PerLayerTileAtlas,
     layer_id: u8,
@@ -140,6 +141,8 @@ where
         }
     }
 
+    let parent_empty_seq = if seed_slot.is_none() && atlas.scope_gen() == scope_gen { atlas.empty_seq(layer_id, parent) } else { None };
+
     let mut states = [ChildState::Missing; 4];
     let mut fresh_count = 0u8;
     let mut resident_count = 0u8;
@@ -163,6 +166,10 @@ where
             ChildState::Empty
         } else if seed_slot.is_some() && (seed_valid_mask & q_bit) != 0 && is_tile_valid_at_seq(layer_id, child, seed_seq) {
             ChildState::UntouchedSeed
+        } else if let Some(peseq) = parent_empty_seq
+            && is_tile_valid_at_seq(layer_id, child, peseq)
+        {
+            ChildState::Empty
         } else {
             ChildState::Missing
         };
@@ -260,9 +267,45 @@ where
     })
 }
 
-/// Collect already-resident dyadic ancestor tiles that should be updated after `changed_tiles`
-/// were uploaded or edited, walking `O(depth)` upward via `dyadic_parent()` and stopping at
-/// cross-depth `1.5625×` boundaries.
+/// Whether a non-resident intermediate dyadic ancestor `parent` (above `known_child`) has enough
+/// provenance in `atlas` at `scope_gen` to bridge upward propagation cleanly without allocating an
+/// unseeded `PartialMip` across never-visited levels:
+/// - `parent` itself was previously recorded empty (`atlas.empty_seq`), OR
+/// - all three sibling children of `known_child` under `parent` are already clean resident slots
+///   or recorded empty in `atlas` at `scope_gen`.
+fn can_bridge_intermediate(atlas: &PerLayerTileAtlas, layer_id: u8, parent: TileKey, known_child: TileKey, scope_gen: u64) -> bool {
+    if atlas.scope_gen() == scope_gen && atlas.empty_seq(layer_id, parent).is_some() {
+        return true;
+    }
+    let Some(children) = parent.dyadic_children() else {
+        return false;
+    };
+    children.into_iter().all(|child| {
+        if child == known_child {
+            return true;
+        }
+        if let Some((_, meta)) = atlas.peek_slot(LayerTileSlotKey { layer_id, tile: child, dynamic: false })
+            && meta.scope_gen == scope_gen
+            && meta.pending_assets == 0
+            && child_mip_depth(meta.origin).is_some()
+        {
+            return true;
+        }
+        atlas.scope_gen() == scope_gen && atlas.empty_seq(layer_id, child).is_some()
+    })
+}
+
+/// Collect dyadic ancestor tiles that should be updated after `changed_tiles` were uploaded or
+/// edited, walking `O(depth)` upward via `dyadic_parent()` and stopping at cross-depth `1.5625×`
+/// boundaries or unbridgeable never-visited gaps.
+///
+/// For each changed tile, walks up through resident ancestors (and bridgeable previously-empty or
+/// fully-covered non-resident intermediates), finds the coarsest resident ancestor at `scope_gen`
+/// that actually needs updating (`!is_gpu_satisfied` or `validated_seq < start_seq`), and emits
+/// every ancestor `0..=top_resident`. That lets newly drawn or erased strokes propagate cleanly
+/// through previously-empty intermediate levels without wasting mip budget on already-valid
+/// ancestors during unedited zoom-ins or allocating unseeded `PartialMip` slots across distant
+/// unvisited gaps.
 ///
 /// Returned targets are deduplicated, sorted in ascending `lod` order (so level `L+1` feeds
 /// `L+2`), and strictly capped to `max_jobs.min(MAX_MIP_SYNTH_PER_FRAME)`.
@@ -278,16 +321,42 @@ pub(crate) fn collect_upward_propagation_targets(
     }
     // Keyed by `(lod, layer_id, tx, ty)` so iteration order is strictly ascending `lod`.
     let mut visited: BTreeSet<(u8, u8, i128, i128)> = BTreeSet::new();
+    let mut chain: Vec<TileKey> = Vec::with_capacity(10);
     for &(layer_id, start_tile) in changed_tiles {
+        chain.clear();
+        let start_seq = atlas
+            .peek_slot(LayerTileSlotKey { layer_id, tile: start_tile, dynamic: false })
+            .filter(|(_, meta)| meta.scope_gen == scope_gen)
+            .map(|(_, meta)| meta.validated_seq)
+            .or_else(|| (atlas.scope_gen() == scope_gen).then(|| atlas.empty_seq(layer_id, start_tile)).flatten());
         let mut cursor = start_tile;
-        while let Some(parent) = cursor.dyadic_parent() {
+        let mut top_resident: Option<usize> = None;
+        while chain.len() < usize::from(MAX_TILE_LOD)
+            && let Some(parent) = cursor.dyadic_parent()
+        {
             let key = LayerTileSlotKey { layer_id, tile: parent, dynamic: false };
             if let Some((_, meta)) = atlas.peek_slot(key)
                 && meta.scope_gen == scope_gen
             {
-                visited.insert((parent.lod, layer_id, parent.tx, parent.ty));
+                let idx = chain.len();
+                chain.push(parent);
+                let needs_update = !is_gpu_satisfied(meta.origin, meta.pending_assets) || start_seq.is_none_or(|seq| meta.validated_seq < seq);
+                if needs_update {
+                    top_resident = Some(idx);
+                }
+            } else if can_bridge_intermediate(atlas, layer_id, parent, cursor, scope_gen) {
+                chain.push(parent);
+            } else {
+                break;
             }
             cursor = parent;
+        }
+        if let Some(top) = top_resident
+            && let Some(ancestors) = chain.get(..=top)
+        {
+            for &parent in ancestors {
+                visited.insert((parent.lod, layer_id, parent.tx, parent.ty));
+            }
         }
     }
     visited.into_iter().take(cap).map(|(lod, layer_id, tx, ty)| (layer_id, TileKey { lod, tx, ty })).collect()
@@ -307,7 +376,6 @@ pub(crate) fn job_to_dispatch(atlas: &PerLayerTileAtlas, job: &MipSynthJob, dst_
 mod tests {
     use super::*;
     use crate::komaphone_world_gpu::atlas::{AllocOutcome, AtlasConfig, LayerSlotKind, SlotAllocRequest};
-    use photocraft_engine::scene::spatial::MAX_TILE_LOD;
 
     fn alloc_static(atlas: &mut PerLayerTileAtlas, layer_id: u8, tile: TileKey, origin: SlotOrigin, seq: u64) -> u32 {
         let AllocOutcome::Ready(slot) = atlas.allocate(
@@ -582,5 +650,199 @@ mod tests {
             job2.quadrants,
             [MipQuadrantSource::ChildSlot(s0), MipQuadrantSource::ChildSlot(s1), MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]
         );
+    }
+
+    #[test]
+    fn upward_propagation_bridges_previously_empty_intermediate_parent_on_draw() {
+        // Reproduces TRL-09-A edge case: coarse ancestors (94,0,0) and (95,0,0) are resident at seq=1,
+        // intermediate parent (93,0,0) was previously empty (no slot in atlas), and artist draws a
+        // new stroke in (92,0,0) at seq=2.
+        let t92 = TileKey { lod: 92, tx: 0, ty: 0 };
+        let t93 = t92.dyadic_parent().expect("92 -> 93 dyadic");
+        let t94 = t93.dyadic_parent().expect("93 -> 94 dyadic");
+        let t95 = t94.dyadic_parent().expect("94 -> 95 dyadic");
+        assert_eq!((t93.lod, t94.lod, t95.lod), (93, 94, 95));
+        let c92 = t93.dyadic_children().expect("93 children");
+        assert_eq!(c92[0], t92);
+
+        // Case A: All 3 sibling tiles at LOD 92 were previously visited and marked empty at seq=1.
+        let mut atlas_a = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let s94_a = alloc_static(&mut atlas_a, 1, t94, SlotOrigin::CpuStatic, 1);
+        let s95_a = alloc_static(&mut atlas_a, 1, t95, SlotOrigin::CpuStatic, 1);
+        atlas_a.mark_empty(1, t93, 1);
+        for &sib in &c92[1..] {
+            atlas_a.mark_empty(1, sib, 1);
+        }
+        let s92_a = alloc_static(&mut atlas_a, 1, t92, SlotOrigin::CpuStatic, 2);
+
+        // Must include non-resident intermediate (93,0,0) AND resident (94,0,0), (95,0,0) in ascending LOD,
+        // and must NOT include non-resident (96,0,0) above top_resident.
+        let targets = collect_upward_propagation_targets(&atlas_a, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME);
+        assert_eq!(targets, vec![(1, t93), (1, t94), (1, t95)]);
+
+        // HIC-07: mismatched scope_gen must return empty (never match scope-1 resident ancestors).
+        assert!(collect_upward_propagation_targets(&atlas_a, &[(1, t92)], 2, MAX_MIP_SYNTH_PER_FRAME).is_empty());
+
+        // No resident ancestors at all (even when intermediate parent is in empty_tiles) -> empty targets.
+        let mut empty_only = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        empty_only.mark_empty(1, t93, 1);
+        empty_only.mark_empty(1, t94, 1);
+        assert!(collect_upward_propagation_targets(&empty_only, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME).is_empty());
+
+        // Only t92 and its ancestors t93/t94/t95 were modified at seq=2; all other tiles remain valid at seq=1.
+        let is_valid = |_lid: u8, tile: TileKey, seq: u64| seq >= 2 || (seq >= 1 && tile != t92 && tile != t93 && tile != t94 && tile != t95);
+
+        // Step 1: (93,0,0) synthesizes CompleteMip(1) with [ChildSlot(s92), Empty, Empty, Empty].
+        let MipPlanOutcome::Synthesize(j93) = plan_parent_mip(&atlas_a, 1, t93, 1, 2, is_valid) else {
+            panic!("expected CompleteMip(1) for previously-empty intermediate (93,0,0)");
+        };
+        assert_eq!(j93.result_origin, SlotOrigin::CompleteMip { mip_depth: 1 });
+        assert!(j93.authoritative);
+        assert!(!j93.needs_cpu_backfill);
+        assert_eq!(j93.seed_slot, None);
+        assert_eq!(j93.quadrants, [MipQuadrantSource::ChildSlot(s92_a), MipQuadrantSource::Empty, MipQuadrantSource::Empty, MipQuadrantSource::Empty]);
+        let s93_a = alloc_static(&mut atlas_a, 1, t93, j93.result_origin, 2);
+
+        // Step 2: (94,0,0) sees fresh (93,0,0) CompleteMip(1) + 3 UntouchedSeed -> CompleteMip(2).
+        let MipPlanOutcome::Synthesize(j94) = plan_parent_mip(&atlas_a, 1, t94, 1, 2, is_valid) else {
+            panic!("expected CompleteMip(2) for resident (94,0,0)");
+        };
+        assert_eq!(j94.result_origin, SlotOrigin::CompleteMip { mip_depth: 2 });
+        assert!(j94.authoritative);
+        assert_eq!(j94.seed_slot, Some(s94_a));
+        assert_eq!(j94.quadrants, [MipQuadrantSource::ChildSlot(s93_a), MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]);
+        atlas_a.update_slot_origin(s94_a, j94.result_origin, 2, LayerSlotKind::Static);
+
+        // Step 3: (95,0,0) sees fresh (94,0,0) CompleteMip(2) + 3 UntouchedSeed -> CompleteMip(3).
+        let MipPlanOutcome::Synthesize(j95) = plan_parent_mip(&atlas_a, 1, t95, 1, 2, is_valid) else {
+            panic!("expected CompleteMip(3) for resident (95,0,0)");
+        };
+        assert_eq!(j95.result_origin, SlotOrigin::CompleteMip { mip_depth: 3 });
+        assert!(j95.authoritative);
+        assert_eq!(j95.seed_slot, Some(s95_a));
+        assert_eq!(j95.quadrants, [MipQuadrantSource::ChildSlot(s94_a), MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]);
+
+        // Case B: Sibling tiles at LOD 92 were NEVER visited individually, ONLY (93,0,0) was marked empty at seq=1.
+        // Untouched siblings inherit empty provenance from parent_empty_seq so (93,0,0) -> (94,0,0) -> (95,0,0)
+        // STILL completes cleanly without stalling in PartialMip.
+        let mut atlas_b = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let _s94_b = alloc_static(&mut atlas_b, 1, t94, SlotOrigin::CpuStatic, 1);
+        let _s95_b = alloc_static(&mut atlas_b, 1, t95, SlotOrigin::CpuStatic, 1);
+        atlas_b.mark_empty(1, t93, 1);
+        let s92_b = alloc_static(&mut atlas_b, 1, t92, SlotOrigin::CpuStatic, 2);
+        assert_eq!(collect_upward_propagation_targets(&atlas_b, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME), vec![(1, t93), (1, t94), (1, t95)]);
+
+        let MipPlanOutcome::Synthesize(j93_b) = plan_parent_mip(&atlas_b, 1, t93, 1, 2, is_valid) else {
+            panic!("expected CompleteMip(1) via parent_empty_seq");
+        };
+        assert_eq!(j93_b.result_origin, SlotOrigin::CompleteMip { mip_depth: 1 });
+        assert!(j93_b.authoritative);
+        assert_eq!(j93_b.quadrants, [MipQuadrantSource::ChildSlot(s92_b), MipQuadrantSource::Empty, MipQuadrantSource::Empty, MipQuadrantSource::Empty]);
+
+        // If sibling c92[1] WAS also edited after seq=1 (not yet uploaded), parent_empty_seq must NOT mark it Empty.
+        let is_valid_c1_dirty = |_lid: u8, tile: TileKey, seq: u64| seq >= 2 || (seq >= 1 && tile != t92 && tile != c92[1]);
+        let MipPlanOutcome::Synthesize(j93_partial) = plan_parent_mip(&atlas_b, 1, t93, 1, 2, is_valid_c1_dirty) else {
+            panic!("expected PartialMip when sibling c92[1] is dirty");
+        };
+        assert_eq!(j93_partial.result_origin, SlotOrigin::PartialMip { valid_mask: 0b1101, mip_depth: 1 });
+        assert!(!j93_partial.authoritative);
+        assert!(j93_partial.needs_cpu_backfill);
+
+        // HIC-07: scope_gen=2 must NOT inherit scope-1 parent_empty_seq.
+        assert_eq!(plan_parent_mip(&atlas_b, 1, t93, 2, 2, |_, _, _| true), MipPlanOutcome::NoCoverage);
+
+        // Multi-gap bridge: only (95,0,0) resident while BOTH (93,0,0) and (94,0,0) were previously empty.
+        let mut atlas_gap = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let _s95_gap = alloc_static(&mut atlas_gap, 1, t95, SlotOrigin::CpuStatic, 1);
+        atlas_gap.mark_empty(1, t93, 1);
+        atlas_gap.mark_empty(1, t94, 1);
+        let _s92_gap = alloc_static(&mut atlas_gap, 1, t92, SlotOrigin::CpuStatic, 2);
+        assert_eq!(collect_upward_propagation_targets(&atlas_gap, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME), vec![(1, t93), (1, t94), (1, t95)]);
+
+        // Unbridgeable gap: (94,0,0) resident at seq=1, (95,0,0)/(96,0,0) never visited (neither empty nor
+        // covered siblings), and (97,0,0) overview-pinned at seq=1 -> must stop at (94,0,0) rather than
+        // synthesizing unseeded PartialMip slots at (95,0,0)/(96,0,0).
+        let t96 = t95.dyadic_parent().expect("95 -> 96 dyadic");
+        let t97 = t96.dyadic_parent().expect("96 -> 97 dyadic");
+        let mut atlas_overview = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let _s94_ov = alloc_static(&mut atlas_overview, 1, t94, SlotOrigin::CpuStatic, 1);
+        let _s97_ov = alloc_static(&mut atlas_overview, 1, t97, SlotOrigin::CpuStatic, 1);
+        atlas_overview.mark_empty(1, t93, 1);
+        let _s92_ov = alloc_static(&mut atlas_overview, 1, t92, SlotOrigin::CpuStatic, 2);
+        assert_eq!(collect_upward_propagation_targets(&atlas_overview, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME), vec![(1, t93), (1, t94)]);
+
+        // Unedited zoom-in: uploading (93,0,0) at seq=1 beneath already-satisfied (94,0,0) and (97,0,0)
+        // at seq=1 must return empty (0 wasted mip budget).
+        let mut atlas_zoom = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let _z94 = alloc_static(&mut atlas_zoom, 0, t94, SlotOrigin::CpuStatic, 1);
+        let _z97 = alloc_static(&mut atlas_zoom, 0, t97, SlotOrigin::CpuStatic, 1);
+        let _z93 = alloc_static(&mut atlas_zoom, 0, t93, SlotOrigin::CpuStatic, 1);
+        assert!(collect_upward_propagation_targets(&atlas_zoom, &[(0, t93)], 1, MAX_MIP_SYNTH_PER_FRAME).is_empty());
+
+        // Non-authoritative PartialMip ancestor at the same seq=2 STILL gets targeted when a child arrives.
+        let mut atlas_partial = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let _p94 = alloc_static(&mut atlas_partial, 1, t94, SlotOrigin::PartialMip { valid_mask: 0b1110, mip_depth: 1 }, 2);
+        atlas_partial.mark_empty(1, t93, 1);
+        let _p92 = alloc_static(&mut atlas_partial, 1, t92, SlotOrigin::CpuStatic, 2);
+        assert_eq!(collect_upward_propagation_targets(&atlas_partial, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME), vec![(1, t93), (1, t94)]);
+    }
+
+    #[test]
+    fn upward_propagation_through_non_resident_intermediate_handles_erase_all_empty_and_no_coverage() {
+        let t92 = TileKey { lod: 92, tx: 0, ty: 0 };
+        let t93 = t92.dyadic_parent().expect("92 -> 93 dyadic");
+        let t94 = t93.dyadic_parent().expect("93 -> 94 dyadic");
+        let t95 = t94.dyadic_parent().expect("94 -> 95 dyadic");
+        let c92 = t93.dyadic_children().expect("93 children");
+        let is_valid = |_lid: u8, tile: TileKey, seq: u64| seq >= 2 || (seq >= 1 && tile != t92 && tile != t93 && tile != t94 && tile != t95);
+
+        // Subcase A: (93,0,0) is non-resident (evicted), (94,0,0) & (95,0,0) are resident at seq=1,
+        // siblings c92[1..4] are known empty at seq=1, and artist erases the sole stroke in (92,0,0) at seq=2.
+        let mut atlas = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let s94 = alloc_static(&mut atlas, 1, t94, SlotOrigin::CpuStatic, 1);
+        let s95 = alloc_static(&mut atlas, 1, t95, SlotOrigin::CpuStatic, 1);
+        for &sib in &c92[1..] {
+            atlas.mark_empty(1, sib, 1);
+        }
+        atlas.mark_empty(1, t92, 2);
+
+        let targets = collect_upward_propagation_targets(&atlas, &[(1, t92)], 1, MAX_MIP_SYNTH_PER_FRAME);
+        assert_eq!(targets, vec![(1, t93), (1, t94), (1, t95)]);
+
+        // Step 1: (93,0,0) sees all 4 children empty -> AllEmpty (0 GPU slots allocated!).
+        assert_eq!(plan_parent_mip(&atlas, 1, t93, 1, 2, is_valid), MipPlanOutcome::AllEmpty);
+        atlas.mark_empty(1, t93, 2);
+        assert!(atlas.peek_slot(LayerTileSlotKey { layer_id: 1, tile: t93, dynamic: false }).is_none());
+
+        // Step 2: (94,0,0) clears quadrant 0 surgically while keeping untouched quadrants 1..3.
+        let MipPlanOutcome::Synthesize(j94) = plan_parent_mip(&atlas, 1, t94, 1, 2, is_valid) else {
+            panic!("expected surgical erase CompleteMip(1) for (94,0,0)");
+        };
+        assert_eq!(j94.result_origin, SlotOrigin::CompleteMip { mip_depth: 1 });
+        assert!(j94.authoritative);
+        assert_eq!(j94.seed_slot, Some(s94));
+        assert_eq!(j94.quadrants, [MipQuadrantSource::Empty, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]);
+        atlas.update_slot_origin(s94, j94.result_origin, 2, LayerSlotKind::Static);
+
+        // Step 3: (95,0,0) updates from refreshed (94,0,0) CompleteMip(1) -> CompleteMip(2).
+        let MipPlanOutcome::Synthesize(j95) = plan_parent_mip(&atlas, 1, t95, 1, 2, is_valid) else {
+            panic!("expected CompleteMip(2) for (95,0,0)");
+        };
+        assert_eq!(j95.result_origin, SlotOrigin::CompleteMip { mip_depth: 2 });
+        assert!(j95.authoritative);
+        assert_eq!(j95.seed_slot, Some(s95));
+        assert_eq!(j95.quadrants, [MipQuadrantSource::ChildSlot(s94), MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]);
+
+        // Subcase B: (93,0,0) is non-resident and NOT marked empty, siblings c92[1..4] are unknown,
+        // and (92,0,0) is erased to empty -> unbridgeable gap returns empty targets and plan_parent_mip
+        // returns NoCoverage at both (93,0,0) and (94,0,0) (never allocates an all-transparent PartialMip
+        // masking coarse ancestor pixels).
+        let mut atlas_unknown = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let _s94_u = alloc_static(&mut atlas_unknown, 2, t94, SlotOrigin::CpuStatic, 1);
+        atlas_unknown.mark_empty(2, t92, 2);
+
+        assert!(collect_upward_propagation_targets(&atlas_unknown, &[(2, t92)], 1, MAX_MIP_SYNTH_PER_FRAME).is_empty());
+        assert_eq!(plan_parent_mip(&atlas_unknown, 2, t93, 1, 2, is_valid), MipPlanOutcome::NoCoverage);
+        assert_eq!(plan_parent_mip(&atlas_unknown, 2, t94, 1, 2, is_valid), MipPlanOutcome::NoCoverage);
     }
 }
