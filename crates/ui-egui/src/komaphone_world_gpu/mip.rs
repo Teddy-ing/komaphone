@@ -158,7 +158,8 @@ where
             && (meta.validated_seq >= required_seq || is_tile_valid_at_seq(layer_id, child, meta.validated_seq))
         {
             ChildState::Resident { slot, mip_depth }
-        } else if let Some(eseq) = atlas.empty_seq(layer_id, child)
+        } else if atlas.scope_gen() == scope_gen
+            && let Some(eseq) = atlas.empty_seq(layer_id, child)
             && (eseq >= required_seq || is_tile_valid_at_seq(layer_id, child, eseq))
         {
             ChildState::Empty
@@ -217,7 +218,7 @@ where
                 uses_seed = true;
             }
             ChildState::Missing => {
-                if seed_slot.is_some() && (seed_valid_mask & q_bit) != 0 {
+                if seed_slot.is_some() {
                     quadrants[q] = MipQuadrantSource::KeepSeed;
                     uses_seed = true;
                 } else {
@@ -225,6 +226,10 @@ where
                 }
             }
         }
+    }
+
+    if resident_count == 0 && !uses_seed {
+        return MipPlanOutcome::NoCoverage;
     }
 
     let mut result_depth = if resident_count > 0 {
@@ -481,5 +486,103 @@ mod tests {
         let capped = collect_upward_propagation_targets(&atlas, &changed, 1, 100);
         assert_eq!(capped.len(), MAX_MIP_SYNTH_PER_FRAME);
         assert_eq!(MAX_MIP_SYNTH_PER_FRAME, 32);
+    }
+
+    #[test]
+    fn empty_seq_respects_scope_gen_hic07() {
+        let mut atlas = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let parent = TileKey { lod: 9, tx: 0, ty: 0 };
+        let children = parent.dyadic_children().expect("LOD 9 is dyadic");
+        for c in children {
+            atlas.mark_empty(0, c, 10);
+        }
+        // Matching scope_gen=1 sees all 4 empty -> AllEmpty.
+        assert_eq!(plan_parent_mip(&atlas, 0, parent, 1, 10, |_, _, _| true), MipPlanOutcome::AllEmpty);
+        // Mismatched scope_gen=2 must NOT leak scope 1 empty_tiles into AllEmpty or Empty.
+        assert_eq!(plan_parent_mip(&atlas, 0, parent, 2, 10, |_, _, _| true), MipPlanOutcome::NoCoverage);
+
+        // Even with a scope-2 resident child, scope-1 empty siblings must be treated as Missing, not Empty.
+        let AllocOutcome::Ready(s0) = atlas.allocate(
+            SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: 0, tile: children[0], dynamic: false },
+                kind: LayerSlotKind::Static,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: 10,
+                scope_gen: 2,
+                frame: 10,
+                hidden_layers_mask: 0,
+            },
+            true,
+        ) else {
+            panic!("expected slot");
+        };
+        let MipPlanOutcome::Synthesize(job) = plan_parent_mip(&atlas, 0, parent, 2, 10, |_, _, _| true) else {
+            panic!("expected PartialMip from scope-2 child only");
+        };
+        assert_eq!(job.result_origin, SlotOrigin::PartialMip { valid_mask: 0b0001, mip_depth: 1 });
+        assert!(!job.authoritative);
+        assert_eq!(job.quadrants[0], MipQuadrantSource::ChildSlot(s0));
+    }
+
+    #[test]
+    fn partial_empty_without_seed_returns_no_coverage_but_surgical_erase_with_seed_synthesizes() {
+        let mut atlas = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let parent = TileKey { lod: 9, tx: 2, ty: 3 };
+        let children = parent.dyadic_children().expect("LOD 9 is dyadic");
+
+        // 2 empty children + 2 missing children with no existing parent seed -> NoCoverage
+        // (never allocates an all-transparent PartialMip that masks coarse ancestor fallback).
+        atlas.mark_empty(0, children[0], 5);
+        atlas.mark_empty(0, children[1], 5);
+        assert_eq!(plan_parent_mip(&atlas, 0, parent, 1, 5, |_, _, _| false), MipPlanOutcome::NoCoverage);
+
+        // With an existing parent seed_slot, surgically erasing 1 quadrant while 3 siblings are
+        // untouched MUST still synthesize a CompleteMip clearing only the erased quadrant.
+        let seed_slot = alloc_static(&mut atlas, 0, parent, SlotOrigin::CpuStatic, 4);
+        atlas.clear_empty(0, children[1]);
+        let MipPlanOutcome::Synthesize(job) = plan_parent_mip(&atlas, 0, parent, 1, 5, |_layer, tile, seq| tile != children[0] && seq >= 4) else {
+            panic!("expected surgical erase CompleteMip");
+        };
+        assert_eq!(job.seed_slot, Some(seed_slot));
+        assert_eq!(job.result_origin, SlotOrigin::CompleteMip { mip_depth: 1 });
+        assert!(job.authoritative);
+        assert_eq!(job.quadrants, [MipQuadrantSource::Empty, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]);
+    }
+
+    #[test]
+    fn chained_partial_mip_preserves_stale_fallback_quadrant_via_keep_seed() {
+        let mut atlas = PerLayerTileAtlas::new(AtlasConfig::desktop(8192, 256), 1);
+        let parent = TileKey { lod: 10, tx: 5, ty: -1 };
+        let children = parent.dyadic_children().expect("LOD 10 is dyadic");
+
+        // Parent starts as clean CpuStatic at seq=5.
+        let parent_slot = alloc_static(&mut atlas, 0, parent, SlotOrigin::CpuStatic, 5);
+        // Edit at seq=8 dirties c00, c10, c01 (only c11 untouched); c00 arrives first.
+        let s0 = alloc_static(&mut atlas, 0, children[0], SlotOrigin::CpuStatic, 8);
+        let MipPlanOutcome::Synthesize(job1) = plan_parent_mip(&atlas, 0, parent, 1, 8, |_l, t, seq| t == children[3] && seq >= 5) else {
+            panic!("expected 1st PartialMip");
+        };
+        assert_eq!(job1.seed_slot, Some(parent_slot));
+        // c00 (fresh) + c11 (untouched) are valid; c10 and c01 are Missing -> KeepSeed fallback, NOT in valid_mask.
+        assert_eq!(job1.result_origin, SlotOrigin::PartialMip { valid_mask: 0b1001, mip_depth: 1 });
+        assert_eq!(job1.quadrants, [MipQuadrantSource::ChildSlot(s0), MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]);
+
+        // Commit 1st PartialMip metadata into the parent slot.
+        atlas.update_slot_origin(parent_slot, job1.result_origin, 8, LayerSlotKind::CoarseFallback);
+
+        // Now c10 arrives at seq=9 while c01 is STILL missing (and c00/c11 remain valid at seq=8).
+        let s1 = alloc_static(&mut atlas, 0, children[1], SlotOrigin::CpuStatic, 9);
+        let MipPlanOutcome::Synthesize(job2) = plan_parent_mip(&atlas, 0, parent, 1, 9, |_l, t, seq| (t == children[0] || t == children[3]) && seq >= 8) else {
+            panic!("expected 2nd chained PartialMip");
+        };
+        assert_eq!(job2.seed_slot, Some(parent_slot));
+        // c00, c10, c11 are valid (0b1011); missing c01 MUST still KeepSeed (never wiped to Empty!) and stay unset in valid_mask.
+        assert_eq!(job2.result_origin, SlotOrigin::PartialMip { valid_mask: 0b1011, mip_depth: 1 });
+        assert!(!job2.authoritative);
+        assert!(job2.needs_cpu_backfill);
+        assert_eq!(
+            job2.quadrants,
+            [MipQuadrantSource::ChildSlot(s0), MipQuadrantSource::ChildSlot(s1), MipQuadrantSource::KeepSeed, MipQuadrantSource::KeepSeed]
+        );
     }
 }
