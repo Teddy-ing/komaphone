@@ -212,7 +212,7 @@ fn ack_with_identical_display_state_skips_rebuild_and_emits_zero_dirty_rects() {
     let initial = wait(&worker);
     assert_eq!(initial.key, pending_key);
     assert!(initial.result.is_ok());
-    assert!(initial.dirty_rects.is_none());
+    assert_eq!(initial.dirty, SceneDirtyDelta::full_all_layers());
 
     // Server ACK transitions canonical 2->3 and pending 1->0 with identical display history.
     let mut acked_key = pending_key.clone();
@@ -220,7 +220,7 @@ fn ack_with_identical_display_state_skips_rebuild_and_emits_zero_dirty_rects() {
     worker.request(acked_key.clone(), source.clone()).unwrap();
     let acked = wait(&worker);
     assert_eq!(acked.key, acked_key);
-    assert_eq!(acked.dirty_rects, Some(Vec::new()), "identical ACK must not invalidate any tiles");
+    assert!(acked.dirty.is_empty(), "identical ACK must not invalidate any tiles");
     assert_eq!(acked.result.unwrap().world(), &*source);
 }
 
@@ -272,7 +272,10 @@ fn ack_plus_peer_stroke_takes_incremental_path_while_conflicting_ack_rebuilds() 
     worker.request(peer_key.clone(), with_peer.clone()).unwrap();
     let inc = wait(&worker);
     assert_eq!(inc.key, peer_key);
-    assert!(inc.dirty_rects.as_ref().is_some_and(|rects| !rects.is_empty()), "matching prefix ACK + peer stroke must apply incrementally");
+    assert!(
+        inc.dirty.full_layers == 0 && inc.dirty.affects_layer(0) && !inc.dirty.affects_layer(1),
+        "matching prefix ACK + peer stroke on layer 0 must apply incrementally to layer 0 only"
+    );
     assert_eq!(inc.result.unwrap().world(), &*with_peer);
 
     // 2. Conflicting/reordered history at the same display rev (op ID differs): MUST fall back to full rebuild.
@@ -321,10 +324,11 @@ fn ack_plus_peer_stroke_takes_incremental_path_while_conflicting_ack_rebuilds() 
     worker.request(conflict_key.clone(), diverged.clone()).unwrap();
     let rebuilt = wait(&worker);
     assert_eq!(rebuilt.key, conflict_key);
-    let rects = rebuilt.dirty_rects.expect("diverged op IDs on ACK must emit targeted dirty rects when <= 256 items");
+    let rects = rebuilt.dirty.layer_rects(0).expect("diverged op IDs on ACK must emit targeted dirty rects on layer 0 when <= 256 items");
     assert!(!rects.is_empty(), "targeted diverged dirty rects must cover changed strokes");
     let new_stroke_rect = photocraft_engine::scene::spatial::stroke_world_rect(&diverged.strokes.values().last().unwrap().stroke).unwrap();
     assert!(rects.iter().any(|r| r.intersects(&new_stroke_rect)), "targeted diverged dirty rects must intersect new diverged stroke at [-20, -20]");
+    assert!(!rebuilt.dirty.affects_layer(1), "diverged edits on layer 0 must not dirty layer 1");
     assert_eq!(rebuilt.result.unwrap().world(), &*diverged);
 }
 
@@ -332,13 +336,20 @@ fn ack_plus_peer_stroke_takes_incremental_path_while_conflicting_ack_rebuilds() 
 fn dirty_rects_merge_preserves_none_and_coalesces_above_256() {
     let r1 = WorldRect::new(0, 0, 10, 10);
     let r2 = WorldRect::new(20, 20, 30, 30);
-    assert_eq!(merge_dirty_rects(None, Some(vec![r1])), None);
-    assert_eq!(merge_dirty_rects(Some(vec![r1]), None), None);
-    assert_eq!(merge_dirty_rects(None, None), None);
-    assert_eq!(merge_dirty_rects(Some(vec![r1]), Some(vec![r1, r2])), Some(vec![r1, r2]));
+    assert_eq!(merge_dirty_delta(SceneDirtyDelta::full_all_layers(), SceneDirtyDelta::from_rect(0, r1)), SceneDirtyDelta::full_all_layers());
+    assert_eq!(merge_dirty_delta(SceneDirtyDelta::from_rect(0, r1), SceneDirtyDelta::full_all_layers()), SceneDirtyDelta::full_all_layers());
+    let mut b = SceneDirtyDelta::from_rect(0, r1);
+    b.push_rect(0, r2);
+    let merged_0 = merge_dirty_delta(SceneDirtyDelta::from_rect(0, r1), b);
+    assert_eq!(merged_0.layer_rects(0), Some(vec![r1, r2]));
+    assert!(!merged_0.affects_layer(1));
 
-    let many: Vec<WorldRect> = (0..=256).map(|i| WorldRect::new(i * 10, 0, i * 10 + 5, 5)).collect();
-    assert_eq!(merge_dirty_rects(Some(vec![]), Some(many)), None, ">256 distinct dirty rects must coalesce to None");
+    let mut many = SceneDirtyDelta::default();
+    for i in 0..=256 {
+        many.push_rect(0, WorldRect::new(i * 10, 0, i * 10 + 5, 5));
+    }
+    assert_eq!(many.full_layers, 1u8, ">256 distinct dirty rects on layer 0 must coalesce ONLY layer 0 into full_layers");
+    assert!(!many.affects_layer(1), "layer 0 overflow must never contaminate layer 1");
 
     // Verify Worker mailbox merges unconsumed dirty_rects when R2 overwrites unconsumed R1.
     let mut base = (*world(1)).clone();
@@ -393,7 +404,7 @@ fn dirty_rects_merge_preserves_none_and_coalesces_above_256() {
     step_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     go_tx.send(()).unwrap();
     let init = wait(&worker);
-    assert!(init.dirty_rects.is_none());
+    assert_eq!(init.dirty, SceneDirtyDelta::full_all_layers());
 
     // 2. Request rev 4 (R1), let it complete into mailbox WITHOUT calling take(), then request rev 5 (R2).
     worker.request(key(&s4, 1), s4).unwrap();
@@ -418,8 +429,8 @@ fn dirty_rects_merge_preserves_none_and_coalesces_above_256() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     };
-    let rects = merged.dirty_rects.expect("incremental R1+R2 merge must keep bounded dirty_rects");
-    assert!(rects.len() >= 2, "expected merged dirty_rects from both rev 4 and rev 5, got {}", rects.len());
+    let rects = merged.dirty.layer_rects(0).expect("incremental R1+R2 merge must keep bounded dirty rects on layer 0");
+    assert!(rects.len() >= 2, "expected merged dirty rects from both rev 4 and rev 5, got {}", rects.len());
 }
 
 #[test]
@@ -498,19 +509,19 @@ fn worker_take_runs_before_request_and_retains_non_may_show_before_dirty_rects()
     // NOT install the non-may_show_before renderer, and THEN request k_rev_new.
     pres.poll_worker(&k_rev_new);
     assert_eq!(pres.ready.as_ref(), Some(&k_rev_old), "non-may_show_before result must not overwrite ready");
-    assert_eq!(pres.pending_dirty_rects, Some(None), "valid dirty metadata from non-may_show_before result must be retained");
+    assert_eq!(pres.pending_dirty, Some(SceneDirtyDelta::full_all_layers()), "valid dirty metadata from non-may_show_before result must be retained");
     pres.request_if_needed(&k_rev_new, || s4.clone()).unwrap();
     assert_eq!(pres.key.as_ref(), Some(&k_rev_new));
 
-    // Wait for k_rev_new (Review end=4): because scope review_end changed (3 -> 4), set_scope consumes & clears pending_dirty_rects.
+    // Wait for k_rev_new (Review end=4): because scope review_end changed (3 -> 4), set_scope consumes & clears pending_dirty.
     while pres.ready.as_ref() != Some(&k_rev_new) {
         assert!(Instant::now() < until);
         pres.poll_worker(&k_rev_new);
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(pres.pending_dirty_rects.is_none(), "pending_dirty_rects must drain once consumed by tile_manager");
+    assert!(pres.pending_dirty.is_none(), "pending_dirty must drain once consumed by tile_manager");
 
-    // Also verify when tile_manager is None (unconsumed), dirty_rects are retained across poll_worker until consumed!
+    // Also verify when tile_manager is None (unconsumed), dirty deltas are retained across poll_worker until consumed!
     let mut pres2 = super::super::Presentation { worker: Some(Worker::start().unwrap()), ..Default::default() };
     pres2.request_if_needed(&k3, || s3.clone()).unwrap();
     while pres2.ready.as_ref() != Some(&k3) {
@@ -527,8 +538,8 @@ fn worker_take_runs_before_request_and_retains_non_may_show_before_dirty_rects()
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        pres2.pending_dirty_rects.as_ref().is_some_and(|d| d.as_ref().is_some_and(|v| !v.is_empty())),
-        "unconsumed dirty rects must be retained when no tile_manager has consumed them yet"
+        pres2.pending_dirty.as_ref().is_some_and(|d| d.affects_layer(0) && !d.is_empty()),
+        "unconsumed dirty delta must be retained when no tile_manager has consumed them yet"
     );
 }
 
@@ -637,16 +648,19 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
         .unwrap();
 
     let unrelated_rect = WorldRect::new(0, 0, 10, 10);
-    let diff = compute_diverged_dirty_rects(&old_state, &new_state).expect("small diverged diff must produce targeted rects");
-    assert!(diff.iter().any(|r| r.intersects(&old_rect)));
-    assert!(diff.iter().any(|r| r.intersects(&peer_rect)));
-    assert!(!diff.iter().any(|r| r.intersects(&unrelated_rect)), "unrelated origin tiles must stay clean");
+    let diff = compute_diverged_dirty_delta(&old_state, &new_state);
+    let diff_l0 = diff.layer_rects(0).expect("small diverged diff must produce targeted rects on layer 0");
+    assert!(diff_l0.iter().any(|r| r.intersects(&old_rect)));
+    assert!(diff_l0.iter().any(|r| r.intersects(&peer_rect)));
+    assert!(!diff_l0.iter().any(|r| r.intersects(&unrelated_rect)), "unrelated origin tiles must stay clean");
+    assert!(!diff.affects_layer(1));
 
-    // 2. Rollback (`new.revision < old.revision`): rev 4 removed -> emits old_rect.
-    let rollback_diff = compute_diverged_dirty_rects(&old_state, &base).expect("rollback must emit removed stroke rect");
-    assert_eq!(rollback_diff, vec![old_rect]);
+    // 2. Rollback (`new.revision < old.revision`): rev 4 removed -> emits old_rect on layer 0.
+    let rollback_diff = compute_diverged_dirty_delta(&old_state, &base);
+    assert_eq!(rollback_diff.layer_rects(0), Some(vec![old_rect]));
+    assert!(!rollback_diff.affects_layer(1));
 
-    // 3. >256 diverged items must coalesce to None.
+    // 3. >256 diverged items on layer 0 must coalesce ONLY layer 0 into full_layers.
     let mut big = (*base).clone();
     for i in 0..260u128 {
         let rev = big.revision + 1;
@@ -682,7 +696,9 @@ fn same_history_prefix_false_emits_exact_targeted_dirty_rects_and_coalesces_over
         })
         .unwrap();
     }
-    assert_eq!(compute_diverged_dirty_rects(&old_state, &big), None, ">256 diverged items must coalesce to None");
+    let big_diff = compute_diverged_dirty_delta(&old_state, &big);
+    assert_eq!(big_diff.full_layers, 1u8, ">256 diverged items on layer 0 must coalesce ONLY layer 0 into full_layers");
+    assert!(!big_diff.affects_layer(1), "layer 0 overflow must not contaminate layer 1");
 }
 
 #[test]
@@ -743,7 +759,7 @@ fn optimistic_add_patch_with_pre_minted_op_id_satisfies_same_history_prefix() {
 fn s04b_peer_interleaved_optimistic_shift_reconciles_incrementally_and_preserves_unaffected_tiles() {
     use photocraft_engine::scene::spatial::{TileKey, select_target_lod, stroke_world_rect};
     use photocraft_engine::scene::{RegionKey, Viewport};
-    use photocraft_engine::world_tiles::{ScopeKey, TileBudget, WorldTileManager};
+    use photocraft_engine::world_tiles::{LayerTileKey, ScopeKey, TileBudget, WorldTileManager};
 
     let mut base = (*world(1)).clone();
     let local_dev = DeviceId::new(&format!("{:032x}", 201)).unwrap();
@@ -884,9 +900,9 @@ fn s04b_peer_interleaved_optimistic_shift_reconciles_incrementally_and_preserves
     let mut cached: Option<(Key, WorldRenderer)> = None;
     let (init_res, init_dirty) = prepare_incremental(&Request { key: old_key, source: Arc::clone(&old_arc) }, &mut cached);
     let init_renderer = init_res.unwrap();
-    assert!(init_dirty.is_none());
+    assert_eq!(init_dirty, SceneDirtyDelta::full_all_layers());
 
-    // Populate WorldTileManager with affected tile (0,0) and unaffected far tile (4,4).
+    // Populate WorldTileManager with affected tile (0,0) and unaffected far tile (4,4) on layer 0.
     let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
     let scope = ScopeKey::new(1, "https://synthetic.invalid", old_arc.owner.as_str(), new_key.scope.account.device.as_str(), old_arc.canvas, None);
     mgr.set_scope(scope, Arc::clone(init_renderer.index()));
@@ -894,33 +910,96 @@ fn s04b_peer_interleaved_optimistic_shift_reconciles_incrementally_and_preserves
     let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
     let t_local = TileKey::new(lod, 0, 0).unwrap();
     let t_far = TileKey::new(lod, 4, 4).unwrap();
-    mgr.render_static_tile_blocking(t_local, 0, &mut |_| Ok(None)).unwrap();
-    mgr.render_static_tile_blocking(t_far, 0, &mut |_| Ok(None)).unwrap();
+    let lk_local = LayerTileKey::new(t_local, 0);
+    let lk_far = LayerTileKey::new(t_far, 0);
+    mgr.render_static_layer_tile_blocking(lk_local, 0, &mut |_| Ok(None)).unwrap();
+    mgr.render_static_layer_tile_blocking(lk_far, 0, &mut |_| Ok(None)).unwrap();
 
-    // Diverged peer-interleaved update MUST reconcile incrementally with targeted dirty rects!
+    // Diverged peer-interleaved update MUST reconcile incrementally with targeted per-layer dirty delta!
     let (rec_res, rec_dirty) = prepare_incremental(&Request { key: new_key, source: Arc::clone(&new_arc) }, &mut cached);
     let rec_renderer = rec_res.unwrap();
-    let dirty_rects = rec_dirty.expect("peer-interleaved optimistic shift must return targeted dirty rects");
+    let dirty_rects = rec_dirty.layer_rects(0).expect("peer-interleaved optimistic shift must return targeted dirty rects on layer 0");
     assert_eq!(dirty_rects.len(), 2, "expected deduplicated dirty rects for shifted local + peer stroke only: {dirty_rects:?}");
     assert!(dirty_rects.iter().any(|r| r.intersects(&local_rect)));
     assert!(dirty_rects.iter().any(|r| r.intersects(&peer_rect)));
+    assert!(!rec_dirty.affects_layer(1), "layer 0 edits must not dirty layer 1");
 
     // Updating WorldTileManager preserves unaffected far tile (4,4) while invalidating (0,0)!
-    mgr.update_scene(Arc::clone(rec_renderer.index()), Some(&dirty_rects));
-    assert!(mgr.get_valid_cpu_tile(t_local).is_none(), "tile touched by shifted stroke must invalidate");
-    assert!(mgr.get_valid_cpu_tile(t_far).is_some(), "unaffected far tile must stay warm and valid");
+    mgr.update_scene(Arc::clone(rec_renderer.index()), &rec_dirty);
+    assert!(mgr.get_valid_layer_tile(lk_local).is_none(), "tile touched by shifted stroke must invalidate");
+    assert!(mgr.get_valid_layer_tile(lk_far).is_some(), "unaffected far tile must stay warm and valid");
 
-    // Verify reconciled index matches fresh WorldRenderer::new on queries & summary pyramid!
+    // Verify reconciled index matches fresh WorldRenderer::new on per-layer queries & summary pyramid!
     let fresh = WorldRenderer::new(&new_arc).unwrap();
     for tile in [t_local, t_far, TileKey::new(lod, -2, -2).unwrap(), TileKey::new(lod + 3, 0, 0).unwrap()] {
-        let q_rec = rec_renderer.index().query_tile(tile);
-        let q_fresh = fresh.index().query_tile(tile);
-        assert_eq!(q_rec.direct, q_fresh.direct, "direct query diverged on {tile:?}");
-        assert_eq!(q_rec.summaries.len(), q_fresh.summaries.len(), "summary count diverged on {tile:?}");
+        let lkey = LayerTileKey::new(tile, 0);
+        let q_rec = rec_renderer.index().query_tile_layer(tile, 0);
+        let q_fresh = fresh.index().query_tile_layer(tile, 0);
+        assert_eq!(q_rec.direct, q_fresh.direct, "direct query diverged on {lkey:?}");
+        assert_eq!(q_rec.summaries.len(), q_fresh.summaries.len(), "summary count diverged on {lkey:?}");
         assert_eq!(
-            rec_renderer.index().tile_content_hash(tile, &q_rec),
-            fresh.index().tile_content_hash(tile, &q_fresh),
-            "tile content hash diverged on {tile:?}"
+            rec_renderer.index().layer_tile_content_hash(lkey, &q_rec),
+            fresh.index().layer_tile_content_hash(lkey, &q_fresh),
+            "layer tile content hash diverged on {lkey:?}"
         );
     }
+}
+
+#[test]
+fn trl07_update_layer_and_reorder_layers_emit_empty_dirty_delta() {
+    use photocraft_engine::scene::shared::LayerBlendMode;
+
+    let base = world(1);
+    let dev = DeviceId::new(&format!("{:032x}", 201)).unwrap();
+    let mut updated = (*base).clone();
+    let seq1 = updated.next_sequence(dev).unwrap();
+    let rev0 = updated.layers_revision;
+    updated
+        .apply(&AcceptedOp {
+            revision: updated.revision + 1,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 9501u128)).unwrap(),
+                canvas: updated.canvas,
+                author: updated.owner,
+                device: dev,
+                sequence: seq1,
+                authority_epoch: 1,
+                action: Edit::UpdateLayer {
+                    expected_revision: rev0,
+                    layer: 0,
+                    name: "Layer 1".into(),
+                    opacity: 0.5,
+                    blend_mode: LayerBlendMode::Multiply,
+                    locked: false,
+                    lock_alpha: true,
+                },
+            },
+        })
+        .unwrap();
+    let seq2 = updated.next_sequence(dev).unwrap();
+    let rev1 = updated.layers_revision;
+    updated
+        .apply(&AcceptedOp {
+            revision: updated.revision + 1,
+            op: WorldOp {
+                id: OpId::new(&format!("{:032x}", 9502u128)).unwrap(),
+                canvas: updated.canvas,
+                author: updated.owner,
+                device: dev,
+                sequence: seq2,
+                authority_epoch: 1,
+                action: Edit::ReorderLayers { expected_revision: rev1, order: [1, 0, 2, 3, 4, 5, 6, 7] },
+            },
+        })
+        .unwrap();
+    let updated_arc = Arc::new(updated);
+    let mut cached: Option<(Key, WorldRenderer)> = None;
+    let (r0, _) = prepare_incremental(&Request { key: key(&base, 1), source: Arc::clone(&base) }, &mut cached);
+    assert!(r0.is_ok());
+    let (r1, delta) = prepare_incremental(&Request { key: key(&updated_arc, 1), source: Arc::clone(&updated_arc) }, &mut cached);
+    assert!(r1.is_ok());
+    assert!(delta.is_empty(), "UpdateLayer and ReorderLayers must emit an empty SceneDirtyDelta (zero pixel invalidation): {delta:?}");
+
+    // Also verify diverged delta calculation emits empty delta for UpdateLayer / ReorderLayers.
+    assert!(compute_diverged_dirty_delta(&base, &updated_arc).is_empty());
 }

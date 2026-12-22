@@ -1,291 +1,20 @@
-//! GPU `Texture2DArray` slot allocator (reconciled across visible, fallback, dynamic,
-//! and prefetch partitions), single-pass quad vertex/index encoder, and CPU software
-//! fallback presenter when `gpu_render_state` is unavailable.
-use std::collections::BTreeMap;
+//! Paged-atlas tile quad vertex/index batcher, row-aligned staging helper, and
+//! per-layer Safe-GPU / software fallback presenter (`CpuTilePresenter`).
 
 use photocraft_engine::scene::Viewport;
-use photocraft_engine::scene::spatial::{GPU_LAYERS_CONSERVATIVE, TILE_APRON, TILE_LOGICAL, TILE_PHYSICAL, TileKey, WorldRect, world_rect_to_screen};
-use photocraft_engine::world_tiles::TileBudget;
+use photocraft_engine::scene::shared::LAYER_COUNT;
+use photocraft_engine::scene::spatial::{TILE_PHYSICAL, TileKey, WorldRect, world_rect_to_screen};
+use photocraft_engine::world_tiles::compose::blend_layer_pixel_over;
 
 use super::Result;
+use super::atlas::PageLayout;
+use super::compositor_shader::{LayerOverlayInput, LayerStackSpec, to_color_blend_mode};
 
-pub const OVERVIEW_PIN_CAP_DESKTOP: usize = 16;
-pub const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 6;
 pub(super) const ALIGNED_ROW_BYTES: u32 = (TILE_PHYSICAL * 4).next_multiple_of(256);
 pub(super) const STAGING_TILE_BYTES: usize = (ALIGNED_ROW_BYTES * TILE_PHYSICAL) as usize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlotKind {
-    Static,
-    CoarseFallback,
-    Dynamic,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SlotMeta {
-    pub tile: TileKey,
-    pub dynamic: bool,
-    pub validated_seq: u64,
-    pub scope_gen: u64,
-    pub layers_vis_gen: u64,
-    pub pending_assets: usize,
-    pub assets_gen: u64,
-    pub last_frame: u64,
-    pub kind: SlotKind,
-    pub dynamic_sig: u64,
-    pub provisional: bool,
-    pub erase_provisional: bool,
-    pub pinned_overview: bool,
-}
-
-/// Manages `N` (`256` desktop / `128` conservative) array layers of the `260×260×N`
-/// GPU tile texture array with protected coarse-fallback and dynamic partitions.
-pub(super) struct TileAtlas {
-    budget: TileBudget,
-    pinned_overview_cap: usize,
-    slots: Vec<Option<SlotMeta>>,
-    lookup: BTreeMap<(TileKey, bool), u32>,
-}
-
-impl TileAtlas {
-    pub fn new(budget: TileBudget) -> Self {
-        let pinned_overview_cap = if budget.gpu_layers <= GPU_LAYERS_CONSERVATIVE || budget.reserved_fallback_slots < OVERVIEW_PIN_CAP_DESKTOP {
-            OVERVIEW_PIN_CAP_CONSERVATIVE
-        } else {
-            OVERVIEW_PIN_CAP_DESKTOP
-        };
-        Self { budget, pinned_overview_cap, slots: vec![None; budget.gpu_layers as usize], lookup: BTreeMap::new() }
-    }
-
-    pub fn clear(&mut self) {
-        self.slots.fill(None);
-        self.lookup.clear();
-    }
-
-    pub fn resident_count(&self) -> usize {
-        self.lookup.len()
-    }
-
-    pub fn peek_slot(&self, tile: TileKey, dynamic: bool) -> Option<(u32, SlotMeta)> {
-        let layer = *self.lookup.get(&(tile, dynamic))?;
-        self.slots.get(layer as usize).and_then(|slot| *slot).map(|meta| (layer, meta))
-    }
-
-    pub fn get_slot(&mut self, tile: TileKey, dynamic: bool, frame: u64) -> Option<(u32, SlotMeta)> {
-        let layer = *self.lookup.get(&(tile, dynamic))?;
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.last_frame = frame;
-            Some((layer, *meta))
-        } else {
-            None
-        }
-    }
-
-    pub fn update_validated_seq(&mut self, layer: u32, seq: u64) {
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.validated_seq = seq;
-        }
-    }
-
-    pub fn set_dynamic_sig(&mut self, layer: u32, sig: u64) {
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.dynamic_sig = sig;
-        }
-    }
-
-    pub fn set_provisional(&mut self, layer: u32, provisional: bool) {
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.provisional = provisional;
-        }
-    }
-
-    pub fn set_erase_provisional(&mut self, layer: u32, erase_provisional: bool) {
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.erase_provisional = erase_provisional;
-        }
-    }
-
-    pub fn set_pending_assets(&mut self, layer: u32, pending_assets: usize, assets_gen: u64) {
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.pending_assets = pending_assets;
-            meta.assets_gen = assets_gen;
-        }
-    }
-
-    /// Evict all provisional dynamic slots (e.g. on live undo/hide so an undone preview can never
-    /// resurface while static tiles catch up).
-    pub fn clear_provisional_dynamic_slots(&mut self) {
-        for slot in &mut self.slots {
-            if let Some(meta) = *slot
-                && meta.dynamic
-                && meta.provisional
-            {
-                self.lookup.remove(&(meta.tile, true));
-                *slot = None;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn overview_pin_cap(&self) -> usize {
-        self.pinned_overview_cap
-    }
-
-    pub fn pinned_overview_count(&self) -> usize {
-        self.slots.iter().flatten().filter(|s| s.pinned_overview).count()
-    }
-
-    pub fn set_overview_pin_cap(&mut self, cap: usize) {
-        self.pinned_overview_cap = cap;
-        let mut pinned: Vec<(u64, usize)> =
-            self.slots.iter().enumerate().filter_map(|(idx, s)| s.as_ref().filter(|m| m.pinned_overview).map(|m| (m.last_frame, idx))).collect();
-        if pinned.len() > cap {
-            pinned.sort_unstable();
-            let to_unpin = pinned.len() - cap;
-            for &(_, idx) in pinned.iter().take(to_unpin) {
-                if let Some(Some(meta)) = self.slots.get_mut(idx) {
-                    meta.pinned_overview = false;
-                }
-            }
-        }
-    }
-
-    pub fn mark_overview_pinned(&mut self, tile: TileKey, scope_gen: u64, pinned: bool) -> bool {
-        let Some(&layer) = self.lookup.get(&(tile, false)) else {
-            return false;
-        };
-        let Some(Some(existing)) = self.slots.get(layer as usize) else {
-            return false;
-        };
-        if existing.scope_gen != scope_gen {
-            return false;
-        }
-        if !pinned {
-            if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-                meta.pinned_overview = false;
-            }
-            return true;
-        }
-        if existing.pinned_overview {
-            return true;
-        }
-        if self.pinned_overview_count() >= self.pinned_overview_cap {
-            return false;
-        }
-        if let Some(Some(meta)) = self.slots.get_mut(layer as usize) {
-            meta.pinned_overview = true;
-            return true;
-        }
-        false
-    }
-
-    /// Allocate or reuse a GPU texture array layer for `(tile, dynamic)`.
-    /// Never evicts a layer touched during `frame`; protects reserved fallback and dynamic quotas.
-    #[allow(clippy::too_many_arguments)]
-    pub fn allocate(
-        &mut self,
-        tile: TileKey,
-        dynamic: bool,
-        kind: SlotKind,
-        validated_seq: u64,
-        scope_gen: u64,
-        layers_vis_gen: u64,
-        frame: u64,
-    ) -> Option<u32> {
-        let mut meta = SlotMeta {
-            tile,
-            dynamic,
-            validated_seq,
-            scope_gen,
-            layers_vis_gen,
-            pending_assets: 0,
-            assets_gen: 0,
-            last_frame: frame,
-            kind,
-            dynamic_sig: 0,
-            provisional: false,
-            erase_provisional: false,
-            pinned_overview: false,
-        };
-        if let Some(&existing) = self.lookup.get(&(tile, dynamic)) {
-            if let Some(slot) = self.slots.get_mut(existing as usize) {
-                let keep_pin = !dynamic && slot.as_ref().is_some_and(|old| old.scope_gen == scope_gen && old.pinned_overview);
-                meta.pinned_overview = keep_pin;
-                *slot = Some(meta);
-            }
-            return Some(existing);
-        }
-        // 1. Prefer any completely free slot.
-        if let Some(idx) = self.slots.iter().position(Option::is_none) {
-            let layer = idx as u32;
-            self.slots[idx] = Some(meta);
-            self.lookup.insert((tile, dynamic), layer);
-            return Some(layer);
-        }
-        // 2. Count current partition usage so coarse fallback & dynamic reservations stay intact.
-        let mut fallback_count = 0usize;
-        let mut dynamic_count = 0usize;
-        for s in self.slots.iter().flatten() {
-            match s.kind {
-                SlotKind::CoarseFallback => fallback_count += 1,
-                SlotKind::Dynamic => dynamic_count += 1,
-                SlotKind::Static => {}
-            }
-        }
-        let victim = self.find_eviction_victim(frame, kind, fallback_count, dynamic_count)?;
-        if let Some(Some(old)) = self.slots.get(victim) {
-            self.lookup.remove(&(old.tile, old.dynamic));
-        }
-        let layer = victim as u32;
-        if let Some(slot) = self.slots.get_mut(victim) {
-            *slot = Some(meta);
-        }
-        self.lookup.insert((tile, dynamic), layer);
-        Some(layer)
-    }
-
-    fn find_eviction_victim(&self, frame: u64, incoming: SlotKind, fallback_count: usize, dynamic_count: usize) -> Option<usize> {
-        let mut best: Option<(u8, u64, usize)> = None;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let Some(meta) = slot else { continue };
-            if meta.last_frame == frame {
-                continue;
-            }
-            // Lower priority tier = preferred eviction victim.
-            // Pinned coarse overview slots stay protected above all unpinned slots and are only
-            // evicted as an absolute last resort when every unpinned slot is locked in `frame`.
-            let tier = if meta.pinned_overview {
-                5u8
-            } else {
-                match meta.kind {
-                    SlotKind::Static => 0u8,
-                    SlotKind::Dynamic => {
-                        if incoming == SlotKind::Dynamic || dynamic_count > self.budget.reserved_dynamic_slots {
-                            1
-                        } else {
-                            3
-                        }
-                    }
-                    SlotKind::CoarseFallback => {
-                        if incoming == SlotKind::CoarseFallback || fallback_count > self.budget.reserved_fallback_slots {
-                            2
-                        } else {
-                            4
-                        }
-                    }
-                }
-            };
-            let cand = (tier, meta.last_frame, idx);
-            if best.is_none_or(|b| cand < b) {
-                best = Some(cand);
-            }
-        }
-        best.map(|(_, _, idx)| idx)
-    }
-}
-
-/// Compact vertex/index buffer for the single-pass `Texture2DArray` tile quad pass.
-/// Vertex layout: `pos: [f32; 2]` + `uv: [f32; 2]` + `layer: u32` = `20` bytes/vertex.
+/// Compact vertex/index buffer for one layer's `Texture2DArray` tile quad pass.
+/// Vertex layout: `pos: [f32; 2]` + `uv: [f32; 2]` + `slice: u32` = `20` bytes/vertex.
 #[derive(Default)]
 pub(super) struct TileQuadBatch {
     pub vertices: Vec<u8>,
@@ -298,6 +27,10 @@ impl TileQuadBatch {
         self.indices.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.vertices.len() / 20
     }
@@ -306,8 +39,9 @@ impl TileQuadBatch {
         (self.indices.len() / 4) as u32
     }
 
-    /// Push one textured quad covering world `rect` inside `view`, sampling `uv` from `layer`.
-    pub fn push_rect(&mut self, rect: WorldRect, uv: [f32; 4], layer: u32, view: &Viewport) -> Result<()> {
+    /// Push one textured quad covering world `rect` inside `view`, sampling pre-mapped `atlas_uv`
+    /// from `slice` of the paged `Texture2DArray`.
+    pub fn push_rect(&mut self, rect: WorldRect, atlas_uv: [f32; 4], slice: u32, view: &Viewport) -> Result<()> {
         let [x0, y0, x1, y1] = world_rect_to_screen(rect, view).map_err(|e| e.to_string())?;
         if x1 <= 0.0 || y1 <= 0.0 || x0 >= view.width as f32 || y0 >= view.height as f32 {
             return Ok(());
@@ -319,12 +53,17 @@ impl TileQuadBatch {
         let nx1 = x1 * 2.0 / vw - 1.0;
         let ny0 = 1.0 - y0 * 2.0 / vh;
         let ny1 = 1.0 - y1 * 2.0 / vh;
-        for (px, py, u, v) in [(nx0, ny0, uv[0], uv[1]), (nx1, ny0, uv[2], uv[1]), (nx0, ny1, uv[0], uv[3]), (nx1, ny1, uv[2], uv[3])] {
+        for (px, py, u, v) in [
+            (nx0, ny0, atlas_uv[0], atlas_uv[1]),
+            (nx1, ny0, atlas_uv[2], atlas_uv[1]),
+            (nx0, ny1, atlas_uv[0], atlas_uv[3]),
+            (nx1, ny1, atlas_uv[2], atlas_uv[3]),
+        ] {
             self.vertices.extend_from_slice(&px.to_le_bytes());
             self.vertices.extend_from_slice(&py.to_le_bytes());
             self.vertices.extend_from_slice(&u.to_le_bytes());
             self.vertices.extend_from_slice(&v.to_le_bytes());
-            self.vertices.extend_from_slice(&layer.to_le_bytes());
+            self.vertices.extend_from_slice(&slice.to_le_bytes());
         }
         for i in [0u32, 1, 2, 2, 1, 3] {
             self.indices.extend_from_slice(&(base + i).to_le_bytes());
@@ -332,11 +71,18 @@ impl TileQuadBatch {
         Ok(())
     }
 
-    /// Push one full target-LOD logical tile quad (`UV = [2/260, 258/260]`).
-    pub fn push_tile(&mut self, tile: TileKey, layer: u32, view: &Viewport) -> Result<()> {
-        let u0 = TILE_APRON as f32 / TILE_PHYSICAL as f32;
-        let u1 = (TILE_APRON + TILE_LOGICAL) as f32 / TILE_PHYSICAL as f32;
-        self.push_rect(tile.logical_rect(), [u0, u0, u1, u1], layer, view)
+    /// Push one full target-LOD logical tile quad (`UV = [2/260, 258/260]`) mapped into `slot`.
+    pub fn push_slot_tile(&mut self, tile: TileKey, slot: u32, layout: PageLayout, view: &Viewport) -> Result<()> {
+        let slice = layout.slot_address(slot).slice;
+        let uv = layout.full_logical_atlas_uv(slot);
+        self.push_rect(tile.logical_rect(), uv, slice, view)
+    }
+
+    /// Push one world sub-rectangle sampling tile-local `local_uv` mapped into `slot`.
+    pub fn push_slot_rect(&mut self, rect: WorldRect, local_uv: [f32; 4], slot: u32, layout: PageLayout, view: &Viewport) -> Result<()> {
+        let slice = layout.slot_address(slot).slice;
+        let uv = layout.atlas_uv(slot, local_uv);
+        self.push_rect(rect, uv, slice, view)
     }
 }
 
@@ -359,17 +105,50 @@ pub(super) fn pad_tile_rows(src: &[u8], dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Pure-CPU egui texture fallback used ONLY when `app.gpu_render_state` is `None`.
+/// Pure-CPU per-layer egui texture fallback used ONLY when `app.gpu_render_state` is `None`
+/// (Safe-GPU / software path). Composites visible layers bottom-to-top over white paper using
+/// all 16 W3C premultiplied [`photocraft_engine::scene::shared::LayerBlendMode`]s plus active
+/// `LineDraft` / `ShapeDraft` overlays with `preserve_alpha` / `lock_alpha`.
 #[derive(Default)]
 pub struct CpuTilePresenter {
     texture: Option<egui::TextureHandle>,
+    accum: Vec<[f32; 4]>,
+    layer_scratch: Vec<[f32; 4]>,
     last_scope_gen: u64,
     last_size: Option<[usize; 2]>,
     last_presented_view: Option<Viewport>,
     held_review_frames: u32,
 }
 
+/// One tile quad drawn on a layer in [`CpuTilePresenter::present_layers_for_review`].
+pub(crate) type CpuLayerQuad<'a> = (WorldRect, [f32; 4], &'a [u8]);
+
+/// Parameters for [`CpuTilePresenter::present_layers_for_review`].
+pub(crate) struct CpuPresentParams<'a> {
+    pub view: &'a Viewport,
+    pub density: f32,
+    pub scope_gen: u64,
+    pub incomplete: bool,
+    pub retain_stale_for_review: bool,
+    pub stack: &'a LayerStackSpec,
+    pub layer_quads: &'a [Vec<CpuLayerQuad<'a>>; LAYER_COUNT],
+    pub overlay: Option<LayerOverlayInput<'a>>,
+}
+
 impl CpuTilePresenter {
+    #[cfg(test)]
+    pub(crate) fn last_rgba8_for_test(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.accum.len().saturating_mul(4));
+        for c in &self.accum {
+            let a = c[3].clamp(0.0, 1.0);
+            out.push((c[0].clamp(0.0, a) * 255.0).round() as u8);
+            out.push((c[1].clamp(0.0, a) * 255.0).round() as u8);
+            out.push((c[2].clamp(0.0, a) * 255.0).round() as u8);
+            out.push((a * 255.0).round() as u8);
+        }
+        out
+    }
+
     pub fn reset(&mut self) {
         self.texture = None;
         self.last_scope_gen = 0;
@@ -378,32 +157,20 @@ impl CpuTilePresenter {
         self.held_review_frames = 0;
     }
 
-    #[cfg(test)]
-    pub fn present_tiles(&mut self, ctx: &egui::Context, view: &Viewport, density: f32, tiles: &[(WorldRect, [f32; 4], &[u8])]) -> Result<egui::TextureId> {
-        self.present_tiles_for_review(ctx, view, density, 0, false, false, tiles)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn present_tiles_for_review(
-        &mut self,
-        ctx: &egui::Context,
-        view: &Viewport,
-        density: f32,
-        scope_gen: u64,
-        incomplete: bool,
-        retain_stale_for_review: bool,
-        tiles: &[(WorldRect, [f32; 4], &[u8])],
-    ) -> Result<egui::TextureId> {
-        if self.last_scope_gen != scope_gen {
-            self.last_scope_gen = scope_gen;
+    /// Composite isolated per-layer premultiplied RGBA8 tiles bottom-to-top over opaque white paper
+    /// with full 16-mode W3C blend modes, per-layer opacity, and active-layer overlay clipping.
+    pub(crate) fn present_layers_for_review(&mut self, ctx: &egui::Context, params: CpuPresentParams<'_>) -> Result<egui::TextureId> {
+        let view = params.view;
+        if self.last_scope_gen != params.scope_gen {
+            self.last_scope_gen = params.scope_gen;
             self.last_size = None;
             self.last_presented_view = None;
             self.held_review_frames = 0;
         }
-        let w = ((f64::from(view.width) * f64::from(density)).ceil() as usize).clamp(1, 2048);
-        let h = ((f64::from(view.height) * f64::from(density)).ceil() as usize).clamp(1, 2048);
-        if retain_stale_for_review
-            && incomplete
+        let w = ((f64::from(view.width) * f64::from(params.density)).ceil() as usize).clamp(1, 2048);
+        let h = ((f64::from(view.height) * f64::from(params.density)).ceil() as usize).clamp(1, 2048);
+        if params.retain_stale_for_review
+            && params.incomplete
             && self.held_review_frames < 20
             && self.last_size == Some([w, h])
             && self.last_presented_view.as_ref() == Some(view)
@@ -415,37 +182,168 @@ impl CpuTilePresenter {
         self.held_review_frames = 0;
         self.last_size = Some([w, h]);
         self.last_presented_view = Some(view.clone());
-        let mut pixels = vec![egui::Color32::WHITE; w * h];
-        let sx_scale = w as f64 / f64::from(view.width);
-        let sy_scale = h as f64 / f64::from(view.height);
+
+        let total = w.saturating_mul(h);
+        self.accum.resize(total, [1.0; 4]);
+        self.accum.fill([1.0, 1.0, 1.0, 1.0]);
+        self.layer_scratch.resize(total, [0.0; 4]);
+
+        let sx_scale = w as f64 / f64::from(view.width.max(1));
+        let sy_scale = h as f64 / f64::from(view.height.max(1));
         let side = TILE_PHYSICAL as usize;
 
-        for &(rect, uv, rgba) in tiles {
-            let [x0, y0, x1, y1] = world_rect_to_screen(rect, view).map_err(|e| e.to_string())?;
-            let px0 = (f64::from(x0) * sx_scale).floor().clamp(0.0, w as f64) as usize;
-            let px1 = (f64::from(x1) * sx_scale).ceil().clamp(0.0, w as f64) as usize;
-            let py0 = (f64::from(y0) * sy_scale).floor().clamp(0.0, h as f64) as usize;
-            let py1 = (f64::from(y1) * sy_scale).ceil().clamp(0.0, h as f64) as usize;
-            let span_x = (f64::from(x1) - f64::from(x0)) * sx_scale;
-            let span_y = (f64::from(y1) - f64::from(y0)) * sy_scale;
-            if px0 >= px1 || py0 >= py1 || span_x <= 0.0 || span_y <= 0.0 {
+        for (layer_id, spec) in params.stack.visible_layers_bottom_to_top() {
+            let quads = params.layer_quads.get(usize::from(layer_id)).map_or(&[][..], Vec::as_slice);
+            let layer_overlay = params.overlay.filter(|ov| ov.layer == layer_id);
+            if quads.is_empty() && layer_overlay.is_none() {
                 continue;
             }
-            for py in py0..py1 {
-                let fy = ((py as f64 + 0.5 - f64::from(y0) * sy_scale) / span_y).clamp(0.0, 1.0);
-                let v = f64::from(uv[1]) + fy * f64::from(uv[3] - uv[1]);
-                let ty = ((v * side as f64).floor() as usize).min(side.saturating_sub(1));
-                let row = py * w;
-                for px in px0..px1 {
-                    let fx = ((px as f64 + 0.5 - f64::from(x0) * sx_scale) / span_x).clamp(0.0, 1.0);
-                    let u = f64::from(uv[0]) + fx * f64::from(uv[2] - uv[0]);
-                    let tx = ((u * side as f64).floor() as usize).min(side.saturating_sub(1));
-                    let off = (ty * side + tx) * 4;
-                    if let (Some(src), Some(dst)) = (rgba.get(off..off + 4), pixels.get_mut(row + px)) {
-                        *dst = egui::Color32::from_rgba_premultiplied(src[0], src[1], src[2], src[3]);
+            self.layer_scratch.fill([0.0; 4]);
+            let mut min_x = w;
+            let mut min_y = h;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+
+            for &(rect, uv, rgba) in quads {
+                let [x0, y0, x1, y1] = world_rect_to_screen(rect, view).map_err(|e| e.to_string())?;
+                let px0 = (f64::from(x0) * sx_scale).floor().clamp(0.0, w as f64) as usize;
+                let px1 = (f64::from(x1) * sx_scale).ceil().clamp(0.0, w as f64) as usize;
+                let py0 = (f64::from(y0) * sy_scale).floor().clamp(0.0, h as f64) as usize;
+                let py1 = (f64::from(y1) * sy_scale).ceil().clamp(0.0, h as f64) as usize;
+                let span_x = (f64::from(x1) - f64::from(x0)) * sx_scale;
+                let span_y = (f64::from(y1) - f64::from(y0)) * sy_scale;
+                if px0 >= px1 || py0 >= py1 || span_x <= 0.0 || span_y <= 0.0 {
+                    continue;
+                }
+                min_x = min_x.min(px0);
+                min_y = min_y.min(py0);
+                max_x = max_x.max(px1);
+                max_y = max_y.max(py1);
+                for py in py0..py1 {
+                    let fy = ((py as f64 + 0.5 - f64::from(y0) * sy_scale) / span_y).clamp(0.0, 1.0);
+                    let v = f64::from(uv[1]) + fy * f64::from(uv[3] - uv[1]);
+                    let ty = ((v * side as f64).floor() as usize).min(side.saturating_sub(1));
+                    let row = py * w;
+                    for px in px0..px1 {
+                        let fx = ((px as f64 + 0.5 - f64::from(x0) * sx_scale) / span_x).clamp(0.0, 1.0);
+                        let u = f64::from(uv[0]) + fx * f64::from(uv[2] - uv[0]);
+                        let tx = ((u * side as f64).floor() as usize).min(side.saturating_sub(1));
+                        let off = (ty * side + tx) * 4;
+                        if let (Some(src), Some(dst)) = (rgba.get(off..off + 4), self.layer_scratch.get_mut(row + px)) {
+                            *dst = [f32::from(src[0]) / 255.0, f32::from(src[1]) / 255.0, f32::from(src[2]) / 255.0, f32::from(src[3]) / 255.0];
+                        }
                     }
                 }
             }
+
+            if let Some(ov) = layer_overlay {
+                let preserve_alpha = ov.effective_preserve_alpha(spec);
+                let [ox0, oy0, ox1, oy1] = ov.screen_rect;
+                let ow = ov.pixel_w as usize;
+                let oh = ov.pixel_h as usize;
+                let span_x = f64::from(ox1 - ox0);
+                let span_y = f64::from(oy1 - oy0);
+                if ow > 0 && oh > 0 && ox0.is_finite() && oy0.is_finite() && ox1.is_finite() && oy1.is_finite() && span_x > 0.0 && span_y > 0.0 {
+                    let px0 = f64::from(ox0).floor().clamp(0.0, w as f64) as usize;
+                    let px1 = f64::from(ox1).ceil().clamp(0.0, w as f64) as usize;
+                    let py0 = f64::from(oy0).floor().clamp(0.0, h as f64) as usize;
+                    let py1 = f64::from(oy1).ceil().clamp(0.0, h as f64) as usize;
+                    if px0 < px1 && py0 < py1 {
+                        min_x = min_x.min(px0);
+                        min_y = min_y.min(py0);
+                        max_x = max_x.max(px1);
+                        max_y = max_y.max(py1);
+                        for py in py0..py1 {
+                            let fy = ((py as f64 + 0.5 - f64::from(oy0)) / span_y).clamp(0.0, 1.0);
+                            let sy = ((fy * oh as f64).floor() as usize).min(oh.saturating_sub(1));
+                            let row = py * w;
+                            for px in px0..px1 {
+                                let fx = ((px as f64 + 0.5 - f64::from(ox0)) / span_x).clamp(0.0, 1.0);
+                                let sx = ((fx * ow as f64).floor() as usize).min(ow.saturating_sub(1));
+                                let off = (sy * ow + sx) * 4;
+                                let (Some(src), Some(dst)) = (ov.premul_rgba.get(off..off + 4), self.layer_scratch.get_mut(row + px)) else {
+                                    continue;
+                                };
+                                let sa = f32::from(src[3]) / 255.0;
+                                if sa <= 0.0 {
+                                    continue;
+                                }
+                                let sr = f32::from(src[0]) / 255.0;
+                                let sg = f32::from(src[1]) / 255.0;
+                                let sb = f32::from(src[2]) / 255.0;
+                                let inv_sa = 1.0 - sa;
+                                if preserve_alpha {
+                                    let da = dst[3];
+                                    if da <= 0.0 {
+                                        continue;
+                                    }
+                                    dst[0] = (sr * da + dst[0] * inv_sa).clamp(0.0, da);
+                                    dst[1] = (sg * da + dst[1] * inv_sa).clamp(0.0, da);
+                                    dst[2] = (sb * da + dst[2] * inv_sa).clamp(0.0, da);
+                                } else {
+                                    let out_a = (sa + dst[3] * inv_sa).clamp(0.0, 1.0);
+                                    dst[0] = (sr + dst[0] * inv_sa).clamp(0.0, out_a);
+                                    dst[1] = (sg + dst[1] * inv_sa).clamp(0.0, out_a);
+                                    dst[2] = (sb + dst[2] * inv_sa).clamp(0.0, out_a);
+                                    dst[3] = out_a;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+            let op = spec.clamped_opacity();
+            if spec.blend_mode.is_normal() {
+                for py in min_y..max_y {
+                    let row = py * w;
+                    for px in min_x..max_x {
+                        let idx = row + px;
+                        let (Some(&s), Some(d)) = (self.layer_scratch.get(idx), self.accum.get_mut(idx)) else {
+                            continue;
+                        };
+                        let sa = (s[3] * op).clamp(0.0, 1.0);
+                        if sa <= 0.0 {
+                            continue;
+                        }
+                        let inv = 1.0 - sa;
+                        let out_a = (sa + d[3] * inv).clamp(0.0, 1.0);
+                        d[0] = (s[0] * op + d[0] * inv).clamp(0.0, out_a);
+                        d[1] = (s[1] * op + d[1] * inv).clamp(0.0, out_a);
+                        d[2] = (s[2] * op + d[2] * inv).clamp(0.0, out_a);
+                        d[3] = out_a;
+                    }
+                }
+            } else {
+                let color_mode = to_color_blend_mode(spec.blend_mode);
+                for py in min_y..max_y {
+                    let row = py * w;
+                    for px in min_x..max_x {
+                        let idx = row + px;
+                        let (Some(&s), Some(d)) = (self.layer_scratch.get(idx), self.accum.get_mut(idx)) else {
+                            continue;
+                        };
+                        if s[3] <= 0.0 {
+                            continue;
+                        }
+                        blend_layer_pixel_over(d, s, color_mode, op);
+                    }
+                }
+            }
+        }
+
+        let mut pixels = Vec::with_capacity(total);
+        for c in &self.accum {
+            let a = c[3].clamp(0.0, 1.0);
+            pixels.push(egui::Color32::from_rgba_premultiplied(
+                (c[0].clamp(0.0, a) * 255.0).round() as u8,
+                (c[1].clamp(0.0, a) * 255.0).round() as u8,
+                (c[2].clamp(0.0, a) * 255.0).round() as u8,
+                (a * 255.0).round() as u8,
+            ));
         }
         let image = egui::ColorImage { size: [w, h], source_size: egui::vec2(view.width as f32, view.height as f32), pixels };
         let handle = match self.texture.as_mut() {

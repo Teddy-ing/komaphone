@@ -1,44 +1,27 @@
 use super::{PhotocraftApp, Rect, Tokens, Viewport, scene};
+use crate::komaphone_world_gpu::{CpuLayerQuad, CpuPresentParams, InteractivePresentParams, LayerStackSpec, OwnedLayerOverlay};
 use photocraft_engine::{
     scene::{
         shared::{
-            Edit, PatchAssetRole, PatchId, PatchKind, RasterPatch, SharedStroke, WorldState,
+            Edit, LAYER_COUNT, PatchAssetRole, RasterPatch, SharedStroke, WorldState,
             media::{AssetHash, MediaFrame},
         },
-        spatial::{
-            TileKey, WorldRect, patch_world_rect, select_target_lod, stroke_world_rect, tile_bounds_for_rect, tile_count_for_rect, viewport_world_rect,
-            visible_tiles, world_rect_to_screen,
-        },
+        spatial::{TileKey, WorldRect, select_target_lod, stroke_world_rect, tile_bounds_for_rect, tile_count_for_rect, viewport_world_rect, visible_tiles},
     },
     world_blender::{AsyncWorldBlender, LiveBlendSnapshot},
     world_brush::LiveTileBrush,
     world_media::{WorldRenderer, decode_frame},
-    world_tiles::{GrayFrame, RgbaFrame, ScopeKey, TileBudget, WorldTileManager, decode_patch_gray8_png},
+    world_tiles::{GrayFrame, LayerTileKey, RgbaFrame, SceneDirtyDelta, ScheduleViewRequest, ScopeKey, TileBudget, WorldTileManager, decode_patch_gray8_png},
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
-const MAX_LIVE_FILL_OVERLAYS: usize = 16;
-const LIVE_FILL_OVERLAY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 pub(super) const CAMERA_JUMP_THRESHOLD_PX: f64 = 100.0;
 const MAX_CAMERA_JUMP_EVENTS: usize = 32;
 const CAMERA_JUMP_LOG_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
-
-struct LiveFillOverlay {
-    canvas: scene::CanvasId,
-    scope_gen: u64,
-    patch_id: PatchId,
-    layer: u8,
-    world_rect: WorldRect,
-    pixel_w: u32,
-    pixel_h: u32,
-    rgba: Vec<u8>,
-    texture: Option<egui::TextureHandle>,
-    created_at: web_time::Instant,
-}
 
 #[derive(Clone, Debug)]
 pub(super) struct CameraJumpEvent {
@@ -106,7 +89,7 @@ impl ActiveBlender {
 mod output;
 mod preparation;
 use output::OutputCache;
-use preparation::{Key, Revision, Scope, Worker, accumulate_dirty_rects, merge_dirty_rects};
+use preparation::{Key, Revision, Scope, Worker, accumulate_dirty_delta, merge_dirty_delta};
 
 #[derive(Default)]
 pub struct Presentation {
@@ -127,12 +110,12 @@ pub struct Presentation {
     pub(super) live_blender: Option<Box<ActiveBlender>>,
     smoothing_string: Option<([f64; 2], [f64; 2])>,
     last_view_lod: Option<(Viewport, u8)>,
-    live_fill_overlays: Vec<LiveFillOverlay>,
+    pub(super) overlay_composited_in_canvas: bool,
     last_telemetry_camera: Option<(u64, scene::CanvasId, scene::Camera, [u32; 2], bool)>,
     camera_jump_events: VecDeque<CameraJumpEvent>,
     last_camera_jump_log: Option<web_time::Instant>,
     camera_jump_log_count: u64,
-    pending_dirty_rects: Option<Option<Vec<WorldRect>>>,
+    pending_dirty: Option<SceneDirtyDelta>,
     pub render_ms: f64,
     pub preparing: bool,
     preparing_since: Option<web_time::Instant>,
@@ -146,6 +129,9 @@ impl Presentation {
         if let Some(blender) = self.live_blender.take() {
             blender.worker.cancel();
         }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear_live_blend_handoff();
+        }
     }
 
     pub(super) fn tile_manager_scope_gen(&self) -> u64 {
@@ -156,7 +142,7 @@ impl Presentation {
         self.renderer.as_ref().is_some_and(|r| r.world().canvas == canvas && r.world().strokes.contains_key(&id))
     }
 
-    pub(super) fn rect_tiles_valid_in_view(&self, canvas: scene::CanvasId, target_rect: WorldRect) -> bool {
+    pub(super) fn rect_tiles_valid_in_view(&self, canvas: scene::CanvasId, layer: u8, target_rect: WorldRect) -> bool {
         let (Some(mgr), Some((view, lod))) = (self.tile_manager.as_ref(), self.last_view_lod.as_ref()) else {
             return true;
         };
@@ -175,7 +161,7 @@ impl Presentation {
         let (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(clipped, *lod);
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
-                if !mgr.has_valid_cpu_tile(TileKey { lod: *lod, tx, ty }) {
+                if !mgr.is_layer_tile_ready(LayerTileKey::new(TileKey { lod: *lod, tx, ty }, layer)) {
                     return false;
                 }
             }
@@ -199,76 +185,26 @@ impl Presentation {
         let Ok(srect) = stroke_world_rect(&shared.stroke) else {
             return true;
         };
-        self.rect_tiles_valid_in_view(canvas, srect)
+        self.rect_tiles_valid_in_view(canvas, shared.stroke.layer, srect)
     }
 
-    pub(super) fn record_live_fill_overlay(&mut self, canvas: scene::CanvasId, patch: &RasterPatch, mask_png: &[u8]) {
-        let PatchKind::Fill { color, .. } = patch.kind else {
+    /// Stamp a committed `PatchKind::Fill` (`paintBucket`, `Line`, or `Shape`) directly into
+    /// `WorldTileManager`'s per-layer Frame-0 handoff cache so it composites on Frame 0 at
+    /// `patch.layer`'s exact z-index, opacity, blend mode, and Alpha Lock without screen overlays.
+    pub(super) fn apply_committed_fill_patch_handoff(&mut self, canvas: scene::CanvasId, patch: &RasterPatch, mask_png: &[u8]) {
+        let (Some(mgr), Some((view, lod))) = (self.tile_manager.as_mut(), self.last_view_lod.as_ref()) else {
             return;
         };
-        let Ok(world_rect) = patch_world_rect(patch) else {
+        if view.camera.canvas != canvas {
             return;
-        };
+        }
         let Ok(mask) = decode_patch_gray8_png(mask_png, patch.pixel_w, patch.pixel_h) else {
             return;
         };
-        let r = (color.rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-        let g = (color.rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-        let b = (color.rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-        let a_f = color.rgba[3].clamp(0.0, 1.0);
-        let mut rgba = Vec::with_capacity(mask.gray.len().saturating_mul(4));
-        for &m in &mask.gray {
-            let alpha = (f32::from(m) * a_f).round().clamp(0.0, 255.0) as u8;
-            rgba.extend_from_slice(&[r, g, b, alpha]);
-        }
-        let scope_gen = self.tile_manager_scope_gen();
-        self.live_fill_overlays.retain(|o| !(o.canvas == canvas && o.patch_id == patch.id));
-        while self.live_fill_overlays.len() >= MAX_LIVE_FILL_OVERLAYS {
-            self.live_fill_overlays.remove(0);
-        }
-        self.live_fill_overlays.push(LiveFillOverlay {
-            canvas,
-            scope_gen,
-            patch_id: patch.id,
-            layer: patch.layer,
-            world_rect,
-            pixel_w: patch.pixel_w,
-            pixel_h: patch.pixel_h,
-            rgba,
-            texture: None,
-            created_at: web_time::Instant::now(),
-        });
-    }
-
-    pub(super) fn prune_live_fill_overlays(&mut self, canvas: scene::CanvasId, active_display: Option<&WorldState>, in_review: bool) {
-        if self.live_fill_overlays.is_empty() {
+        let Ok(visible) = visible_tiles(view, *lod, mgr.budget().max_visible_tiles) else {
             return;
-        }
-        if in_review {
-            self.live_fill_overlays.clear();
-            return;
-        }
-        let cur_scope_gen = self.tile_manager_scope_gen();
-        let now = web_time::Instant::now();
-        let pending_tiles = self.stats.pending_tiles;
-        let mut keep = Vec::with_capacity(self.live_fill_overlays.len());
-        for entry in std::mem::take(&mut self.live_fill_overlays) {
-            if entry.canvas != canvas
-                || (entry.scope_gen != 0 && cur_scope_gen != 0 && entry.scope_gen != cur_scope_gen)
-                || now.saturating_duration_since(entry.created_at) >= LIVE_FILL_OVERLAY_TTL
-            {
-                continue;
-            }
-            if active_display.is_some_and(|d| d.patches.get(&entry.patch_id).is_some_and(|p| !p.visible)) {
-                continue;
-            }
-            let rendered_in_scene = self.renderer.as_ref().is_some_and(|r| r.world().canvas == canvas && r.world().patches.contains_key(&entry.patch_id));
-            if rendered_in_scene && pending_tiles == 0 && self.rect_tiles_valid_in_view(canvas, entry.world_rect) {
-                continue;
-            }
-            keep.push(entry);
-        }
-        self.live_fill_overlays = keep;
+        };
+        mgr.apply_committed_fill_patch_handoff(patch, &mask, &visible);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -396,14 +332,14 @@ impl Presentation {
         self.gpu.as_deref().map_or(0, crate::komaphone_world_gpu::WorldGpu::held_review_frames)
     }
 
-    fn accumulate_pending_dirty(&mut self, dirty_rects: Option<Vec<WorldRect>>) {
-        accumulate_dirty_rects(&mut self.pending_dirty_rects, dirty_rects);
+    fn accumulate_pending_dirty(&mut self, dirty: SceneDirtyDelta) {
+        accumulate_dirty_delta(&mut self.pending_dirty, dirty);
     }
 
-    fn take_merged_pending_dirty(&mut self, dirty_rects: Option<Vec<WorldRect>>) -> Option<Vec<WorldRect>> {
-        match self.pending_dirty_rects.take() {
-            None => dirty_rects,
-            Some(existing) => merge_dirty_rects(existing, dirty_rects),
+    fn take_merged_pending_dirty(&mut self, dirty: SceneDirtyDelta) -> SceneDirtyDelta {
+        match self.pending_dirty.take() {
+            None => dirty,
+            Some(existing) => merge_dirty_delta(existing, dirty),
         }
     }
 
@@ -417,16 +353,16 @@ impl Presentation {
                 self.preparing_since = self.preparing.then(web_time::Instant::now);
                 match completed.result {
                     Ok(renderer) => {
-                        self.install_with_dirty(renderer, completed.key, completed.dirty_rects);
+                        self.install_with_dirty(renderer, completed.key, completed.dirty);
                     }
                     Err(error) => {
                         self.prepare_error = Some(error);
                     }
                 }
             } else if completed.result.is_ok() {
-                // Preserve valid dirty-rect metadata on non-`may_show_before` results in the
-                // same scope so the next installed frame invalidates every touched tile.
-                self.accumulate_pending_dirty(completed.dirty_rects);
+                // Preserve valid per-layer dirty delta on non-`may_show_before` results in the
+                // same scope so the next installed frame invalidates every touched layer tile.
+                self.accumulate_pending_dirty(completed.dirty);
             }
         }
     }
@@ -468,10 +404,10 @@ impl Presentation {
 
     #[cfg(test)]
     fn install(&mut self, renderer: WorldRenderer, key: Key) {
-        self.install_with_dirty(renderer, key, None);
+        self.install_with_dirty(renderer, key, SceneDirtyDelta::full_all_layers());
     }
 
-    fn install_with_dirty(&mut self, renderer: WorldRenderer, key: Key, dirty_rects: Option<Vec<WorldRect>>) {
+    fn install_with_dirty(&mut self, renderer: WorldRenderer, key: Key, dirty: SceneDirtyDelta) {
         // Equal revision numbers can still represent different optimistic
         // sources. Replacing a source always invalidates its completed output cache.
         self.output.clear();
@@ -499,30 +435,27 @@ impl Presentation {
             same_scope && review_end.is_none() && self.renderer.as_ref().is_some_and(|old_r| is_live_undo_or_hide(old_r.world(), renderer.world()));
         if self.tile_manager.is_some() {
             if same_scope {
-                let effective_dirty = self.take_merged_pending_dirty(dirty_rects);
-                let edit_seq = if let Some(mgr) = self.tile_manager.as_mut() {
-                    mgr.update_scene(Arc::clone(renderer.index()), effective_dirty.as_deref());
-                    mgr.edit_seq()
-                } else {
-                    0
-                };
+                let effective_dirty = self.take_merged_pending_dirty(dirty);
+                if let Some(mgr) = self.tile_manager.as_mut() {
+                    mgr.update_scene(Arc::clone(renderer.index()), &effective_dirty);
+                }
                 if trigger_undo_barrier
-                    && edit_seq != 0
+                    && !effective_dirty.is_empty()
                     && let Some(gpu) = self.gpu.as_mut()
                 {
                     gpu.clear_live_blend_handoff();
                     gpu.clear_provisional_dynamic_slots();
                 }
             } else {
-                self.pending_dirty_rects = None;
+                self.pending_dirty = None;
                 if let Some(mgr) = self.tile_manager.as_mut() {
                     mgr.set_scope(scope_key, Arc::clone(renderer.index()));
                 }
             }
         } else if same_scope {
-            self.accumulate_pending_dirty(dirty_rects);
+            self.accumulate_pending_dirty(dirty);
         } else {
-            self.pending_dirty_rects = None;
+            self.pending_dirty = None;
         }
         self.renderer = Some(renderer);
         self.ready = Some(key);
@@ -641,10 +574,9 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
         camera_changed_by_input || app.ui.world.pan.is_some() || app.session.worlds.flight.is_some() || app.session.worlds.tour_playback.is_some();
     presentation.observe_camera_telemetry(app.session.worlds.activation, view.camera.canvas, view, in_review, expected_move, pending_edits, "render::paint");
     let start = web_time::Instant::now();
+    presentation.overlay_composited_in_canvas = false;
     let result = paint_inner(app, ui, rect, view, &mut presentation);
     presentation.render_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let active_display = app.session.worlds.active.as_ref().filter(|a| a.info.canvas == view.camera.canvas).map(|a| Arc::clone(&a.display));
-    presentation.prune_live_fill_overlays(view.camera.canvas, active_display.as_deref(), in_review);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
     match result {
@@ -653,6 +585,7 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
             painter.image(texture, rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
         }
         Ok(None) => {
+            presentation.overlay_composited_in_canvas = false;
             // S-02a: keep painting the retained same-scope texture instead of flashing blank white
             // while Live <-> Review or history backfill prepares.
             if let Some(texture) = presentation.texture {
@@ -660,6 +593,7 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
             }
         }
         Err(error) => {
+            presentation.overlay_composited_in_canvas = false;
             app.ui.world.message = Some(error);
             if presentation.can_render_current
                 && let Some(texture) = presentation.texture
@@ -674,35 +608,6 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
 
 fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, view: &Viewport, presentation: &mut Presentation) {
     let tokens = Tokens::get(ui.ctx());
-    if !presentation.live_fill_overlays.is_empty()
-        && let Some(active) = app.session.worlds.active.as_ref()
-        && active.info.canvas == view.camera.canvas
-        && active.viewer.review.as_ref().is_none_or(|review| review.interval.is_none())
-    {
-        for entry in &mut presentation.live_fill_overlays {
-            if entry.canvas != view.camera.canvas || (active.viewer.hidden_layers & (1u8 << entry.layer)) != 0 {
-                continue;
-            }
-            let layer_opacity = active.display.layers.get(usize::from(entry.layer)).map_or(1.0, |l| l.opacity.clamp(0.0, 1.0));
-            if layer_opacity <= 0.0 {
-                continue;
-            }
-            let Ok([x0, y0, x1, y1]) = world_rect_to_screen(entry.world_rect, view) else {
-                continue;
-            };
-            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let tex = entry.texture.get_or_insert_with(|| {
-                let img = egui::ColorImage::from_rgba_unmultiplied([entry.pixel_w as usize, entry.pixel_h as usize], &entry.rgba);
-                ui.ctx().load_texture(format!("world-live-fill-{}", entry.patch_id.as_str()), img, egui::TextureOptions::LINEAR)
-            });
-            let screen_rect = Rect::from_min_max(rect.min + egui::vec2(x0, y0), rect.min + egui::vec2(x1, y1));
-            let tint = egui::Color32::from_white_alpha((layer_opacity * 255.0).round() as u8);
-            painter.image(tex.id(), screen_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
-        }
-        ui.ctx().request_repaint();
-    }
     if let Some(active) = app.session.worlds.active.as_ref()
         && active.viewer.review.as_ref().is_some_and(|review| review.interval.is_some())
         && let Some(stroke) = app.ui.world.highlights.stroke.and_then(|id| active.canonical.strokes.get(&id))
@@ -794,7 +699,7 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     *blender_active = false;
     p.smoothing_string = None;
     p.last_view_lod = None;
-    p.live_fill_overlays.clear();
+    p.overlay_composited_in_canvas = false;
     p.last_telemetry_camera = None;
     p.camera_jump_events.clear();
     p.last_camera_jump_log = None;
@@ -802,7 +707,7 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.rendered_revision = None;
     p.preparing_since = None;
     p.can_render_current = false;
-    p.pending_dirty_rects = None;
+    p.pending_dirty = None;
     p.stats = Default::default();
 }
 
@@ -894,7 +799,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             );
             mgr.set_scope(sk, Arc::clone(renderer.index()));
         }
-        p.pending_dirty_rects = None;
+        p.pending_dirty = None;
         p.tile_manager = Some(mgr);
     }
 
@@ -928,26 +833,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     };
     p.last_view_lod = Some((view.clone(), target_lod));
 
-    p.smoothing_string = None;
-    if let Some((draft_id, drawing, draft_stroke)) = local_brush_draft {
-        let reuse = p.live_tile.as_deref().is_some_and(|(id, live)| *id == draft_id && live.lod() == target_lod);
-        if reuse {
-            if let Some((_, live)) = p.live_tile.as_deref_mut() {
-                live.sync_points(&draft_stroke.points, draft_stroke.samples.as_deref()).map_err(|e| e.to_string())?;
-            }
-        } else {
-            let live = LiveTileBrush::new(&draft_stroke, target_lod).map_err(|e| e.to_string())?;
-            p.live_tile = Some(Box::new((draft_id, live)));
-        }
-        if let Some((_, live)) = p.live_tile.as_deref()
-            && drawing
-            && draft_stroke.brush.as_deref().and_then(|b| b.smoothing.as_ref()).is_some_and(|sm| sm.pulled_string)
-        {
-            p.smoothing_string = live.smoothing_string(view);
-        }
-    } else {
-        p.live_tile = None;
-    }
+    let (stack, active_layer, active_overlay) = build_layer_stack_and_overlay(app, ui, view, p, active_canvas_id, active_hidden_layers, cursor, density);
+    sync_local_brush_draft(p, view, target_lod, local_brush_draft)?;
 
     // Guided tour playback lookahead prefetch (`t + 250 ms`).
     let lookahead_view = tour_lookahead_viewport(app, view);
@@ -994,18 +881,24 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         }
     };
 
+    let overlay_ref = active_overlay.as_ref().map(OwnedLayerOverlay::as_input);
     let texture = if let Some(gpu) = p.gpu.as_mut() {
         let live_arg = p.live_tile.as_deref_mut().map(|(_, lb)| lb);
-        let tex = gpu.present_interactive_with_blend(
+        let tex = gpu.present_interactive_layers(
             mgr,
-            view,
-            density,
-            elapsed_ms,
-            &previews,
-            live_arg,
-            live_blend_input,
+            InteractivePresentParams {
+                view,
+                density,
+                elapsed_ms,
+                stack: &stack,
+                active_layer,
+                previews: &previews,
+                live_tile_brush: live_arg,
+                live_blend: live_blend_input,
+                overlay: overlay_ref,
+                retain_stale_for_review,
+            },
             &mut resolve_media,
-            retain_stale_for_review,
         )?;
         p.stats = gpu.stats.clone();
         tex
@@ -1017,21 +910,37 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             view,
             density,
             elapsed_ms,
+            &stack,
+            active_layer,
             &previews,
             p.live_tile.as_deref_mut().map(|(_, lb)| lb),
             live_blend_input,
+            overlay_ref,
             &mut resolve_media,
             retain_stale_for_review,
             &mut p.stats,
         )?
     };
+    p.overlay_composited_in_canvas = active_overlay.is_some();
 
     if let Some(la_view) = lookahead_view
         && !p.stats.is_refining
         && let Ok(la_lod) = select_target_lod(&la_view, density, budget.max_visible_tiles, None)
         && let Ok(la_tiles) = visible_tiles(&la_view, la_lod, budget.max_visible_tiles)
     {
-        mgr.schedule_view(&la_view, la_lod, &la_tiles, &[]);
+        let empty_satisfied = BTreeSet::new();
+        let empty_stale = BTreeSet::new();
+        mgr.schedule_view_layers(&ScheduleViewRequest {
+            view: &la_view,
+            target_lod: la_lod,
+            visible_tiles: &la_tiles,
+            visible_layer_mask: stack.visible_mask(),
+            active_layer,
+            missing_no_fallback: &[],
+            stale_same_lod: &empty_stale,
+            gpu_satisfied: &empty_satisfied,
+            allow_prefetch: true,
+        });
     }
 
     // Ordinary live browsing may show temporary fallback while tiles settle.
@@ -1229,6 +1138,307 @@ fn preregister_cpu_anim_frames(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_layer_stack_and_overlay(
+    app: &PhotocraftApp,
+    ui: &egui::Ui,
+    view: &Viewport,
+    p: &Presentation,
+    active_canvas_id: scene::CanvasId,
+    active_hidden_layers: u8,
+    cursor: Option<u64>,
+    density: f32,
+) -> (LayerStackSpec, u8, Option<OwnedLayerOverlay>) {
+    // Build live per-layer GPU compositing specification (`TRL-07`). In Live mode, read live layer
+    // metadata directly from `active.display` plus any active opacity slider drag or debounced
+    // reorder so visibility/opacity/blend/reorder updates render on Frame 0 with zero CPU bakes.
+    let (stack, active_layer) = if cursor.is_some() {
+        let rev_world = p.renderer.as_ref().map(WorldRenderer::world);
+        let stack = rev_world.map_or_else(LayerStackSpec::default, |w| LayerStackSpec::from_world(w, 0, None, None));
+        (stack, 0u8)
+    } else if let Some(active) = app.session.worlds.active.as_ref() {
+        let opacity_override =
+            app.ui.world.layer_opacity_drag.or_else(|| app.ui.world.pending_layer_opacity.filter(|(c, ..)| *c == active_canvas_id).map(|(_, l, v, _)| (l, v)));
+        let order_override = app.ui.world.pending_layer_order.filter(|(c, ..)| *c == active_canvas_id).map(|(_, o, _)| o);
+        (LayerStackSpec::from_world(&active.display, active_hidden_layers, opacity_override, order_override), active.viewer.active_layer)
+    } else {
+        (LayerStackSpec::default(), 0u8)
+    };
+
+    // Rasterize any active straight-line or geometric shape drag into an isolated premul overlay
+    // composited inside `WorldGpu` / `CpuTilePresenter` at exact `draft.layer` z-index + alpha lock.
+    let overlay_surface = if p.gpu.is_some() {
+        [((f64::from(view.width) * f64::from(density)).ceil() as u32).max(1), ((f64::from(view.height) * f64::from(density)).ceil() as u32).max(1)]
+    } else {
+        [
+            ((f64::from(view.width) * f64::from(density)).ceil() as u32).clamp(1, 2048),
+            ((f64::from(view.height) * f64::from(density)).ceil() as u32).clamp(1, 2048),
+        ]
+    };
+    let active_overlay = if cursor.is_none() {
+        if let Some(draft) = app.ui.world.line_draft.as_deref()
+            && app.session.worlds.account.as_ref() == Some(&draft.account)
+            && draft.canvas == active_canvas_id
+        {
+            super::line::raster_overlay_for_gpu(draft, ui.ctx(), view, overlay_surface)
+        } else if let Some(draft) = app.ui.world.shape_draft.as_deref()
+            && app.session.worlds.account.as_ref() == Some(&draft.account)
+            && draft.canvas == active_canvas_id
+        {
+            super::shape::raster_overlay_for_gpu(draft, ui.ctx(), view, overlay_surface)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (stack, active_layer, active_overlay)
+}
+
+fn sync_local_brush_draft(
+    p: &mut Presentation,
+    view: &Viewport,
+    target_lod: u8,
+    local_brush_draft: Option<(scene::StrokeId, bool, scene::Stroke)>,
+) -> Result<(), String> {
+    p.smoothing_string = None;
+    if let Some((draft_id, drawing, draft_stroke)) = local_brush_draft {
+        let reuse = p.live_tile.as_deref().is_some_and(|(id, live)| *id == draft_id && live.lod() == target_lod);
+        if reuse {
+            if let Some((_, live)) = p.live_tile.as_deref_mut() {
+                live.sync_points(&draft_stroke.points, draft_stroke.samples.as_deref()).map_err(|e| e.to_string())?;
+            }
+        } else {
+            let live = LiveTileBrush::new(&draft_stroke, target_lod).map_err(|e| e.to_string())?;
+            p.live_tile = Some(Box::new((draft_id, live)));
+        }
+        if let Some((_, live)) = p.live_tile.as_deref()
+            && drawing
+            && draft_stroke.brush.as_deref().and_then(|b| b.smoothing.as_ref()).is_some_and(|sm| sm.pulled_string)
+        {
+            p.smoothing_string = live.smoothing_string(view);
+        }
+    } else {
+        p.live_tile = None;
+    }
+    Ok(())
+}
+
+type OwnedCpuLayerQuad = (WorldRect, [f32; 4], Arc<Vec<u8>>);
+
+#[derive(Default)]
+struct CpuFallbackAccum {
+    active_async: BTreeSet<LayerTileKey>,
+    async_jobs: Vec<(LayerTileKey, u64, u64)>,
+    gpu_satisfied: BTreeSet<LayerTileKey>,
+    missing: Vec<LayerTileKey>,
+    pending: usize,
+    anim_pending: usize,
+    pending_assets: usize,
+    has_any_local_brush: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cpu_layer_quads(
+    mgr: &mut WorldTileManager,
+    layer_id: u8,
+    visible: &[scene::spatial::TileKey],
+    scope_gen: u64,
+    elapsed_ms: u64,
+    uv: [f32; 4],
+    dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
+    previews: &[SharedStroke],
+    live_id: Option<scene::StrokeId>,
+    live_tile_brush: &mut Option<&mut LiveTileBrush>,
+    live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
+    resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
+    dst: &mut Vec<OwnedCpuLayerQuad>,
+    acc: &mut CpuFallbackAccum,
+) -> Result<(), String> {
+    let layer_seq = mgr.layer_edit_seq(layer_id);
+    let mut live_blend_tiles = Vec::new();
+    for &tile in visible {
+        let phys = tile.physical_rect();
+        let lkey = LayerTileKey::new(tile, layer_id);
+        if live_blend.is_some_and(|lb| lb.preview.layer == layer_id && lb.total_dirty.intersects(&phys)) {
+            acc.has_any_local_brush = true;
+            live_blend_tiles.push(tile);
+            continue;
+        }
+        let has_local_brush =
+            live_id.is_some_and(|lsid| dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == lsid && r.intersects(&phys)));
+        if has_local_brush && let Some(lsid) = live_id {
+            acc.has_any_local_brush = true;
+            collect_cpu_local_brush_tile(
+                mgr,
+                layer_id,
+                tile,
+                scope_gen,
+                layer_seq,
+                elapsed_ms,
+                uv,
+                dynamic_items,
+                previews,
+                lsid,
+                live_tile_brush,
+                resolve_media,
+                dst,
+                acc,
+            )?;
+            continue;
+        }
+        let has_peer_or_anim = dynamic_items.previews.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys))
+            || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
+        if has_peer_or_anim {
+            collect_cpu_async_tile(mgr, lkey, scope_gen, layer_seq, elapsed_ms, uv, dynamic_items, dst, acc);
+            continue;
+        }
+        collect_cpu_static_tile(mgr, lkey, uv, dst, acc);
+    }
+    if let Some(lb) = live_blend
+        && !live_blend_tiles.is_empty()
+    {
+        let composed_batch =
+            mgr.render_live_blend_layer_tiles(&live_blend_tiles, elapsed_ms, previews, lb.preview, resolve_media).map_err(|e| e.to_string())?;
+        for (tile, res) in composed_batch {
+            acc.pending_assets = acc.pending_assets.saturating_add(res.pending_assets.len());
+            if let Some(rgba_vec) = res.rgba8 {
+                dst.push((tile.logical_rect(), uv, Arc::new(rgba_vec)));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cpu_local_brush_tile(
+    mgr: &mut WorldTileManager,
+    layer_id: u8,
+    tile: scene::spatial::TileKey,
+    scope_gen: u64,
+    layer_seq: u64,
+    elapsed_ms: u64,
+    uv: [f32; 4],
+    dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
+    previews: &[SharedStroke],
+    lsid: scene::StrokeId,
+    live_tile_brush: &mut Option<&mut LiveTileBrush>,
+    resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
+    dst: &mut Vec<OwnedCpuLayerQuad>,
+    acc: &mut CpuFallbackAccum,
+) -> Result<(), String> {
+    let lkey = LayerTileKey::new(tile, layer_id);
+    let phys = tile.physical_rect();
+    let live_r = match live_tile_brush.as_deref_mut() {
+        Some(lb) => {
+            lb.ensure_lod(tile.lod);
+            lb.raster_for_tile(tile).map_err(|e| e.to_string())?.map(|(_, r)| (lsid, r))
+        }
+        None => None,
+    };
+    let has_anim = dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
+    let bg_sig =
+        if has_anim { crate::komaphone_world_gpu::compute_bg_anim_layer_tile_sig(scope_gen, layer_seq, layer_id, Some(lsid), phys, dynamic_items) } else { 0 };
+    let batch = mgr
+        .render_live_layer_tiles_nonblocking(layer_id, &[(tile, bg_sig, has_anim, live_r)], lsid, elapsed_ms, previews, resolve_media)
+        .map_err(|e| e.to_string())?;
+    if let Some((_, res)) = batch.into_iter().next() {
+        acc.pending_assets = acc.pending_assets.saturating_add(res.pending_assets.len());
+        let stale_anim = has_anim && bg_sig != 0 && mgr.get_valid_dynamic_layer_tile(lkey, bg_sig).is_none();
+        if stale_anim {
+            acc.active_async.insert(lkey);
+            acc.async_jobs.push((lkey, bg_sig, elapsed_ms));
+            acc.anim_pending += 1;
+        }
+        if res.used_stale_base {
+            acc.pending += 1;
+        }
+        if let Some(rgba_vec) = res.rgba8 {
+            let rgba8 = Arc::new(rgba_vec);
+            if !res.used_stale_base && !stale_anim && res.pending_assets.is_empty() {
+                mgr.record_live_layer_handoff(lkey, lsid, layer_seq, Arc::clone(&rgba8));
+            }
+            dst.push((tile.logical_rect(), uv, rgba8));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_cpu_async_tile(
+    mgr: &mut WorldTileManager,
+    lkey: LayerTileKey,
+    scope_gen: u64,
+    layer_seq: u64,
+    elapsed_ms: u64,
+    uv: [f32; 4],
+    dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
+    dst: &mut Vec<OwnedCpuLayerQuad>,
+    acc: &mut CpuFallbackAccum,
+) {
+    let tile = lkey.tile;
+    acc.active_async.insert(lkey);
+    let dyn_sig = crate::komaphone_world_gpu::compute_dynamic_layer_tile_sig(scope_gen, layer_seq, lkey.layer, None, 0, tile.physical_rect(), dynamic_items);
+    if let Some(hit) = mgr.get_valid_dynamic_layer_tile(lkey, dyn_sig) {
+        if let Some(rgba8) = hit.rgba8 {
+            dst.push((tile.logical_rect(), uv, rgba8));
+        }
+        return;
+    }
+    acc.async_jobs.push((lkey, dyn_sig, elapsed_ms));
+    acc.anim_pending += 1;
+    if let Some(prev) = mgr.get_any_valid_dynamic_layer_tile(lkey) {
+        if let Some(rgba8) = prev.rgba8 {
+            dst.push((tile.logical_rect(), uv, rgba8));
+        }
+    } else if let Some(stat) = mgr.get_any_layer_tile(lkey) {
+        if let Some(rgba8) = stat.rgba8 {
+            dst.push((tile.logical_rect(), uv, rgba8));
+        }
+        acc.pending += 1;
+    } else {
+        if let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
+            dst.push((tile.logical_rect(), uv, fb));
+        }
+        acc.pending += 1;
+        acc.missing.push(lkey);
+    }
+}
+
+fn collect_cpu_static_tile(mgr: &mut WorldTileManager, lkey: LayerTileKey, uv: [f32; 4], dst: &mut Vec<OwnedCpuLayerQuad>, acc: &mut CpuFallbackAccum) {
+    let tile = lkey.tile;
+    if let Some(handoff_rgba) = mgr.get_live_blend_layer_handoff(lkey).cloned() {
+        dst.push((tile.logical_rect(), uv, handoff_rgba));
+        acc.pending += 1;
+        return;
+    }
+    if mgr.is_layer_tile_empty(lkey) {
+        acc.gpu_satisfied.insert(lkey);
+        return;
+    }
+    if let Some(hit) = mgr.get_valid_layer_tile(lkey) {
+        acc.pending_assets = acc.pending_assets.saturating_add(hit.pending_assets);
+        if hit.pending_assets == 0 {
+            acc.gpu_satisfied.insert(lkey);
+        }
+        if let Some(rgba8) = hit.rgba8 {
+            dst.push((tile.logical_rect(), uv, rgba8));
+        }
+        return;
+    }
+    acc.pending += 1;
+    if let Some(stale) = mgr.get_any_layer_tile(lkey) {
+        if let Some(rgba8) = stale.rgba8 {
+            dst.push((tile.logical_rect(), uv, rgba8));
+        }
+    } else {
+        if let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
+            dst.push((tile.logical_rect(), uv, fb));
+        }
+        acc.missing.push(lkey);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn present_cpu_fallback(
     ctx: &egui::Context,
     presenter: &mut crate::komaphone_world_gpu::CpuTilePresenter,
@@ -1236,9 +1446,12 @@ fn present_cpu_fallback(
     view: &Viewport,
     density: f32,
     elapsed_ms: u64,
+    stack: &LayerStackSpec,
+    active_layer: u8,
     previews: &[SharedStroke],
     mut live_tile_brush: Option<&mut LiveTileBrush>,
     live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
+    overlay: Option<crate::komaphone_world_gpu::LayerOverlayInput<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
     retain_stale_for_review: bool,
     stats: &mut crate::komaphone_world_gpu::Stats,
@@ -1246,155 +1459,72 @@ fn present_cpu_fallback(
     let _ = mgr.poll_completed();
     let budget = mgr.budget();
     let scope_gen = mgr.scope_gen();
-    let edit_seq = mgr.edit_seq();
     let target_lod = select_target_lod(view, density, budget.max_visible_tiles, None).map_err(|e| e.to_string())?;
     let visible = visible_tiles(view, target_lod, budget.max_visible_tiles).map_err(|e| e.to_string())?;
     preregister_cpu_anim_frames(mgr, view, elapsed_ms, resolve_media)?;
     let dynamic_items = crate::komaphone_world_gpu::collect_dynamic_items(mgr, view, previews, elapsed_ms)?;
-    let preview_rects = crate::komaphone_world_gpu::collect_preview_device_rects(mgr, previews)?;
     let live_id = live_tile_brush.as_deref().map(LiveTileBrush::stroke_id);
     let u0 = scene::spatial::TILE_APRON as f32 / scene::spatial::TILE_PHYSICAL as f32;
     let u1 = (scene::spatial::TILE_APRON + scene::spatial::TILE_LOGICAL) as f32 / scene::spatial::TILE_PHYSICAL as f32;
-    let mut owned_tiles: Vec<(WorldRect, [f32; 4], Arc<Vec<u8>>)> = Vec::with_capacity(visible.len());
-    let mut static_visible = Vec::with_capacity(visible.len());
-    let mut active_async = std::collections::BTreeSet::new();
-    let mut async_jobs = Vec::new();
-    let mut active_warm = std::collections::BTreeSet::new();
-    let mut urgent_warm: Vec<photocraft_engine::world_tiles::SplitWarmJob> = Vec::new();
-    let mut pending = 0usize;
-    let mut anim_pending = 0usize;
-    let mut pending_assets = 0usize;
-    let mut missing = Vec::new();
-    let mut has_any_local_brush = false;
-    let mut live_blend_tiles = Vec::new();
-    for &tile in &visible {
-        let phys = tile.physical_rect();
-        if live_blend.is_some_and(|lb| lb.total_dirty.intersects(&phys)) {
-            has_any_local_brush = true;
-            live_blend_tiles.push(tile);
-            continue;
-        }
-        let has_local_brush = live_id.is_some_and(|lsid| dynamic_items.previews.iter().any(|(r, (sid, _))| *sid == lsid && r.intersects(&phys)));
-        if has_local_brush && let Some(lsid) = live_id {
-            has_any_local_brush = true;
-            let live_r = match live_tile_brush.as_deref_mut() {
-                Some(lb) => {
-                    lb.ensure_lod(tile.lod);
-                    lb.raster_for_tile(tile).map_err(|e| e.to_string())?.map(|(_, r)| (lsid, r))
-                }
-                None => None,
-            };
-            let has_anim = dynamic_items.anim_media.iter().any(|(r, _)| r.intersects(&phys));
-            let bg_sig = if has_anim { crate::komaphone_world_gpu::compute_bg_anim_tile_sig(scope_gen, edit_seq, Some(lsid), phys, &dynamic_items) } else { 0 };
-            let batch =
-                mgr.render_live_tiles_nonblocking(&[(tile, bg_sig, has_anim, live_r)], lsid, elapsed_ms, previews, resolve_media).map_err(|e| e.to_string())?;
-            if let Some((_, res)) = batch.into_iter().next() {
-                let rgba8 = Arc::new(res.rgba8);
-                if res.used_stale_anim_cache {
-                    active_async.insert(tile);
-                    async_jobs.push((tile, bg_sig, elapsed_ms));
-                    anim_pending += 1;
-                }
-                if res.used_stale_base {
-                    pending += 1;
-                }
-                if res.used_cold_split_fallback {
-                    let devs = crate::komaphone_world_gpu::tile_split_devices_for(phys, &preview_rects, None);
-                    if !devs.is_empty() {
-                        active_warm.insert(tile);
-                        let wsig = crate::komaphone_world_gpu::compute_warm_sig(scope_gen, edit_seq, tile, bg_sig, &devs);
-                        urgent_warm.push((tile, wsig, elapsed_ms, devs));
-                        anim_pending += 1;
-                    }
-                }
-                if !res.used_stale_base && !res.used_cold_split_fallback && !res.used_stale_anim_cache && res.pending_assets.is_empty() {
-                    mgr.record_live_handoff(tile, lsid, edit_seq, Arc::clone(&rgba8));
-                }
-                if !has_anim && !mgr.has_valid_cpu_tile(tile) {
-                    static_visible.push(tile);
-                }
-                owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], rgba8));
-            }
-            continue;
-        }
-        let has_peer_or_anim =
-            dynamic_items.previews.iter().any(|(r, _)| r.intersects(&phys)) || dynamic_items.anim_media.iter().any(|(r, _)| r.intersects(&phys));
-        if has_peer_or_anim {
-            active_async.insert(tile);
-            let dyn_sig = crate::komaphone_world_gpu::compute_dynamic_tile_sig(scope_gen, edit_seq, None, 0, phys, &dynamic_items);
-            if let Some(hit) = mgr.get_valid_dynamic_tile(tile, dyn_sig) {
-                owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], hit.rgba8));
-            } else {
-                async_jobs.push((tile, dyn_sig, elapsed_ms));
-                anim_pending += 1;
-                if let Some(prev) = mgr.get_any_valid_dynamic_tile(tile) {
-                    owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], prev.rgba8));
-                } else if let Some(stat) = mgr.get_any_cpu_tile(tile) {
-                    owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], stat.rgba8));
-                    pending += 1;
-                } else if let Some(fb) = mgr.synthesize_fallback_rgba8(tile) {
-                    owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], fb));
-                    pending += 1;
-                    missing.push(tile);
-                } else {
-                    pending += 1;
-                    missing.push(tile);
-                }
-            }
-            continue;
-        }
-        static_visible.push(tile);
-        if let Some(hit) = mgr.get_valid_cpu_tile(tile) {
-            pending_assets = pending_assets.saturating_add(hit.pending_assets);
-            owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], hit.rgba8));
-        } else {
-            pending += 1;
-            if let Some(stale) = mgr.get_any_cpu_tile(tile) {
-                owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], stale.rgba8));
-            } else if let Some(fb) = mgr.synthesize_fallback_rgba8(tile) {
-                owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], fb));
-                missing.push(tile);
-            } else {
-                missing.push(tile);
+    let uv = [u0, u0, u1, u1];
+
+    let mut owned_layers: [Vec<OwnedCpuLayerQuad>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut acc = CpuFallbackAccum::default();
+    let mut layer_passes = 0usize;
+
+    for (layer_id, _) in stack.visible_layers_bottom_to_top() {
+        let layer_idx = usize::from(layer_id);
+        if let Some(dst) = owned_layers.get_mut(layer_idx) {
+            collect_cpu_layer_quads(
+                mgr,
+                layer_id,
+                &visible,
+                scope_gen,
+                elapsed_ms,
+                uv,
+                &dynamic_items,
+                previews,
+                live_id,
+                &mut live_tile_brush,
+                live_blend,
+                resolve_media,
+                dst,
+                &mut acc,
+            )?;
+            if !dst.is_empty() || overlay.is_some_and(|ov| ov.layer == layer_id) {
+                layer_passes += 1;
             }
         }
     }
-    if let Some(lb) = live_blend
-        && !live_blend_tiles.is_empty()
-    {
-        let composed_batch =
-            mgr.render_live_blend_tiles_nonblocking(&live_blend_tiles, elapsed_ms, previews, lb.preview, resolve_media).map_err(|e| e.to_string())?;
-        for (tile, res) in composed_batch {
-            pending_assets = pending_assets.saturating_add(res.pending_assets.len());
-            if res.used_cold_split_fallback {
-                let devs = crate::komaphone_world_gpu::tile_split_devices_for(tile.physical_rect(), &preview_rects, None);
-                if !devs.is_empty() {
-                    active_warm.insert(tile);
-                    let wsig = crate::komaphone_world_gpu::compute_warm_sig(scope_gen, edit_seq, tile, 0, &devs);
-                    urgent_warm.push((tile, wsig, elapsed_ms, devs));
-                }
-            }
-            owned_tiles.push((tile.logical_rect(), [u0, u0, u1, u1], Arc::new(res.rgba8)));
-        }
-    }
+
     if let Some(lsid) = live_id {
         let peer_only: Vec<SharedStroke> = previews.iter().filter(|p| p.stroke.id != lsid).cloned().collect();
-        let local_layer = previews.iter().find(|p| p.visible && p.stroke.id == lsid).map_or(0, |p| p.stroke.layer);
-        mgr.schedule_dynamic_tiles(active_async, &async_jobs, &peer_only);
-        mgr.schedule_split_warm_tiles_for_layer(active_warm, &urgent_warm, &[], local_layer);
-    } else if let Some(lb) = live_blend
-        && !live_blend_tiles.is_empty()
-    {
-        mgr.schedule_dynamic_tiles(active_async, &async_jobs, previews);
-        mgr.schedule_split_warm_tiles_for_layer(active_warm, &urgent_warm, &[], lb.preview.layer);
+        mgr.schedule_dynamic_layer_tiles(acc.active_async, &acc.async_jobs, &peer_only);
     } else {
-        mgr.schedule_dynamic_tiles(active_async, &async_jobs, previews);
-        mgr.schedule_split_warm_tiles(visible.iter().copied().collect(), &[], &[]);
+        mgr.schedule_dynamic_layer_tiles(acc.active_async, &acc.async_jobs, previews);
     }
-    mgr.schedule_view_interactive(view, target_lod, &static_visible, &missing, !has_any_local_brush);
+    let empty_stale = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view,
+        target_lod,
+        visible_tiles: &visible,
+        visible_layer_mask: stack.visible_mask(),
+        active_layer,
+        missing_no_fallback: &acc.missing,
+        stale_same_lod: &empty_stale,
+        gpu_satisfied: &acc.gpu_satisfied,
+        allow_prefetch: !acc.has_any_local_brush,
+    });
+    let pending = acc.pending;
+    let anim_pending = acc.anim_pending;
+    let pending_assets = acc.pending_assets;
     let incomplete = pending > 0 || anim_pending > 0;
-    let refs: Vec<(WorldRect, [f32; 4], &[u8])> = owned_tiles.iter().map(|(r, uv, b)| (*r, *uv, b.as_slice())).collect();
-    let tex = presenter.present_tiles_for_review(ctx, view, density, scope_gen, incomplete, retain_stale_for_review, &refs)?;
+    let refs: [Vec<CpuLayerQuad<'_>>; LAYER_COUNT] =
+        std::array::from_fn(|l| owned_layers.get(l).map_or_else(Vec::new, |v| v.iter().map(|(r, u, b)| (*r, *u, b.as_slice())).collect()));
+    let tex = presenter.present_layers_for_review(
+        ctx,
+        CpuPresentParams { view, density, scope_gen, incomplete, retain_stale_for_review, stack, layer_quads: &refs, overlay },
+    )?;
     *stats = crate::komaphone_world_gpu::Stats {
         visible_tiles: visible.len(),
         pending_tiles: pending,
@@ -1402,6 +1532,7 @@ fn present_cpu_fallback(
         pending_assets,
         target_lod,
         is_refining: pending > 0 || (retain_stale_for_review && incomplete),
+        layer_passes,
         ..Default::default()
     };
     Ok(tex)
@@ -1454,19 +1585,29 @@ mod b8_render_tests {
     }
 
     #[test]
-    fn live_fill_overlay_records_and_prunes_on_undo_and_review() {
-        let (canvas, profile, _) = test_scope();
-        let view = Viewport { camera: coordinates::home(canvas), width: 32, height: 32 };
+    fn committed_fill_patch_handoff_populates_isolated_layer_tile_including_non_normal_blend_and_alpha_lock() {
+        use photocraft_engine::scene::shared::PatchId;
+        let (canvas, profile, scope) = test_scope();
+        let view = Viewport { camera: coordinates::home(canvas), width: 64, height: 64 };
+        let lod = select_target_lod(&view, 1.0, 144, None).unwrap();
         let pid = PatchId::new(&"9".repeat(32)).unwrap();
-        let mask = vec![255u8; 4 * 4];
-        let (patch, blobs) = build_fill_patch(pid, canvas, profile, 0, Srgba { rgba: [0.0, 0.5, 1.0, 1.0] }, &view, [0, 0], [4, 4, 8, 8], &mask).unwrap();
-        let mut p = Presentation::default();
-        p.record_live_fill_overlay(canvas, &patch, &blobs[0].1);
-        assert_eq!(p.live_fill_overlays.len(), 1);
-        p.prune_live_fill_overlays(canvas, None, false);
-        assert_eq!(p.live_fill_overlays.len(), 1);
-        p.prune_live_fill_overlays(canvas, None, true);
-        assert!(p.live_fill_overlays.is_empty(), "entering review mode must clear live fill overlays");
+        let mask = vec![255u8; 8 * 8];
+        let (mut patch, blobs) = build_fill_patch(pid, canvas, profile, 1, Srgba { rgba: [0.0, 0.5, 1.0, 1.0] }, &view, [0, 0], [4, 4, 12, 12], &mask).unwrap();
+        patch.preserve_alpha = false;
+        let world = Arc::new(WorldState::new(canvas, profile, "FillHandoff".into()).unwrap());
+        let renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk = ScopeKey::new(1, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr.set_scope(sk, Arc::clone(renderer.index()));
+
+        let mut p = Presentation { tile_manager: Some(mgr), last_view_lod: Some((view.clone(), lod)), ..Default::default() };
+        p.apply_committed_fill_patch_handoff(canvas, &patch, &blobs[0].1);
+
+        let vis = visible_tiles(&view, lod, 144).unwrap();
+        let any_handoff = vis.iter().any(|&t| p.tile_manager.as_ref().unwrap().get_live_blend_layer_handoff(LayerTileKey::new(t, 1)).is_some());
+        assert!(any_handoff, "committed fill patch must populate per-layer handoff on Frame 0");
+        let any_l0 = vis.iter().any(|&t| p.tile_manager.as_ref().unwrap().get_live_blend_layer_handoff(LayerTileKey::new(t, 0)).is_some());
+        assert!(!any_l0, "layer-1 fill patch must not touch layer-0 handoff");
     }
 
     #[test]

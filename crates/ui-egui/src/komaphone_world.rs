@@ -1577,14 +1577,18 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
         let _ = (&viewport, camera_changed_by_input);
         ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let skip_draft_raster = app.world_render.overlay_composited_in_canvas;
+    #[cfg(target_arch = "wasm32")]
+    let skip_draft_raster = false;
     if app.ui.world.line_draft.is_some() {
         shape::clear_preview_cache(ui.ctx());
         let preview_painter = ui.painter_at(rect);
-        line::paint_preview(app, ui, &preview_painter, rect);
+        line::paint_preview(app, ui, &preview_painter, rect, skip_draft_raster);
     } else if app.ui.world.shape_draft.is_some() {
         line::clear_preview_cache(ui.ctx());
         let preview_painter = ui.painter_at(rect);
-        shape::paint_preview(app, ui, &preview_painter, rect);
+        shape::paint_preview(app, ui, &preview_painter, rect, skip_draft_raster);
     } else {
         line::clear_preview_cache(ui.ctx());
         shape::clear_preview_cache(ui.ctx());

@@ -460,13 +460,11 @@ fn apply_paint_bucket(app: &mut PhotocraftApp, current: &Viewport, screen: [f64;
             {
                 let canvas = active.info.canvas;
                 let patch = shared.patch.clone();
-                let skip_overlay =
-                    active.display.layers.get(usize::from(patch.layer)).is_some_and(|l| !l.blend_mode.is_normal() || l.lock_alpha) || patch.preserve_alpha;
                 for (hash, _, role) in patch.typed_assets() {
                     if let Some(bytes) = app.session.world_cached_patch_blob(canvas, hash) {
                         app.world_render.register_patch_asset_png(hash, patch.pixel_w, patch.pixel_h, role, &bytes);
-                        if role == scene::shared::PatchAssetRole::Gray8 && !skip_overlay {
-                            app.world_render.record_live_fill_overlay(canvas, &patch, &bytes);
+                        if role == scene::shared::PatchAssetRole::Gray8 {
+                            app.world_render.apply_committed_fill_patch_handoff(canvas, &patch, &bytes);
                         }
                     }
                 }
@@ -695,6 +693,7 @@ fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point
     #[cfg(not(target_arch = "wasm32"))]
     for (hash, bytes) in &blobs {
         app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
+        app.world_render.apply_committed_fill_patch_handoff(draft.canvas, &patch, bytes);
     }
     match app.session.world_commit_trusted_patch(draft.canvas, patch, blobs) {
         Ok(()) => {
@@ -805,14 +804,9 @@ fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_poi
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let skip_overlay = super::layer_meta(app, draft.layer).is_some_and(|l| !l.blend_mode.is_normal() || l.lock_alpha) || patch.preserve_alpha;
-        for (hash, bytes) in &blobs {
-            app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
-            if !skip_overlay {
-                app.world_render.record_live_fill_overlay(draft.canvas, &patch, bytes);
-            }
-        }
+    for (hash, bytes) in &blobs {
+        app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
+        app.world_render.apply_committed_fill_patch_handoff(draft.canvas, &patch, bytes);
     }
     match app.session.world_commit_trusted_patch(draft.canvas, patch, blobs) {
         Ok(()) => {

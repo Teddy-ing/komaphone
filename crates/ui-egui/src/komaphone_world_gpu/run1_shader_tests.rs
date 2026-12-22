@@ -381,7 +381,7 @@ fn overlay_atop_pipeline_matches_preserve_alpha_within_1_lsb() {
         .unwrap();
     rs.queue.submit([encoder.finish()]);
 
-    let got = readback_rgba8_region(&rs.device, &rs.queue, &health, &targets.accum_a.texture, wgpu::Origin3d::ZERO, width, height);
+    let got = readback_rgba8_region(&rs.device, &rs.queue, &health, &targets.accum_a._texture, wgpu::Origin3d::ZERO, width, height);
     for idx in 0..got.len() {
         let d = u8_to_f32(base_pixels[idx]);
         let s = u8_to_f32(overlay_pixels[idx]);

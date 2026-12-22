@@ -3,7 +3,7 @@
 //!
 //! Uses incremental `WorldRenderer::apply_accepted` and `step_review_to` within
 //! the same scope so edits and catch-up playback update in O(1) and return exact
-//! `dirty_rects` (preserving unaffected tiles across the pyramid).
+//! per-layer `SceneDirtyDelta` (preserving unaffected layers and tiles across the pyramid).
 use photocraft_engine::{
     scene::{
         CanvasId, coordinates,
@@ -11,37 +11,23 @@ use photocraft_engine::{
         spatial::{WorldRect, media_world_rect, patch_world_rect, stroke_world_rect},
     },
     world_media::WorldRenderer,
+    world_tiles::SceneDirtyDelta,
     worlds::Account,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-pub(super) const MAX_MERGED_DIRTY_RECTS: usize = 256;
 const MAX_DIVERGED_EVENT_WALK: u64 = 1024;
 
-/// Merge two optional dirty-rect sets:
-/// - `None` (full invalidation) absorbs `Some(...)`.
-/// - `Some(a)` + `Some(b)` unions unique rects, coalescing to `None` above `MAX_MERGED_DIRTY_RECTS`.
-pub(super) fn merge_dirty_rects(a: Option<Vec<WorldRect>>, b: Option<Vec<WorldRect>>) -> Option<Vec<WorldRect>> {
-    match (a, b) {
-        (None, _) | (_, None) => None,
-        (Some(mut dst), Some(src)) => {
-            for rect in src {
-                if !dst.contains(&rect) {
-                    if dst.len() >= MAX_MERGED_DIRTY_RECTS {
-                        return None;
-                    }
-                    dst.push(rect);
-                }
-            }
-            Some(dst)
-        }
-    }
+/// Merge two per-layer dirty deltas (full-layer flags absorb targeted rects only for that layer).
+pub(super) fn merge_dirty_delta(mut a: SceneDirtyDelta, b: SceneDirtyDelta) -> SceneDirtyDelta {
+    a.merge(b);
+    a
 }
 
-pub(super) fn accumulate_dirty_rects(slot: &mut Option<Option<Vec<WorldRect>>>, incoming: Option<Vec<WorldRect>>) {
+pub(super) fn accumulate_dirty_delta(slot: &mut Option<SceneDirtyDelta>, incoming: SceneDirtyDelta) {
     let next = match slot.take() {
         None => incoming,
-        Some(existing) => merge_dirty_rects(existing, incoming),
+        Some(existing) => merge_dirty_delta(existing, incoming),
     };
     *slot = Some(next);
 }
@@ -84,14 +70,14 @@ struct Request {
 pub(super) struct Completed {
     pub key: Key,
     pub result: Result<WorldRenderer, String>,
-    pub dirty_rects: Option<Vec<WorldRect>>,
+    pub dirty: SceneDirtyDelta,
 }
 #[derive(Default)]
 struct Mailbox {
     serial: u64,
     request: Option<Request>,
     result: Option<Completed>,
-    pending_dirty: Option<(Scope, Option<Vec<WorldRect>>)>,
+    pending_dirty: Option<(Scope, SceneDirtyDelta)>,
     closed: bool,
 }
 #[derive(Default)]
@@ -155,7 +141,7 @@ fn run(shared: Arc<Shared>, mut before: impl FnMut(&Key)) {
             (mailbox.serial, request)
         };
         before(&request.key);
-        let (result, mut dirty_rects) = prepare_incremental(&request, &mut cached);
+        let (result, mut dirty) = prepare_incremental(&request, &mut cached);
         let mut mailbox = lock(&shared);
         if mailbox.closed {
             return;
@@ -166,42 +152,42 @@ fn run(shared: Arc<Shared>, mut before: impl FnMut(&Key)) {
                 if let Some((p_scope, p_dirty)) = mailbox.pending_dirty.take()
                     && p_scope == request.key.scope
                 {
-                    dirty_rects = merge_dirty_rects(p_dirty, dirty_rects);
+                    dirty = merge_dirty_delta(p_dirty, dirty);
                 }
                 if let Some(prev) = mailbox.result.take()
                     && prev.key.scope == request.key.scope
                     && prev.result.is_ok()
                 {
-                    dirty_rects = merge_dirty_rects(prev.dirty_rects, dirty_rects);
+                    dirty = merge_dirty_delta(prev.dirty, dirty);
                 }
             } else if let Some(prev) = mailbox.result.take()
                 && prev.key.scope == request.key.scope
                 && prev.result.is_ok()
             {
                 let merged = match mailbox.pending_dirty.take() {
-                    Some((s, existing)) if s == request.key.scope => merge_dirty_rects(existing, prev.dirty_rects),
-                    _ => prev.dirty_rects,
+                    Some((s, existing)) if s == request.key.scope => merge_dirty_delta(existing, prev.dirty),
+                    _ => prev.dirty,
                 };
                 mailbox.pending_dirty = Some((request.key.scope.clone(), merged));
             }
-            mailbox.result = Some(Completed { key: request.key, result, dirty_rects });
+            mailbox.result = Some(Completed { key: request.key, result, dirty });
         } else if result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| latest.key.scope == request.key.scope) {
             let merged = match mailbox.pending_dirty.take() {
-                Some((s, existing)) if s == request.key.scope => merge_dirty_rects(existing, dirty_rects),
-                _ => dirty_rects,
+                Some((s, existing)) if s == request.key.scope => merge_dirty_delta(existing, dirty),
+                _ => dirty,
             };
             mailbox.pending_dirty = Some((request.key.scope, merged));
         }
     }
 }
 
-fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRenderer)>) -> (Result<WorldRenderer, String>, Option<Vec<WorldRect>>) {
+fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRenderer)>) -> (Result<WorldRenderer, String>, SceneDirtyDelta) {
     if request.source.canvas != request.key.scope.canvas {
         *cached = None;
-        return (Err("Shared view source belongs to another canvas".into()), None);
+        return (Err("Shared view source belongs to another canvas".into()), SceneDirtyDelta::full_all_layers());
     }
     // Check if we can incrementally advance/step an existing cached renderer in the exact same scope.
-    let mut diverged_dirty: Option<Option<Vec<WorldRect>>> = None;
+    let mut diverged_dirty: Option<SceneDirtyDelta> = None;
     if let Some((prev_key, prev_renderer)) = cached.as_mut()
         && prev_key.scope == request.key.scope
     {
@@ -214,19 +200,18 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
             {
                 if *new_disp == *old_disp {
                     // Server ACK of an already-displayed optimistic revision with bit-identical
-                    // history: skip full WorldRenderer rebuild and emit zero dirty rects so all
-                    // GPU/CPU tiles and DynamicSplitCache bands stay 100% warm and valid!
+                    // history: skip full WorldRenderer rebuild and emit an empty delta so all
+                    // per-layer GPU/CPU tiles stay 100% warm and valid!
                     *prev_key = request.key.clone();
-                    return (Ok(prev_renderer.clone()), Some(Vec::new()));
+                    return (Ok(prev_renderer.clone()), SceneDirtyDelta::default());
                 }
-                let delta = (*new_disp - *old_disp) as usize;
-                if let Ok(events) = request.source.events_after(*old_disp, delta) {
-                    let mut dirty = Vec::new();
+                let delta_count = (*new_disp - *old_disp) as usize;
+                if let Ok(events) = request.source.events_after(*old_disp, delta_count) {
+                    let mut dirty = SceneDirtyDelta::default();
                     let mut ok = true;
                     for ev in events {
                         match prev_renderer.apply_accepted(ev) {
-                            Ok(Some(r)) => dirty.push(r),
-                            Ok(None) => {}
+                            Ok(ev_delta) => dirty.merge(ev_delta),
                             Err(_) => {
                                 ok = false;
                                 break;
@@ -235,7 +220,7 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
                     }
                     if ok && prev_renderer.world().revision == *new_disp {
                         *prev_key = request.key.clone();
-                        return (Ok(prev_renderer.clone()), Some(dirty));
+                        return (Ok(prev_renderer.clone()), dirty);
                     }
                 }
             }
@@ -243,15 +228,15 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
                 if request.source.revision == *new_disp && prev_renderer.world().revision == *old_disp =>
             {
                 match prev_renderer.reconcile_diverged(&request.source) {
-                    Ok(Some(dirty_opt)) => {
+                    Ok(Some(rec_delta)) => {
                         *prev_key = request.key.clone();
-                        return (Ok(prev_renderer.clone()), dirty_opt);
+                        return (Ok(prev_renderer.clone()), rec_delta);
                     }
                     Ok(None) => {
-                        diverged_dirty = Some(compute_diverged_dirty_rects(prev_renderer.world(), &request.source));
+                        diverged_dirty = Some(compute_diverged_dirty_delta(prev_renderer.world(), &request.source));
                     }
                     Err(_) => {
-                        diverged_dirty = Some(None);
+                        diverged_dirty = Some(SceneDirtyDelta::full_all_layers());
                     }
                 }
             }
@@ -260,7 +245,7 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
             {
                 if let Ok(dirty) = prev_renderer.step_review_to(&request.source, *new_pos) {
                     *prev_key = request.key.clone();
-                    return (Ok(prev_renderer.clone()), Some(dirty));
+                    return (Ok(prev_renderer.clone()), dirty);
                 }
             }
             _ => {}
@@ -270,12 +255,12 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
     match result {
         Ok(renderer) => {
             *cached = Some((request.key.clone(), renderer.clone()));
-            let dirty = diverged_dirty.flatten();
+            let dirty = diverged_dirty.unwrap_or_else(SceneDirtyDelta::full_all_layers);
             (Ok(renderer), dirty)
         }
         Err(e) => {
             *cached = None;
-            (Err(e), None)
+            (Err(e), SceneDirtyDelta::full_all_layers())
         }
     }
 }
@@ -292,48 +277,51 @@ fn inflated_patch_rect(patch: &RasterPatch) -> photocraft_engine::scene::Result<
     Ok(rect.expand(unit))
 }
 
-fn event_dirty_rect(ev: &AcceptedOp, old: &WorldState, new: &WorldState) -> Result<Option<WorldRect>, ()> {
+fn event_dirty_layer_rect(ev: &AcceptedOp, old: &WorldState, new: &WorldState) -> Result<Option<(u8, WorldRect)>, ()> {
     match &ev.op.action {
-        Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => stroke_world_rect(stroke).map(Some).map_err(|_| ()),
-        Edit::PlaceMedia { media } => inflated_media_rect(media).map(Some).map_err(|_| ()),
-        Edit::AddPatch { patch } => inflated_patch_rect(patch).map(Some).map_err(|_| ()),
+        Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => stroke_world_rect(stroke).map(|r| Some((stroke.layer, r))).map_err(|_| ()),
+        Edit::PlaceMedia { media } => inflated_media_rect(media).map(|r| Some((media.layer, r))).map_err(|_| ()),
+        Edit::AddPatch { patch } => inflated_patch_rect(patch).map(|r| Some((patch.layer, r))).map_err(|_| ()),
         Edit::SetStrokeVisible { stroke, .. } => {
             let shared = old.strokes.get(stroke).or_else(|| new.strokes.get(stroke)).ok_or(())?;
-            stroke_world_rect(&shared.stroke).map(Some).map_err(|_| ())
+            stroke_world_rect(&shared.stroke).map(|r| Some((shared.stroke.layer, r))).map_err(|_| ())
         }
         Edit::SetMediaVisible { media, .. } => {
             let shared = old.media.get(media).or_else(|| new.media.get(media)).ok_or(())?;
-            inflated_media_rect(&shared.media).map(Some).map_err(|_| ())
+            inflated_media_rect(&shared.media).map(|r| Some((shared.media.layer, r))).map_err(|_| ())
         }
         Edit::SetPatchVisible { patch, .. } => {
             let shared = old.patches.get(patch).or_else(|| new.patches.get(patch)).ok_or(())?;
-            inflated_patch_rect(&shared.patch).map(Some).map_err(|_| ())
+            inflated_patch_rect(&shared.patch).map(|r| Some((shared.patch.layer, r))).map_err(|_| ())
         }
-        Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } => Err(()),
-        Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => Ok(None),
+        // TRL-07: layer metadata (opacity/blend/lock_alpha/order/name) is resolved live on the GPU
+        // compositor and never invalidates isolated per-layer pixels!
+        Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => Ok(None),
     }
 }
 
-/// Compute exact affected `WorldRect` dirty bounding boxes when `same_history_prefix` is false
+/// Compute exact per-layer affected `SceneDirtyDelta` when `same_history_prefix` is false
 /// (or a large jump occurred), walking events from `first_diverged_rev` across both `old` and
-/// `new`. Coalesces to `None` if >256 items changed or history cannot be walked boundedly.
-pub(super) fn compute_diverged_dirty_rects(old: &WorldState, new: &WorldState) -> Option<Vec<WorldRect>> {
+/// `new`. Coalesces individual layers to `full_layers` above `MAX_DELTA_RECTS_PER_LAYER` or
+/// `full_all_layers()` if history cannot be walked boundedly.
+pub(super) fn compute_diverged_dirty_delta(old: &WorldState, new: &WorldState) -> SceneDirtyDelta {
     if old.canvas != new.canvas || old.owner != new.owner || old.base_revision() != new.base_revision() {
-        return None;
+        return SceneDirtyDelta::full_all_layers();
     }
     let base = old.base_revision();
     if old.revision < base || new.revision < base {
-        return None;
+        return SceneDirtyDelta::full_all_layers();
     }
     let common_end = old.revision.min(new.revision);
     let mut first_diverged = common_end.saturating_add(1);
     let mut cursor = base;
     while cursor < common_end {
         let step = (common_end - cursor).min(MAX_EVENT_PAGE as u64) as usize;
-        let old_page = old.events_after(cursor, step).ok()?;
-        let new_page = new.events_after(cursor, step).ok()?;
+        let (Ok(old_page), Ok(new_page)) = (old.events_after(cursor, step), new.events_after(cursor, step)) else {
+            return SceneDirtyDelta::full_all_layers();
+        };
         if old_page.len() != step || new_page.len() != step {
-            return None;
+            return SceneDirtyDelta::full_all_layers();
         }
         let mut found = false;
         for (idx, (a, b)) in old_page.iter().zip(new_page.iter()).enumerate() {
@@ -362,48 +350,44 @@ pub(super) fn compute_diverged_dirty_rects(old: &WorldState, new: &WorldState) -
                 && old.layers == new.layers
                 && old.point_count() == new.point_count())
         {
-            return Some(Vec::new());
+            return SceneDirtyDelta::default();
         }
-        return None;
+        return SceneDirtyDelta::full_all_layers();
     }
 
     let start_after = first_diverged.saturating_sub(1);
     let old_rem = old.revision.saturating_sub(start_after);
     let new_rem = new.revision.saturating_sub(start_after);
     if old_rem.saturating_add(new_rem) > MAX_DIVERGED_EVENT_WALK {
-        return None;
+        return SceneDirtyDelta::full_all_layers();
     }
 
-    let mut dirty = Vec::new();
-    let mut collect_tail = |state: &WorldState| -> Option<()> {
+    let mut dirty = SceneDirtyDelta::default();
+    let mut collect_tail = |state: &WorldState| -> bool {
         let mut pos = start_after;
         while pos < state.revision {
             let step = (state.revision - pos).min(MAX_EVENT_PAGE as u64) as usize;
-            let page = state.events_after(pos, step).ok()?;
+            let Ok(page) = state.events_after(pos, step) else {
+                return false;
+            };
             if page.is_empty() {
-                return None;
+                return false;
             }
             for ev in page {
-                match event_dirty_rect(ev, old, new) {
-                    Ok(Some(rect)) => {
-                        if !dirty.contains(&rect) {
-                            if dirty.len() >= MAX_MERGED_DIRTY_RECTS {
-                                return None;
-                            }
-                            dirty.push(rect);
-                        }
-                    }
+                match event_dirty_layer_rect(ev, old, new) {
+                    Ok(Some((layer, rect))) => dirty.push_rect(layer, rect),
                     Ok(None) => {}
-                    Err(()) => return None,
+                    Err(()) => return false,
                 }
             }
             pos = pos.saturating_add(page.len() as u64);
         }
-        Some(())
+        true
     };
-    collect_tail(old)?;
-    collect_tail(new)?;
-    Some(dirty)
+    if !collect_tail(old) || !collect_tail(new) {
+        return SceneDirtyDelta::full_all_layers();
+    }
+    dirty
 }
 
 /// Verify that `old` (at revision `rev`, with `old_pending` optimistic ops) and `new` share the

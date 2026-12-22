@@ -1413,10 +1413,35 @@ fn run_cp1_restored_w1_to_w8_release_acceptance() {
     let lod_w5 = select_target_lod(&w5_v720, 1.0, cons_budget.max_visible_tiles, None).unwrap();
     let vis_w5 = photocraft_engine::scene::spatial::visible_tiles(&w5_v720, lod_w5, cons_budget.max_visible_tiles).unwrap();
     let uv = [2.0_f32 / 260.0, 2.0_f32 / 260.0, 258.0_f32 / 260.0, 258.0_f32 / 260.0];
-    let tile_bufs: Vec<_> = vis_w5.iter().filter_map(|&k| mgr_cons.get_valid_cpu_tile(k).map(|c| (k.logical_rect(), uv, c.rgba8))).collect();
-    let tile_refs: Vec<_> = tile_bufs.iter().map(|(r, u, b)| (*r, *u, b.as_slice())).collect();
+    let stack_w5 = super::LayerStackSpec::from_world(w5_idx.world(), 0, None, None);
+    let owned_w5: [Vec<_>; photocraft_engine::scene::shared::LAYER_COUNT] = std::array::from_fn(|l| {
+        vis_w5
+            .iter()
+            .filter_map(|&k| {
+                mgr_cons
+                    .get_valid_layer_tile(photocraft_engine::world_tiles::LayerTileKey::new(k, l as u8))
+                    .and_then(|c| c.rgba8.map(|buf| (k.logical_rect(), uv, buf)))
+            })
+            .collect()
+    });
+    let layer_refs: [Vec<super::CpuLayerQuad<'_>>; photocraft_engine::scene::shared::LAYER_COUNT] =
+        std::array::from_fn(|l| owned_w5[l].iter().map(|(r, u, b)| (*r, *u, b.as_slice())).collect());
     let t_cpu_fb = Instant::now();
-    let _cpu_tid = cpu_presenter.present_tiles(&cpu_ctx, &w5_v720, 1.0, &tile_refs).unwrap();
+    let _cpu_tid = cpu_presenter
+        .present_layers_for_review(
+            &cpu_ctx,
+            super::CpuPresentParams {
+                view: &w5_v720,
+                density: 1.0,
+                scope_gen: mgr_cons.scope_gen(),
+                incomplete: false,
+                retain_stale_for_review: false,
+                stack: &stack_w5,
+                layer_quads: &layer_refs,
+                overlay: None,
+            },
+        )
+        .unwrap();
     let cpu_fallback_frame_ms = t_cpu_fb.elapsed().as_secs_f64() * 1000.0;
 
     let peak_rss_bytes = rss.peak().unwrap_or(0);

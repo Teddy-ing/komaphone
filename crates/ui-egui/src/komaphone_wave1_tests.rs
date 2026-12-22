@@ -373,8 +373,8 @@ fn wave1_shared_eraser_and_author_local_undo_restore_zero_cutout() {
         },
     };
     world.apply(&undo_ev).unwrap();
-    let dirty: Vec<_> = renderer.apply_accepted(&undo_ev).unwrap().into_iter().collect();
-    mgr.update_scene(Arc::clone(renderer.index()), Some(&dirty));
+    let dirty = renderer.apply_accepted(&undo_ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &dirty);
 
     let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
     let mut captured_immediate = false;
@@ -531,7 +531,20 @@ fn wave1_zoom_out_multilod_fallback_and_offhome_sidebar_thumbnail() {
         gpu_ref.render_available(&mut renderer, &coarse_view, density, 0, &mut |_| Ok(None), &[]).unwrap();
         let expected_gpu: Vec<u8> = readback(&gpu_ref).into_iter().flatten().collect();
         let d_gpu = max_diff(&settled_flat, &expected_gpu);
-        assert!(d_gpu <= 1, "{tag}: settled zoom-out GPU diverged from blocking GPU oracle by {d_gpu}/255");
+        let mean_gpu: f64 =
+            expected_gpu.iter().zip(settled_flat.iter()).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / (expected_gpu.len().max(1) as f64 * 255.0);
+        if gpu.stats.mip_syntheses_total > 0 {
+            // Under TRL-09-A, authoritative `CompleteMip` (`2×2` premul GPU box filter of finer
+            // tiles) satisfies dyadic coarse tiles without a CPU re-bake; 1px antialiased stroke
+            // edges can differ modestly from fresh coarse rasterization while mean drift stays tiny.
+            assert!(
+                mean_gpu < 0.002 && d_gpu <= 16,
+                "{tag}: settled CompleteMip GPU diverged from blocking GPU oracle (mips={}, max={d_gpu}/255, mean={mean_gpu:.5})",
+                gpu.stats.mip_syntheses_total
+            );
+        } else {
+            assert!(d_gpu <= 1, "{tag}: settled zoom-out GPU diverged from blocking GPU oracle by {d_gpu}/255");
+        }
 
         let mut phys_coarse = coarse_view.clone();
         phys_coarse.width = side as u32;

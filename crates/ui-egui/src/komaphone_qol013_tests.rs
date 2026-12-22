@@ -376,30 +376,97 @@ fn dense_multi_author_review_playback_scrub_filter_peer_edit_and_reopen_have_zer
 
 #[test]
 fn cpu_tile_presenter_holds_incomplete_review_frame_until_settled() {
+    use crate::komaphone_world_gpu::{CpuLayerQuad, CpuPresentParams, LayerStackSpec};
+    use photocraft_engine::scene::shared::LAYER_COUNT;
+
     let canvas = CanvasId::new(&hex(0xF100)).unwrap();
     let view = default_view_for(canvas);
     let ctx = egui::Context::default();
     let mut presenter = CpuTilePresenter::default();
-    let red_tile = vec![220u8; 256 * 256 * 4];
-    let blue_tile = vec![90u8; 256 * 256 * 4];
+    let red_tile = vec![220u8; 260 * 260 * 4];
+    let blue_tile = vec![90u8; 260 * 260 * 4];
     let rect = TileKey { lod: 0, tx: 0, ty: 0 }.logical_rect();
+    let stack = LayerStackSpec::default();
+    fn make_layers<'a>(rect: photocraft_engine::scene::spatial::WorldRect, buf: &'a [u8]) -> [Vec<CpuLayerQuad<'a>>; LAYER_COUNT] {
+        let mut layers: [Vec<CpuLayerQuad<'a>>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
+        layers[0].push((rect, [0.0, 0.0, 1.0, 1.0], buf));
+        layers
+    }
+    let red_layers = make_layers(rect, &red_tile);
+    let blue_layers = make_layers(rect, &blue_tile);
 
     // Frame 1 (settled complete frame) establishes baseline texture.
-    let base_id = presenter.present_tiles_for_review(&ctx, &view, 1.0, 1, false, true, &[(rect, [0.0, 0.0, 1.0, 1.0], &red_tile)]).unwrap();
+    let base_id = presenter
+        .present_layers_for_review(
+            &ctx,
+            CpuPresentParams {
+                view: &view,
+                density: 1.0,
+                scope_gen: 1,
+                incomplete: false,
+                retain_stale_for_review: true,
+                stack: &stack,
+                layer_quads: &red_layers,
+                overlay: None,
+            },
+        )
+        .unwrap();
 
     // Up to 20 incomplete frames during review hold the intact texture without overwriting pixels.
     for step in 0..20u32 {
-        let held = presenter.present_tiles_for_review(&ctx, &view, 1.0, 1, true, true, &[(rect, [0.0, 0.0, 1.0, 1.0], &blue_tile)]).unwrap();
+        let held = presenter
+            .present_layers_for_review(
+                &ctx,
+                CpuPresentParams {
+                    view: &view,
+                    density: 1.0,
+                    scope_gen: 1,
+                    incomplete: true,
+                    retain_stale_for_review: true,
+                    stack: &stack,
+                    layer_quads: &blue_layers,
+                    overlay: None,
+                },
+            )
+            .unwrap();
         assert_eq!(held, base_id, "step {step} should keep intact review texture");
     }
 
     // 21st frame exceeds 20-frame cap and swaps forward cleanly without indefinite deadlock; complete swaps immediately too.
-    let swapped = presenter.present_tiles_for_review(&ctx, &view, 1.0, 1, false, true, &[(rect, [0.0, 0.0, 1.0, 1.0], &blue_tile)]).unwrap();
+    let swapped = presenter
+        .present_layers_for_review(
+            &ctx,
+            CpuPresentParams {
+                view: &view,
+                density: 1.0,
+                scope_gen: 1,
+                incomplete: false,
+                retain_stale_for_review: true,
+                stack: &stack,
+                layer_quads: &blue_layers,
+                overlay: None,
+            },
+        )
+        .unwrap();
     assert_eq!(swapped, base_id);
 
     // Scope reset drops cached texture and allocates fresh handle.
     presenter.reset();
-    let fresh = presenter.present_tiles_for_review(&ctx, &view, 1.0, 2, true, true, &[(rect, [0.0, 0.0, 1.0, 1.0], &blue_tile)]).unwrap();
+    let fresh = presenter
+        .present_layers_for_review(
+            &ctx,
+            CpuPresentParams {
+                view: &view,
+                density: 1.0,
+                scope_gen: 2,
+                incomplete: true,
+                retain_stale_for_review: true,
+                stack: &stack,
+                layer_quads: &blue_layers,
+                overlay: None,
+            },
+        )
+        .unwrap();
     assert_ne!(fresh, base_id);
 }
 

@@ -6,8 +6,6 @@
 //! page growth (`4->8->12` desktop, `2->4` conservative), one-time transparent
 //! slice clears (Intel Iris Xe DX12 `#3552` mitigation), sparse empty-tile
 //! tracking, and 7-tier LRU eviction.
-// Phase A self-contained module; wired into `WorldGpu` in Phase B.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -136,10 +134,12 @@ pub(crate) struct AtlasConfig {
 }
 
 impl AtlasConfig {
+    #[cfg(test)]
     pub fn desktop(max_texture_2d: u32, max_array_layers: u32) -> Self {
         Self::for_limits(false, max_texture_2d, max_array_layers)
     }
 
+    #[cfg(test)]
     pub fn conservative(max_texture_2d: u32, max_array_layers: u32) -> Self {
         Self::for_limits(true, max_texture_2d, max_array_layers)
     }
@@ -268,6 +268,7 @@ pub(crate) enum AllocOutcome {
 }
 
 /// Sparse occupancy status of `(layer_id, tile)`.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TilePresence {
     Resident(u32),
@@ -301,6 +302,12 @@ impl PerLayerTileAtlas {
         }
     }
 
+    #[cfg(test)]
+    pub const fn overview_pin_cap(&self) -> usize {
+        self.pinned_overview_cap
+    }
+
+    #[cfg(test)]
     pub const fn config(&self) -> AtlasConfig {
         self.config
     }
@@ -317,6 +324,7 @@ impl PerLayerTileAtlas {
         self.current_pages
     }
 
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -325,6 +333,7 @@ impl PerLayerTileAtlas {
         self.lookup.len()
     }
 
+    #[cfg(test)]
     pub fn empty_count(&self) -> usize {
         self.empty_tiles.len()
     }
@@ -337,6 +346,7 @@ impl PerLayerTileAtlas {
         self.config.next_page_count(self.current_pages)
     }
 
+    #[cfg(test)]
     pub fn can_grow(&self) -> bool {
         self.next_page_count().is_some()
     }
@@ -364,10 +374,6 @@ impl PerLayerTileAtlas {
         self.config.layout.slot_address(slot)
     }
 
-    pub fn atlas_uv(&self, slot: u32, local_uv: [f32; 4]) -> [f32; 4] {
-        self.config.layout.atlas_uv(slot, local_uv)
-    }
-
     pub fn slot_meta(&self, slot: u32) -> Option<LayerSlotMeta> {
         self.slots.get(slot as usize).and_then(|s| *s)
     }
@@ -387,6 +393,7 @@ impl PerLayerTileAtlas {
         }
     }
 
+    #[cfg(test)]
     pub fn presence(&self, layer_id: u8, tile: TileKey, dynamic: bool) -> TilePresence {
         let key = LayerTileSlotKey { layer_id, tile, dynamic };
         if let Some(&slot) = self.lookup.get(&key)
@@ -404,6 +411,7 @@ impl PerLayerTileAtlas {
         self.empty_tiles.get(&(layer_id, tile)).copied()
     }
 
+    #[cfg(test)]
     pub fn is_empty_at(&self, layer_id: u8, tile: TileKey, required_seq: u64) -> bool {
         self.empty_tiles.get(&(layer_id, tile)).is_some_and(|&seq| seq >= required_seq)
     }
@@ -421,18 +429,9 @@ impl PerLayerTileAtlas {
         self.empty_tiles.insert((layer_id, tile), validated_seq);
     }
 
+    #[cfg(test)]
     pub fn clear_empty(&mut self, layer_id: u8, tile: TileKey) {
         self.empty_tiles.remove(&(layer_id, tile));
-    }
-
-    /// Invalidate sparse empty tracking for a single `(layer_id, tile)` after an edit.
-    pub fn invalidate_layer_tile(&mut self, layer_id: u8, tile: TileKey) {
-        self.empty_tiles.remove(&(layer_id, tile));
-    }
-
-    /// Invalidate all sparse empty tracking entries belonging to `layer_id`.
-    pub fn invalidate_layer(&mut self, layer_id: u8) {
-        self.empty_tiles.retain(|&(lid, _), _| lid != layer_id);
     }
 
     pub fn remove_slot(&mut self, key: LayerTileSlotKey) -> Option<u32> {
@@ -443,6 +442,7 @@ impl PerLayerTileAtlas {
         Some(slot)
     }
 
+    #[cfg(test)]
     pub fn update_slot_origin(&mut self, slot: u32, origin: SlotOrigin, validated_seq: u64, kind: LayerSlotKind) {
         if let Some(Some(meta)) = self.slots.get_mut(slot as usize) {
             meta.origin = origin;
@@ -543,6 +543,7 @@ impl PerLayerTileAtlas {
         false
     }
 
+    #[cfg(test)]
     pub fn iter_slots(&self) -> impl Iterator<Item = (u32, LayerSlotMeta)> + '_ {
         self.slots.iter().enumerate().filter_map(|(idx, s)| s.map(|meta| (idx as u32, meta)))
     }

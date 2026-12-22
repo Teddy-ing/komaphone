@@ -3,11 +3,11 @@
 //!
 //! All WGSL is strictly WebGPU-clean (no `3.40282347e38` literals, no storage
 //! textures, non-filterable `textureLoad` for `Rgba16Float` / mip reads).
-// Phase A self-contained module; wired into `WorldGpu` in Phase B.
-#![allow(dead_code)]
+
+use std::sync::Arc;
 
 use eframe::{egui_wgpu::RenderState, wgpu};
-use photocraft_engine::scene::shared::{LAYER_COUNT, LayerBlendMode};
+use photocraft_engine::scene::shared::{LAYER_COUNT, LayerBlendMode, WorldState};
 use photocraft_engine::scene::spatial::TILE_PHYSICAL;
 
 use super::Result;
@@ -79,6 +79,25 @@ impl Default for LayerStackSpec {
 }
 
 impl LayerStackSpec {
+    /// Build a live layer-stack snapshot from `world`, local `hidden_layers`, and optional
+    /// un-committed UI drag/debounce overrides (`layer_opacity_drag` / `pending_layer_opacity` /
+    /// `pending_layer_order`) for 0 ms GPU live scrubbing and reordering.
+    pub fn from_world(world: &WorldState, hidden_layers: u8, opacity_override: Option<(u8, f32)>, order_override: Option<[u8; LAYER_COUNT]>) -> Self {
+        let order = order_override.unwrap_or(world.layer_order);
+        let mut layers = [LayerSpec::default(); LAYER_COUNT];
+        for (idx, slot) in layers.iter_mut().enumerate() {
+            let bit = 1u8.checked_shl(idx as u32).unwrap_or(0);
+            let visible = (hidden_layers & bit) == 0;
+            let wl = world.layers.get(idx);
+            let base_opacity = wl.map_or(1.0, |l| l.opacity);
+            let opacity = opacity_override.filter(|&(ol, _)| usize::from(ol) == idx).map_or(base_opacity, |(_, v)| v);
+            let blend_mode = wl.map_or(LayerBlendMode::Normal, |l| l.blend_mode);
+            let lock_alpha = wl.is_some_and(|l| l.lock_alpha);
+            *slot = LayerSpec { visible, opacity, blend_mode, lock_alpha };
+        }
+        Self { order, layers }
+    }
+
     /// Bitmask where bit `layer_id` is `1` when that layer is hidden or has zero opacity.
     pub fn hidden_mask(&self) -> u8 {
         let mut mask = 0u8;
@@ -90,6 +109,11 @@ impl LayerStackSpec {
             }
         }
         mask
+    }
+
+    /// Bitmask where bit `layer_id` is `1` when that layer is visible and has `opacity > 0`.
+    pub fn visible_mask(&self) -> u8 {
+        !self.hidden_mask()
     }
 
     /// Iterate visible layers in bottom-to-top stacking order without duplicating invalid IDs.
@@ -129,6 +153,56 @@ impl LayerOverlayInput<'_> {
     }
 }
 
+/// Owned premultiplied RGBA8 screen-space overlay produced by `LineDraft` / `ShapeDraft` preview
+/// caches and passed into `WorldGpu` or `CpuTilePresenter` without copying pixel data.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedLayerOverlay {
+    pub layer: u8,
+    /// Destination rectangle `[x0, y0, x1, y1]` in physical surface pixels.
+    pub screen_rect: [f32; 4],
+    pub pixel_w: u32,
+    pub pixel_h: u32,
+    /// Tightly packed `pixel_w * pixel_h * 4` premultiplied RGBA8 bytes.
+    pub premul_rgba: Arc<Vec<u8>>,
+    pub preserve_alpha: bool,
+}
+
+impl OwnedLayerOverlay {
+    pub fn as_input(&self) -> LayerOverlayInput<'_> {
+        LayerOverlayInput {
+            layer: self.layer,
+            screen_rect: self.screen_rect,
+            pixel_w: self.pixel_w,
+            pixel_h: self.pixel_h,
+            premul_rgba: self.premul_rgba.as_slice(),
+            preserve_alpha: self.preserve_alpha,
+        }
+    }
+}
+
+/// Map a shared-canvas [`LayerBlendMode`] (`0..=15`) to [`photocraft_color::BlendMode`].
+#[inline]
+pub(crate) const fn to_color_blend_mode(mode: LayerBlendMode) -> photocraft_color::BlendMode {
+    match mode {
+        LayerBlendMode::Normal => photocraft_color::BlendMode::Normal,
+        LayerBlendMode::Darken => photocraft_color::BlendMode::Darken,
+        LayerBlendMode::Multiply => photocraft_color::BlendMode::Multiply,
+        LayerBlendMode::ColorBurn => photocraft_color::BlendMode::ColorBurn,
+        LayerBlendMode::Lighten => photocraft_color::BlendMode::Lighten,
+        LayerBlendMode::Screen => photocraft_color::BlendMode::Screen,
+        LayerBlendMode::ColorDodge => photocraft_color::BlendMode::ColorDodge,
+        LayerBlendMode::Overlay => photocraft_color::BlendMode::Overlay,
+        LayerBlendMode::SoftLight => photocraft_color::BlendMode::SoftLight,
+        LayerBlendMode::HardLight => photocraft_color::BlendMode::HardLight,
+        LayerBlendMode::Difference => photocraft_color::BlendMode::Difference,
+        LayerBlendMode::Exclusion => photocraft_color::BlendMode::Exclusion,
+        LayerBlendMode::Hue => photocraft_color::BlendMode::Hue,
+        LayerBlendMode::Saturation => photocraft_color::BlendMode::Saturation,
+        LayerBlendMode::Color => photocraft_color::BlendMode::Color,
+        LayerBlendMode::Luminosity => photocraft_color::BlendMode::Luminosity,
+    }
+}
+
 /// Select `Rgba16Float` when supported for `RENDER_ATTACHMENT | TEXTURE_BINDING`, not on a
 /// conservative/Safe-GPU adapter, and `w * h <= 4_194_304`; otherwise `Rgba8Unorm`.
 pub(crate) fn choose_accum_format(adapter: &wgpu::Adapter, conservative: bool, size: [u32; 2]) -> wgpu::TextureFormat {
@@ -146,7 +220,7 @@ pub(crate) fn choose_accum_format(adapter: &wgpu::Adapter, conservative: bool, s
 
 /// Owned 2D GPU texture, view, and optional registered `egui::TextureId`.
 pub(crate) struct SurfaceSlot {
-    pub texture: wgpu::Texture,
+    pub _texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub egui_id: Option<egui::TextureId>,
 }
@@ -156,7 +230,6 @@ pub(crate) struct MipScratch {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub grid: u32,
-    pub side: u32,
     pub capacity: usize,
 }
 
@@ -196,7 +269,7 @@ impl MipScratch {
             });
         }
         queue.submit([encoder.finish()]);
-        Self { texture, view, grid, side, capacity: (grid * grid) as usize }
+        Self { texture, view, grid, capacity: (grid * grid) as usize }
     }
 
     #[inline]
@@ -287,13 +360,14 @@ impl CompositorTargets {
     }
 
     /// Presentable `Rgba8Unorm` texture (for readback/testing and copy operations).
+    #[cfg(test)]
     pub fn present_texture(&self, active_is_b: bool) -> Option<&wgpu::Texture> {
         if let Some(out) = self.output.as_ref() {
-            Some(&out.texture)
+            Some(&out._texture)
         } else if active_is_b {
-            self.accum_b.as_ref().map(|s| &s.texture)
+            self.accum_b.as_ref().map(|s| &s._texture)
         } else {
-            Some(&self.accum_a.texture)
+            Some(&self.accum_a._texture)
         }
     }
 
@@ -332,7 +406,7 @@ fn create_surface_slot(rs: &RenderState, size: [u32; 2], format: wgpu::TextureFo
     });
     let view = texture.create_view(&Default::default());
     let egui_id = if register_egui { Some(rs.renderer.write().register_native_texture(&rs.device, &view, wgpu::FilterMode::Nearest)) } else { None };
-    SurfaceSlot { texture, view, egui_id }
+    SurfaceSlot { _texture: texture, view, egui_id }
 }
 
 /// Source descriptor for one quadrant (`c00`, `c10`, `c01`, `c11`) of a dyadic mip dispatch.
@@ -627,10 +701,6 @@ impl CompositorPipelines {
             encode_output_pipeline,
             mip_dyadic_pipeline,
         }
-    }
-
-    pub const fn accum_format(&self) -> wgpu::TextureFormat {
-        self.accum_format
     }
 
     /// Rebuild format-dependent pipelines if the viewport accumulator format changed (e.g.

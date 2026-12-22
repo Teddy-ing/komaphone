@@ -5,8 +5,6 @@
 //! (`mip_depth <= 3`), non-authoritative `PartialMip` (queues CPU static backfill), surgical
 //! untouched-sibling preservation, `O(depth)` upward propagation across resident ancestors, and
 //! a hard per-frame cap (`MAX_MIP_SYNTH_PER_FRAME = 32`).
-// Phase A self-contained module; wired into `WorldGpu` in Phase B.
-#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 

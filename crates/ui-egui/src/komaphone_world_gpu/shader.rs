@@ -1,9 +1,21 @@
-use super::geometry::{ALIGNED_ROW_BYTES, STAGING_TILE_BYTES, TileAtlas, TileQuadBatch, pad_tile_rows};
-use super::{FORMAT, OutputSurface, PendingUpload, Result, Stats, Targets, WorldGpu};
+//! `WorldGpu` initialization, lazy paged-atlas growth, staging-ring tile uploads,
+//! and multi-layer 16-mode GPU compositing pass orchestration.
+
 use eframe::{egui_wgpu::RenderState, wgpu};
-use photocraft_engine::scene::spatial::TILE_PHYSICAL;
+use photocraft_engine::scene::shared::LAYER_COUNT;
 use photocraft_engine::world_tiles::TileBudget;
 use std::collections::{BTreeMap, BTreeSet};
+
+use super::atlas::{
+    AllocOutcome, AtlasConfig, AtlasTileUpload, PerLayerTileAtlas, SlotAllocRequest, grow_tile_atlas_texture, initialize_tile_atlas_texture,
+    write_tile_to_atlas,
+};
+use super::compositor_shader::{
+    CompositorPipelines, CompositorTargets, LayerBlendPassParams, LayerOverlayInput, LayerStackSpec, MipDyadicDispatch, OverlayPassParams, TilePassParams,
+    choose_accum_format,
+};
+use super::geometry::{STAGING_TILE_BYTES, TileQuadBatch};
+use super::{PendingUpload, Result, Stats, WorldGpu};
 
 impl WorldGpu {
     pub fn new(rs: &RenderState, health: photocraft_gpu::DeviceHealth) -> Result<Self> {
@@ -13,95 +25,24 @@ impl WorldGpu {
         Self::new_with_budget(rs, health, budget)
     }
 
-    pub fn new_with_budget(rs: &RenderState, health: photocraft_gpu::DeviceHealth, mut budget: TileBudget) -> Result<Self> {
+    pub fn new_with_budget(rs: &RenderState, health: photocraft_gpu::DeviceHealth, budget: TileBudget) -> Result<Self> {
         if let Some(fault) = health.fault() {
             return Err(fault.to_string());
         }
-        let max_layers = rs.device.limits().max_texture_array_layers;
-        if budget.gpu_layers > max_layers {
-            budget = TileBudget::conservative();
-            budget.gpu_layers = budget.gpu_layers.min(max_layers).max(16);
-        }
+        let info = rs.adapter.get_info();
+        let limits = rs.device.limits();
+        let conservative = info.device_type == wgpu::DeviceType::Cpu || limits.max_texture_array_layers < 256 || budget.gpu_layers <= 256;
+        let mut atlas_cfg = AtlasConfig::for_limits(conservative, limits.max_texture_dimension_2d, limits.max_texture_array_layers);
+        atlas_cfg.reserved_fallback_slots = budget.reserved_fallback_slots.min(atlas_cfg.reserved_fallback_slots);
+        atlas_cfg.reserved_dynamic_slots = budget.reserved_dynamic_slots.min(atlas_cfg.reserved_dynamic_slots);
+
         let device = &rs.device;
-        let tile_array = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("world tile array"),
-            size: wgpu::Extent3d { width: TILE_PHYSICAL, height: TILE_PHYSICAL, depth_or_array_layers: budget.gpu_layers },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let array_view = tile_array.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("world tile linear"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world tile array layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let tile_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world tile array bind"),
-            layout: &bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&array_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world tile array shader"),
-            source: wgpu::ShaderSource::Wgsl(TILE_SHADER.into()),
-        });
-        let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world tile array pipeline layout"),
-            bind_group_layouts: &[Some(&bind_layout)],
-            immediate_size: 0,
-        });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32];
-        let vbufs = [Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })];
-        let tile_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world tile array pipeline"),
-            layout: Some(&pipe_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &vbufs, compilation_options: Default::default() },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let queue = &rs.queue;
+        let (tile_array, array_view) = initialize_tile_atlas_texture(device, queue, atlas_cfg.layout, atlas_cfg.initial_pages, "world layer tile atlas");
+        let initial_accum_fmt = choose_accum_format(&rs.adapter, conservative, [1024, 1024]);
+        let pipelines = CompositorPipelines::new(device, initial_accum_fmt);
+        let tile_bind = pipelines.create_tile_array_bind_group(device, &array_view);
+        let tile_load_bind = pipelines.create_tile_array_load_bind_group(device, &array_view);
 
         let staging_slots = (budget.staging_ring_bytes as usize / STAGING_TILE_BYTES).max(4);
         let staging_bytes = (staging_slots * STAGING_TILE_BYTES) as u64;
@@ -119,168 +60,304 @@ impl WorldGpu {
             rs: rs.clone(),
             health,
             budget,
+            conservative,
             tile_array,
             tile_bind,
-            tile_pipeline,
+            tile_load_bind,
+            pipelines,
             staging_ring,
             staging_slots,
             pad_scratch: vec![0u8; STAGING_TILE_BYTES],
-            atlas: TileAtlas::new(budget),
-            quads: TileQuadBatch::default(),
+            atlas: PerLayerTileAtlas::new(atlas_cfg, 0),
+            layer_quads: std::array::from_fn(|_| TileQuadBatch::default()),
             targets: None,
+            last_active_is_b: false,
             last_scope_gen: 0,
-            last_layers_vis_gen: 0,
             last_lod: None,
             last_zoom_sample: None,
             rapid_zoom_prefetch_frames: 0,
             last_presented_view: None,
             held_review_frames: 0,
-            last_edit_seq: 0,
+            last_layer_edit_seqs: [0; LAYER_COUNT],
             last_world_rev: 0,
             last_visible_objects: 0,
             last_total_objects: 0,
-            stationary_vis_view: None,
             live_blend_handoff: BTreeMap::new(),
             pinned_overview_tiles: BTreeSet::new(),
             frame_counter: 0,
+            mip_syntheses_total: 0,
             stats: Stats::default(),
         })
     }
-    pub(super) fn ensure_output(&mut self, size: [u32; 2]) -> Result<egui::TextureId> {
-        if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            if let Some(old) = self.targets.take() {
-                self.rs.renderer.write().free_texture(&old.id);
+
+    /// Allocate or reuse an atlas slot, triggering lazy GPU page growth (`4->8->12` desktop /
+    /// `2->4` conservative) via `copy_texture_to_texture` + one-time transparent clear when
+    /// current pages fill before `max_pages`.
+    pub(super) fn allocate_slot(&mut self, req: SlotAllocRequest) -> Result<Option<u32>> {
+        match self.atlas.allocate(req, true) {
+            AllocOutcome::Ready(slot) => Ok(Some(slot)),
+            AllocOutcome::NeedsGrow { target_pages } => {
+                let old_pages = self.atlas.current_pages();
+                let (new_tex, new_view) =
+                    grow_tile_atlas_texture(&self.rs.device, &self.rs.queue, &self.tile_array, self.atlas.layout(), old_pages, target_pages)?;
+                self.tile_array = new_tex;
+                self.tile_bind = self.pipelines.create_tile_array_bind_group(&self.rs.device, &new_view);
+                self.tile_load_bind = self.pipelines.create_tile_array_load_bind_group(&self.rs.device, &new_view);
+                self.atlas.commit_growth(target_pages)?;
+                match self.atlas.allocate(req, false) {
+                    AllocOutcome::Ready(slot) => Ok(Some(slot)),
+                    AllocOutcome::NeedsGrow { .. } | AllocOutcome::Full => Ok(None),
+                }
             }
-            let texture = self.rs.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("world tile output"),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&Default::default());
-            let id = self.rs.renderer.write().register_native_texture(&self.rs.device, &view, wgpu::FilterMode::Nearest);
-            self.targets = Some(Targets { size, output: OutputSurface { _texture: texture, view }, id });
+            AllocOutcome::Full => Ok(None),
+        }
+    }
+
+    pub(super) fn ensure_targets(&mut self, size: [u32; 2]) -> Result<()> {
+        let resized = match self.targets.as_mut() {
+            Some(targets) => targets.ensure_viewport(&self.rs, size, self.conservative)?,
+            None => {
+                self.targets = Some(CompositorTargets::new(&self.rs, size, self.conservative)?);
+                true
+            }
+        };
+        if resized {
             self.last_presented_view = None;
             self.held_review_frames = 0;
+            self.last_active_is_b = false;
         }
-        self.targets.as_ref().map(|t| t.id).ok_or_else(|| "Missing GPU world output surface".into())
+        if let Some(targets) = self.targets.as_ref() {
+            self.pipelines.ensure_accum_format(&self.rs.device, targets.accum_format);
+        }
+        Ok(())
     }
 
     pub(super) fn upload_pending_tiles(&mut self, uploads: &[PendingUpload]) -> Result<()> {
-        // Upload in staging-ring chunks so even a blocking multi-tile upload never allocates unbounded staging memory.
+        if uploads.is_empty() {
+            return Ok(());
+        }
+        let layout = self.atlas.layout();
         for chunk in uploads.chunks(self.staging_slots.max(1)) {
-            let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world tile upload") });
+            let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world layer tile upload") });
             for (slot_idx, item) in chunk.iter().enumerate() {
-                pad_tile_rows(&item.rgba8, &mut self.pad_scratch)?;
                 let offset = (slot_idx * STAGING_TILE_BYTES) as u64;
-                self.rs.queue.write_buffer(&self.staging_ring, offset, &self.pad_scratch);
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.staging_ring,
-                        layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(ALIGNED_ROW_BYTES), rows_per_image: Some(TILE_PHYSICAL) },
+                write_tile_to_atlas(
+                    &mut encoder,
+                    &self.rs.queue,
+                    AtlasTileUpload {
+                        staging_ring: &self.staging_ring,
+                        staging_offset: offset,
+                        pad_scratch: &mut self.pad_scratch,
+                        tile_rgba8: &item.rgba8,
+                        atlas_texture: &self.tile_array,
+                        addr: layout.slot_address(item.slot),
                     },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.tile_array,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z: item.layer },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d { width: TILE_PHYSICAL, height: TILE_PHYSICAL, depth_or_array_layers: 1 },
-                );
+                )?;
             }
             self.rs.queue.submit([encoder.finish()]);
         }
         Ok(())
     }
 
-    pub(super) fn render_quads(&mut self, size: [u32; 2]) -> Result<egui::TextureId> {
-        let id = self.ensure_output(size)?;
-        let targets = self.targets.as_ref().ok_or("Missing GPU output target")?;
-        let index_count = self.quads.index_count();
-        let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world tile quad pass") });
-        if index_count == 0 {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.output.view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        } else {
-            let vbuf = upload_buffer(&self.rs.device, "world tile verts", &self.quads.vertices, wgpu::BufferUsages::VERTEX)?;
-            let ibuf = upload_buffer(&self.rs.device, "world tile indices", &self.quads.indices, wgpu::BufferUsages::INDEX)?;
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world tile quad draw"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.output.view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.tile_pipeline);
-            pass.set_bind_group(0, &self.tile_bind, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..index_count, 0, 0..1);
+    /// Execute any queued `TRL-09-A` dyadic mip dispatches and then composite all visible layers
+    /// bottom-to-top over opaque white paper in a single command encoder submission.
+    pub(super) fn render_layer_stack(
+        &mut self,
+        size: [u32; 2],
+        stack: &LayerStackSpec,
+        layer_has_overlap: &[bool; LAYER_COUNT],
+        overlay: Option<LayerOverlayInput<'_>>,
+        mip_dispatches: &[MipDyadicDispatch],
+    ) -> Result<(egui::TextureId, usize)> {
+        self.ensure_targets(size)?;
+
+        // Check upfront whether any visible layer needs isolated `layer_scratch` + ping-pong `accum_b`.
+        let mut any_needs_blend_surfaces = false;
+        for (layer_id, spec) in stack.visible_layers_bottom_to_top() {
+            let idx = usize::from(layer_id);
+            let has_quads = self.layer_quads.get(idx).is_some_and(|q| !q.is_empty());
+            let layer_ov = overlay.filter(|o| o.layer == layer_id);
+            if !has_quads && layer_ov.is_none() {
+                continue;
+            }
+            let op = spec.clamped_opacity();
+            let has_overlap = layer_has_overlap.get(idx).copied().unwrap_or(false);
+            if !spec.blend_mode.is_normal() || has_overlap || layer_ov.is_some_and(|ov| ov.effective_preserve_alpha(spec) || op < 1.0 - 1e-6) {
+                any_needs_blend_surfaces = true;
+                break;
+            }
         }
+        {
+            let targets = self.targets.as_mut().ok_or("Missing GPU compositor targets")?;
+            if any_needs_blend_surfaces {
+                targets.ensure_blend_surfaces(&self.rs);
+            }
+            if !mip_dispatches.is_empty() {
+                let _ = targets.ensure_mip_scratch(&self.rs.device, &self.rs.queue, self.conservative);
+            }
+        }
+
+        let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
+        let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world layer composite pass") });
+
+        // 1. Run TRL-09-A dyadic mip synthesis into `mip_scratch` -> copy to `tile_array`.
+        if !mip_dispatches.is_empty()
+            && let Some(mip_scratch) = targets.mip_scratch.as_ref()
+        {
+            self.pipelines.encode_mip_dyadic_batch(&self.rs.device, &mut encoder, &self.tile_load_bind, mip_scratch, &self.tile_array, mip_dispatches)?;
+        }
+
+        // 2. Composite visible layers bottom-to-top onto opaque white paper.
+        let mut cleared_accum_a = false;
+        let mut active_is_b = false;
+        let mut layer_passes = 0usize;
+
+        for (layer_id, spec) in stack.visible_layers_bottom_to_top() {
+            let idx = usize::from(layer_id);
+            let Some(quads) = self.layer_quads.get(idx) else {
+                continue;
+            };
+            let layer_ov = overlay.filter(|o| o.layer == layer_id);
+            if quads.is_empty() && layer_ov.is_none() {
+                continue;
+            }
+            let op = spec.clamped_opacity();
+            let has_overlap = layer_has_overlap.get(idx).copied().unwrap_or(false);
+            let needs_scratch = !spec.blend_mode.is_normal() || has_overlap || layer_ov.is_some_and(|ov| ov.effective_preserve_alpha(spec) || op < 1.0 - 1e-6);
+
+            if !needs_scratch {
+                let target_view = if active_is_b { &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view } else { &targets.accum_a.view };
+                let clear_color = if !cleared_accum_a {
+                    cleared_accum_a = true;
+                    Some(wgpu::Color::WHITE)
+                } else {
+                    None
+                };
+                if !quads.is_empty() || clear_color.is_some() {
+                    self.pipelines.encode_tile_pass(
+                        &self.rs.device,
+                        &mut encoder,
+                        TilePassParams {
+                            tile_bind: &self.tile_bind,
+                            target_view,
+                            clear_color,
+                            vertices: &quads.vertices,
+                            indices: &quads.indices,
+                            index_count: quads.index_count(),
+                            opacity: op,
+                            replace: false,
+                        },
+                    )?;
+                    if !quads.is_empty() {
+                        layer_passes += 1;
+                    }
+                }
+                if let Some(ov) = layer_ov {
+                    self.pipelines.encode_overlay_pass(
+                        &self.rs.device,
+                        &self.rs.queue,
+                        &mut encoder,
+                        OverlayPassParams { target_view, overlay: &ov, surface_size: size, opacity: 1.0, preserve_alpha: false },
+                    )?;
+                    layer_passes += 1;
+                }
+            } else {
+                if !cleared_accum_a {
+                    cleared_accum_a = true;
+                    self.pipelines.encode_tile_pass(
+                        &self.rs.device,
+                        &mut encoder,
+                        TilePassParams {
+                            tile_bind: &self.tile_bind,
+                            target_view: &targets.accum_a.view,
+                            clear_color: Some(wgpu::Color::WHITE),
+                            vertices: &[],
+                            indices: &[],
+                            index_count: 0,
+                            opacity: 1.0,
+                            replace: false,
+                        },
+                    )?;
+                }
+                let scratch_view = &targets.layer_scratch.as_ref().ok_or("Missing GPU layer_scratch target")?.view;
+                let accum_b_view = &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view;
+                self.pipelines.encode_tile_pass(
+                    &self.rs.device,
+                    &mut encoder,
+                    TilePassParams {
+                        tile_bind: &self.tile_bind,
+                        target_view: scratch_view,
+                        clear_color: Some(wgpu::Color::TRANSPARENT),
+                        vertices: &quads.vertices,
+                        indices: &quads.indices,
+                        index_count: quads.index_count(),
+                        opacity: 1.0,
+                        replace: true,
+                    },
+                )?;
+                if let Some(ov) = layer_ov {
+                    self.pipelines.encode_overlay_pass(
+                        &self.rs.device,
+                        &self.rs.queue,
+                        &mut encoder,
+                        OverlayPassParams {
+                            target_view: scratch_view,
+                            overlay: &ov,
+                            surface_size: size,
+                            opacity: 1.0,
+                            preserve_alpha: ov.effective_preserve_alpha(spec),
+                        },
+                    )?;
+                }
+                let (src_view, dst_view) = if active_is_b { (accum_b_view, &targets.accum_a.view) } else { (&targets.accum_a.view, accum_b_view) };
+                self.pipelines.encode_layer_blend_pass(
+                    &self.rs.device,
+                    &mut encoder,
+                    LayerBlendPassParams {
+                        accum_src_view: src_view,
+                        layer_scratch_view: scratch_view,
+                        accum_dst_view: dst_view,
+                        mode: spec.blend_mode,
+                        opacity: op,
+                    },
+                )?;
+                active_is_b = !active_is_b;
+                layer_passes += 1;
+            }
+        }
+
+        if !cleared_accum_a {
+            self.pipelines.encode_tile_pass(
+                &self.rs.device,
+                &mut encoder,
+                TilePassParams {
+                    tile_bind: &self.tile_bind,
+                    target_view: &targets.accum_a.view,
+                    clear_color: Some(wgpu::Color::WHITE),
+                    vertices: &[],
+                    indices: &[],
+                    index_count: 0,
+                    opacity: 1.0,
+                    replace: false,
+                },
+            )?;
+        }
+
+        if let Some(out) = targets.output.as_ref() {
+            let final_accum = if active_is_b { &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view } else { &targets.accum_a.view };
+            self.pipelines.encode_output_pass(&self.rs.device, &mut encoder, final_accum, &out.view);
+        }
+
         self.rs.queue.submit([encoder.finish()]);
-        Ok(id)
+        self.last_active_is_b = active_is_b;
+        let id = targets.present_texture_id(active_is_b).ok_or("Missing GPU present texture ID")?;
+        Ok((id, layer_passes))
     }
 
     #[cfg(test)]
-    pub(super) fn submit_uploads_and_quads(&mut self, size: [u32; 2], uploads: &[PendingUpload]) -> Result<egui::TextureId> {
-        self.upload_pending_tiles(uploads)?;
-        self.render_quads(size)
+    pub(super) fn present_surface(&self) -> Option<([u32; 2], &wgpu::Texture)> {
+        let targets = self.targets.as_ref()?;
+        let tex = targets.present_texture(self.last_active_is_b)?;
+        Some((targets.size, tex))
     }
 }
-
-fn upload_buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer> {
-    let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
-    let copied = match buffer.slice(..).get_mapped_range_mut() {
-        Ok(mut view) if view.len() >= bytes.len() => {
-            view.slice(..bytes.len()).copy_from_slice(bytes);
-            Ok(())
-        }
-        _ => Err("Shared canvas GPU buffer upload failed; retained drawing was not changed".to_string()),
-    };
-    buffer.unmap();
-    copied?;
-    Ok(buffer)
-}
-
-const TILE_SHADER: &str = r#"
-struct VOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) layer: u32,
-};
-
-@vertex
-fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) layer: u32) -> VOut {
-    return VOut(vec4<f32>(pos, 0.0, 1.0), uv, layer);
-}
-
-@group(0) @binding(0) var tiles: texture_2d_array<f32>;
-@group(0) @binding(1) var tile_sampler: sampler;
-
-@fragment
-fn fs(v: VOut) -> @location(0) vec4<f32> {
-    return textureSample(tiles, tile_sampler, v.uv, i32(v.layer));
-}
-"#;

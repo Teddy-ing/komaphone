@@ -39,6 +39,8 @@ const SHAPE_MITER_LIMIT: f32 = 4.0;
 /// Height / base ratio of an exact equilateral triangle (`sqrt(3) / 2`).
 const EQUILATERAL_HEIGHT_RATIO: f64 = 0.866_025_403_784_438_6;
 const PREVIEW_CACHE_ID: &str = "world-shape-drag-render";
+#[cfg(not(target_arch = "wasm32"))]
+const GPU_OVERLAY_CACHE_ID: &str = "world-shape-drag-gpu-overlay";
 const READOUT_AREA_ID: &str = "world-shape-drag-readout";
 
 /// Which geometric primitive a Shared Canvas shape tool draws.
@@ -482,11 +484,115 @@ struct PreviewCache {
     texture: TextureHandle,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, PartialEq, Eq)]
+struct GpuOverlayKey {
+    rect: [u64; 4],
+    stroke_width: u64,
+    corner_radius: u64,
+    view: [u32; 2],
+    surface: [u32; 2],
+    color: [u32; 4],
+    options: [u32; 5],
+    layer: u8,
+    preserve_alpha: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct GpuOverlayCache {
+    key: GpuOverlayKey,
+    overlay: crate::komaphone_world_gpu::OwnedLayerOverlay,
+}
+
+/// Rasterize an active `ShapeDraft` into a premultiplied RGBA8 buffer positioned in physical
+/// canvas surface pixels so `WorldGpu` / `CpuTilePresenter` composite it at `draft.layer`'s
+/// exact z-index with live blend mode, layer opacity, and `preserve_alpha` / `lock_alpha`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn raster_overlay_for_gpu(
+    draft: &ShapeDraft,
+    ctx: &Context,
+    view: &Viewport,
+    surface_size: [u32; 2],
+) -> Option<crate::komaphone_world_gpu::OwnedLayerOverlay> {
+    if view.width == 0 || view.height == 0 || surface_size[0] == 0 || surface_size[1] == 0 {
+        return None;
+    }
+    let sr = draft.effective_rect_screen()?;
+    let corner_radius = draft.effective_corner_radius_screen();
+    let key = GpuOverlayKey {
+        rect: sr.map(f64::to_bits),
+        stroke_width: draft.screen_width.to_bits(),
+        corner_radius: corner_radius.to_bits(),
+        view: [view.width, view.height],
+        surface: surface_size,
+        color: draft.color.rgba.map(f32::to_bits),
+        options: draft.options.cache_bits(draft.kind),
+        layer: draft.layer,
+        preserve_alpha: draft.preserve_alpha,
+    };
+    let cache_id = Id::unique(GPU_OVERLAY_CACHE_ID);
+    if let Some(hit) = ctx.data(|d| d.get_temp::<GpuOverlayCache>(cache_id)).filter(|c| c.key == key) {
+        return Some(hit.overlay);
+    }
+    let sx = f64::from(surface_size[0]) / f64::from(view.width.max(1));
+    let sy = f64::from(surface_size[1]) / f64::from(view.height.max(1));
+    let max_logical = f64::from(view.width.max(view.height).max(1));
+    let scale = (MAX_PREVIEW_SIDE / max_logical).min(sx.max(sy).max(1.0));
+    let cw = (f64::from(view.width) * scale).ceil().clamp(1.0, MAX_PREVIEW_SIDE) as u32;
+    let ch = (f64::from(view.height) * scale).ceil().clamp(1.0, MAX_PREVIEW_SIDE) as u32;
+    let local_rect = [sr[0] * scale, sr[1] * scale, sr[2] * scale, sr[3] * scale];
+    let (bounds, mask) = rasterize_shape_mask(
+        draft.kind,
+        local_rect,
+        draft.screen_width * scale,
+        corner_radius * scale,
+        draft.options,
+        GeomRect::from_size(GeomSize::new(cw, ch)),
+    )?;
+    let r_f = draft.color.rgba[0].clamp(0.0, 1.0);
+    let g_f = draft.color.rgba[1].clamp(0.0, 1.0);
+    let b_f = draft.color.rgba[2].clamp(0.0, 1.0);
+    let opacity = draft.color.rgba[3].clamp(0.0, 1.0);
+    let mut premul = Vec::with_capacity(mask.len().saturating_mul(4));
+    for m in mask {
+        let a_u8 = (f32::from(m) * opacity).round().clamp(0.0, 255.0) as u8;
+        let a_f = f32::from(a_u8);
+        let r_u8 = (r_f * a_f).round().clamp(0.0, a_f) as u8;
+        let g_u8 = (g_f * a_f).round().clamp(0.0, a_f) as u8;
+        let b_u8 = (b_f * a_f).round().clamp(0.0, a_f) as u8;
+        premul.extend_from_slice(&[r_u8, g_u8, b_u8, a_u8]);
+    }
+    let screen_rect = [
+        (f64::from(bounds.x0) / scale * sx) as f32,
+        (f64::from(bounds.y0) / scale * sy) as f32,
+        (f64::from(bounds.x1) / scale * sx) as f32,
+        (f64::from(bounds.y1) / scale * sy) as f32,
+    ];
+    let overlay = crate::komaphone_world_gpu::OwnedLayerOverlay {
+        layer: draft.layer,
+        screen_rect,
+        pixel_w: bounds.width(),
+        pixel_h: bounds.height(),
+        premul_rgba: std::sync::Arc::new(premul),
+        preserve_alpha: draft.preserve_alpha,
+    };
+    ctx.data_mut(|d| d.insert_temp(cache_id, GpuOverlayCache { key, overlay: overlay.clone() }));
+    Some(overlay)
+}
+
 /// Drop the cached preview texture once no geometric shape drag is active.
 pub(crate) fn clear_preview_cache(ctx: &Context) {
     let id = Id::unique(PREVIEW_CACHE_ID);
     if ctx.data(|d| d.get_temp::<PreviewCache>(id).is_some()) {
         ctx.data_mut(|d| d.remove::<PreviewCache>(id));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let gpu_id = Id::unique(GPU_OVERLAY_CACHE_ID);
+        if ctx.data(|d| d.get_temp::<GpuOverlayCache>(gpu_id).is_some()) {
+            ctx.data_mut(|d| d.remove::<GpuOverlayCache>(gpu_id));
+        }
     }
 }
 
@@ -510,7 +616,9 @@ fn faint_outline_points(kind: WorldShapeKind, rect: Rect) -> Vec<Pos2> {
 }
 
 /// Paint the WYSIWYG live preview of an active geometric shape drag over the canvas viewport.
-pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rect: Rect) {
+/// When `skip_raster` is `true`, the raster shape pixels were already composited inside the canvas
+/// at `draft.layer`'s exact z-index, so only faint guides, anchor dots, and tooltip draw here.
+pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rect: Rect, skip_raster: bool) {
     let Some(draft) = app.ui.world.shape_draft.as_deref() else {
         clear_preview_cache(ui.ctx());
         return;
@@ -529,54 +637,56 @@ pub(crate) fn paint_preview(app: &PhotocraftApp, ui: &Ui, painter: &Painter, rec
     let corner_radius = draft.effective_corner_radius_screen();
 
     if let Some(sr) = shape_rect {
-        let clip = rect.intersect(painter.clip_rect());
-        if clip.is_positive() {
-            let key = PreviewKey {
-                rect: sr.map(f64::to_bits),
-                stroke_width: draft.screen_width.to_bits(),
-                corner_radius: corner_radius.to_bits(),
-                clip: [clip.min.x.to_bits(), clip.min.y.to_bits(), clip.max.x.to_bits(), clip.max.y.to_bits()],
-                color: draft.color.rgba.map(f32::to_bits),
-                options: draft.options.cache_bits(draft.kind),
-            };
-            let cache_id = Id::unique(PREVIEW_CACHE_ID);
-            let cached = ui.ctx().data(|d| d.get_temp::<PreviewCache>(cache_id)).filter(|c| c.key == key);
-            let entry = cached.or_else(|| {
-                let scale = (MAX_PREVIEW_SIDE / f64::from(clip.width().max(clip.height()).max(1.0))).min(1.0);
-                let cw = (f64::from(clip.width()) * scale).ceil().clamp(1.0, MAX_PREVIEW_SIDE) as u32;
-                let ch = (f64::from(clip.height()) * scale).ceil().clamp(1.0, MAX_PREVIEW_SIDE) as u32;
-                let ox = f64::from(clip.left() - rect.left());
-                let oy = f64::from(clip.top() - rect.top());
-                let local_rect = [(sr[0] - ox) * scale, (sr[1] - oy) * scale, sr[2] * scale, sr[3] * scale];
-                let (bounds, mask) = rasterize_shape_mask(
-                    draft.kind,
-                    local_rect,
-                    draft.screen_width * scale,
-                    corner_radius * scale,
-                    draft.options,
-                    GeomRect::from_size(GeomSize::new(cw, ch)),
-                )?;
-                let ch_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let r = ch_u8(draft.color.rgba[0]);
-                let g = ch_u8(draft.color.rgba[1]);
-                let b = ch_u8(draft.color.rgba[2]);
-                let opacity = draft.color.rgba[3].clamp(0.0, 1.0);
-                let mut rgba = Vec::with_capacity(mask.len().saturating_mul(4));
-                for m in mask {
-                    let alpha = (f32::from(m) * opacity).round().clamp(0.0, 255.0) as u8;
-                    rgba.extend_from_slice(&[r, g, b, alpha]);
+        if !skip_raster {
+            let clip = rect.intersect(painter.clip_rect());
+            if clip.is_positive() {
+                let key = PreviewKey {
+                    rect: sr.map(f64::to_bits),
+                    stroke_width: draft.screen_width.to_bits(),
+                    corner_radius: corner_radius.to_bits(),
+                    clip: [clip.min.x.to_bits(), clip.min.y.to_bits(), clip.max.x.to_bits(), clip.max.y.to_bits()],
+                    color: draft.color.rgba.map(f32::to_bits),
+                    options: draft.options.cache_bits(draft.kind),
+                };
+                let cache_id = Id::unique(PREVIEW_CACHE_ID);
+                let cached = ui.ctx().data(|d| d.get_temp::<PreviewCache>(cache_id)).filter(|c| c.key == key);
+                let entry = cached.or_else(|| {
+                    let scale = (MAX_PREVIEW_SIDE / f64::from(clip.width().max(clip.height()).max(1.0))).min(1.0);
+                    let cw = (f64::from(clip.width()) * scale).ceil().clamp(1.0, MAX_PREVIEW_SIDE) as u32;
+                    let ch = (f64::from(clip.height()) * scale).ceil().clamp(1.0, MAX_PREVIEW_SIDE) as u32;
+                    let ox = f64::from(clip.left() - rect.left());
+                    let oy = f64::from(clip.top() - rect.top());
+                    let local_rect = [(sr[0] - ox) * scale, (sr[1] - oy) * scale, sr[2] * scale, sr[3] * scale];
+                    let (bounds, mask) = rasterize_shape_mask(
+                        draft.kind,
+                        local_rect,
+                        draft.screen_width * scale,
+                        corner_radius * scale,
+                        draft.options,
+                        GeomRect::from_size(GeomSize::new(cw, ch)),
+                    )?;
+                    let ch_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let r = ch_u8(draft.color.rgba[0]);
+                    let g = ch_u8(draft.color.rgba[1]);
+                    let b = ch_u8(draft.color.rgba[2]);
+                    let opacity = draft.color.rgba[3].clamp(0.0, 1.0);
+                    let mut rgba = Vec::with_capacity(mask.len().saturating_mul(4));
+                    for m in mask {
+                        let alpha = (f32::from(m) * opacity).round().clamp(0.0, 255.0) as u8;
+                        rgba.extend_from_slice(&[r, g, b, alpha]);
+                    }
+                    let texture = ui.ctx().load_texture(
+                        "world-shape-drag",
+                        ColorImage::from_rgba_unmultiplied([bounds.width() as usize, bounds.height() as usize], &rgba),
+                        TextureOptions::LINEAR,
+                    );
+                    let to_screen = |x: i32, y: i32| clip.min + vec2((f64::from(x) / scale) as f32, (f64::from(y) / scale) as f32);
+                    Some(PreviewCache { key, image_rect: Rect::from_min_max(to_screen(bounds.x0, bounds.y0), to_screen(bounds.x1, bounds.y1)), texture })
+                });
+                if let Some(cache) = entry {
+                    painter.image(cache.texture.id(), cache.image_rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
                 }
-                let texture = ui.ctx().load_texture(
-                    "world-shape-drag",
-                    ColorImage::from_rgba_unmultiplied([bounds.width() as usize, bounds.height() as usize], &rgba),
-                    TextureOptions::LINEAR,
-                );
-                let to_screen = |x: i32, y: i32| clip.min + vec2((f64::from(x) / scale) as f32, (f64::from(y) / scale) as f32);
-                Some(PreviewCache { key, image_rect: Rect::from_min_max(to_screen(bounds.x0, bounds.y0), to_screen(bounds.x1, bounds.y1)), texture })
-            });
-            if let Some(cache) = entry {
-                painter.image(cache.texture.id(), cache.image_rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
             }
         }
         if draft.color.rgba[3] < 0.15 {
