@@ -1412,3 +1412,67 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
         "sparse LOD 94 view must still keep unvisited LOD 97 root overview pin active"
     );
 }
+
+#[test]
+fn is_layer_tile_empty_fast_cache_and_overview_layers_cache_invalidation() {
+    let mut world = WorldState::new(cid(), owner(0), "FastEmptyAndOverviewCache".into()).unwrap();
+    let s0 = make_brush_stroke_on_layer(701, 0, 0, 0, vec![[20.0, 20.0], [80.0, 20.0]], [1.0, 0.0, 0.0, 1.0]);
+    let s0_id = s0.id;
+    let s1 = make_brush_stroke_on_layer(702, 0, 1, 0, vec![[30.0, 30.0], [90.0, 30.0]], [0.0, 0.8, 0.2, 1.0]);
+    append_stroke(&mut world, 0, s0);
+    append_stroke(&mut world, 0, s1);
+
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://cache-test.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
+
+    let t00 = TileKey::new(94, 0, 0).unwrap();
+    let t_far = TileKey::new(94, 8, 8).unwrap();
+    let k0_hit = LayerTileKey::new(t00, 0);
+    let k0_empty = LayerTileKey::new(t_far, 0);
+
+    // Bake populated and empty tiles into `cpu_cache`.
+    let pop = mgr.render_static_layer_tile_blocking(k0_hit, 0, &mut |_| Ok(None)).unwrap();
+    assert!(pop.rgba8.is_some() && pop.rendered_objects > 0);
+    let emp = mgr.render_static_layer_tile_blocking(k0_empty, 0, &mut |_| Ok(None)).unwrap();
+    assert!(emp.rgba8.is_none());
+    assert!(!mgr.is_layer_tile_empty(k0_hit));
+    assert!(mgr.is_layer_tile_empty(k0_empty));
+
+    // Populate overview tiles and verify `overview_tiles_for_layers_cached` matches & invalidates on mask/edit changes.
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0b0011,
+        visible_tiles: &[t00],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let ov_both = mgr.overview_tiles_for_layers_cached(0b0011);
+    assert_eq!(ov_both, mgr.overview_tiles_for_layers(0b0011));
+    assert!(ov_both.iter().any(|k| k.layer == 0) && ov_both.iter().any(|k| k.layer == 1));
+    let ov_l1_only = mgr.overview_tiles_for_layers_cached(0b0010);
+    assert_eq!(ov_l1_only, mgr.overview_tiles_for_layers(0b0010));
+    assert!(ov_l1_only.iter().all(|k| k.layer == 1));
+
+    // Undoing the sole stroke on Layer 0 invalidates `cpu_cache` and overview cache immediately!
+    let op_undo = append_edit(&mut world, 0, Edit::SetStrokeVisible { stroke: s0_id, visible: false });
+    let delta_undo = idx.apply_accepted(&op_undo).unwrap();
+    mgr.update_scene(Arc::new(idx.clone()), &delta_undo);
+    assert!(mgr.is_layer_tile_empty(k0_hit), "erased/undone tile must immediately report empty despite stale cpu_cache pixels");
+    let ov_after_undo = mgr.overview_tiles_for_layers_cached(0b0011);
+    assert!(ov_after_undo.iter().all(|k| k.layer != 0), "overview cache must drop newly emptied layer 0");
+
+    // Drawing into previously verified-empty `t_far` on Layer 0 immediately flips `is_layer_tile_empty` to false!
+    let far_x = 8.0 * 256.0 + 40.0;
+    let s_far = make_brush_stroke_on_layer(703, 0, 0, 0, vec![[far_x, far_x], [far_x + 40.0, far_x]], [0.1, 0.2, 0.9, 1.0]);
+    let op_far = append_stroke(&mut world, 0, s_far);
+    let delta_far = idx.apply_accepted(&op_far).unwrap();
+    mgr.update_scene(Arc::new(idx), &delta_far);
+    assert!(!mgr.is_layer_tile_empty(k0_empty), "newly drawn tile must immediately report non-empty despite prior verified-empty cache entry");
+}

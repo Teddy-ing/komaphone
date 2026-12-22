@@ -90,7 +90,7 @@ impl WorldGpu {
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
     ) -> Result<(Vec<(WorldRect, [f32; 4], u32)>, bool, u64)> {
-        let target_populated = !mgr.is_layer_tile_empty(LayerTileKey::new(ctx.target, ctx.layer_id));
+        let target_populated = !is_layer_tile_empty_fast(mgr, &self.atlas, ctx.scope_gen, LayerTileKey::new(ctx.target, ctx.layer_id));
         let remaining_uploads = self.budget.max_uploads_per_frame.saturating_sub(*static_uploads_used);
         let Some(best_backdrop) = self.find_best_backdrop_candidate(mgr, ctx, target_populated, remaining_uploads) else {
             return Ok((Vec::new(), false, 0));
@@ -136,7 +136,7 @@ impl WorldGpu {
             let mut uploads_needed = 0usize;
             for &(fkey, _, _) in &quads {
                 let flkey = LayerTileKey::new(fkey, layer_id);
-                if target_populated && mgr.is_layer_tile_empty(flkey) {
+                if target_populated && is_layer_tile_empty_fast(mgr, &self.atlas, scope_gen, flkey) {
                     resolved_count += 1;
                     min_seq = min_seq.min(cur_seq);
                     continue;
@@ -239,7 +239,7 @@ impl WorldGpu {
         let mut min_seq = u64::MAX;
         for (fkey, rect, uv) in quads {
             let flkey = LayerTileKey::new(fkey, layer_id);
-            if target_populated && mgr.is_layer_tile_empty(flkey) {
+            if target_populated && is_layer_tile_empty_fast(mgr, &self.atlas, scope_gen, flkey) {
                 resolved += 1;
                 min_seq = min_seq.min(cur_seq);
                 continue;
@@ -359,7 +359,7 @@ impl WorldGpu {
         let scope_gen = ctx.scope_gen;
         let frame = ctx.frame;
         let assets_gen = mgr.patch_assets_gen();
-        let target_populated = !mgr.is_layer_tile_empty(LayerTileKey::new(target, layer_id));
+        let target_populated = !is_layer_tile_empty_fast(mgr, &self.atlas, scope_gen, LayerTileKey::new(target, layer_id));
 
         let mut child_quads: Vec<(WorldRect, [f32; 4], u32)> = Vec::new();
         let mut children_full = false;
@@ -381,7 +381,7 @@ impl WorldGpu {
             let mut all_valid = true;
             for (fkey, rect, uv) in quads {
                 let flkey = LayerTileKey::new(fkey, layer_id);
-                if target_populated && mgr.is_layer_tile_empty(flkey) {
+                if target_populated && is_layer_tile_empty_fast(mgr, &self.atlas, scope_gen, flkey) {
                     resolved += 1;
                     continue;
                 }
@@ -488,6 +488,21 @@ fn best_resident_meta(stat: Option<(u32, LayerSlotMeta)>, dynm: Option<(u32, Lay
     }
 }
 
+fn is_layer_tile_empty_fast(mgr: &WorldTileManager, atlas: &PerLayerTileAtlas, scope_gen: u64, lkey: LayerTileKey) -> bool {
+    if atlas.scope_gen() == scope_gen && atlas.empty_seq(lkey.layer, lkey.tile).is_some_and(|seq| mgr.is_layer_tile_valid_at(lkey, seq)) {
+        return true;
+    }
+    if atlas.peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: false }).is_some_and(|(_, m)| {
+        m.scope_gen == scope_gen
+            && m.pending_assets == 0
+            && matches!(m.origin, SlotOrigin::CpuStatic | SlotOrigin::CompleteMip { .. })
+            && mgr.is_layer_tile_valid_at(lkey, m.validated_seq)
+    }) {
+        return false;
+    }
+    mgr.is_layer_tile_empty(lkey)
+}
+
 fn layer_tile_fallback_seq(
     mgr: &WorldTileManager,
     atlas: &PerLayerTileAtlas,
@@ -497,7 +512,7 @@ fn layer_tile_fallback_seq(
     allow_empty_shortcut: bool,
 ) -> Option<(bool, u64, bool)> {
     let flkey = LayerTileKey::new(fkey, layer_id);
-    if allow_empty_shortcut && mgr.is_layer_tile_empty(flkey) {
+    if allow_empty_shortcut && is_layer_tile_empty_fast(mgr, atlas, scope_gen, flkey) {
         return Some((true, mgr.layer_edit_seq(layer_id), false));
     }
     let stat = atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).filter(|(_, m)| m.scope_gen == scope_gen);
@@ -530,7 +545,7 @@ pub(super) fn has_fresher_layer_fallback(
     scope_gen: u64,
     stale_seq: u64,
 ) -> bool {
-    let target_populated = !mgr.is_layer_tile_empty(LayerTileKey::new(target, layer_id));
+    let target_populated = !is_layer_tile_empty_fast(mgr, atlas, scope_gen, LayerTileKey::new(target, layer_id));
     let check_lod = |fallback_lod: u8, max_quads: usize, allow_empty_shortcut: bool| -> bool {
         let quads = fallback_quads(target, fallback_lod, max_quads);
         if quads.is_empty() {
@@ -606,15 +621,16 @@ pub(super) fn dyadic_ancestor_fully_covered_in_atlas(
             return true;
         }
         let dlkey = LayerTileKey::new(d, layer_id);
-        if mgr.is_layer_tile_empty(dlkey) {
-            return true;
-        }
-        if atlas.empty_seq(layer_id, d).is_some_and(|seq| mgr.is_layer_tile_valid_at(dlkey, seq)) {
-            return true;
-        }
-        atlas
+        if atlas
             .peek_slot(LayerTileSlotKey { layer_id, tile: d, dynamic: false })
             .is_some_and(|(_, m)| m.scope_gen == scope_gen && m.pending_assets == 0 && mgr.is_layer_tile_valid_at(dlkey, m.validated_seq))
+        {
+            return true;
+        }
+        if atlas.scope_gen() == scope_gen && atlas.empty_seq(layer_id, d).is_some_and(|seq| mgr.is_layer_tile_valid_at(dlkey, seq)) {
+            return true;
+        }
+        mgr.is_layer_tile_empty(dlkey)
     })
 }
 
@@ -668,13 +684,6 @@ pub(super) fn enqueue_rapid_zoom_parents(
             }
         }
     }
-}
-
-pub(super) fn visible_object_count(world: &WorldState) -> usize {
-    let s = world.strokes.values().filter(|s| s.visible).count();
-    let m = world.media.values().filter(|m| m.visible).count();
-    let p = world.patches.values().filter(|p| p.visible).count();
-    s.saturating_add(m).saturating_add(p)
 }
 
 pub(super) fn is_undo_or_visibility_edit(

@@ -57,7 +57,6 @@ use compositor_shader::{CompositorPipelines, CompositorTargets, MipDyadicDispatc
 pub(crate) use compositor_shader::{LayerOverlayInput, LayerStackSpec, OwnedLayerOverlay};
 use fallback::{
     FallbackResult, LayerFallbackCtx, enqueue_rapid_zoom_parents, has_fresher_layer_fallback, is_undo_or_visibility_edit, preregister_visible_anim_frames,
-    visible_object_count,
 };
 pub use geometry::CpuTilePresenter;
 use geometry::TileQuadBatch;
@@ -325,7 +324,7 @@ impl WorldGpu {
         static_uploads_used: &mut usize,
     ) -> Result<bool> {
         self.atlas.set_overview_pin_cap(mgr.overview_pin_cap());
-        let desired_overview = mgr.overview_tiles_for_layers(visible_layer_mask);
+        let desired_overview = mgr.overview_tiles_for_layers_cached(visible_layer_mask);
         let unpin: Vec<LayerTileKey> = self.pinned_overview_tiles.difference(&desired_overview).copied().collect();
         for okey in unpin {
             self.atlas.mark_overview_pinned(okey.layer, okey.tile, scope_gen, false);
@@ -571,84 +570,103 @@ impl WorldGpu {
             mgr.schedule_dynamic_layer_tiles(state.active_async_set, &state.async_jobs_to_schedule, &[]);
         }
 
-        // 7. Mark resident or fully fine-covered dyadic ancestors (`1..=MAX_AUTHORITATIVE_MIP_DEPTH`)
-        //    as `gpu_satisfied` so editing a fine tile or settling fine quadrants cancels/skips
-        //    redundant CPU coarse/overview bakes and lets O(depth) GPU mip synthesis own them.
-        self.mark_gpu_mip_covered_ancestors(mgr, scope_gen, visible_layer_mask, target_lod, &visible, &mut state.gpu_satisfied);
-
-        // Schedule static per-layer jobs (skipping hidden layers, empty tiles, and `gpu_satisfied`).
-        let mut static_schedule = visible.clone();
-        if prefetch_parents
-            && !state.any_local_brush_tiles
-            && !state.any_live_blend_tiles
-            && let Ok(vrect) = viewport_world_rect(view)
-        {
-            enqueue_rapid_zoom_parents(
-                mgr,
-                &self.atlas,
-                scope_gen,
-                visible_layer_mask,
-                target_lod,
-                &visible,
-                &state.gpu_satisfied,
-                vrect,
-                &mut static_schedule,
-            );
-        }
-        let stale_same_lod: BTreeSet<LayerTileKey> = state
-            .missing_no_fallback
-            .iter()
-            .copied()
-            .filter(|&lkey| {
-                self.atlas.peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: false }).is_some_and(|(_, m)| m.scope_gen == scope_gen)
-                    || self
-                        .atlas
-                        .peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: true })
-                        .is_some_and(|(_, m)| m.scope_gen == scope_gen && !m.erase_provisional)
-            })
-            .collect();
         let pure_metadata_frame =
             self.last_presented_view.as_ref() == Some(view) && !any_layer_seq_changed && self.last_stack.as_ref().is_some_and(|prev| prev != stack);
-        mgr.schedule_view_layers(&ScheduleViewRequest {
-            view,
-            target_lod,
-            active_layer: params.active_layer,
-            visible_layer_mask,
-            visible_tiles: &static_schedule,
-            gpu_satisfied: &state.gpu_satisfied,
-            missing_no_fallback: &state.missing_no_fallback,
-            stale_same_lod: &stale_same_lod,
-            allow_prefetch: !pure_metadata_frame
+        let settled_pure_metadata_frame = pure_metadata_frame
+            && state.pending_tiles == 0
+            && state.missing_no_fallback.is_empty()
+            && state.anim_pending_tiles == 0
+            && state.async_jobs_to_schedule.is_empty()
+            && !state.any_local_brush_tiles
+            && !state.any_live_blend_tiles
+            && previews.is_empty()
+            && live_blend.is_none()
+            && params.live_tile_brush.is_none()
+            && state.mip_dispatches.is_empty()
+            && completed_static.is_empty()
+            && state.uploads.is_empty()
+            && !prefetch_parents;
+
+        if !settled_pure_metadata_frame {
+            // 7. Mark resident or fully fine-covered dyadic ancestors (`1..=MAX_AUTHORITATIVE_MIP_DEPTH`)
+            //    as `gpu_satisfied` so editing a fine tile or settling fine quadrants cancels/skips
+            //    redundant CPU coarse/overview bakes and lets O(depth) GPU mip synthesis own them.
+            self.mark_gpu_mip_covered_ancestors(mgr, scope_gen, visible_layer_mask, target_lod, &visible, &mut state.gpu_satisfied);
+
+            // Schedule static per-layer jobs (skipping hidden layers, empty tiles, and `gpu_satisfied`).
+            let mut static_schedule = visible.clone();
+            if prefetch_parents
                 && !state.any_local_brush_tiles
                 && !state.any_live_blend_tiles
-                && state.mip_dispatches.is_empty()
-                && !prev_lod.is_some_and(|p| target_lod > p),
-        });
+                && let Ok(vrect) = viewport_world_rect(view)
+            {
+                enqueue_rapid_zoom_parents(
+                    mgr,
+                    &self.atlas,
+                    scope_gen,
+                    visible_layer_mask,
+                    target_lod,
+                    &visible,
+                    &state.gpu_satisfied,
+                    vrect,
+                    &mut static_schedule,
+                );
+            }
+            let stale_same_lod: BTreeSet<LayerTileKey> = state
+                .missing_no_fallback
+                .iter()
+                .copied()
+                .filter(|&lkey| {
+                    self.atlas
+                        .peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: false })
+                        .is_some_and(|(_, m)| m.scope_gen == scope_gen)
+                        || self
+                            .atlas
+                            .peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: true })
+                            .is_some_and(|(_, m)| m.scope_gen == scope_gen && !m.erase_provisional)
+                })
+                .collect();
+            mgr.schedule_view_layers(&ScheduleViewRequest {
+                view,
+                target_lod,
+                active_layer: params.active_layer,
+                visible_layer_mask,
+                visible_tiles: &static_schedule,
+                gpu_satisfied: &state.gpu_satisfied,
+                missing_no_fallback: &state.missing_no_fallback,
+                stale_same_lod: &stale_same_lod,
+                allow_prefetch: !pure_metadata_frame
+                    && !state.any_local_brush_tiles
+                    && !state.any_live_blend_tiles
+                    && state.mip_dispatches.is_empty()
+                    && !prev_lod.is_some_and(|p| target_lod > p),
+            });
 
-        // 8. Pin & upload available overview tiles for fast zoom-out backdrop coverage.
-        //    Pure layer-metadata mutations (hide/unhide, opacity, blend mode, reorder) on a
-        //    settled view update pin flags on resident slots only and perform 0 CPU->GPU uploads.
-        let cur_baked_total = mgr.stats().static_tiles_baked_total;
-        let allow_overview_uploads = !pure_metadata_frame
-            && (self.last_presented_view.as_ref() != Some(view)
-                || any_layer_seq_changed
-                || !completed_static.is_empty()
-                || cur_baked_total != self.last_static_baked_total
-                || self.pending_overview_uploads);
-        let still_pending_overview = self.sync_overview_pins_with_uploads(
-            mgr,
-            visible_layer_mask,
-            hidden_layers_mask,
-            scope_gen,
-            patch_assets_gen,
-            frame,
-            allow_overview_uploads,
-            &mut state.uploads,
-            &mut state.static_uploads_used,
-        )?;
-        if allow_overview_uploads {
-            self.pending_overview_uploads = still_pending_overview;
-            self.last_static_baked_total = cur_baked_total;
+            // 8. Pin & upload available overview tiles for fast zoom-out backdrop coverage.
+            //    Pure layer-metadata mutations (hide/unhide, opacity, blend mode, reorder) on a
+            //    settled view update pin flags on resident slots only and perform 0 CPU->GPU uploads.
+            let cur_baked_total = mgr.stats().static_tiles_baked_total;
+            let allow_overview_uploads = !pure_metadata_frame
+                && (self.last_presented_view.as_ref() != Some(view)
+                    || any_layer_seq_changed
+                    || !completed_static.is_empty()
+                    || cur_baked_total != self.last_static_baked_total
+                    || self.pending_overview_uploads);
+            let still_pending_overview = self.sync_overview_pins_with_uploads(
+                mgr,
+                visible_layer_mask,
+                hidden_layers_mask,
+                scope_gen,
+                patch_assets_gen,
+                frame,
+                allow_overview_uploads,
+                &mut state.uploads,
+                &mut state.static_uploads_used,
+            )?;
+            if allow_overview_uploads {
+                self.pending_overview_uploads = still_pending_overview;
+                self.last_static_baked_total = cur_baked_total;
+            }
         }
         self.last_stack = Some(*stack);
 
@@ -707,6 +725,7 @@ impl WorldGpu {
     fn sync_layer_edit_seqs_and_undo(&mut self, mgr: &WorldTileManager, retain_stale_for_review: bool) -> bool {
         let mut cur_layer_seqs = [0u64; LAYER_COUNT];
         let mut any_layer_seq_changed = false;
+        let uninitialized = self.last_layer_edit_seqs == [0; LAYER_COUNT];
         for (l, slot) in cur_layer_seqs.iter_mut().enumerate() {
             let seq = mgr.layer_edit_seq(l as u8);
             *slot = seq;
@@ -716,18 +735,20 @@ impl WorldGpu {
         }
         if let Some(scene) = mgr.scene() {
             let world = scene.world();
-            let vis_count = visible_object_count(world);
-            let total_count = world.strokes.len().saturating_add(world.media.len()).saturating_add(world.patches.len());
-            if !retain_stale_for_review
-                && any_layer_seq_changed
-                && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)
-            {
-                self.clear_live_blend_handoff();
-                self.clear_provisional_dynamic_slots();
+            if any_layer_seq_changed || uninitialized || world.revision != self.last_world_rev {
+                let vis_count = (0..LAYER_COUNT).map(|l| scene.layer_object_count(l as u8)).fold(0usize, usize::saturating_add);
+                let total_count = world.strokes.len().saturating_add(world.media.len()).saturating_add(world.patches.len());
+                if !retain_stale_for_review
+                    && any_layer_seq_changed
+                    && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)
+                {
+                    self.clear_live_blend_handoff();
+                    self.clear_provisional_dynamic_slots();
+                }
+                self.last_world_rev = world.revision;
+                self.last_visible_objects = vis_count;
+                self.last_total_objects = total_count;
             }
-            self.last_world_rev = world.revision;
-            self.last_visible_objects = vis_count;
-            self.last_total_objects = total_count;
         }
         self.last_layer_edit_seqs = cur_layer_seqs;
         any_layer_seq_changed
@@ -769,18 +790,24 @@ impl WorldGpu {
         }
         for layer_idx in 0..LAYER_COUNT {
             let layer_id = layer_idx as u8;
-            if (visible_layer_mask & (1u8 << layer_id)) == 0 {
+            if (visible_layer_mask & (1u8 << layer_id)) == 0 || mgr.scene().is_none_or(|s| s.layer_object_count(layer_id) == 0) {
                 continue;
             }
             for &anc in &candidate_ancestors {
                 let anc_key = LayerTileKey::new(anc, layer_id);
-                if gpu_satisfied.contains(&anc_key) || mgr.is_layer_tile_empty(anc_key) {
+                if gpu_satisfied.contains(&anc_key) {
+                    continue;
+                }
+                if self.atlas.scope_gen() == scope_gen && self.atlas.empty_seq(layer_id, anc).is_some_and(|seq| mgr.is_layer_tile_valid_at(anc_key, seq)) {
                     continue;
                 }
                 // Already resident in `atlas`: upward O(depth) GPU mip propagation updates it
                 // automatically when its edited fine child uploads (0 coarse CPU bakes).
                 if self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: anc, dynamic: false }).is_some_and(|(_, m)| m.scope_gen == scope_gen) {
                     gpu_satisfied.insert(anc_key);
+                    continue;
+                }
+                if mgr.is_layer_tile_empty(anc_key) {
                     continue;
                 }
                 // All populated `target_lod` dyadic descendants are already visible or valid in `atlas`:
@@ -822,15 +849,21 @@ impl WorldGpu {
             || ctx.local_brush_layer == Some(layer_id)
             || ctx.dynamic_items.previews.iter().any(|(l, _, _)| *l == layer_id)
             || ctx.dynamic_items.anim_media.iter().any(|(l, _, _)| *l == layer_id);
-        let has_layer_handoff = ctx.visible.iter().any(|&t| {
-            let lk = LayerTileKey::new(t, layer_id);
-            mgr.get_live_blend_layer_handoff(lk).is_some() || self.live_blend_handoff.contains_key(&lk)
-        });
-        if !scene_has_layer && !has_layer_dynamic && !has_layer_handoff {
+        if !scene_has_layer
+            && !has_layer_dynamic
+            && !ctx.visible.iter().any(|&t| {
+                let lk = LayerTileKey::new(t, layer_id);
+                mgr.get_live_blend_layer_handoff(lk).is_some() || self.live_blend_handoff.contains_key(&lk)
+            })
+        {
             self.atlas.purge_layer_slots(layer_id);
             self.pinned_overview_tiles.retain(|k| k.layer != layer_id);
             self.live_blend_handoff.retain(|k, _| k.layer != layer_id);
             return Ok(());
+        }
+
+        if !has_layer_dynamic {
+            return self.present_static_layer_tiles(mgr, &ctx, layer_seq, ctx.visible, state);
         }
 
         let mut layer_blend_tiles: Vec<TileKey> = Vec::new();
@@ -1051,12 +1084,16 @@ impl WorldGpu {
             return Ok(true);
         }
 
-        if mgr.is_layer_tile_empty(lkey) {
-            let transitioned_empty =
-                self.atlas.peek_slot(skey).is_some() || self.atlas.empty_seq(layer_id, tile).is_none_or(|seq| !mgr.is_layer_tile_valid_at(lkey, seq));
-            self.atlas.mark_empty(layer_id, tile, layer_seq);
-            if transitioned_empty {
-                state.uploaded_static_for_mip.push((layer_id, tile));
+        // Atlas-first check: settled valid empty or resident VRAM tiles bypass `mgr.is_layer_tile_empty`
+        // completely (O(log atlas) instead of querying the spatial index). Any edit/erase on `layer_id`
+        // touching `tile` invalidates `is_layer_tile_valid_at` and falls through to `is_layer_tile_empty`
+        // -> `mark_empty` -> upward mip propagation cleanly.
+        if self.atlas.scope_gen() == scope_gen
+            && let Some(eseq) = self.atlas.empty_seq(layer_id, tile)
+            && mgr.is_layer_tile_valid_at(lkey, eseq)
+        {
+            if eseq < layer_seq {
+                self.atlas.mark_empty(layer_id, tile, layer_seq);
             }
             state.gpu_satisfied.insert(lkey);
             return Ok(true);
@@ -1084,7 +1121,9 @@ impl WorldGpu {
                 && let Some((slot, _)) = self.atlas.get_slot(skey, frame)
             {
                 self.live_blend_handoff.remove(&lkey);
-                self.atlas.update_validated_seq(slot, layer_seq);
+                if meta.validated_seq < layer_seq {
+                    self.atlas.update_validated_seq(slot, layer_seq);
+                }
                 state.gpu_satisfied.insert(lkey);
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                     batch.push_slot_tile(tile, slot, layout, ctx.view)?;
@@ -1100,6 +1139,18 @@ impl WorldGpu {
                 state.pending_tiles += 1;
                 return Ok(true);
             }
+        }
+
+        if mgr.is_layer_tile_empty(lkey) {
+            let transitioned_empty = self.atlas.peek_slot(skey).is_some()
+                || self.atlas.scope_gen() != scope_gen
+                || self.atlas.empty_seq(layer_id, tile).is_none_or(|seq| !mgr.is_layer_tile_valid_at(lkey, seq));
+            self.atlas.mark_empty(layer_id, tile, layer_seq);
+            if transitioned_empty {
+                state.uploaded_static_for_mip.push((layer_id, tile));
+            }
+            state.gpu_satisfied.insert(lkey);
+            return Ok(true);
         }
         Ok(false)
     }

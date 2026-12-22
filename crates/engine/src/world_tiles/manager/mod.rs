@@ -438,6 +438,17 @@ struct FallbackCandidate {
     sources: Vec<(TileKey, Option<Arc<Vec<u8>>>)>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct OverviewLayersCacheKey {
+    scope_gen: u64,
+    overview_tiles_gen: u64,
+    world_revision: u64,
+    layers_revision: u64,
+    active_layer: u8,
+    visible_layer_mask: u8,
+    layer_edit_seqs: [u64; LAYER_COUNT],
+}
+
 /// Manages per-layer world-space LOD tiles across scope boundaries, per-layer dirty-rect edits,
 /// background workers, hidden-first CPU LRU cache, async dynamic layer cache, isolated live
 /// brush/blend/fill handoffs, and optional `KLTIL01\0` per-layer disk cache.
@@ -463,6 +474,8 @@ pub struct WorldTileManager {
     live_handoff_lru: VecDeque<LayerTileKey>,
     live_blend_handoff: BTreeMap<LayerTileKey, PatchHandoffEntry>,
     overview_tiles: BTreeSet<TileKey>,
+    overview_tiles_gen: u64,
+    overview_layers_cache: Option<(OverviewLayersCacheKey, BTreeSet<LayerTileKey>)>,
     active_stroke_tiles: BTreeSet<LayerTileKey>,
     active_local_stroke: Option<(u8, StrokeId)>,
     active_local_tiles: BTreeSet<LayerTileKey>,
@@ -526,6 +539,8 @@ impl WorldTileManager {
             live_handoff_lru: VecDeque::new(),
             live_blend_handoff: BTreeMap::new(),
             overview_tiles: BTreeSet::new(),
+            overview_tiles_gen: 0,
+            overview_layers_cache: None,
             active_stroke_tiles: BTreeSet::new(),
             active_local_stroke: None,
             active_local_tiles: BTreeSet::new(),
@@ -612,14 +627,20 @@ impl WorldTileManager {
         self.overview_tiles.contains(&tile)
     }
 
-    /// Return the bounded set of populated `(overview_tile, layer)` keys for visible layers,
-    /// prioritized from coarsest (`LOD 97` / `MAX_TILE_LOD`) descending so the root overview tier
-    /// is always pinned first under conservative slot caps.
-    pub fn overview_tiles_for_layers(&self, visible_layer_mask: u8) -> BTreeSet<LayerTileKey> {
+    fn overview_layers_cache_key(&self, scene: &WorldSceneIndex, visible_layer_mask: u8) -> OverviewLayersCacheKey {
+        OverviewLayersCacheKey {
+            scope_gen: self.scope_gen.load(Ordering::Acquire),
+            overview_tiles_gen: self.overview_tiles_gen,
+            world_revision: scene.world().revision,
+            layers_revision: scene.layers_revision(),
+            active_layer: self.active_layer,
+            visible_layer_mask,
+            layer_edit_seqs: std::array::from_fn(|l| self.layer_dirty_logs.get(l).map_or(0, DirtyLog::current_seq)),
+        }
+    }
+
+    fn compute_overview_tiles_for_layers(&self, scene: &WorldSceneIndex, visible_layer_mask: u8) -> BTreeSet<LayerTileKey> {
         let mut out = BTreeSet::new();
-        let Some(scene) = self.scene.as_ref() else {
-            return out;
-        };
         let cap = self.overview_pin_cap();
         let ordered_layers = self.ordered_populated_layers(scene, visible_layer_mask);
         let mut tiles: Vec<TileKey> = self.overview_tiles.iter().copied().collect();
@@ -636,6 +657,41 @@ impl WorldTileManager {
             }
         }
         out
+    }
+
+    /// Return the bounded set of populated `(overview_tile, layer)` keys for visible layers,
+    /// prioritized from coarsest (`LOD 97` / `MAX_TILE_LOD`) descending so the root overview tier
+    /// is always pinned first under conservative slot caps.
+    pub fn overview_tiles_for_layers(&self, visible_layer_mask: u8) -> BTreeSet<LayerTileKey> {
+        let Some(scene) = self.scene.as_ref() else {
+            return BTreeSet::new();
+        };
+        let cache_key = self.overview_layers_cache_key(scene, visible_layer_mask);
+        if let Some((cached_key, cached_set)) = &self.overview_layers_cache
+            && *cached_key == cache_key
+        {
+            return cached_set.clone();
+        }
+        self.compute_overview_tiles_for_layers(scene, visible_layer_mask)
+    }
+
+    /// Cached variant of [`Self::overview_tiles_for_layers`] keyed by `(scope_gen,
+    /// overview_tiles_gen, world_revision, layers_revision, active_layer, visible_layer_mask,
+    /// layer_edit_seqs)` so repeated calls across scheduling and GPU pin sync execute in O(1).
+    pub fn overview_tiles_for_layers_cached(&mut self, visible_layer_mask: u8) -> BTreeSet<LayerTileKey> {
+        let Some(scene) = self.scene.as_ref() else {
+            self.overview_layers_cache = None;
+            return BTreeSet::new();
+        };
+        let cache_key = self.overview_layers_cache_key(scene, visible_layer_mask);
+        if let Some((cached_key, cached_set)) = &self.overview_layers_cache
+            && *cached_key == cache_key
+        {
+            return cached_set.clone();
+        }
+        let computed = self.compute_overview_tiles_for_layers(scene, visible_layer_mask);
+        self.overview_layers_cache = Some((cache_key, computed.clone()));
+        computed
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -924,6 +980,8 @@ impl WorldTileManager {
         self.live_handoff_lru.clear();
         self.live_blend_handoff.clear();
         self.overview_tiles.clear();
+        self.overview_tiles_gen = self.overview_tiles_gen.saturating_add(1);
+        self.overview_layers_cache = None;
         self.active_stroke_tiles.clear();
         self.active_local_stroke = None;
         self.active_local_tiles.clear();
@@ -1288,12 +1346,23 @@ impl WorldTileManager {
         if l >= LAYER_COUNT {
             return true;
         }
-        if self.scene.as_ref().is_none_or(|s| !s.layer_tile_has_content(key)) {
+        let Some(scene) = self.scene.as_ref() else {
+            return true;
+        };
+        if scene.layer_object_count(key.layer) == 0 {
             return true;
         }
-        self.cpu_cache.get(&key).is_some_and(|c| {
-            c.rgba8.is_none() && c.pending_assets == 0 && self.layer_dirty_logs.get(l).is_some_and(|dl| dl.is_tile_valid(key.tile, c.validated_seq))
-        })
+        if let Some(cached) = self.cpu_cache.get(&key)
+            && self.layer_dirty_logs.get(l).is_some_and(|dl| dl.is_tile_valid(key.tile, cached.validated_seq))
+        {
+            if cached.rgba8.is_none() && cached.pending_assets == 0 {
+                return true;
+            }
+            if cached.rgba8.is_some() && cached.rendered_objects > 0 {
+                return false;
+            }
+        }
+        !scene.layer_tile_has_content(key)
     }
 
     /// Return `true` iff `key` is ready on CPU (either verified empty or valid cached tile).
@@ -2323,8 +2392,8 @@ impl WorldTileManager {
             for &tile in req.visible_tiles {
                 let lkey = LayerTileKey::new(tile, layer);
                 if req.gpu_satisfied.contains(&lkey)
-                    || !scene.layer_tile_has_content(lkey)
                     || self.get_valid_layer_tile(lkey).is_some()
+                    || !scene.layer_tile_has_content(lkey)
                     || self.pool.is_tile_compose_exhausted(lkey, cur_seq)
                 {
                     continue;
@@ -2362,8 +2431,8 @@ impl WorldTileManager {
                     let pkey = LayerTileKey::new(tile, layer);
                     let cur_seq = self.layer_edit_seq(layer);
                     if req.gpu_satisfied.contains(&pkey)
-                        || !scene.layer_tile_has_content(pkey)
                         || self.get_valid_layer_tile(pkey).is_some()
+                        || !scene.layer_tile_has_content(pkey)
                         || self.pool.is_tile_compose_exhausted(pkey, cur_seq)
                     {
                         continue;
@@ -2387,16 +2456,19 @@ impl WorldTileManager {
         let sg = self.scope_gen.load(Ordering::Acquire);
 
         let overview_spatial = self.compute_overview_tiles(req.view, req.target_lod);
-        self.overview_tiles = overview_spatial.clone();
+        if self.overview_tiles != overview_spatial {
+            self.overview_tiles = overview_spatial;
+            self.overview_tiles_gen = self.overview_tiles_gen.saturating_add(1);
+        }
 
         let effective_mask = req.visible_layer_mask & !self.hidden_layers;
         let ordered_layers = self.ordered_populated_layers(&scene, effective_mask);
         let visible_set: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
         let dyadic_1_2 = Self::dyadic_ancestors_of_visible(req.visible_tiles, req.target_lod, 2);
-        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &overview_spatial, &dyadic_1_2);
+        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &self.overview_tiles, &dyadic_1_2);
         let cold_coarse = self.collect_cold_coarse_layers(&scene, req, effective_mask, &visible_set);
         let overview_layer_keys: BTreeSet<LayerTileKey> = self
-            .overview_tiles_for_layers(effective_mask)
+            .overview_tiles_for_layers_cached(effective_mask)
             .into_iter()
             .filter(|&okey| !Self::should_defer_overview_for_gpu_mip(&scene, okey, req, &visible_set, &dyadic_1_2))
             .collect();

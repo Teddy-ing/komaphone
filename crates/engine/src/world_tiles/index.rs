@@ -296,9 +296,55 @@ fn floor_log2_u128(v: u128) -> u8 {
 
 #[inline]
 fn direct_bucket_span(extent_bit: u8) -> i128 {
-    // Span is 16× the object's extent octave so each object spans at most 1..=4 cells.
-    let shift = (u32::from(extent_bit) + 4).min(125);
+    // Span is 4× the object's extent octave (still bounding each object to 1..=4 cells while
+    // keeping dense-mural buckets ~16× tighter than 16×). For the clamped top octave (`119`),
+    // retain `1 << 125` so ultra-huge objects never fan out across many cells.
+    let shift = if extent_bit >= 119 { 125 } else { (u32::from(extent_bit) + 2).min(125) };
     1_i128 << shift
+}
+
+#[inline]
+fn rect_touches_boundary(rect: &WorldRect, bounds: &WorldRect) -> bool {
+    rect.min_x <= bounds.min_x || rect.max_x >= bounds.max_x || rect.min_y <= bounds.min_y || rect.max_y >= bounds.max_y
+}
+
+/// Per-layer direct spatial grid cell storing Structure-of-Arrays `(rects, objects)` inline
+/// plus an exact union bounding box for O(1) out-of-bounds rejection without `entries` lookups.
+#[derive(Clone)]
+struct DirectBucket {
+    bounds: WorldRect,
+    rects: Vec<WorldRect>,
+    objects: Vec<SceneObject>,
+}
+
+impl DirectBucket {
+    fn new(obj: SceneObject, rect: WorldRect) -> Self {
+        Self { bounds: rect, rects: vec![rect], objects: vec![obj] }
+    }
+
+    fn push(&mut self, obj: SceneObject, rect: WorldRect) {
+        self.bounds = self.bounds.union(&rect);
+        self.rects.push(rect);
+        self.objects.push(obj);
+    }
+
+    fn remove(&mut self, obj: SceneObject) -> Option<WorldRect> {
+        let pos = self.objects.iter().position(|o| *o == obj)?;
+        self.objects.swap_remove(pos);
+        let removed_rect = self.rects.swap_remove(pos);
+        if !self.rects.is_empty() && rect_touches_boundary(&removed_rect, &self.bounds) {
+            let mut iter = self.rects.iter();
+            if let Some(&first) = iter.next() {
+                self.bounds = iter.fold(first, |acc, r| acc.union(r));
+            }
+        }
+        Some(removed_rect)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
 }
 
 #[inline]
@@ -321,8 +367,14 @@ fn summary_cell_for_rect(rect: WorldRect, level: u8) -> SummaryKey {
 pub struct WorldSceneIndex {
     world: WorldState,
     entries: BTreeMap<SceneObject, IndexedEntry>,
-    /// Octave-bucketed direct spatial grid: `(extent_bit, gx, gy) -> objects`.
-    direct_grid: BTreeMap<(u8, i128, i128), Vec<SceneObject>>,
+    /// Per-layer octave-bucketed direct spatial grid: `direct_grid[layer][(extent_bit, gy, gx)] -> bucket`.
+    direct_grid: [BTreeMap<(u8, i128, i128), DirectBucket>; LAYER_COUNT],
+    /// Exact union world bounds of all currently visible objects on each layer (`0..LAYER_COUNT`).
+    layer_visible_bounds: [Option<WorldRect>; LAYER_COUNT],
+    /// Sparse map of currently visible media items for O(#media) viewport discovery.
+    visible_media: BTreeMap<MediaId, WorldRect>,
+    /// Sparse map of currently visible raster patches for O(#patches) viewport discovery.
+    visible_patches: BTreeMap<PatchId, WorldRect>,
     /// Exact count of visible indexed objects per layer (`0..LAYER_COUNT`).
     layer_object_counts: [usize; LAYER_COUNT],
     /// Exact count of visible indexed objects per `(layer, extent_bit)` so bits clear cleanly on undo.
@@ -344,7 +396,10 @@ impl WorldSceneIndex {
         let mut idx = Self {
             world: world.clone(),
             entries: BTreeMap::new(),
-            direct_grid: BTreeMap::new(),
+            direct_grid: std::array::from_fn(|_| BTreeMap::new()),
+            layer_visible_bounds: [None; LAYER_COUNT],
+            visible_media: BTreeMap::new(),
+            visible_patches: BTreeMap::new(),
             layer_object_counts: [0; LAYER_COUNT],
             layer_bit_counts: [[0; EXTENT_BIT_COUNT]; LAYER_COUNT],
             layer_populated_bits: [0; LAYER_COUNT],
@@ -843,15 +898,37 @@ impl WorldSceneIndex {
     }
 
     fn add_to_grids(&mut self, entry: &IndexedEntry) {
-        let (gx0, gx1, gy0, gy1) = direct_cell_range(entry.rect, entry.extent_bit);
-        for gy in gy0..=gy1 {
-            for gx in gx0..=gx1 {
-                self.direct_grid.entry((entry.extent_bit, gx, gy)).or_default().push(entry.object);
-                self.total_references = self.total_references.saturating_add(1);
-            }
-        }
         let l = usize::from(entry.layer);
         let b = usize::from(entry.extent_bit);
+        let (gx0, gx1, gy0, gy1) = direct_cell_range(entry.rect, entry.extent_bit);
+        if let Some(layer_grid) = self.direct_grid.get_mut(l) {
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let key = (entry.extent_bit, gy, gx);
+                    if let Some(bucket) = layer_grid.get_mut(&key) {
+                        bucket.push(entry.object, entry.rect);
+                    } else {
+                        layer_grid.insert(key, DirectBucket::new(entry.object, entry.rect));
+                    }
+                    self.total_references = self.total_references.saturating_add(1);
+                }
+            }
+        }
+        if let Some(bounds_slot) = self.layer_visible_bounds.get_mut(l) {
+            *bounds_slot = Some(match *bounds_slot {
+                Some(existing) => existing.union(&entry.rect),
+                None => entry.rect,
+            });
+        }
+        match entry.object {
+            SceneObject::Media(id) => {
+                self.visible_media.insert(id, entry.rect);
+            }
+            SceneObject::Patch(id) => {
+                self.visible_patches.insert(id, entry.rect);
+            }
+            SceneObject::Stroke(_) => {}
+        }
         if let Some(cnt) = self.layer_object_counts.get_mut(l) {
             *cnt = cnt.saturating_add(1);
         }
@@ -870,25 +947,48 @@ impl WorldSceneIndex {
     }
 
     fn remove_from_grids(&mut self, entry: &IndexedEntry) {
+        let l = usize::from(entry.layer);
+        let b = usize::from(entry.extent_bit);
         let (gx0, gx1, gy0, gy1) = direct_cell_range(entry.rect, entry.extent_bit);
-        for gy in gy0..=gy1 {
-            for gx in gx0..=gx1 {
-                let key = (entry.extent_bit, gx, gy);
-                if let Some(vec) = self.direct_grid.get_mut(&key)
-                    && let Some(pos) = vec.iter().position(|o| *o == entry.object)
-                {
-                    vec.swap_remove(pos);
-                    self.total_references = self.total_references.saturating_sub(1);
-                    if vec.is_empty() {
-                        self.direct_grid.remove(&key);
+        if let Some(layer_grid) = self.direct_grid.get_mut(l) {
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let key = (entry.extent_bit, gy, gx);
+                    let mut remove_bucket = false;
+                    if let Some(bucket) = layer_grid.get_mut(&key)
+                        && bucket.remove(entry.object).is_some()
+                    {
+                        self.total_references = self.total_references.saturating_sub(1);
+                        remove_bucket = bucket.is_empty();
+                    }
+                    if remove_bucket {
+                        layer_grid.remove(&key);
                     }
                 }
             }
         }
-        let l = usize::from(entry.layer);
-        let b = usize::from(entry.extent_bit);
+        match entry.object {
+            SceneObject::Media(id) => {
+                self.visible_media.remove(&id);
+            }
+            SceneObject::Patch(id) => {
+                self.visible_patches.remove(&id);
+            }
+            SceneObject::Stroke(_) => {}
+        }
         if let Some(cnt) = self.layer_object_counts.get_mut(l) {
             *cnt = cnt.saturating_sub(1);
+        }
+        if let Some(bounds_slot) = self.layer_visible_bounds.get_mut(l) {
+            if self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
+                *bounds_slot = None;
+            } else if bounds_slot.is_some_and(|lb| rect_touches_boundary(&entry.rect, &lb)) {
+                *bounds_slot = self.direct_grid.get(l).and_then(|g| {
+                    let mut iter = g.values();
+                    let first = iter.next()?.bounds;
+                    Some(iter.fold(first, |acc, bucket| acc.union(&bucket.bounds)))
+                });
+            }
         }
         if let Some(bc) = self.layer_bit_counts.get_mut(l).and_then(|arr| arr.get_mut(b)) {
             *bc = bc.saturating_sub(1);
@@ -1234,6 +1334,70 @@ impl WorldSceneIndex {
         self.layer_rect_has_content(key.tile.logical_rect(), key.tile.lod, key.layer)
     }
 
+    fn for_each_layer_direct_bucket<F>(&self, layer: usize, query_rect: WorldRect, direct_min_bit: u8, mut f: F) -> bool
+    where
+        F: FnMut(&DirectBucket) -> bool,
+    {
+        if direct_min_bit >= 128 {
+            return false;
+        }
+        let Some(layer_bounds) = self.layer_visible_bounds.get(layer).copied().flatten() else {
+            return false;
+        };
+        let min_x = query_rect.min_x.max(layer_bounds.min_x);
+        let max_x = query_rect.max_x.min(layer_bounds.max_x);
+        let min_y = query_rect.min_y.max(layer_bounds.min_y);
+        let max_y = query_rect.max_y.min(layer_bounds.max_y);
+        if min_x > max_x || min_y > max_y {
+            return false;
+        }
+        let clamped = WorldRect { min_x, min_y, max_x, max_y };
+        let Some(layer_grid) = self.direct_grid.get(layer) else {
+            return false;
+        };
+        let mut bits = self.layer_populated_bits.get(layer).copied().unwrap_or(0) >> direct_min_bit;
+        let mut bit = direct_min_bit;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as u8;
+            bit = bit.saturating_add(tz);
+            bits >>= tz;
+            let (gx0, gx1, gy0, gy1) = direct_cell_range(clamped, bit);
+            let nx = gx1.saturating_sub(gx0).saturating_add(1);
+            let ny = gy1.saturating_sub(gy0).saturating_add(1);
+            if nx > 0 && ny > 0 {
+                if nx.saturating_mul(ny) <= 8 {
+                    for gy in gy0..=gy1 {
+                        for gx in gx0..=gx1 {
+                            if let Some(bucket) = layer_grid.get(&(bit, gy, gx))
+                                && bucket.bounds.intersects(&query_rect)
+                                && f(bucket)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                } else if ny <= 16 {
+                    for gy in gy0..=gy1 {
+                        for (_, bucket) in layer_grid.range((bit, gy, gx0)..=(bit, gy, gx1)) {
+                            if bucket.bounds.intersects(&query_rect) && f(bucket) {
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    for (&(_, _, gx), bucket) in layer_grid.range((bit, gy0, gx0)..=(bit, gy1, gx1)) {
+                        if gx >= gx0 && gx <= gx1 && bucket.bounds.intersects(&query_rect) && f(bucket) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            bits >>= 1;
+            bit = bit.saturating_add(1);
+        }
+        false
+    }
+
     fn layer_rect_has_content(&self, rect: WorldRect, lod: u8, layer: u8) -> bool {
         let l = usize::from(layer);
         if l >= LAYER_COUNT || self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
@@ -1243,33 +1407,16 @@ impl WorldSceneIndex {
         let cut_level = (tile_bit / 3).min(MAX_SUMMARY_LEVEL);
         let direct_min_bit = cut_level.saturating_mul(3);
 
-        let mut bits = self.layer_populated_bits.get(l).copied().unwrap_or(0) >> direct_min_bit;
-        let mut bit = direct_min_bit;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as u8;
-            bit = bit.saturating_add(tz);
-            bits >>= tz;
-            let (gx0, gx1, gy0, gy1) = direct_cell_range(rect, bit);
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    if let Some(list) = self.direct_grid.get(&(bit, gx, gy)) {
-                        for &obj in list {
-                            if let Some(e) = self.entries.get(&obj)
-                                && e.visible
-                                && e.layer == layer
-                                && e.rect.intersects(&rect)
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            bits >>= 1;
-            bit = bit.saturating_add(1);
+        if self.for_each_layer_direct_bucket(l, rect, direct_min_bit, |bucket| bucket.rects.iter().any(|r| r.intersects(&rect))) {
+            return true;
         }
 
         if cut_level == 0 || self.summary_nodes.is_empty() {
+            return false;
+        }
+        let layer_bits = self.layer_populated_bits.get(l).copied().unwrap_or(0);
+        let subpixel_mask = if direct_min_bit >= 128 { u128::MAX } else { (1_u128 << direct_min_bit) - 1 };
+        if (layer_bits & subpixel_mask) == 0 {
             return false;
         }
         let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
@@ -1332,36 +1479,20 @@ impl WorldSceneIndex {
 
         let mut seen = BTreeSet::new();
         let mut direct = Vec::new();
-        let mut bits = self.layer_populated_bits.get(l).copied().unwrap_or(0) >> direct_min_bit;
-        let mut bit = direct_min_bit;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as u8;
-            bit = bit.saturating_add(tz);
-            bits >>= tz;
-            let (gx0, gx1, gy0, gy1) = direct_cell_range(rect, bit);
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    if let Some(list) = self.direct_grid.get(&(bit, gx, gy)) {
-                        for &obj in list {
-                            if let Some(e) = self.entries.get(&obj)
-                                && e.visible
-                                && e.layer == layer
-                                && e.rect.intersects(&rect)
-                                && seen.insert(obj)
-                            {
-                                direct.push(obj);
-                            }
-                        }
-                    }
+        self.for_each_layer_direct_bucket(l, rect, direct_min_bit, |bucket| {
+            for (r, &obj) in bucket.rects.iter().zip(bucket.objects.iter()) {
+                if r.intersects(&rect) && seen.insert(obj) {
+                    direct.push(obj);
                 }
             }
-            bits >>= 1;
-            bit = bit.saturating_add(1);
-        }
+            false
+        });
 
         let mut summaries = Vec::new();
         let mut summary_nodes_visited = 0usize;
-        if cut_level > 0 && !self.summary_nodes.is_empty() {
+        let layer_bits = self.layer_populated_bits.get(l).copied().unwrap_or(0);
+        let subpixel_mask = if direct_min_bit >= 128 { u128::MAX } else { (1_u128 << direct_min_bit) - 1 };
+        if cut_level > 0 && !self.summary_nodes.is_empty() && (layer_bits & subpixel_mask) != 0 {
             let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
             let span = SummaryKey::cell_span(start_level);
             let cx0 = rect.min_x.div_euclid(span);
@@ -1424,39 +1555,28 @@ impl WorldSceneIndex {
         let cut_level = (tile_bit / 3).min(MAX_SUMMARY_LEVEL);
         let direct_min_bit = cut_level.saturating_mul(3);
 
-        // 1. Query octave-bucketed direct spatial grid for `extent_bit >= direct_min_bit`.
+        // 1. Query per-layer octave-bucketed direct spatial grids for `extent_bit >= direct_min_bit`.
         let mut seen = BTreeSet::new();
         let mut direct = Vec::new();
-        let mut bits = self.populated_bits >> direct_min_bit;
-        let mut bit = direct_min_bit;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as u8;
-            bit = bit.saturating_add(tz);
-            bits >>= tz;
-            let (gx0, gx1, gy0, gy1) = direct_cell_range(rect, bit);
-            for gy in gy0..=gy1 {
-                for gx in gx0..=gx1 {
-                    if let Some(list) = self.direct_grid.get(&(bit, gx, gy)) {
-                        for &obj in list {
-                            if let Some(e) = self.entries.get(&obj)
-                                && e.visible
-                                && e.rect.intersects(&rect)
-                                && seen.insert(obj)
-                            {
-                                direct.push(obj);
-                            }
-                        }
+        for l in 0..LAYER_COUNT {
+            if self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            self.for_each_layer_direct_bucket(l, rect, direct_min_bit, |bucket| {
+                for (r, &obj) in bucket.rects.iter().zip(bucket.objects.iter()) {
+                    if r.intersects(&rect) && seen.insert(obj) {
+                        direct.push(obj);
                     }
                 }
-            }
-            bits >>= 1;
-            bit = bit.saturating_add(1);
+                false
+            });
         }
 
         // 2. Bounded sparse walk for sub-pixel objects (`leaf_level < cut_level`), emitting per-layer summaries.
         let mut summaries = Vec::new();
         let mut summary_nodes_visited = 0usize;
-        if cut_level > 0 {
+        let subpixel_mask = if direct_min_bit >= 128 { u128::MAX } else { (1_u128 << direct_min_bit) - 1 };
+        if cut_level > 0 && (self.populated_bits & subpixel_mask) != 0 {
             let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
             let span = SummaryKey::cell_span(start_level);
             let cx0 = rect.min_x.div_euclid(span);
@@ -1671,11 +1791,8 @@ impl WorldSceneIndex {
     /// Query all visible media intersecting a viewport world rect (used for media frame discovery).
     pub fn query_world_rect_media(&self, rect: WorldRect) -> Vec<MediaId> {
         let mut out = Vec::new();
-        for (&obj, entry) in &self.entries {
-            if let SceneObject::Media(id) = obj
-                && entry.visible
-                && entry.rect.intersects(&rect)
-            {
+        for (&id, r) in &self.visible_media {
+            if r.intersects(&rect) {
                 out.push(id);
             }
         }
@@ -1685,11 +1802,8 @@ impl WorldSceneIndex {
     /// Query all visible raster patches intersecting a viewport world rect (used for patch blob discovery).
     pub fn query_world_rect_patches(&self, rect: WorldRect) -> Vec<PatchId> {
         let mut out = Vec::new();
-        for (&obj, entry) in &self.entries {
-            if let SceneObject::Patch(id) = obj
-                && entry.visible
-                && entry.rect.intersects(&rect)
-            {
+        for (&id, r) in &self.visible_patches {
+            if r.intersects(&rect) {
                 out.push(id);
             }
         }
@@ -2003,5 +2117,214 @@ mod tests {
                 assert!(node.layers[empty_layer].is_none(), "unpopulated layer {empty_layer} must stay None");
             }
         }
+    }
+
+    #[test]
+    fn per_layer_direct_grid_bounds_and_queries_stay_exact_across_add_undo_redo_and_reconcile() {
+        use photocraft_scene::shared::media::{AssetHash, Credit, MediaFrame, MediaSource, Provenance};
+        use photocraft_scene::shared::{MediaPlacement, PatchKind, RasterPatch, SourceId};
+
+        let make_stroke = |id: u128, layer: u8, x0: f64, y0: f64, x1: f64, y1: f64| Stroke {
+            id: StrokeId::new(&hex(id)).unwrap(),
+            canvas: cid(),
+            owner: owner(1),
+            revision: 0,
+            layer,
+            anchor: RegionKey::default(),
+            points: vec![[x0, y0], [x1, y1]],
+            width: 12.0,
+            color: Srgba { rgba: [0.9, 0.2, 0.1, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        let apply_edit_both = |world: &mut WorldState, idx: &mut WorldSceneIndex, writer: u128, action: Edit| {
+            let rev = world.revision + 1;
+            let seq = world.next_sequence(dev(writer)).unwrap();
+            let ev = AcceptedOp {
+                revision: rev,
+                op: WorldOp {
+                    id: OpId::new(&hex(50_000 + u128::from(rev))).unwrap(),
+                    canvas: world.canvas,
+                    author: owner(writer),
+                    device: dev(writer),
+                    sequence: seq,
+                    authority_epoch: 1,
+                    action,
+                },
+            };
+            world.apply(&ev).unwrap();
+            idx.apply_accepted(&ev).unwrap()
+        };
+
+        let mut world = WorldState::new(cid(), owner(0), "PerLayerDirectGrid".into()).unwrap();
+        let mut idx = WorldSceneIndex::new(&world).unwrap();
+
+        let s_l0_a = make_stroke(101, 0, 40.0, 40.0, 90.0, 40.0);
+        let s_l0_b = make_stroke(102, 0, 600.0, 600.0, 660.0, 600.0);
+        let s_l2 = make_stroke(103, 2, 300.0, 100.0, 340.0, 100.0);
+        let s_l0_a_id = s_l0_a.id;
+        let s_l0_b_id = s_l0_b.id;
+        let s_l2_id = s_l2.id;
+
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::AddStroke { stroke: s_l0_a });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::AddStroke { stroke: s_l0_b });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::AddStroke { stroke: s_l2 });
+
+        let m_hash = AssetHash::new(&"a".repeat(64)).unwrap();
+        let m_id = MediaId::new(&hex(201)).unwrap();
+        let media = MediaPlacement {
+            id: m_id,
+            canvas: cid(),
+            owner: owner(1),
+            anchor: RegionKey::default(),
+            offset: [100.0, 100.0],
+            width: 40.0,
+            height: 40.0,
+            looping: false,
+            layer: 3,
+            preserve_alpha: false,
+            frames: vec![MediaFrame { hash: m_hash, byte_len: 16, width: 16, height: 16, duration_ms: 100 }],
+            provenance: Provenance {
+                source: MediaSource::Gallery { entry: SourceId::new(&hex(202)).unwrap(), room: None, game: None, chain: 0, frame: None },
+                source_revision: 1,
+                artifact_hash: m_hash,
+                authors: vec![Credit { profile: owner(1), label: "T".into() }],
+            },
+        };
+        let p_id = PatchId::new(&hex(301)).unwrap();
+        let patch = RasterPatch {
+            id: p_id,
+            canvas: cid(),
+            owner: owner(1),
+            layer: 4,
+            preserve_alpha: false,
+            anchor: RegionKey::default(),
+            offset: [300.0, 300.0],
+            width: 48.0,
+            height: 48.0,
+            pixel_w: 16,
+            pixel_h: 16,
+            kind: PatchKind::Fill { color: Srgba { rgba: [0.2, 0.7, 0.3, 1.0] }, mask_asset: m_hash, mask_byte_len: 16 },
+        };
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::PlaceMedia { media: Box::new(media) });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::AddPatch { patch: Box::new(patch) });
+
+        let t00 = TileKey::new(94, 0, 0).unwrap();
+        let t10 = TileKey::new(94, 1, 0).unwrap();
+        let t11 = TileKey::new(94, 1, 1).unwrap();
+        let t22 = TileKey::new(94, 2, 2).unwrap();
+        let t_far = TileKey::new(94, 10, 10).unwrap();
+
+        // Layer isolation & out-of-bounds checks.
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t00, 0)));
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t22, 0)));
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(t10, 0)));
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(t_far, 0)));
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t10, 2)));
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(t00, 2)));
+        assert_eq!(idx.query_tile_layer(t00, 0).direct, vec![SceneObject::Stroke(s_l0_a_id)]);
+        assert_eq!(idx.query_tile_layer(t10, 2).direct, vec![SceneObject::Stroke(s_l2_id)]);
+        assert!(idx.query_tile_layer(t_far, 0).is_empty());
+        assert_eq!(idx.query_world_rect_media(t00.physical_rect()), vec![m_id]);
+        assert!(idx.query_world_rect_media(t22.physical_rect()).is_empty());
+        assert_eq!(idx.query_world_rect_patches(t11.physical_rect()), vec![p_id]);
+        assert!(idx.query_world_rect_patches(t00.physical_rect()).is_empty());
+
+        // Hide boundary stroke on L0 -> bounds shrink tightly to `s_l0_a` and `t22` becomes empty!
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetStrokeVisible { stroke: s_l0_b_id, visible: false });
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t00, 0)));
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(t22, 0)));
+        assert_eq!(idx.layer_visible_bounds[0], idx.entry(SceneObject::Stroke(s_l0_a_id)).map(|e| e.rect));
+
+        // Hide last stroke on L2, media on L3, patch on L4 -> layer bounds clear to None and queries empty.
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetStrokeVisible { stroke: s_l2_id, visible: false });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetMediaVisible { media: m_id, visible: false });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetPatchVisible { patch: p_id, visible: false });
+        assert!(idx.layer_visible_bounds[2].is_none());
+        assert!(idx.direct_grid[2].is_empty());
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(t10, 2)));
+        assert!(idx.query_world_rect_media(t00.physical_rect()).is_empty());
+        assert!(idx.query_world_rect_patches(t11.physical_rect()).is_empty());
+
+        // Redo restores bounds, grid buckets, and media/patch lookup cleanly.
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetStrokeVisible { stroke: s_l0_b_id, visible: true });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetStrokeVisible { stroke: s_l2_id, visible: true });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetMediaVisible { media: m_id, visible: true });
+        let _ = apply_edit_both(&mut world, &mut idx, 1, Edit::SetPatchVisible { patch: p_id, visible: true });
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t22, 0)));
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t10, 2)));
+        assert_eq!(idx.query_world_rect_media(t00.physical_rect()), vec![m_id]);
+        assert_eq!(idx.query_world_rect_patches(t11.physical_rect()), vec![p_id]);
+    }
+
+    #[test]
+    fn per_layer_direct_grid_reconcile_diverged_matches_fresh_build() {
+        let make_stroke = |id: u128, author: u128, layer: u8, x0: f64, y0: f64, x1: f64, y1: f64| Stroke {
+            id: StrokeId::new(&hex(id)).unwrap(),
+            canvas: cid(),
+            owner: owner(author),
+            revision: 0,
+            layer,
+            anchor: RegionKey::default(),
+            points: vec![[x0, y0], [x1, y1]],
+            width: 12.0,
+            color: Srgba { rgba: [0.9, 0.2, 0.1, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        let mut world = WorldState::new(cid(), owner(0), "PerLayerReconcile".into()).unwrap();
+        append_stroke(&mut world, 1, make_stroke(101, 1, 0, 40.0, 40.0, 90.0, 40.0));
+        append_stroke(&mut world, 1, make_stroke(102, 1, 2, 300.0, 100.0, 340.0, 100.0));
+        let mut idx = WorldSceneIndex::new(&world).unwrap();
+
+        let mut target = world.clone();
+        let opt_rev = world.revision + 1;
+        let opt_seq = world.next_sequence(dev(1)).unwrap();
+        let opt_ev = AcceptedOp {
+            revision: opt_rev,
+            op: WorldOp {
+                id: OpId::new(&hex(99_000)).unwrap(),
+                canvas: world.canvas,
+                author: owner(1),
+                device: dev(1),
+                sequence: opt_seq,
+                authority_epoch: 1,
+                action: Edit::AddStroke { stroke: make_stroke(104, 1, 5, 800.0, 800.0, 860.0, 800.0) },
+            },
+        };
+        world.apply(&opt_ev).unwrap();
+        let _ = idx.apply_accepted(&opt_ev).unwrap();
+        let t33 = TileKey::new(94, 3, 3).unwrap();
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(t33, 5)));
+
+        let peer_rev = target.revision + 1;
+        let peer_seq = target.next_sequence(dev(2)).unwrap();
+        target
+            .apply(&AcceptedOp {
+                revision: peer_rev,
+                op: WorldOp {
+                    id: OpId::new(&hex(99_001)).unwrap(),
+                    canvas: target.canvas,
+                    author: owner(2),
+                    device: dev(2),
+                    sequence: peer_seq,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke { stroke: make_stroke(105, 2, 6, 40.0, 300.0, 90.0, 300.0) },
+                },
+            })
+            .unwrap();
+        let rec_delta = idx.reconcile_diverged(&target).unwrap().expect("in-place reconcile expected");
+        assert!(rec_delta.affects_layer(5) && rec_delta.affects_layer(6));
+        let fresh = WorldSceneIndex::new(&target).unwrap();
+        assert_eq!(idx.indexed_references(), fresh.indexed_references());
+        assert_eq!(idx.layer_visible_bounds, fresh.layer_visible_bounds);
+        assert_eq!(idx.visible_media, fresh.visible_media);
+        assert_eq!(idx.visible_patches, fresh.visible_patches);
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(t33, 5)));
+        assert!(idx.layer_tile_has_content(LayerTileKey::new(TileKey::new(94, 0, 1).unwrap(), 6)));
     }
 }

@@ -2425,3 +2425,397 @@ fn trl09a_cascade_known_empty_upward_edit_and_zero_upload_hide() {
     }
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn settled_pure_metadata_fast_path_and_cold_layer_unhide_scheduling() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9901)).unwrap();
+    let author = OwnerId::new(&hex(9902)).unwrap();
+    let device = DeviceId::new(&hex(9903)).unwrap();
+    let mut world = WorldState::new(cid, author, "SettledMetaAndColdUnhide".into()).unwrap();
+    let red = make_brush_stroke(cid, author, 9910, vec![[-200.0, 0.0], [200.0, 0.0]], 400.0, [1.0, 0.0, 0.0, 1.0]);
+    let mut blue = make_brush_stroke(cid, author, 9911, vec![[-200.0, 0.0], [200.0, 0.0]], 400.0, [0.0, 0.0, 1.0, 1.0]);
+    blue.layer = 1;
+    let mut green = make_brush_stroke(cid, author, 9912, vec![[-200.0, 0.0], [200.0, 0.0]], 400.0, [0.0, 0.9, 0.1, 1.0]);
+    green.layer = 2;
+    let _ = apply_op(&mut world, author, device, 9920, Edit::AddStroke { stroke: red });
+    let _ = apply_op(&mut world, author, device, 9921, Edit::AddStroke { stroke: blue });
+    let _ = apply_op(&mut world, author, device, 9922, Edit::AddStroke { stroke: green });
+
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://cold-unhide.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+
+    // 1. Settle with Layer 2 initially hidden (so Layer 2 is COLD: never baked in CPU or VRAM!).
+    let l2_hidden_mask = 1u8 << 2;
+    mgr.set_hidden_layers(l2_hidden_mask);
+    let stack_l0_l1 = LayerStackSpec::from_world(&world, l2_hidden_mask, None, None);
+    for _ in 0..100 {
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack_l0_l1,
+                active_layer: 1,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        if !gpu.stats.is_refining && mgr.stats().pending_jobs == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert_eq!(mgr.stats().static_tiles_baked_by_layer[2], 0, "hidden cold Layer 2 must not be baked initially");
+    let bakes_before_fast = mgr.stats().static_tiles_baked_total;
+
+    // 2. Settled pure_metadata_frame fast path: hiding & unhiding hot Layer 1 triggers 0 uploads and 0 bakes!
+    let stack_hide_l1 = LayerStackSpec::from_world(&world, l2_hidden_mask | (1u8 << 1), None, None);
+    mgr.set_hidden_layers(stack_hide_l1.hidden_mask());
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack_hide_l1,
+            active_layer: 0,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(gpu.stats.uploads_this_frame, 0);
+    assert_eq!(mgr.stats().static_tiles_baked_total, bakes_before_fast);
+    assert!(!gpu.stats.is_refining);
+    let px_red = readback(&gpu)[128 * 256 + 128];
+    assert!(px_red[0] > 235 && px_red[2] < 20, "hiding hot L1 must show red L0: {px_red:?}");
+
+    mgr.set_hidden_layers(l2_hidden_mask);
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack_l0_l1,
+            active_layer: 1,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(gpu.stats.uploads_this_frame, 0);
+    assert_eq!(mgr.stats().static_tiles_baked_total, bakes_before_fast);
+    assert!(!gpu.stats.is_refining);
+    let px_blue = readback(&gpu)[128 * 256 + 128];
+    assert!(px_blue[2] > 235 && px_blue[0] < 20, "unhiding hot L1 must show blue L1 immediately: {px_blue:?}");
+
+    // 3. Unhide COLD Layer 2 on the exact same `view`: pure_metadata_frame is true, yet `pending_tiles > 0`
+    //    MUST prevent short-circuiting so Layer 2 gets scheduled, baked, uploaded, and rendered green!
+    let stack_all = LayerStackSpec::from_world(&world, 0, None, None);
+    mgr.set_hidden_layers(0);
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack_all,
+            active_layer: 2,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert!(gpu.stats.pending_tiles > 0 && gpu.stats.is_refining, "unhiding cold L2 must NOT short-circuit");
+
+    for _ in 0..120 {
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack_all,
+                active_layer: 2,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining, "cold unhidden Layer 2 must finish scheduling and settling");
+    assert!(mgr.stats().static_tiles_baked_by_layer[2] > 0, "cold Layer 2 tiles must be baked after unhide");
+    let px_green = readback(&gpu)[128 * 256 + 128];
+    assert!(px_green[1] > 210 && px_green[0] < 25, "settled cold Layer 2 must render green: {px_green:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn atlas_first_erase_to_empty_invalidates_slot_and_propagates_upward_mip() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9931)).unwrap();
+    let author = OwnerId::new(&hex(9932)).unwrap();
+    let device = DeviceId::new(&hex(9933)).unwrap();
+    let mut world = WorldState::new(cid, author, "EraseToEmptyAtlasFirst".into()).unwrap();
+    let mut s_q0 = make_brush_stroke(cid, author, 9934, vec![[40.0, 128.0], [216.0, 128.0]], 160.0, [0.95, 0.1, 0.1, 1.0]);
+    s_q0.brush = None;
+    s_q0.layer = 1;
+    let s_q0_id = s_q0.id;
+    let mut s_q3 = make_brush_stroke(cid, author, 9935, vec![[300.0, 384.0], [472.0, 384.0]], 160.0, [0.1, 0.1, 0.95, 1.0]);
+    s_q3.brush = None;
+    s_q3.layer = 1;
+    let _ = apply_op(&mut world, author, device, 9936, Edit::AddStroke { stroke: s_q0 });
+    let _ = apply_op(&mut world, author, device, 9937, Edit::AddStroke { stroke: s_q3 });
+
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://erase-empty.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+
+    let pt = |xy: [f64; 2]| coordinates::point(&RegionKey::default(), xy).unwrap();
+    let view95 = Viewport { camera: coordinates::target(cid, pt([256.0, 256.0]), 0, 0.5).unwrap(), width: 256, height: 256 };
+    let view94 = Viewport { camera: coordinates::target(cid, pt([128.0, 128.0]), 0, 1.0).unwrap(), width: 256, height: 256 };
+
+    // 1. Settle coarse LOD 95 parent `(95, 0, 0)` AND fine LOD 94 tile `(94, 0, 0)` into VRAM.
+    for v in [&view95, &view94] {
+        for _ in 0..100 {
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: v,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &stack,
+                    active_layer: 1,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining);
+    }
+    let t94 = TileKey::new(94, 0, 0).unwrap();
+    let t95 = TileKey::new(95, 0, 0).unwrap();
+    assert!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 1, tile: t94, dynamic: false }).is_some());
+    assert!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 1, tile: t95, dynamic: false }).is_some());
+    let synths_before = gpu.stats.mip_syntheses_total;
+
+    // 2. Undo the sole stroke in `(94, 0, 0)` -> tile transitions to empty!
+    //    Atlas-first lookup MUST see stale `validated_seq`, run `is_layer_tile_empty` -> `mark_empty`,
+    //    remove the old GPU slot, and trigger upward mip propagation to clear the top-left quadrant of `(95, 0, 0)`!
+    let ev_undo = apply_op(&mut world, author, device, 9938, Edit::SetStrokeVisible { stroke: s_q0_id, visible: false });
+    let dirty = renderer.apply_accepted(&ev_undo).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &dirty);
+
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view94,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 1,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 1, tile: t94, dynamic: false }).is_none(), "erased-to-empty slot must be removed");
+    assert!(gpu.atlas.empty_seq(1, t94).is_some(), "erased-to-empty tile must be recorded in atlas.empty_tiles");
+    assert!(gpu.stats.mip_syntheses_total > synths_before, "transitioning populated -> empty must trigger upward mip propagation");
+    assert_eq!(readback(&gpu)[128 * 256 + 128], [255, 255, 255, 255], "erased fine tile must render white paper");
+
+    // Zoom back out to LOD 95: top-left quadrant `(64, 64)` must be cleared white while bottom-right `(192, 192)` stays blue!
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view95,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 1,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    let px95 = readback(&gpu);
+    assert_eq!(px95[64 * 256 + 64], [255, 255, 255, 255], "propagated coarse LOD 95 top-left quadrant must be white");
+    assert!(px95[192 * 256 + 192][2] > 200, "untouched coarse LOD 95 bottom-right quadrant must preserve blue: {:?}", px95[192 * 256 + 192]);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn o1_layer_object_count_undo_clears_handoffs_and_provisional_slots() {
+    use photocraft_engine::scene::shared::media::{AssetHash, Credit, MediaSource, Provenance};
+    use photocraft_engine::scene::shared::{MediaId, MediaPlacement, PatchId, PatchKind, RasterPatch, SourceId};
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9951)).unwrap();
+    let author = OwnerId::new(&hex(9952)).unwrap();
+    let device = DeviceId::new(&hex(9953)).unwrap();
+    let mut world = WorldState::new(cid, author, "O1UndoDetect".into()).unwrap();
+
+    let s1 = make_brush_stroke(cid, author, 9954, vec![[10.0, 10.0], [50.0, 10.0]], 16.0, [1.0, 0.0, 0.0, 1.0]);
+    let s1_id = s1.id;
+    let m_hash = AssetHash::new(&"b".repeat(64)).unwrap();
+    let m1_id = MediaId::new(&hex(9955)).unwrap();
+    let m1 = MediaPlacement {
+        id: m1_id,
+        canvas: cid,
+        owner: author,
+        anchor: RegionKey::default(),
+        offset: [20.0, 20.0],
+        width: 32.0,
+        height: 32.0,
+        looping: false,
+        layer: 1,
+        preserve_alpha: false,
+        frames: vec![MediaFrame { hash: m_hash, byte_len: 16, width: 16, height: 16, duration_ms: 100 }],
+        provenance: Provenance {
+            source: MediaSource::Gallery { entry: SourceId::new(&hex(9956)).unwrap(), room: None, game: None, chain: 0, frame: None },
+            source_revision: 1,
+            artifact_hash: m_hash,
+            authors: vec![Credit { profile: author, label: "U".into() }],
+        },
+    };
+    let p1_id = PatchId::new(&hex(9957)).unwrap();
+    let p1 = RasterPatch {
+        id: p1_id,
+        canvas: cid,
+        owner: author,
+        layer: 2,
+        preserve_alpha: false,
+        anchor: RegionKey::default(),
+        offset: [40.0, 40.0],
+        width: 32.0,
+        height: 32.0,
+        pixel_w: 16,
+        pixel_h: 16,
+        kind: PatchKind::Fill { color: Srgba { rgba: [0.1, 0.5, 0.9, 1.0] }, mask_asset: m_hash, mask_byte_len: 16 },
+    };
+    let _ = apply_op(&mut world, author, device, 9960, Edit::AddStroke { stroke: s1 });
+    let _ = apply_op(&mut world, author, device, 9961, Edit::PlaceMedia { media: Box::new(m1) });
+    let _ = apply_op(&mut world, author, device, 9962, Edit::AddPatch { patch: Box::new(p1) });
+
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://o1-undo.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+
+    // Prime `last_layer_edit_seqs` / `last_visible_objects` / `last_world_rev`.
+    assert!(!gpu.sync_layer_edit_seqs_and_undo(&mgr, false));
+    assert_eq!(gpu.last_visible_objects, 3);
+    assert_eq!(gpu.last_world_rev, world.revision);
+
+    let t0 = TileKey::new(94, 0, 0).unwrap();
+    let sg = mgr.scope_gen();
+    let seed_handoff_and_provisional = |g: &mut WorldGpu, lid: u8, seq: u64| {
+        let lk = LayerTileKey::new(t0, lid);
+        g.record_live_blend_handoff(lk, seq);
+        let dkey = LayerTileSlotKey { layer_id: lid, tile: t0, dynamic: true };
+        let slot = g
+            .allocate_slot(SlotAllocRequest {
+                key: dkey,
+                kind: LayerSlotKind::Dynamic,
+                origin: SlotOrigin::Dynamic,
+                validated_seq: seq,
+                scope_gen: sg,
+                frame: 1,
+                hidden_layers_mask: 0,
+            })
+            .unwrap()
+            .unwrap();
+        g.atlas.set_provisional(slot, true);
+    };
+
+    // Normal AddStroke must NOT clear handoffs/provisional slots.
+    let s2 = make_brush_stroke(cid, author, 9958, vec![[80.0, 10.0], [110.0, 10.0]], 12.0, [0.0, 1.0, 0.0, 1.0]);
+    seed_handoff_and_provisional(&mut gpu, 0, mgr.layer_edit_seq(0));
+    let ev_add = apply_op(&mut world, author, device, 9963, Edit::AddStroke { stroke: s2 });
+    let d_add = renderer.apply_accepted(&ev_add).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &d_add);
+    assert!(gpu.sync_layer_edit_seqs_and_undo(&mgr, false));
+    assert_eq!(gpu.last_visible_objects, 4);
+    assert!(!gpu.live_blend_handoff.is_empty(), "normal AddStroke must retain live_blend_handoff");
+    assert!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: t0, dynamic: true }).is_some());
+
+    // SetStrokeVisible(false), SetMediaVisible(false), and SetPatchVisible(false) MUST each drop count and clear handoffs + provisional slots!
+    let undo_cases = [
+        (0u8, 9964u128, Edit::SetStrokeVisible { stroke: s1_id, visible: false }, 3usize),
+        (1u8, 9965u128, Edit::SetMediaVisible { media: m1_id, visible: false }, 2usize),
+        (2u8, 9966u128, Edit::SetPatchVisible { patch: p1_id, visible: false }, 1usize),
+    ];
+    for (lid, op_n, action, expected_vis) in undo_cases {
+        seed_handoff_and_provisional(&mut gpu, lid, mgr.layer_edit_seq(lid));
+        let ev = apply_op(&mut world, author, device, op_n, action);
+        let d = renderer.apply_accepted(&ev).unwrap();
+        mgr.update_scene(Arc::clone(renderer.index()), &d);
+        assert!(gpu.sync_layer_edit_seqs_and_undo(&mgr, false));
+        assert_eq!(gpu.last_visible_objects, expected_vis);
+        assert!(gpu.live_blend_handoff.is_empty(), "undo on layer {lid} must clear live_blend_handoff");
+        assert!(
+            gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: lid, tile: t0, dynamic: true }).is_none(),
+            "undo on layer {lid} must clear provisional dynamic slot"
+        );
+    }
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
