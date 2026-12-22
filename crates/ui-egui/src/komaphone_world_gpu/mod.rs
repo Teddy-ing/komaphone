@@ -48,6 +48,12 @@ mod shader;
 #[cfg(test)]
 mod w1_m4_tests;
 
+pub(crate) mod atlas;
+pub(crate) mod compositor_shader;
+pub(crate) mod mip;
+#[cfg(test)]
+mod run1_shader_tests;
+
 use fallback::{
     FallbackResult, enqueue_rapid_zoom_parents, has_fresher_fallback, is_undo_or_visibility_edit, preregister_visible_anim_frames, visible_object_count,
 };
