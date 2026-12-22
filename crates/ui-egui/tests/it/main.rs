@@ -32,6 +32,7 @@ mod komaphone_latency;
 mod komaphone_phase0_brushes;
 mod komaphone_phase1_world_ui;
 mod komaphone_rooms;
+mod komaphone_run1_world_gpu;
 mod komaphone_wave1_ui;
 mod komaphone_wave2_ui;
 mod komaphone_wave3_ui;

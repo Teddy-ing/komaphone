@@ -44,6 +44,12 @@ mod cp6_bench;
 mod fallback;
 mod geometry;
 pub(crate) mod mip;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run1_bench;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run1_mip_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run1_parity_tests;
 #[cfg(test)]
 mod run1_shader_tests;
 mod shader;
