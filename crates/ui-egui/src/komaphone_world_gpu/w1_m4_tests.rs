@@ -1784,3 +1784,203 @@ fn trl07_active_layer_overlay_respects_z_index_and_source_atop_alpha_lock() {
     }
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn verifier_mip_inputs_stay_pinned_under_same_frame_eviction_pressure() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(9701)).unwrap();
+    let author = OwnerId::new(&hex(9702)).unwrap();
+    let device = DeviceId::new(&hex(9703)).unwrap();
+    let mut world = WorldState::new(canvas, author, "Mip Input Pinning".into()).unwrap();
+    let red = make_brush_stroke(canvas, author, 9704, vec![[16.0, 128.0], [240.0, 128.0]], 260.0, [0.95, 0.10, 0.12, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9705, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://mip-pin.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(128 * unit), y: photocraft_engine::scene::Wide(128 * unit) };
+    let fine_view = Viewport { camera: coordinates::target(canvas, center, 0, 2.0).unwrap(), width: 480, height: 480 };
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &fine_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+
+    // Fill the remaining conservative atlas capacity (`max_pages = 4 -> 256` slots) with newer-frame
+    // filler slots so the 4 `lod 93` children are the OLDEST `last_frame` Static candidates and would
+    // be the #1 eviction victims if `pin_mip_job_inputs` did not touch them before `allocate_slot`!
+    let sg = mgr.scope_gen();
+    let filler_frame = gpu.frame_counter + 1;
+    let max_cap = gpu.atlas.config().max_pages * gpu.atlas.layout().tiles_per_page;
+    let mut tx = 100i128;
+    while gpu.atlas.resident_count() < max_cap as usize {
+        let _ = gpu
+            .allocate_slot(SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: 0, tile: TileKey::new(93, tx, 100).unwrap(), dynamic: false },
+                kind: LayerSlotKind::Static,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: 1,
+                scope_gen: sg,
+                frame: filler_frame,
+                hidden_layers_mask: 0,
+            })
+            .unwrap();
+        tx += 1;
+    }
+    gpu.frame_counter = filler_frame;
+    let p94 = TileKey::new(94, 0, 0).unwrap();
+    let children = p94.dyadic_children().unwrap();
+    let orig_slots: [u32; 4] = children.map(|c| gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: c, dynamic: false }).unwrap().0);
+
+    // Zoom out to `lod 94 (0, 0)` at max atlas pressure: `allocate_slot` for `p94` MUST evict a
+    // filler slot, NOT any of the 4 `ChildSlot`s feeding the mip pass!
+    let coarse_view = Viewport { camera: coordinates::target(canvas, center, 0, 0.75).unwrap(), width: 160, height: 160 };
+    gpu.present_interactive(&mut mgr, &coarse_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.stats.mip_syntheses_this_frame > 0);
+    for (c, orig) in children.into_iter().zip(orig_slots) {
+        let (slot, meta) = gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: c, dynamic: false }).expect("mip input child must not be evicted");
+        assert_eq!(slot, orig, "mip input child {c:?} must remain at its original slot");
+        assert_eq!(meta.last_frame, gpu.frame_counter, "mip input child {c:?} must be pinned to current frame");
+    }
+    let px = readback(&gpu)[80 * 160 + 80];
+    assert!(px[0] > 220 && px[1] < 50 && px[2] < 50, "pinned mip inputs must synthesize red parent cleanly: {px:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn verifier_frame0_handoff_renders_on_previously_empty_layer() {
+    use photocraft_engine::scene::shared::media::AssetHash;
+    use photocraft_engine::scene::shared::{PatchId, PatchKind, RasterPatch};
+    use photocraft_engine::world_tiles::GrayFrame;
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(9711)).unwrap();
+    let author = OwnerId::new(&hex(9712)).unwrap();
+    let device = DeviceId::new(&hex(9713)).unwrap();
+    let mut world = WorldState::new(canvas, author, "Empty Layer Handoff".into()).unwrap();
+    // Layer 0 has a red stroke; Layer 1 is completely EMPTY (`layer_object_count(1) == 0`).
+    let red = make_brush_stroke(canvas, author, 9714, vec![[-80.0, 0.0], [80.0, 0.0]], 160.0, [0.95, 0.08, 0.08, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9715, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+    assert_eq!(renderer.index().layer_object_count(1), 0);
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://empty-handoff.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+
+    // Stamp a committed green Fill patch onto empty Layer 1 BEFORE `WorldSceneIndex` is updated!
+    let mask = GrayFrame { width: 256, height: 256, gray: vec![255u8; 256 * 256] };
+    let mask_hash = AssetHash::new(&format!("{:064x}", 0x9716_u128)).unwrap();
+    let patch = RasterPatch {
+        id: PatchId::new(&hex(9716)).unwrap(),
+        canvas,
+        owner: author,
+        layer: 1,
+        preserve_alpha: false,
+        anchor: RegionKey::default(),
+        offset: [-128.0, -128.0],
+        width: 256.0,
+        height: 256.0,
+        pixel_w: 256,
+        pixel_h: 256,
+        kind: PatchKind::Fill { color: Srgba { rgba: [0.05, 0.92, 0.12, 1.0] }, mask_asset: mask_hash, mask_byte_len: mask.gray.len() as u64 },
+    };
+    let vis = visible_tiles(&view, gpu.stats.target_lod, gpu.budget().max_visible_tiles).unwrap();
+    mgr.apply_committed_fill_patch_handoff(&patch, &mask, &vis);
+
+    // Frame 0 presentation MUST draw Layer 1's green handoff even while `layer_object_count(1) == 0`!
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    let px = readback(&gpu)[128 * 256 + 128];
+    assert!(px[1] > 210 && px[0] < 40, "Frame-0 committed fill handoff must render on previously-empty Layer 1: {px:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn verifier_unedited_zoom_in_keeps_cpu_static_parent_and_erased_tile_propagates_upward() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let canvas = CanvasId::new(&hex(9721)).unwrap();
+    let author = OwnerId::new(&hex(9722)).unwrap();
+    let device = DeviceId::new(&hex(9723)).unwrap();
+    let mut world = WorldState::new(canvas, author, "Mip Static Preserve & Empty Prop".into()).unwrap();
+    // Paint two isolated strokes on Layer 0: red in quadrant (0, 0) (`[20..100]`) and blue in quadrant (1, 1) (`[156..236]`).
+    let red = make_brush_stroke(canvas, author, 9724, vec![[32.0, 64.0], [96.0, 64.0]], 64.0, [0.95, 0.10, 0.12, 1.0]);
+    let blue = make_brush_stroke(canvas, author, 9725, vec![[164.0, 192.0], [224.0, 192.0]], 64.0, [0.10, 0.15, 0.95, 1.0]);
+    let blue_id = blue.id;
+    let _ = apply_op(&mut world, author, device, 9726, Edit::AddStroke { stroke: red });
+    let _ = apply_op(&mut world, author, device, 9727, Edit::AddStroke { stroke: blue });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://mip-preserve.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(128 * unit), y: photocraft_engine::scene::Wide(128 * unit) };
+    let coarse_view = Viewport { camera: coordinates::target(canvas, center, 0, 0.75).unwrap(), width: 160, height: 160 };
+    let fine_view = Viewport { camera: coordinates::target(canvas, center, 0, 2.0).unwrap(), width: 480, height: 480 };
+    let p94 = TileKey::new(94, 0, 0).unwrap();
+    let p94_key = LayerTileSlotKey { layer_id: 0, tile: p94, dynamic: false };
+
+    // 1. Settle coarse `lod 94 (0, 0)` directly from CPU as `SlotOrigin::CpuStatic`.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &coarse_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert_eq!(gpu.atlas.peek_slot(p94_key).unwrap().1.origin, SlotOrigin::CpuStatic);
+
+    // 2. Zoom in to `fine_view` (`lod 93`) WITHOUT editing: valid `CpuStatic` parent `p94` MUST NOT
+    //    be downgraded to `CompleteMip` and must trigger ZERO redundant mip syntheses!
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &fine_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert_eq!(gpu.atlas.peek_slot(p94_key).unwrap().1.origin, SlotOrigin::CpuStatic, "unedited zoom-in must not downgrade valid CpuStatic parent");
+    assert_eq!(gpu.stats.mip_syntheses_total, 0, "unedited zoom-in must not waste mip budget on already-valid parents");
+
+    // 3. Hide/undo the blue stroke in quadrant (1, 1), emptying `lod 93 (1, 1)` while Layer 0 still has `red`:
+    //    presenting `fine_view` MUST mark `(1, 1)` empty AND propagate upward into resident `p94`!
+    let ev_hide = apply_op(&mut world, author, device, 9728, Edit::SetStrokeVisible { stroke: blue_id, visible: false });
+    let dirty_hide = renderer.apply_accepted(&ev_hide).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &dirty_hide);
+    gpu.present_interactive(&mut mgr, &fine_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.stats.mip_syntheses_total > 0, "erased-to-empty visible tile must propagate upward into resident parent");
+
+    // Zoom back out to `coarse_view`: quadrant (1, 1) must be clean white on Frame 0 while quadrant (0, 0) stays red!
+    gpu.present_interactive(&mut mgr, &coarse_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    let px = readback(&gpu);
+    let q_tl = px[32 * 160 + 32];
+    let q_br = px[128 * 160 + 128];
+    assert!(q_tl[0] > 210 && q_tl[2] < 50, "untouched quadrant (0, 0) must remain red: {q_tl:?}");
+    assert_eq!(q_br, [255, 255, 255, 255], "cleared quadrant (1, 1) must appear white immediately on Frame 0: {q_br:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}

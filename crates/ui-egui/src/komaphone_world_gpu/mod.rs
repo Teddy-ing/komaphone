@@ -62,7 +62,10 @@ use fallback::{
 pub use geometry::CpuTilePresenter;
 use geometry::TileQuadBatch;
 pub(crate) use geometry::{CpuLayerQuad, CpuPresentParams};
-use mip::{MAX_MIP_SYNTH_PER_FRAME, MipPlanOutcome, collect_upward_propagation_targets, is_gpu_satisfied, job_to_dispatch, plan_parent_mip};
+use mip::{
+    MAX_MIP_SYNTH_PER_FRAME, MipPlanOutcome, MipQuadrantSource, MipSynthJob, collect_upward_propagation_targets, is_gpu_satisfied, job_to_dispatch,
+    plan_parent_mip,
+};
 
 const MAX_PIXELS: u64 = 8_388_608;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
@@ -678,7 +681,14 @@ impl WorldGpu {
             || ctx.local_brush_layer == Some(layer_id)
             || ctx.dynamic_items.previews.iter().any(|(l, _, _)| *l == layer_id)
             || ctx.dynamic_items.anim_media.iter().any(|(l, _, _)| *l == layer_id);
-        if !scene_has_layer && !has_layer_dynamic {
+        let has_layer_handoff = ctx.visible.iter().any(|&t| {
+            let lk = LayerTileKey::new(t, layer_id);
+            mgr.get_live_blend_layer_handoff(lk).is_some() || self.live_blend_handoff.contains_key(&lk)
+        });
+        if !scene_has_layer && !has_layer_dynamic && !has_layer_handoff {
+            self.atlas.purge_layer_slots(layer_id);
+            self.pinned_overview_tiles.retain(|k| k.layer != layer_id);
+            self.live_blend_handoff.retain(|k, _| k.layer != layer_id);
             return Ok(());
         }
 
@@ -901,7 +911,12 @@ impl WorldGpu {
         }
 
         if mgr.is_layer_tile_empty(lkey) {
+            let transitioned_empty =
+                self.atlas.peek_slot(skey).is_some() || self.atlas.empty_seq(layer_id, tile).is_none_or(|seq| !mgr.is_layer_tile_valid_at(lkey, seq));
             self.atlas.mark_empty(layer_id, tile, layer_seq);
+            if transitioned_empty {
+                state.uploaded_static_for_mip.push((layer_id, tile));
+            }
             state.gpu_satisfied.insert(lkey);
             return Ok(true);
         }
@@ -1022,6 +1037,7 @@ impl WorldGpu {
                         state.fallback_tiles += 1;
                         return Ok(true);
                     }
+                    self.pin_mip_job_inputs(&job, frame);
                     let kind = if job.authoritative { LayerSlotKind::Static } else { LayerSlotKind::CoarseFallback };
                     if let Some(dst_slot) = self.allocate_slot(SlotAllocRequest {
                         key: skey,
@@ -1076,6 +1092,18 @@ impl WorldGpu {
                     continue;
                 }
                 let pseq = mgr.layer_edit_seq(lid);
+                let skey = LayerTileSlotKey { layer_id: lid, tile: parent_tile, dynamic: false };
+                if let Some((existing_slot, meta)) = self.atlas.peek_slot(skey)
+                    && meta.scope_gen == scope_gen
+                    && is_gpu_satisfied(meta.origin, meta.pending_assets)
+                    && mgr.is_layer_tile_valid_at(plkey, meta.validated_seq)
+                {
+                    self.atlas.update_validated_seq(existing_slot, pseq);
+                    if visible.contains(&parent_tile) {
+                        state.gpu_satisfied.insert(plkey);
+                    }
+                    continue;
+                }
                 match plan_parent_mip(&self.atlas, lid, parent_tile, scope_gen, pseq, |l, t, seq| mgr.is_layer_tile_valid_at(LayerTileKey::new(t, l), seq)) {
                     MipPlanOutcome::AllEmpty => {
                         self.atlas.mark_empty(lid, parent_tile, pseq);
@@ -1084,7 +1112,15 @@ impl WorldGpu {
                         }
                     }
                     MipPlanOutcome::Synthesize(job) => {
-                        let skey = LayerTileSlotKey { layer_id: lid, tile: parent_tile, dynamic: false };
+                        let already_exact_partial = !job.authoritative
+                            && self
+                                .atlas
+                                .peek_slot(skey)
+                                .is_some_and(|(_, m)| m.scope_gen == scope_gen && m.validated_seq == job.target_seq && m.origin == job.result_origin);
+                        if already_exact_partial {
+                            continue;
+                        }
+                        self.pin_mip_job_inputs(&job, frame);
                         let kind = if job.authoritative { LayerSlotKind::Static } else { LayerSlotKind::CoarseFallback };
                         if let Some(dst_slot) = self.allocate_slot(SlotAllocRequest {
                             key: skey,
@@ -1109,6 +1145,24 @@ impl WorldGpu {
         }
         state.mip_dispatches.sort_by_key(|j| j.lod);
         Ok(())
+    }
+
+    /// Touch all atlas input slots referenced by a planned dyadic mip dispatch with `frame`
+    /// BEFORE allocating `dst_slot` or any subsequent slots this frame so LRU eviction's
+    /// `last_frame == frame` guard pins every input slot through GPU submission.
+    fn pin_mip_job_inputs(&mut self, job: &MipSynthJob, frame: u64) {
+        for q in job.quadrants {
+            if let MipQuadrantSource::ChildSlot(slot) = q
+                && let Some(meta) = self.atlas.slot_meta(slot)
+            {
+                let _ = self.atlas.get_slot(meta.key, frame);
+            }
+        }
+        if let Some(seed_slot) = job.seed_slot
+            && let Some(meta) = self.atlas.slot_meta(seed_slot)
+        {
+            let _ = self.atlas.get_slot(meta.key, frame);
+        }
     }
 
     fn present_live_blend_layer_tiles(

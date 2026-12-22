@@ -494,6 +494,20 @@ impl PerLayerTileAtlas {
         }
     }
 
+    /// Purge all cached static, dynamic, and empty-tile entries belonging to `layer_id` once
+    /// that layer has zero retained objects, previews, or pending handoffs.
+    pub fn purge_layer_slots(&mut self, layer_id: u8) {
+        for slot in &mut self.slots {
+            if let Some(meta) = *slot
+                && meta.key.layer_id == layer_id
+            {
+                self.lookup.remove(&meta.key);
+                *slot = None;
+            }
+        }
+        self.empty_tiles.retain(|&(lid, _), _| lid != layer_id);
+    }
+
     pub fn pinned_overview_count(&self) -> usize {
         self.slots.iter().flatten().filter(|m| m.pinned_overview).count()
     }

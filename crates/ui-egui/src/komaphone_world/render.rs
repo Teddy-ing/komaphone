@@ -1156,10 +1156,15 @@ fn build_layer_stack_and_overlay(
         let stack = rev_world.map_or_else(LayerStackSpec::default, |w| LayerStackSpec::from_world(w, 0, None, None));
         (stack, 0u8)
     } else if let Some(active) = app.session.worlds.active.as_ref() {
-        let opacity_override =
-            app.ui.world.layer_opacity_drag.or_else(|| app.ui.world.pending_layer_opacity.filter(|(c, ..)| *c == active_canvas_id).map(|(_, l, v, _)| (l, v)));
+        let pending_opacity = app.ui.world.pending_layer_opacity.filter(|(c, ..)| *c == active_canvas_id).map(|(_, l, v, _)| (l, v));
         let order_override = app.ui.world.pending_layer_order.filter(|(c, ..)| *c == active_canvas_id).map(|(_, o, _)| o);
-        (LayerStackSpec::from_world(&active.display, active_hidden_layers, opacity_override, order_override), active.viewer.active_layer)
+        let mut stack = LayerStackSpec::from_world(&active.display, active_hidden_layers, pending_opacity, order_override);
+        if let Some((drag_layer, drag_opacity)) = app.ui.world.layer_opacity_drag
+            && let Some(spec) = stack.layers.get_mut(usize::from(drag_layer))
+        {
+            spec.opacity = drag_opacity;
+        }
+        (stack, active.viewer.active_layer)
     } else {
         (LayerStackSpec::default(), 0u8)
     };
