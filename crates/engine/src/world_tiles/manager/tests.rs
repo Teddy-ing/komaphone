@@ -1342,3 +1342,73 @@ fn insert_layer_tile_retains_fill_and_blend_handoff_while_pending_assets_or_stal
     );
     assert!(mgr.get_live_blend_layer_handoff(k0).is_none(), "valid static tile with pending_assets == 0 must retire live_blend_handoff");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mip() {
+    let mut world = WorldState::new(cid(), owner(0), "OverviewCoarsestFirst".into()).unwrap();
+    // Populate all 8 layers across a 7x7 grid inside LOD 97 tile (0, 0) [0..2048, 0..2048].
+    let mut sid = 10_000u128;
+    for gy in 0..7 {
+        for gx in 0..7 {
+            let x = f64::from(gx) * 260.0 + 40.0;
+            let y = f64::from(gy) * 260.0 + 40.0;
+            for l in 0..LAYER_COUNT as u8 {
+                append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[x, y], [x + 80.0, y + 20.0]], [0.3, 0.5, 0.8, 1.0]));
+                sid += 1;
+            }
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    // 1. Under conservative cap (16) on an 8-layer canvas, coarsest-first iteration must pin all
+    //    8 layers of `LOD 97 (0, 0)` first rather than exhausting the cap on `LOD 95/96`.
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let paused_pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, Arc::clone(&compose_errors));
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.pool = paused_pool;
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://coarsest.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(Arc::clone(&idx));
+
+    let unit = photocraft_scene::coordinates::local_unit(0).unwrap();
+    let center = photocraft_scene::Point { x: photocraft_scene::Wide(256_i128 * unit), y: photocraft_scene::Wide(128_i128 * unit) };
+    let view94 = Viewport { camera: photocraft_scene::coordinates::target(cid(), center, 0, 1.0).unwrap(), width: 512, height: 256 };
+    let vis94 = vec![TileKey::new(94, 0, 0).unwrap(), TileKey::new(94, 1, 0).unwrap()];
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view94,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis94,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
+
+    let overview_keys = mgr.overview_tiles_for_layers(0xFF);
+    for l in 0..LAYER_COUNT as u8 {
+        assert!(
+            overview_keys.contains(&LayerTileKey::new(TileKey::new(MAX_TILE_LOD, 0, 0).unwrap(), l)),
+            "conservative overview cap must prioritize LOD 97 root for layer {l}"
+        );
+    }
+
+    // 2. Queued static jobs at LOD 94 must NOT preemptively enqueue dyadic delta 1..=2 ancestors
+    //    (LOD 95 / 96) as OverviewPin/Prefetch, while preserving sparse LOD 97 root overview pins!
+    let queued: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(
+        queued.iter().all(|k| k.tile.lod != 95 && k.tile.lod != 96),
+        "LOD 94 view must defer LOD 95/96 dyadic ancestors to GPU mip synthesis; queued={queued:?}"
+    );
+    assert!(
+        queued.iter().any(|k| k.tile == TileKey::new(MAX_TILE_LOD, 0, 0).unwrap()),
+        "sparse LOD 94 view must still keep unvisited LOD 97 root overview pin active"
+    );
+}

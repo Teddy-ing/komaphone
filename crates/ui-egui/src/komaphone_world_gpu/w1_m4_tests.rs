@@ -1984,3 +1984,444 @@ fn verifier_unedited_zoom_in_keeps_cpu_static_parent_and_erased_tile_propagates_
     assert_eq!(q_br, [255, 255, 255, 255], "cleared quadrant (1, 1) must appear white immediately on Frame 0: {q_br:?}");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn trl09a_cascade_known_empty_upward_edit_and_zero_upload_hide() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let author = OwnerId::new(&hex(9801)).unwrap();
+    let device = DeviceId::new(&hex(9802)).unwrap();
+    let unit = coordinates::local_unit(0).unwrap();
+    let view_at = |cid: CanvasId, w: u32, h: u32, center: [f64; 2], zoom: f64| Viewport {
+        camera: coordinates::target(
+            cid,
+            photocraft_engine::scene::Point {
+                x: photocraft_engine::scene::Wide((center[0] * unit as f64).round() as i128),
+                y: photocraft_engine::scene::Wide((center[1] * unit as f64).round() as i128),
+            },
+            0,
+            zoom,
+        )
+        .unwrap(),
+        width: w,
+        height: h,
+    };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Part A: 1 resident child + 3 known-empty siblings -> CompleteMip(1), 0 CPU bakes (even when
+    //         stroke edge at x=8 sits inside adjacent LOD 97 (-1, 0) apron!).
+    {
+        let cid = CanvasId::new(&hex(9810)).unwrap();
+        let mut world = WorldState::new(cid, author, "KnownEmptyMip".into()).unwrap();
+        let mut s = make_brush_stroke(cid, author, 9811, vec![[40.0, 128.0], [200.0, 128.0]], 64.0, [0.85, 0.20, 0.72, 1.0]);
+        s.brush = None;
+        let _ = apply_op(&mut world, author, device, 9812, Edit::AddStroke { stroke: s });
+        let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+        let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+        mgr.set_scope(ScopeKey::new(1, "https://b1-empty.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(&idx));
+        let stack = LayerStackSpec::from_world(&world, 0, None, None);
+
+        let v94 = view_at(cid, 512, 512, [256.0, 256.0], 1.0);
+        for _ in 0..80 {
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v94,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &stack,
+                    active_layer: 0,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining);
+        let bakes_before = mgr.stats().static_tiles_baked_total;
+        let v95 = view_at(cid, 256, 256, [256.0, 256.0], 0.5);
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &v95,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 0,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        let (_, meta) = gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: TileKey::new(95, 0, 0).unwrap(), dynamic: false }).expect("parent resident");
+        assert_eq!(meta.origin, SlotOrigin::CompleteMip { mip_depth: 1 });
+        assert!(!gpu.stats.is_refining);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let extra: Vec<_> = mgr.poll_completed().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(mgr.stats().static_tiles_baked_total, bakes_before, "unexpected extra bakes: {extra:?}");
+    }
+
+    // Part B: Interactive 3-level dyadic cascade LOD 92 -> 93 -> 94 -> 95 (0 coarse CPU bakes,
+    //         CompleteMip(3)), then edit 1 LOD 92 tile on L1 -> +3 upward GPU mip syntheses!
+    {
+        let cid = CanvasId::new(&hex(9820)).unwrap();
+        let mut world = WorldState::new(cid, author, "CascadeAndUpward".into()).unwrap();
+        let s0 = make_brush_stroke(cid, author, 9821, vec![[30.0, 30.0], [420.0, 420.0]], 40.0, [0.18, 0.42, 0.85, 1.0]);
+        let mut s1 = make_brush_stroke(cid, author, 9822, vec![[40.0, 120.0], [180.0, 120.0]], 32.0, [0.92, 0.45, 0.15, 1.0]);
+        s1.layer = 1;
+        let _ = apply_op(&mut world, author, device, 9823, Edit::AddStroke { stroke: s0 });
+        let _ = apply_op(&mut world, author, device, 9824, Edit::AddStroke { stroke: s1 });
+        let mut renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+        mgr.set_scope(ScopeKey::new(2, "https://b1-cascade.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+        let stack = LayerStackSpec::from_world(&world, 0, None, None);
+
+        // Settle all 64 LOD 92 tiles covering TileKey(95, 0, 0) [0..512, 0..512] across 4 quadrants.
+        for (cx, cy) in [(128.0, 128.0), (384.0, 128.0), (128.0, 384.0), (384.0, 384.0)] {
+            let v = view_at(cid, 1024, 1024, [cx, cy], 4.0);
+            for _ in 0..120 {
+                gpu.present_interactive_layers(
+                    &mut mgr,
+                    InteractivePresentParams {
+                        view: &v,
+                        density: 1.0,
+                        elapsed_ms: 0,
+                        stack: &stack,
+                        active_layer: 0,
+                        previews: &[],
+                        live_tile_brush: None,
+                        live_blend: None,
+                        overlay: None,
+                        retain_stale_for_review: false,
+                    },
+                    &mut resolve,
+                )
+                .unwrap();
+                if !gpu.stats.is_refining {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!gpu.stats.is_refining);
+            assert_eq!(gpu.stats.target_lod, 92);
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = mgr.poll_completed();
+        let bakes_before_zoomout = mgr.stats().static_tiles_baked_total;
+        for (v, expected_lod, expected_depth) in [
+            (view_at(cid, 900, 900, [256.0, 256.0], 1.8), 93u8, 1u8),
+            (view_at(cid, 450, 450, [256.0, 256.0], 0.9), 94u8, 2u8),
+            (view_at(cid, 250, 250, [256.0, 256.0], 0.5), 95u8, 3u8),
+        ] {
+            let synths_before = gpu.stats.mip_syntheses_total;
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &stack,
+                    active_layer: 0,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            assert_eq!(gpu.stats.target_lod, expected_lod, "depth {expected_depth} target_lod mismatch");
+            assert!(!gpu.stats.is_refining, "depth {expected_depth} must settle on Frame 1");
+            assert!(gpu.stats.mip_syntheses_total > synths_before, "depth {expected_depth} must synthesize GPU mips");
+        }
+        let (_, meta95) =
+            gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: TileKey::new(95, 0, 0).unwrap(), dynamic: false }).expect("LOD 95 resident");
+        assert_eq!(meta95.origin, SlotOrigin::CompleteMip { mip_depth: 3 });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = mgr.poll_completed();
+        assert_eq!(mgr.stats().static_tiles_baked_total, bakes_before_zoomout, "cascade must trigger 0 CPU bakes");
+
+        // Return to LOD 92 (0,0), edit 1 tile on L1 -> +3 upward GPU mip syntheses (LOD 93 -> 94 -> 95)!
+        let v92_local = view_at(cid, 256, 256, [32.0, 32.0], 4.0);
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &v92_local,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 1,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        let bakes_l0 = mgr.stats().static_tiles_baked_by_layer[0];
+        let synths_before = gpu.stats.mip_syntheses_total;
+
+        let mut edit_s = make_brush_stroke(cid, author, 9825, vec![[20.0, 32.0], [44.0, 32.0]], 16.0, [0.10, 0.96, 0.20, 1.0]);
+        edit_s.layer = 1;
+        let ev = apply_op(&mut world, author, device, 9826, Edit::AddStroke { stroke: edit_s });
+        let dirty = renderer.apply_accepted(&ev).unwrap();
+        mgr.update_scene(Arc::clone(renderer.index()), &dirty);
+        for _ in 0..100 {
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v92_local,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &stack,
+                    active_layer: 1,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!gpu.stats.is_refining);
+        assert!(gpu.stats.mip_syntheses_total >= synths_before + 3, "must propagate upward across LOD 93/94/95");
+        assert_eq!(mgr.stats().static_tiles_baked_by_layer[0], bakes_l0, "L0 untouched");
+    }
+
+    // Part C: Editing 1 LOD 94 tile on L1 bakes ONLY that 1 LOD 94 tile on CPU (0 CPU bakes on
+    //         LOD 95/96/97, 0 on L0) and updates resident LOD 95 via upward GPU mip propagation!
+    {
+        let cid = CanvasId::new(&hex(9828)).unwrap();
+        let mut world = WorldState::new(cid, author, "SingleLod94Edit".into()).unwrap();
+        let mut s0 = make_brush_stroke(cid, author, 9827, vec![[60.0, 60.0], [420.0, 420.0]], 80.0, [0.18, 0.42, 0.85, 1.0]);
+        s0.brush = None;
+        let mut s1 = make_brush_stroke(cid, author, 9828, vec![[120.0, 420.0], [440.0, 420.0]], 64.0, [0.92, 0.45, 0.15, 1.0]);
+        s1.brush = None;
+        s1.layer = 1;
+        let _ = apply_op(&mut world, author, device, 9829, Edit::AddStroke { stroke: s0 });
+        let _ = apply_op(&mut world, author, device, 9830, Edit::AddStroke { stroke: s1 });
+        let mut renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+        mgr.set_scope(ScopeKey::new(4, "https://b1-lod94-edit.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+        let stack = LayerStackSpec::from_world(&world, 0, None, None);
+
+        let v94_all = view_at(cid, 512, 512, [256.0, 256.0], 1.0);
+        for _ in 0..100 {
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v94_all,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &stack,
+                    active_layer: 0,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let v95 = view_at(cid, 256, 256, [256.0, 256.0], 0.5);
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &v95,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 0,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        assert!(!gpu.stats.is_refining);
+
+        let v94_local = view_at(cid, 256, 256, [128.0, 128.0], 1.0);
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &v94_local,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 1,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = mgr.poll_completed();
+        let bakes_l0 = mgr.stats().static_tiles_baked_by_layer[0];
+        let bakes_l1 = mgr.stats().static_tiles_baked_by_layer[1];
+        let synths_before = gpu.stats.mip_syntheses_total;
+
+        let mut edit_s = make_brush_stroke(cid, author, 9831, vec![[80.0, 128.0], [176.0, 128.0]], 80.0, [0.10, 0.96, 0.20, 1.0]);
+        edit_s.brush = None;
+        edit_s.layer = 1;
+        let ev = apply_op(&mut world, author, device, 9832, Edit::AddStroke { stroke: edit_s });
+        let dirty = renderer.apply_accepted(&ev).unwrap();
+        mgr.update_scene(Arc::clone(renderer.index()), &dirty);
+        for _ in 0..100 {
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v94_local,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &stack,
+                    active_layer: 1,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = mgr.poll_completed();
+        assert!(!gpu.stats.is_refining);
+        assert!(gpu.stats.mip_syntheses_total > synths_before, "must propagate upward to resident LOD 95");
+        assert_eq!(mgr.stats().static_tiles_baked_by_layer[0], bakes_l0, "L0 untouched");
+        assert_eq!(mgr.stats().static_tiles_baked_by_layer[1] - bakes_l1, 1, "must CPU-bake ONLY the 1 edited LOD 94 tile (0 LOD 95/96/97 CPU bakes)");
+    }
+
+    // Part D: Hide/unhide on an 8-layer settled view performs 0 uploads (no overview pin rotation leak).
+    {
+        let cid = CanvasId::new(&hex(9830)).unwrap();
+        let mut world = WorldState::new(cid, author, "ZeroUploadHide".into()).unwrap();
+        for l in 0..8u8 {
+            let mut s = make_brush_stroke(
+                cid,
+                author,
+                9831 + u128::from(l),
+                vec![[-200.0, -150.0 + f64::from(l) * 40.0], [200.0, 150.0 - f64::from(l) * 35.0]],
+                40.0,
+                [0.2 + f32::from(l) * 0.1, 0.5, 0.8, 0.9],
+            );
+            s.layer = l;
+            let _ = apply_op(&mut world, author, device, 9840 + u128::from(l), Edit::AddStroke { stroke: s });
+        }
+        let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+        let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+        mgr.set_scope(ScopeKey::new(3, "https://b1-hide.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(&idx));
+        let v = Viewport { camera: coordinates::home(cid), width: 512, height: 512 };
+        let base_stack = LayerStackSpec::from_world(&world, 0, None, None);
+        for _ in 0..120 {
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: &base_stack,
+                    active_layer: 1,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            if !gpu.stats.is_refining {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let _ = mgr.poll_completed();
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &v,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &base_stack,
+                active_layer: 1,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        let bakes_after_settle = mgr.stats().static_tiles_baked_total;
+        let hide_mask = (1u8 << 3) | (1u8 << 6);
+        let hide_stack = LayerStackSpec::from_world(&world, hide_mask, None, None);
+        for (label, s) in [("hide_L3_L6", &hide_stack), ("unhide_L3_L6", &base_stack)] {
+            mgr.set_hidden_layers(s.hidden_mask());
+            gpu.present_interactive_layers(
+                &mut mgr,
+                InteractivePresentParams {
+                    view: &v,
+                    density: 1.0,
+                    elapsed_ms: 0,
+                    stack: s,
+                    active_layer: 1,
+                    previews: &[],
+                    live_tile_brush: None,
+                    live_blend: None,
+                    overlay: None,
+                    retain_stale_for_review: false,
+                },
+                &mut resolve,
+            )
+            .unwrap();
+            assert_eq!(gpu.stats.uploads_this_frame, 0, "{label} must perform 0 GPU uploads");
+            assert_eq!(mgr.stats().static_tiles_baked_total, bakes_after_settle, "{label} must perform 0 CPU bakes");
+        }
+    }
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}

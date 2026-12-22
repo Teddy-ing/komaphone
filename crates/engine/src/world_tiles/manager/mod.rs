@@ -612,7 +612,9 @@ impl WorldTileManager {
         self.overview_tiles.contains(&tile)
     }
 
-    /// Return the bounded set of populated `(overview_tile, layer)` keys for visible layers.
+    /// Return the bounded set of populated `(overview_tile, layer)` keys for visible layers,
+    /// prioritized from coarsest (`LOD 97` / `MAX_TILE_LOD`) descending so the root overview tier
+    /// is always pinned first under conservative slot caps.
     pub fn overview_tiles_for_layers(&self, visible_layer_mask: u8) -> BTreeSet<LayerTileKey> {
         let mut out = BTreeSet::new();
         let Some(scene) = self.scene.as_ref() else {
@@ -620,13 +622,15 @@ impl WorldTileManager {
         };
         let cap = self.overview_pin_cap();
         let ordered_layers = self.ordered_populated_layers(scene, visible_layer_mask);
-        for &tile in &self.overview_tiles {
+        let mut tiles: Vec<TileKey> = self.overview_tiles.iter().copied().collect();
+        tiles.sort_unstable_by_key(|t| (std::cmp::Reverse(t.lod), t.tx, t.ty));
+        for tile in tiles {
             for &layer in &ordered_layers {
                 if out.len() >= cap {
                     return out;
                 }
                 let lkey = LayerTileKey::new(tile, layer);
-                if scene.layer_tile_has_content(lkey) {
+                if scene.layer_tile_has_logical_content(lkey) {
                     out.insert(lkey);
                 }
             }
@@ -2083,7 +2087,79 @@ impl WorldTileManager {
         out
     }
 
-    fn collect_prefetch_tiles(req: &ScheduleViewRequest<'_>, overview_spatial: &BTreeSet<TileKey>) -> (Vec<TileKey>, Vec<TileKey>) {
+    /// Collect exact `2:1` dyadic descendants of `ancestor` at `target_lod` (bounded to `1..=max_steps`
+    /// steps, i.e. at most `4^3 = 64` tiles). Returns `None` across `1.5625x` depth boundaries.
+    fn dyadic_descendants_at_lod(ancestor: TileKey, target_lod: u8, max_steps: u8) -> Option<Vec<TileKey>> {
+        let steps = ancestor.lod.checked_sub(target_lod)?;
+        if steps == 0 || steps > max_steps {
+            return None;
+        }
+        let mut cur = vec![ancestor];
+        for _ in 0..steps {
+            let mut next = Vec::with_capacity(cur.len().saturating_mul(4));
+            for t in cur {
+                let kids = t.dyadic_children()?;
+                next.extend_from_slice(&kids);
+            }
+            cur = next;
+        }
+        Some(cur)
+    }
+
+    fn dyadic_ancestors_of_visible(visible_tiles: &[TileKey], target_lod: u8, max_steps: u8) -> BTreeSet<TileKey> {
+        let mut out = BTreeSet::new();
+        for &tile in visible_tiles {
+            if tile.lod != target_lod {
+                continue;
+            }
+            let mut cur = tile;
+            for _ in 0..max_steps {
+                let Some(parent) = cur.dyadic_parent() else {
+                    break;
+                };
+                out.insert(parent);
+                cur = parent;
+            }
+        }
+        out
+    }
+
+    /// Return `true` when an `OverviewPin` tile should defer to `TRL-09-A` GPU mip synthesis
+    /// instead of preemptively CPU-baking coarse tiles (`delta = 1..=2` dyadic ancestors of visible
+    /// `target_lod` tiles, or `delta = 3` when already GPU-satisfied or all populated `target_lod`
+    /// descendants are visible).
+    fn should_defer_overview_for_gpu_mip(
+        scene: &WorldSceneIndex,
+        okey: LayerTileKey,
+        req: &ScheduleViewRequest<'_>,
+        visible_set: &BTreeSet<TileKey>,
+        dyadic_1_2: &BTreeSet<TileKey>,
+    ) -> bool {
+        const MAX_MIP_DEFER_DEPTH: u8 = 3;
+        if req.gpu_satisfied.contains(&okey) {
+            return true;
+        }
+        if visible_set.contains(&okey.tile) {
+            return false;
+        }
+        if dyadic_1_2.contains(&okey.tile) {
+            return true;
+        }
+        if okey.tile.lod > req.target_lod
+            && okey.tile.lod <= req.target_lod.saturating_add(MAX_MIP_DEFER_DEPTH)
+            && let Some(desc) = Self::dyadic_descendants_at_lod(okey.tile, req.target_lod, MAX_MIP_DEFER_DEPTH)
+            && desc.iter().all(|&d| visible_set.contains(&d) || !scene.layer_tile_has_content(LayerTileKey::new(d, okey.layer)))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn collect_prefetch_tiles(
+        req: &ScheduleViewRequest<'_>,
+        overview_spatial: &BTreeSet<TileKey>,
+        dyadic_1_2: &BTreeSet<TileKey>,
+    ) -> (Vec<TileKey>, Vec<TileKey>) {
         let mut pan_ring = Vec::new();
         let mut coarse_prefetch = Vec::new();
         if !req.allow_prefetch {
@@ -2121,9 +2197,10 @@ impl WorldTileManager {
                         break;
                     }
                     let k = TileKey { lod: c_lod, tx: cx, ty: cy };
-                    // TRL-09-A: skip CPU coarse parent prefetch when GPU 2x mip can synthesize
-                    // it directly from the visible + pan-ring children.
-                    if k.dyadic_children().is_some_and(|kids| kids.iter().all(|c| visible_plus_ring.contains(c))) {
+                    // TRL-09-A: skip CPU coarse parent prefetch for dyadic delta 1..=2 ancestors
+                    // of visible tiles (GPU 2x mip synthesizes them directly; cross-depth 1.5625x
+                    // boundaries have `dyadic_parent() == None` and keep coarse prefetch intact).
+                    if dyadic_1_2.contains(&k) || k.dyadic_children().is_some_and(|kids| kids.iter().all(|c| visible_plus_ring.contains(c))) {
                         continue;
                     }
                     if !overview_spatial.contains(&k) {
@@ -2136,7 +2213,13 @@ impl WorldTileManager {
         (pan_ring, coarse_prefetch)
     }
 
-    fn collect_cold_coarse_layers(&mut self, scene: &WorldSceneIndex, req: &ScheduleViewRequest<'_>, effective_mask: u8) -> BTreeMap<LayerTileKey, bool> {
+    fn collect_cold_coarse_layers(
+        &mut self,
+        scene: &WorldSceneIndex,
+        req: &ScheduleViewRequest<'_>,
+        effective_mask: u8,
+        visible_set: &BTreeSet<TileKey>,
+    ) -> BTreeMap<LayerTileKey, bool> {
         let mut cold_coarse: BTreeMap<LayerTileKey, bool> = BTreeMap::new();
         if req.missing_no_fallback.is_empty() || req.target_lod.saturating_add(2) > MAX_TILE_LOD {
             return cold_coarse;
@@ -2154,6 +2237,14 @@ impl WorldTileManager {
             for (ckey, _, _) in fallback_quads(vis_key.tile, coarse_lod, 4) {
                 let clkey = LayerTileKey::new(ckey, vis_key.layer);
                 if req.gpu_satisfied.contains(&clkey) || !scene.layer_tile_has_content(clkey) || self.get_valid_layer_tile(clkey).is_some() {
+                    continue;
+                }
+                // TRL-09-A: when all populated `target_lod` dyadic descendants of `ckey` on this
+                // layer are already visible (being baked right now), let GPU mip synthesis build
+                // `ckey` instead of preemptively baking a `ColdCoarse` CPU tile.
+                if let Some(desc) = Self::dyadic_descendants_at_lod(ckey, req.target_lod, 2)
+                    && desc.iter().all(|&d| visible_set.contains(&d) || !scene.layer_tile_has_content(LayerTileKey::new(d, vis_key.layer)))
+                {
                     continue;
                 }
                 let urgent = cold_coarse.entry(clkey).or_insert(false);
@@ -2252,14 +2343,16 @@ impl WorldTileManager {
             }
         }
 
-        for (rank, &okey) in plan.overview_layer_keys.iter().enumerate() {
-            if req.gpu_satisfied.contains(&okey)
-                || self.get_valid_layer_tile(okey).is_some()
-                || self.pool.is_tile_compose_exhausted(okey, self.layer_edit_seq(okey.layer))
-            {
-                continue;
+        if req.allow_prefetch {
+            for (rank, &okey) in plan.overview_layer_keys.iter().enumerate() {
+                if req.gpu_satisfied.contains(&okey)
+                    || self.get_valid_layer_tile(okey).is_some()
+                    || self.pool.is_tile_compose_exhausted(okey, self.layer_edit_seq(okey.layer))
+                {
+                    continue;
+                }
+                self.enqueue_static_layer_job(scene, okey, pool::JobPriority::OverviewPin(rank as u128), sg, vg);
             }
-            self.enqueue_static_layer_job(scene, okey, pool::JobPriority::OverviewPin(rank as u128), sg, vg);
         }
 
         if missing_visible_count == 0 && req.allow_prefetch {
@@ -2298,9 +2391,15 @@ impl WorldTileManager {
 
         let effective_mask = req.visible_layer_mask & !self.hidden_layers;
         let ordered_layers = self.ordered_populated_layers(&scene, effective_mask);
-        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &overview_spatial);
-        let cold_coarse = self.collect_cold_coarse_layers(&scene, req, effective_mask);
-        let overview_layer_keys = self.overview_tiles_for_layers(effective_mask);
+        let visible_set: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
+        let dyadic_1_2 = Self::dyadic_ancestors_of_visible(req.visible_tiles, req.target_lod, 2);
+        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &overview_spatial, &dyadic_1_2);
+        let cold_coarse = self.collect_cold_coarse_layers(&scene, req, effective_mask, &visible_set);
+        let overview_layer_keys: BTreeSet<LayerTileKey> = self
+            .overview_tiles_for_layers(effective_mask)
+            .into_iter()
+            .filter(|&okey| !Self::should_defer_overview_for_gpu_mip(&scene, okey, req, &visible_set, &dyadic_1_2))
+            .collect();
         let plan = ScheduledLayerPlan {
             ordered_layers: &ordered_layers,
             cold_coarse: &cold_coarse,

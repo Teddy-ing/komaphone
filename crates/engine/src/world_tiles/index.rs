@@ -1223,12 +1223,23 @@ impl WorldSceneIndex {
     /// Return `true` iff `key.tile.physical_rect()` contains any visible direct object or sub-pixel
     /// micro-summary on `key.layer`. Short-circuits on the first hit with zero wasted work on other layers.
     pub fn layer_tile_has_content(&self, key: LayerTileKey) -> bool {
-        let l = usize::from(key.layer);
+        self.layer_rect_has_content(key.tile.physical_rect(), key.tile.lod, key.layer)
+    }
+
+    /// Return `true` iff `key.tile.logical_rect()` (excluding the 2-pixel bilinear apron) contains
+    /// any visible direct object or sub-pixel micro-summary on `key.layer`. Used by overview-pin
+    /// selection so empty neighbor tiles whose coarse apron merely grazes an adjacent stroke are
+    /// not CPU-baked or pinned into the bounded overview cap.
+    pub fn layer_tile_has_logical_content(&self, key: LayerTileKey) -> bool {
+        self.layer_rect_has_content(key.tile.logical_rect(), key.tile.lod, key.layer)
+    }
+
+    fn layer_rect_has_content(&self, rect: WorldRect, lod: u8, layer: u8) -> bool {
+        let l = usize::from(layer);
         if l >= LAYER_COUNT || self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
             return false;
         }
-        let rect = key.tile.physical_rect();
-        let tile_bit = floor_log2_u128(pixel_ticks(key.tile.lod).max(1) as u128);
+        let tile_bit = floor_log2_u128(pixel_ticks(lod).max(1) as u128);
         let cut_level = (tile_bit / 3).min(MAX_SUMMARY_LEVEL);
         let direct_min_bit = cut_level.saturating_mul(3);
 
@@ -1245,7 +1256,7 @@ impl WorldSceneIndex {
                         for &obj in list {
                             if let Some(e) = self.entries.get(&obj)
                                 && e.visible
-                                && e.layer == key.layer
+                                && e.layer == layer
                                 && e.rect.intersects(&rect)
                             {
                                 return true;
@@ -1271,14 +1282,14 @@ impl WorldSceneIndex {
         for cy in cy0..=cy1 {
             for cx in cx0..=cx1 {
                 let skey = SummaryKey { level: start_level, cx, cy };
-                if self.summary_nodes.get(&skey).and_then(|n| n.slot(key.layer)).is_some() {
+                if self.summary_nodes.get(&skey).and_then(|n| n.slot(layer)).is_some() {
                     frontier.push_back(skey);
                 }
             }
         }
         let mut visited = 0usize;
         while let Some(skey) = frontier.pop_front() {
-            let Some(slot) = self.summary_nodes.get(&skey).and_then(|n| n.slot(key.layer)) else {
+            let Some(slot) = self.summary_nodes.get(&skey).and_then(|n| n.slot(layer)) else {
                 continue;
             };
             visited += 1;
@@ -1287,7 +1298,7 @@ impl WorldSceneIndex {
                     if slot.children_summary.as_ref().is_some_and(|ep| !ep.cells.is_empty()) {
                         return true;
                     }
-                } else if self.has_capped_subpixel_summary_for_layer(skey, cut_level, key.layer) {
+                } else if self.has_capped_subpixel_summary_for_layer(skey, cut_level, layer) {
                     return true;
                 }
                 continue;
@@ -1298,7 +1309,7 @@ impl WorldSceneIndex {
                 m &= m - 1;
                 if let Some(child) = skey.child(sub)
                     && child.world_rect().intersects(&rect)
-                    && self.summary_nodes.get(&child).and_then(|n| n.slot(key.layer)).is_some()
+                    && self.summary_nodes.get(&child).and_then(|n| n.slot(layer)).is_some()
                 {
                     frontier.push_back(child);
                 }

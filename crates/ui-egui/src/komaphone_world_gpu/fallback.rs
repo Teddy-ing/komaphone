@@ -4,6 +4,7 @@
 //! Operates strictly on `(scope_gen, layer_id, tile)` with zero `layers_vis_gen` or
 //! `EW-03` stale-visibility placeholder hacks.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use photocraft_engine::scene::Viewport;
@@ -12,6 +13,7 @@ use photocraft_engine::scene::spatial::{MAX_TILE_LOD, TileKey, WorldRect, fallba
 use photocraft_engine::world_tiles::{LayerTileKey, RgbaFrame, WorldTileManager};
 
 use super::atlas::{LayerSlotKind, LayerSlotMeta, LayerTileSlotKey, PerLayerTileAtlas, SlotAllocRequest, SlotOrigin};
+use super::mip::MAX_AUTHORITATIVE_MIP_DEPTH;
 use super::{PendingUpload, RAPID_ZOOM_PARENT_PREFETCH_CAP, Result, WorldGpu};
 
 #[derive(Clone, Copy, Default)]
@@ -570,7 +572,65 @@ pub(super) fn has_fresher_layer_fallback(
     false
 }
 
-pub(super) fn enqueue_rapid_zoom_parents(mgr: &WorldTileManager, visible_layer_mask: u8, target_lod: u8, vrect: WorldRect, static_schedule: &mut Vec<TileKey>) {
+/// Return `true` when `ancestor` is within `1..=MAX_AUTHORITATIVE_MIP_DEPTH` exact dyadic steps
+/// above `target_lod` and every populated `target_lod` descendant on `layer_id` is already visible
+/// or valid (resident with `pending_assets == 0`, or known-empty) in `atlas`.
+pub(super) fn dyadic_ancestor_fully_covered_in_atlas(
+    mgr: &WorldTileManager,
+    atlas: &PerLayerTileAtlas,
+    scope_gen: u64,
+    layer_id: u8,
+    ancestor: TileKey,
+    target_lod: u8,
+    visible_set: &BTreeSet<TileKey>,
+) -> bool {
+    let Some(steps) = ancestor.lod.checked_sub(target_lod) else {
+        return false;
+    };
+    if steps == 0 || steps > MAX_AUTHORITATIVE_MIP_DEPTH {
+        return false;
+    }
+    let mut cur = vec![ancestor];
+    for _ in 0..steps {
+        let mut next = Vec::with_capacity(cur.len().saturating_mul(4));
+        for t in cur {
+            let Some(kids) = t.dyadic_children() else {
+                return false;
+            };
+            next.extend_from_slice(&kids);
+        }
+        cur = next;
+    }
+    cur.into_iter().all(|d| {
+        if visible_set.contains(&d) {
+            return true;
+        }
+        let dlkey = LayerTileKey::new(d, layer_id);
+        if mgr.is_layer_tile_empty(dlkey) {
+            return true;
+        }
+        if atlas.empty_seq(layer_id, d).is_some_and(|seq| mgr.is_layer_tile_valid_at(dlkey, seq)) {
+            return true;
+        }
+        atlas
+            .peek_slot(LayerTileSlotKey { layer_id, tile: d, dynamic: false })
+            .is_some_and(|(_, m)| m.scope_gen == scope_gen && m.pending_assets == 0 && mgr.is_layer_tile_valid_at(dlkey, m.validated_seq))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enqueue_rapid_zoom_parents(
+    mgr: &WorldTileManager,
+    atlas: &PerLayerTileAtlas,
+    scope_gen: u64,
+    visible_layer_mask: u8,
+    target_lod: u8,
+    visible: &[TileKey],
+    gpu_satisfied: &BTreeSet<LayerTileKey>,
+    vrect: WorldRect,
+    static_schedule: &mut Vec<TileKey>,
+) {
+    let visible_set: BTreeSet<TileKey> = visible.iter().copied().collect();
     let mut added = 0usize;
     for delta in [1u8, 2u8] {
         let Some(p_lod) = target_lod.checked_add(delta).filter(|&l| l <= MAX_TILE_LOD) else {
@@ -594,7 +654,12 @@ pub(super) fn enqueue_rapid_zoom_parents(mgr: &WorldTileManager, visible_layer_m
                 }
                 let needs_any = (0..LAYER_COUNT).any(|l| {
                     let bit = 1u8 << l;
-                    (populated & bit) != 0 && !mgr.is_layer_tile_ready(LayerTileKey::new(pkey, l as u8))
+                    let layer_id = l as u8;
+                    let plkey = LayerTileKey::new(pkey, layer_id);
+                    (populated & bit) != 0
+                        && !gpu_satisfied.contains(&plkey)
+                        && !mgr.is_layer_tile_ready(plkey)
+                        && !dyadic_ancestor_fully_covered_in_atlas(mgr, atlas, scope_gen, layer_id, pkey, target_lod, &visible_set)
                 });
                 if needs_any && !static_schedule.contains(&pkey) {
                     static_schedule.push(pkey);

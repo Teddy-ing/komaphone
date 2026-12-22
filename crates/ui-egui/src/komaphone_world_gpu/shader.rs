@@ -77,6 +77,9 @@ impl WorldGpu {
             last_zoom_sample: None,
             rapid_zoom_prefetch_frames: 0,
             last_presented_view: None,
+            last_stack: None,
+            last_static_baked_total: 0,
+            pending_overview_uploads: false,
             held_review_frames: 0,
             last_layer_edit_seqs: [0; LAYER_COUNT],
             last_world_rev: 0,
@@ -257,7 +260,7 @@ impl WorldGpu {
                         &self.rs.device,
                         &self.rs.queue,
                         &mut encoder,
-                        OverlayPassParams { target_view, overlay: &ov, surface_size: size, opacity: 1.0, preserve_alpha: false },
+                        OverlayPassParams { target_view, overlay: &ov, surface_size: size, opacity: 1.0, preserve_alpha: false, target_is_scratch: false },
                     )?;
                     layer_passes += 1;
                 }
@@ -306,6 +309,7 @@ impl WorldGpu {
                             surface_size: size,
                             opacity: 1.0,
                             preserve_alpha: ov.effective_preserve_alpha(spec),
+                            target_is_scratch: true,
                         },
                     )?;
                 }

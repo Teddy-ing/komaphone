@@ -151,6 +151,28 @@ pub fn fall_back(app: &mut PhotocraftApp, fault: &photocraft_gpu::Fault) {
     // The GPU canvas is gone (that's this error); the switch to the CPU is `render_path`'s line.
     log::error!("{fault}; GPU canvas dropped");
     gpu.release();
+    #[cfg(not(target_arch = "wasm32"))]
+    app.world_render.drop_gpu();
+    record_fallback(app, fault);
+}
+
+/// Drop Shared Canvas GPU state after `fault` and transition the app to CPU fallback even when
+/// `app.gpu` was already absent or `komaphone_world::render` observed the device fault before
+/// `gpu_status::check` ran.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fall_back_world(app: &mut PhotocraftApp, fault: &photocraft_gpu::Fault) {
+    if app.gpu.is_some() {
+        fall_back(app, fault);
+        return;
+    }
+    app.world_render.drop_gpu();
+    if app.gpu_fault.is_none() {
+        log::error!("{fault}; shared canvas GPU dropped");
+        record_fallback(app, fault);
+    }
+}
+
+fn record_fallback(app: &mut PhotocraftApp, fault: &photocraft_gpu::Fault) {
     app.gpu_fault = Some(fault.clone());
     // Canvas caches pointed at GPU textures: rebuild them as egui textures.
     app.canvases.clear();

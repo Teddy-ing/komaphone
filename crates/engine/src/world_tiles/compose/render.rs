@@ -895,6 +895,64 @@ pub(super) fn src_over_layer_opacity(dst: &mut [[f32; 4]], src: &[[f32; 4]], opa
     }
 }
 
+/// Exact `f16` round-to-nearest boundary (`1 / 4096`) between `2047/2048` and `1.0`.
+/// Matches `LAYER_BLEND_WGSL` so near-white composited values (such as `Screen(1.0, cs)` rounding
+/// one ULP below `1.0` or `Rgba16Float` rounding near `1.0`) never flip `ColorBurn(cb, 0)` across
+/// CPU vs GPU by up to 255 LSB. Still `16x` smaller than `1/255`, leaving every `0..=254` value exact.
+const WORLD_COLOR_BURN_EDGE: f32 = 1.0 / 4096.0;
+
+/// Backdrop-zero guard matching `photocraft_compose::psblend::EDGE` and `LAYER_BLEND_WGSL`.
+const WORLD_COLOR_DODGE_EDGE: f32 = 1e-4;
+
+#[inline]
+fn world_color_burn(cb: f32, cs: f32) -> f32 {
+    if cb >= 1.0 - WORLD_COLOR_BURN_EDGE {
+        1.0
+    } else if cs <= 0.0 {
+        0.0
+    } else {
+        1.0 - ((1.0 - cb) / cs).min(1.0)
+    }
+}
+
+#[inline]
+fn world_color_dodge(cb: f32, cs: f32) -> f32 {
+    if cb <= WORLD_COLOR_DODGE_EDGE {
+        0.0
+    } else if cs >= 1.0 {
+        1.0
+    } else {
+        (cb / (1.0 - cs)).min(1.0)
+    }
+}
+
+#[inline]
+fn world_screen(cb: f32, cs: f32) -> f32 {
+    1.0 - (1.0 - cb) * (1.0 - cs)
+}
+
+#[inline]
+fn world_hard_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        cb * 2.0 * cs
+    } else {
+        let s = 2.0 * cs - 1.0;
+        1.0 - (1.0 - cb) * (1.0 - s)
+    }
+}
+
+#[inline]
+fn blend_world_rgb(color_mode: photocraft_color::BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    match color_mode {
+        photocraft_color::BlendMode::ColorBurn => [world_color_burn(cb[0], cs[0]), world_color_burn(cb[1], cs[1]), world_color_burn(cb[2], cs[2])],
+        photocraft_color::BlendMode::ColorDodge => [world_color_dodge(cb[0], cs[0]), world_color_dodge(cb[1], cs[1]), world_color_dodge(cb[2], cs[2])],
+        photocraft_color::BlendMode::Screen => [world_screen(cb[0], cs[0]), world_screen(cb[1], cs[1]), world_screen(cb[2], cs[2])],
+        photocraft_color::BlendMode::Overlay => [world_hard_light(cs[0], cb[0]), world_hard_light(cs[1], cb[1]), world_hard_light(cs[2], cb[2])],
+        photocraft_color::BlendMode::HardLight => [world_hard_light(cb[0], cs[0]), world_hard_light(cb[1], cs[1]), world_hard_light(cb[2], cs[2])],
+        _ => photocraft_color::blend::blend_rgb(color_mode, cb, cs),
+    }
+}
+
 /// Composite one isolated premultiplied pixel `src` onto premultiplied `dst` with a
 /// non-Normal `color_mode` and clamped layer opacity `op` using the W3C premul combine formula.
 /// Skips `eff_a <= 0.0` (and `src[3] <= 1e-6`) so empty layer pixels produce zero artifacts.
@@ -916,7 +974,7 @@ pub fn blend_layer_pixel_over(dst: &mut [f32; 4], src: [f32; 4], color_mode: pho
     let src_rgb = [(src[0] * inv_src_a).clamp(0.0, 1.0), (src[1] * inv_src_a).clamp(0.0, 1.0), (src[2] * inv_src_a).clamp(0.0, 1.0)];
     let inv_dst_a = 1.0 / dst_a;
     let dst_rgb = [(dst[0] * inv_dst_a).clamp(0.0, 1.0), (dst[1] * inv_dst_a).clamp(0.0, 1.0), (dst[2] * inv_dst_a).clamp(0.0, 1.0)];
-    let b = photocraft_color::blend::blend_rgb(color_mode, dst_rgb, src_rgb);
+    let b = blend_world_rgb(color_mode, dst_rgb, src_rgb);
     let out_a = (eff_a + dst_a * (1.0 - eff_a)).clamp(0.0, 1.0);
     let inv_eff = 1.0 - eff_a;
     let inv_dst = 1.0 - dst_a;

@@ -38,18 +38,14 @@ fn to_color_blend_mode(mode: LayerBlendMode) -> ColorBlendMode {
 
 /// Exact CPU reference matching `crates/engine/src/world_tiles/compose/render.rs::blend_layer_pixel_over`
 /// and `src_over_layer_opacity`.
-fn cpu_blend_layer_pixel_over(dst: [f32; 4], src: [f32; 4], mode: LayerBlendMode, opacity: f32) -> [u8; 4] {
+fn cpu_blend_layer_pixel_over(mut dst: [f32; 4], src: [f32; 4], mode: LayerBlendMode, opacity: f32) -> [u8; 4] {
     let op = opacity.clamp(0.0, 1.0);
-    let eff_a = (src[3] * op).clamp(0.0, 1.0);
-    if eff_a <= 0.0 || src[3] <= 1e-6 {
+    if op <= 0.0 || src[3] <= 1e-6 {
         return pack_rgba8(dst);
     }
-    let dst_a = dst[3].clamp(0.0, 1.0);
-    if dst_a <= 1e-6 {
-        let out = [(src[0] * op).clamp(0.0, eff_a), (src[1] * op).clamp(0.0, eff_a), (src[2] * op).clamp(0.0, eff_a), eff_a];
-        return pack_rgba8(out);
-    }
     if mode.is_normal() {
+        let eff_a = (src[3] * op).clamp(0.0, 1.0);
+        let dst_a = dst[3].clamp(0.0, 1.0);
         let inv = 1.0 - eff_a;
         let out_a = (eff_a + dst_a * inv).clamp(0.0, 1.0);
         let out = [
@@ -60,22 +56,8 @@ fn cpu_blend_layer_pixel_over(dst: [f32; 4], src: [f32; 4], mode: LayerBlendMode
         ];
         return pack_rgba8(out);
     }
-    let inv_src_a = 1.0 / src[3];
-    let src_rgb = [(src[0] * inv_src_a).clamp(0.0, 1.0), (src[1] * inv_src_a).clamp(0.0, 1.0), (src[2] * inv_src_a).clamp(0.0, 1.0)];
-    let inv_dst_a = 1.0 / dst_a;
-    let dst_rgb = [(dst[0] * inv_dst_a).clamp(0.0, 1.0), (dst[1] * inv_dst_a).clamp(0.0, 1.0), (dst[2] * inv_dst_a).clamp(0.0, 1.0)];
-    let b = photocraft_color::blend::blend_rgb(to_color_blend_mode(mode), dst_rgb, src_rgb);
-    let out_a = (eff_a + dst_a * (1.0 - eff_a)).clamp(0.0, 1.0);
-    let inv_eff = 1.0 - eff_a;
-    let inv_dst = 1.0 - dst_a;
-    let ea_da = eff_a * dst_a;
-    let out = [
-        (inv_eff * dst[0] + inv_dst * (src_rgb[0] * eff_a) + ea_da * b[0]).clamp(0.0, out_a),
-        (inv_eff * dst[1] + inv_dst * (src_rgb[1] * eff_a) + ea_da * b[1]).clamp(0.0, out_a),
-        (inv_eff * dst[2] + inv_dst * (src_rgb[2] * eff_a) + ea_da * b[2]).clamp(0.0, out_a),
-        out_a,
-    ];
-    pack_rgba8(out)
+    photocraft_engine::world_tiles::compose::blend_layer_pixel_over(&mut dst, src, to_color_blend_mode(mode), op);
+    pack_rgba8(dst)
 }
 
 fn pack_rgba8(c: [f32; 4]) -> [u8; 4] {
@@ -362,7 +344,14 @@ fn overlay_atop_pipeline_matches_preserve_alpha_within_1_lsb() {
             &rs.device,
             &rs.queue,
             &mut encoder,
-            OverlayPassParams { target_view: &targets.accum_a.view, overlay: &base_input, surface_size: [width, height], opacity: 1.0, preserve_alpha: false },
+            OverlayPassParams {
+                target_view: &targets.accum_a.view,
+                overlay: &base_input,
+                surface_size: [width, height],
+                opacity: 1.0,
+                preserve_alpha: false,
+                target_is_scratch: true,
+            },
         )
         .unwrap();
     pipes
@@ -376,6 +365,7 @@ fn overlay_atop_pipeline_matches_preserve_alpha_within_1_lsb() {
                 surface_size: [width, height],
                 opacity: 1.0,
                 preserve_alpha: true,
+                target_is_scratch: true,
             },
         )
         .unwrap();
@@ -884,5 +874,233 @@ fn tile_normal_replace_and_viewport_resize_preserve_mip_scratch_and_match_cpu() 
     }
 
     targets.free_all(&rs);
+    assert!(health.is_ok(), "{:?}", health.fault());
+}
+
+#[test]
+fn color_dodge_and_color_burn_fp16_and_rgba8_match_cpu_within_1_lsb_no_edge_flip() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let health = photocraft_gpu::DeviceHealth::watch(&rs.device);
+
+    // 1. Exhaustive high-slope ColorDodge & ColorBurn sweep across semi-transparent `(r, a)` pairs
+    //    and `254/255` near-white / `1/255` near-black backdrops routed through `layer_scratch`
+    //    (proving `Rgba8Unorm` `layer_scratch` + `round_f16_rne` prevent NVIDIA `f16` RTZ distortion).
+    let mut dst_px = Vec::new();
+    let mut src_px = Vec::new();
+    for a in [16u8, 30, 64, 100, 128, 144, 150, 180, 191, 200, 230, 255] {
+        for r_off in [0u8, 1, 2, 3, 4, 6, 8, 12] {
+            let r = a.saturating_sub(r_off);
+            for cb in [0u8, 1, 2, 4, 8, 16, 64, 128, 253, 254, 255] {
+                dst_px.push([cb, cb, cb, 255]);
+                src_px.push([r, r, r, a]);
+            }
+        }
+        // Also test cs = 0 over near-white and exact white backdrops (ColorBurn edge-flip regression).
+        for cb in [0u8, 1, 253, 254, 255] {
+            dst_px.push([cb, cb, cb, 255]);
+            src_px.push([0, 0, ((153u16 * u16::from(a)) / 255) as u8, a]);
+        }
+    }
+    let w = 64u32;
+    let h = (dst_px.len() as u32).div_ceil(w);
+    dst_px.resize((w * h) as usize, [255, 255, 255, 255]);
+    src_px.resize((w * h) as usize, [0, 0, 0, 0]);
+    let dst_bytes: Vec<u8> = dst_px.iter().flat_map(|p| *p).collect();
+    let src_bytes: Vec<u8> = src_px.iter().flat_map(|p| *p).collect();
+    let dst_ov =
+        LayerOverlayInput { layer: 0, screen_rect: [0.0, 0.0, w as f32, h as f32], pixel_w: w, pixel_h: h, premul_rgba: &dst_bytes, preserve_alpha: false };
+    let src_ov =
+        LayerOverlayInput { layer: 1, screen_rect: [0.0, 0.0, w as f32, h as f32], pixel_w: w, pixel_h: h, premul_rgba: &src_bytes, preserve_alpha: false };
+
+    for conservative in [false, true] {
+        let mut targets = CompositorTargets::new(&rs, [w, h], conservative).unwrap();
+        targets.ensure_blend_surfaces(&rs);
+        let pipes = CompositorPipelines::new(&rs.device, targets.accum_format);
+        let scratch_view = &targets.layer_scratch.as_ref().unwrap().view;
+        let accum_b_view = &targets.accum_b.as_ref().unwrap().view;
+
+        for mode in [LayerBlendMode::ColorDodge, LayerBlendMode::ColorBurn] {
+            for opacity in [0.75f32, 0.80, 1.0] {
+                let mut enc = rs.device.create_command_encoder(&Default::default());
+                {
+                    let _c1 = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &targets.accum_a.view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                pipes
+                    .encode_overlay_pass(
+                        &rs.device,
+                        &rs.queue,
+                        &mut enc,
+                        OverlayPassParams {
+                            target_view: &targets.accum_a.view,
+                            overlay: &dst_ov,
+                            surface_size: [w, h],
+                            opacity: 1.0,
+                            preserve_alpha: false,
+                            target_is_scratch: false,
+                        },
+                    )
+                    .unwrap();
+                {
+                    let _c2 = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: scratch_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                pipes
+                    .encode_overlay_pass(
+                        &rs.device,
+                        &rs.queue,
+                        &mut enc,
+                        OverlayPassParams {
+                            target_view: scratch_view,
+                            overlay: &src_ov,
+                            surface_size: [w, h],
+                            opacity: 1.0,
+                            preserve_alpha: false,
+                            target_is_scratch: true,
+                        },
+                    )
+                    .unwrap();
+                pipes
+                    .encode_layer_blend_pass(
+                        &rs.device,
+                        &mut enc,
+                        LayerBlendPassParams {
+                            accum_src_view: &targets.accum_a.view,
+                            layer_scratch_view: scratch_view,
+                            accum_dst_view: accum_b_view,
+                            mode,
+                            opacity,
+                        },
+                    )
+                    .unwrap();
+                if let Some(out) = targets.output.as_ref() {
+                    pipes.encode_output_pass(&rs.device, &mut enc, accum_b_view, &out.view);
+                }
+                rs.queue.submit([enc.finish()]);
+
+                let got = readback_rgba8_region(&rs.device, &rs.queue, &health, targets.present_texture(true).unwrap(), wgpu::Origin3d::ZERO, w, h);
+                for i in 0..got.len() {
+                    let exp = cpu_blend_layer_pixel_over(u8_to_f32(dst_px[i]), u8_to_f32(src_px[i]), mode, opacity);
+                    for ch in 0..4 {
+                        let d = got[i][ch].abs_diff(exp[ch]);
+                        assert!(
+                            d <= 1,
+                            "mode={mode:?} op={opacity} conservative={conservative} dst={:?} src={:?}: got={:?} exp={exp:?} (diff={d})",
+                            dst_px[i],
+                            src_px[i],
+                            got[i]
+                        );
+                    }
+                }
+            }
+        }
+        targets.free_all(&rs);
+    }
+
+    // 2. Multi-layer Screen/Overlay over white paper -> ColorBurn(0.80, cs=0):
+    //    neither CPU `blend_layer_pixel_over` nor GPU `LAYER_BLEND_WGSL` may flip pure white (255) to 71!
+    let l_screen_px = [160u8, 160, 160, 204];
+    let l_overlay_px = [109u8, 109, 109, 217];
+    let l_burn_px = [0u8, 0, 153, 230];
+    let mut d_cpu = [1.0f32; 4];
+    photocraft_engine::world_tiles::compose::blend_layer_pixel_over(&mut d_cpu, u8_to_f32(l_screen_px), ColorBlendMode::Screen, 0.70);
+    photocraft_engine::world_tiles::compose::blend_layer_pixel_over(&mut d_cpu, u8_to_f32(l_overlay_px), ColorBlendMode::Overlay, 0.90);
+    photocraft_engine::world_tiles::compose::blend_layer_pixel_over(&mut d_cpu, u8_to_f32(l_burn_px), ColorBlendMode::ColorBurn, 0.80);
+    assert_eq!(pack_rgba8(d_cpu), [255, 255, 255, 255], "Screen+Overlay over white followed by ColorBurn(cs=0) must remain pure white");
+
+    for conservative in [false, true] {
+        let mut targets = CompositorTargets::new(&rs, [4, 4], conservative).unwrap();
+        targets.ensure_blend_surfaces(&rs);
+        let pipes = CompositorPipelines::new(&rs.device, targets.accum_format);
+        let (_t1, v1) = upload_rgba8_texture(&rs.device, &rs.queue, 4, 4, &vec![l_screen_px; 16], "screen");
+        let (_t2, v2) = upload_rgba8_texture(&rs.device, &rs.queue, 4, 4, &vec![l_overlay_px; 16], "overlay");
+        let (_t3, v3) = upload_rgba8_texture(&rs.device, &rs.queue, 4, 4, &vec![l_burn_px; 16], "burn");
+        let accum_b_view = &targets.accum_b.as_ref().unwrap().view;
+        let mut enc = rs.device.create_command_encoder(&Default::default());
+        {
+            let _c = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.accum_a.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        pipes
+            .encode_layer_blend_pass(
+                &rs.device,
+                &mut enc,
+                LayerBlendPassParams {
+                    accum_src_view: &targets.accum_a.view,
+                    layer_scratch_view: &v1,
+                    accum_dst_view: accum_b_view,
+                    mode: LayerBlendMode::Screen,
+                    opacity: 0.70,
+                },
+            )
+            .unwrap();
+        pipes
+            .encode_layer_blend_pass(
+                &rs.device,
+                &mut enc,
+                LayerBlendPassParams {
+                    accum_src_view: accum_b_view,
+                    layer_scratch_view: &v2,
+                    accum_dst_view: &targets.accum_a.view,
+                    mode: LayerBlendMode::Overlay,
+                    opacity: 0.90,
+                },
+            )
+            .unwrap();
+        pipes
+            .encode_layer_blend_pass(
+                &rs.device,
+                &mut enc,
+                LayerBlendPassParams {
+                    accum_src_view: &targets.accum_a.view,
+                    layer_scratch_view: &v3,
+                    accum_dst_view: accum_b_view,
+                    mode: LayerBlendMode::ColorBurn,
+                    opacity: 0.80,
+                },
+            )
+            .unwrap();
+        if let Some(out) = targets.output.as_ref() {
+            pipes.encode_output_pass(&rs.device, &mut enc, accum_b_view, &out.view);
+        }
+        rs.queue.submit([enc.finish()]);
+        let got = readback_rgba8_region(&rs.device, &rs.queue, &health, targets.present_texture(true).unwrap(), wgpu::Origin3d::ZERO, 4, 4);
+        assert_eq!(got[0], [255, 255, 255, 255], "GPU conservative={conservative}: Screen+Overlay->ColorBurn(cs=0) flipped white");
+        targets.free_all(&rs);
+    }
     assert!(health.is_ok(), "{:?}", health.fault());
 }

@@ -328,9 +328,11 @@ impl CompositorTargets {
     }
 
     /// Lazily allocate `layer_scratch` (needed for non-Normal blend modes or `preserve_alpha` overlays).
+    /// Always uses `Rgba8Unorm` so `Rgba8Unorm` layer tiles and overlays arrive at `fs_blend_layer`
+    /// bit-exact (`k / 255.0`) without `f16` RTZ rounding error on high-slope modes (`ColorDodge` / `ColorBurn`).
     pub fn ensure_layer_scratch(&mut self, rs: &RenderState) {
         if self.layer_scratch.is_none() {
-            self.layer_scratch = Some(create_surface_slot(rs, self.size, self.accum_format, "world layer scratch", false));
+            self.layer_scratch = Some(create_surface_slot(rs, self.size, wgpu::TextureFormat::Rgba8Unorm, "world layer scratch", false));
         }
     }
 
@@ -439,6 +441,7 @@ pub(crate) struct OverlayPassParams<'a> {
     pub surface_size: [u32; 2],
     pub opacity: f32,
     pub preserve_alpha: bool,
+    pub target_is_scratch: bool,
 }
 
 /// Parameters for [`CompositorPipelines::encode_layer_blend_pass`].
@@ -482,6 +485,7 @@ pub(crate) struct CompositorPipelines {
     pub tile_normal_pipeline: wgpu::RenderPipeline,
     pub tile_replace_pipeline: wgpu::RenderPipeline,
     pub overlay_premul_pipeline: wgpu::RenderPipeline,
+    pub overlay_scratch_premul_pipeline: wgpu::RenderPipeline,
     pub overlay_atop_pipeline: wgpu::RenderPipeline,
     pub layer_blend_pipeline: wgpu::RenderPipeline,
     pub encode_output_pipeline: wgpu::RenderPipeline,
@@ -662,8 +666,15 @@ impl CompositorPipelines {
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             "world tile normal pipeline",
         );
-        let tile_replace_pipeline =
-            build_tile_pipeline(device, &tile_array_layout, &opacity_layout, &tile_shader, accum_format, None, "world tile replace pipeline");
+        let tile_replace_pipeline = build_tile_pipeline(
+            device,
+            &tile_array_layout,
+            &opacity_layout,
+            &tile_shader,
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+            "world tile replace pipeline",
+        );
         let overlay_premul_pipeline = build_overlay_pipeline(
             device,
             &overlay_layout,
@@ -672,8 +683,22 @@ impl CompositorPipelines {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "world overlay premul pipeline",
         );
-        let overlay_atop_pipeline =
-            build_overlay_pipeline(device, &overlay_layout, &overlay_shader, accum_format, SOURCE_ATOP_BLENDING, "world overlay atop pipeline");
+        let overlay_scratch_premul_pipeline = build_overlay_pipeline(
+            device,
+            &overlay_layout,
+            &overlay_shader,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            "world overlay scratch premul pipeline",
+        );
+        let overlay_atop_pipeline = build_overlay_pipeline(
+            device,
+            &overlay_layout,
+            &overlay_shader,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SOURCE_ATOP_BLENDING,
+            "world overlay atop pipeline",
+        );
         let layer_blend_pipeline = build_layer_blend_pipeline(device, &layer_blend_layout, &blend_shader, accum_format);
         let encode_output_pipeline = build_encode_output_pipeline(device, &encode_output_layout, &encode_shader);
         let mip_dyadic_pipeline = build_mip_dyadic_pipeline(device, &tile_array_load_layout, &mip_params_layout, &mip_shader);
@@ -696,6 +721,7 @@ impl CompositorPipelines {
             tile_normal_pipeline,
             tile_replace_pipeline,
             overlay_premul_pipeline,
+            overlay_scratch_premul_pipeline,
             overlay_atop_pipeline,
             layer_blend_pipeline,
             encode_output_pipeline,
@@ -719,8 +745,6 @@ impl CompositorPipelines {
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             "world tile normal pipeline",
         );
-        self.tile_replace_pipeline =
-            build_tile_pipeline(device, &self.tile_array_layout, &self.opacity_layout, &self.tile_shader, accum_format, None, "world tile replace pipeline");
         self.overlay_premul_pipeline = build_overlay_pipeline(
             device,
             &self.overlay_layout,
@@ -729,8 +753,6 @@ impl CompositorPipelines {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "world overlay premul pipeline",
         );
-        self.overlay_atop_pipeline =
-            build_overlay_pipeline(device, &self.overlay_layout, &self.overlay_shader, accum_format, SOURCE_ATOP_BLENDING, "world overlay atop pipeline");
         self.layer_blend_pipeline = build_layer_blend_pipeline(device, &self.layer_blend_layout, &self.blend_shader, accum_format);
     }
 
@@ -777,7 +799,8 @@ impl CompositorPipelines {
             });
             return Ok(());
         }
-        let op_bytes = pack_opacity_uniform(if params.replace { 1.0 } else { params.opacity });
+        let round_fp16 = !params.replace && self.accum_format == wgpu::TextureFormat::Rgba16Float;
+        let op_bytes = pack_opacity_uniform(if params.replace { 1.0 } else { params.opacity }, round_fp16);
         let op_buf = upload_buffer(device, "world tile opacity uniform", &op_bytes, wgpu::BufferUsages::UNIFORM)?;
         let op_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world tile opacity bind"),
@@ -848,7 +871,8 @@ impl CompositorPipelines {
             wgpu::Extent3d { width: overlay.pixel_w, height: overlay.pixel_h, depth_or_array_layers: 1 },
         );
         let tex_view = tex.create_view(&Default::default());
-        let op_bytes = pack_opacity_uniform(params.opacity);
+        let round_fp16 = !params.preserve_alpha && !params.target_is_scratch && self.accum_format == wgpu::TextureFormat::Rgba16Float;
+        let op_bytes = pack_opacity_uniform(params.opacity, round_fp16);
         let op_buf = upload_buffer(device, "world overlay opacity uniform", &op_bytes, wgpu::BufferUsages::UNIFORM)?;
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world overlay bind"),
@@ -890,7 +914,13 @@ impl CompositorPipelines {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(if params.preserve_alpha { &self.overlay_atop_pipeline } else { &self.overlay_premul_pipeline });
+        pass.set_pipeline(if params.preserve_alpha {
+            &self.overlay_atop_pipeline
+        } else if params.target_is_scratch {
+            &self.overlay_scratch_premul_pipeline
+        } else {
+            &self.overlay_premul_pipeline
+        });
         pass.set_bind_group(0, &bind, &[]);
         pass.set_vertex_buffer(0, vbuf.slice(..));
         pass.draw(0..6, 0..1);
@@ -901,7 +931,8 @@ impl CompositorPipelines {
     /// `params.accum_src_view` into `params.accum_dst_view` using any of the 16 W3C premul
     /// [`LayerBlendMode`]s and `params.opacity`.
     pub fn encode_layer_blend_pass(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, params: LayerBlendPassParams<'_>) -> Result<()> {
-        let uniform_bytes = pack_layer_blend_uniform(params.mode, params.opacity);
+        let round_fp16 = self.accum_format == wgpu::TextureFormat::Rgba16Float;
+        let uniform_bytes = pack_layer_blend_uniform(params.mode, params.opacity, round_fp16);
         let ubuf = upload_buffer(device, "world layer blend uniform", &uniform_bytes, wgpu::BufferUsages::UNIFORM)?;
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world layer blend bind"),
@@ -1210,18 +1241,20 @@ fn build_mip_dyadic_pipeline(
     })
 }
 
-fn pack_opacity_uniform(opacity: f32) -> [u8; 16] {
+fn pack_opacity_uniform(opacity: f32, round_fp16: bool) -> [u8; 16] {
     let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
     let mut out = [0u8; 16];
     out[0..4].copy_from_slice(&op.to_le_bytes());
+    out[4..8].copy_from_slice(&u32::from(round_fp16).to_le_bytes());
     out
 }
 
-fn pack_layer_blend_uniform(mode: LayerBlendMode, opacity: f32) -> [u8; 16] {
+fn pack_layer_blend_uniform(mode: LayerBlendMode, opacity: f32, round_fp16: bool) -> [u8; 16] {
     let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
     let mut out = [0u8; 16];
     out[0..4].copy_from_slice(&u32::from(mode.as_u8()).to_le_bytes());
     out[4..8].copy_from_slice(&op.to_le_bytes());
+    out[8..12].copy_from_slice(&u32::from(round_fp16).to_le_bytes());
     out
 }
 
@@ -1286,14 +1319,21 @@ struct VOut {
 
 struct OpacityUniform {
     opacity: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    round_fp16: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @vertex
 fn vs_tile(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) layer: u32) -> VOut {
     return VOut(vec4<f32>(pos, 0.0, 1.0), uv, layer);
+}
+
+fn round_f16_rne(v: vec4<f32>) -> vec4<f32> {
+    let hi = round(v * 2048.0) / 2048.0;
+    let mid = round(v * 4096.0) / 4096.0;
+    let r1 = select(v, mid, v >= vec4<f32>(0.25));
+    return select(r1, hi, v >= vec4<f32>(0.5));
 }
 
 @group(0) @binding(0) var tiles: texture_2d_array<f32>;
@@ -1304,7 +1344,11 @@ fn vs_tile(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2)
 fn fs_tile(v: VOut) -> @location(0) vec4<f32> {
     let c = textureSample(tiles, tile_sampler, v.uv, i32(v.layer));
     let op = clamp(u.opacity, 0.0, 1.0);
-    return c * op;
+    let out = c * op;
+    if (u.round_fp16 != 0u) {
+        return round_f16_rne(out);
+    }
+    return out;
 }
 "#;
 
@@ -1316,14 +1360,21 @@ struct VOut {
 
 struct OpacityUniform {
     opacity: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    round_fp16: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @vertex
 fn vs_overlay(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {
     return VOut(vec4<f32>(pos, 0.0, 1.0), uv);
+}
+
+fn round_f16_rne(v: vec4<f32>) -> vec4<f32> {
+    let hi = round(v * 2048.0) / 2048.0;
+    let mid = round(v * 4096.0) / 4096.0;
+    let r1 = select(v, mid, v >= vec4<f32>(0.25));
+    return select(r1, hi, v >= vec4<f32>(0.5));
 }
 
 @group(0) @binding(0) var overlay_tex: texture_2d<f32>;
@@ -1334,7 +1385,11 @@ fn vs_overlay(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {
 fn fs_overlay(v: VOut) -> @location(0) vec4<f32> {
     let c = textureSample(overlay_tex, overlay_sampler, v.uv);
     let op = clamp(u.opacity, 0.0, 1.0);
-    return c * op;
+    let out = c * op;
+    if (u.round_fp16 != 0u) {
+        return round_f16_rne(out);
+    }
+    return out;
 }
 "#;
 
@@ -1342,7 +1397,7 @@ const LAYER_BLEND_WGSL: &str = r#"
 struct BlendUniform {
     mode: u32,
     opacity: f32,
-    _pad0: u32,
+    round_fp16: u32,
     _pad1: u32,
 };
 
@@ -1357,16 +1412,25 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
-const EDGE: f32 = 1e-4;
+// Exact f16 round-to-nearest boundary (1 / 4096) between 2047/2048 and 1.0; matches CPU `blend_layer_pixel_over`.
+const EDGE_BURN: f32 = 0.000244140625;
+const EDGE_DODGE: f32 = 1e-4;
+
+fn round_f16_rne(v: vec4<f32>) -> vec4<f32> {
+    let hi = round(v * 2048.0) / 2048.0;
+    let mid = round(v * 4096.0) / 4096.0;
+    let r1 = select(v, mid, v >= vec4<f32>(0.25));
+    return select(r1, hi, v >= vec4<f32>(0.5));
+}
 
 fn color_burn(cb: f32, cs: f32) -> f32 {
-    if (cb >= 1.0 - EDGE) { return 1.0; }
+    if (cb >= 1.0 - EDGE_BURN) { return 1.0; }
     if (cs <= 0.0) { return 0.0; }
     return 1.0 - min((1.0 - cb) / cs, 1.0);
 }
 
 fn color_dodge(cb: f32, cs: f32) -> f32 {
-    if (cb <= EDGE) { return 0.0; }
+    if (cb <= EDGE_DODGE) { return 0.0; }
     if (cs >= 1.0) { return 1.0; }
     return min(cb / (1.0 - cs), 1.0);
 }
@@ -1374,7 +1438,7 @@ fn color_dodge(cb: f32, cs: f32) -> f32 {
 fn hard_light(cb: f32, cs: f32) -> f32 {
     if (cs <= 0.5) { return cb * 2.0 * cs; }
     let s = 2.0 * cs - 1.0;
-    return cb + s - cb * s;
+    return 1.0 - (1.0 - cb) * (1.0 - s);
 }
 
 fn soft_light_ps(cb: f32, cs: f32) -> f32 {
@@ -1430,7 +1494,7 @@ fn blend_channel(mode: u32, cb: f32, cs: f32) -> f32 {
         case 2u: { return cb * cs; }                       // Multiply
         case 3u: { return color_burn(cb, cs); }            // ColorBurn
         case 4u: { return max(cb, cs); }                   // Lighten
-        case 5u: { return cb + cs - cb * cs; }             // Screen
+        case 5u: { return 1.0 - (1.0 - cb) * (1.0 - cs); } // Screen
         case 6u: { return color_dodge(cb, cs); }           // ColorDodge
         case 7u: { return hard_light(cs, cb); }            // Overlay
         case 8u: { return soft_light_ps(cb, cs); }         // SoftLight
@@ -1470,13 +1534,15 @@ fn fs_blend_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dst_a = clamp(dst.a, 0.0, 1.0);
     if (dst_a <= 1e-6) {
         let out_rgb = clamp(src.rgb * op, vec3<f32>(0.0), vec3<f32>(eff_a));
-        return vec4<f32>(out_rgb, eff_a);
+        let res = vec4<f32>(out_rgb, eff_a);
+        return select(res, round_f16_rne(res), u.round_fp16 != 0u);
     }
     if (u.mode == 0u) {
         let inv_eff = 1.0 - eff_a;
         let out_a = clamp(eff_a + dst_a * inv_eff, 0.0, 1.0);
         let out_rgb = clamp(src.rgb * op + dst.rgb * inv_eff, vec3<f32>(0.0), vec3<f32>(out_a));
-        return vec4<f32>(out_rgb, out_a);
+        let res = vec4<f32>(out_rgb, out_a);
+        return select(res, round_f16_rne(res), u.round_fp16 != 0u);
     }
     let src_rgb = clamp(src.rgb / src.a, vec3<f32>(0.0), vec3<f32>(1.0));
     let dst_rgb = clamp(dst.rgb / dst_a, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1490,7 +1556,8 @@ fn fs_blend_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         vec3<f32>(0.0),
         vec3<f32>(out_a),
     );
-    return vec4<f32>(out_rgb, out_a);
+    let res = vec4<f32>(out_rgb, out_a);
+    return select(res, round_f16_rne(res), u.round_fp16 != 0u);
 }
 "#;
 

@@ -360,3 +360,169 @@ fn a_lost_window_device_closes_only_once_unsaved_work_is_saved() {
     assert_eq!(tries(), 3, "saved once, not again");
     assert_eq!(h.state().session.documents().len(), 1, "the document stays until the app closes");
 }
+
+#[test]
+fn shared_canvas_falls_back_to_cpu_after_mid_session_device_loss() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use photocraft_engine::scene::{
+        Bookmark, CanvasId, OwnerId, RegionKey, Srgba, Stroke, StrokeId, coordinates,
+        shared::{AcceptedOp, DeviceId as WorldDeviceId, Edit, LayerBlendMode, OpId, WorldOp, WorldState},
+        world_protocol::{CanvasSummary, Member, Person},
+    };
+    use photocraft_engine::worlds::{Account, Canvas, Viewer};
+    use photocraft_ui_egui::control;
+
+    let _gpu = gpu_lock();
+    let hex32 = |n: u128| format!("{n:032x}");
+    let owner = OwnerId::new(&hex32(0x7101)).unwrap();
+    let dev = WorldDeviceId::new(&hex32(0x7201)).unwrap();
+    let cid = CanvasId::new(&hex32(0x7301)).unwrap();
+    let mut world = WorldState::new(cid, owner, "DeviceLossWorld".into()).unwrap();
+    let apply_op = |w: &mut WorldState, id: u128, action: Edit| {
+        let rev = w.revision + 1;
+        let seq = w.next_sequence(dev).unwrap();
+        w.apply(&AcceptedOp {
+            revision: rev,
+            op: WorldOp { id: OpId::new(&hex32(0x7400 + id)).unwrap(), canvas: cid, author: owner, device: dev, sequence: seq, authority_epoch: 1, action },
+        })
+        .unwrap();
+    };
+    let make_stroke = |id: u128, layer: u8, pts: Vec<[f64; 2]>, color: [f32; 4]| Stroke {
+        id: StrokeId::new(&hex32(0x7500 + id)).unwrap(),
+        canvas: cid,
+        owner,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 48.0,
+        color: Srgba { rgba: color },
+        erase: false,
+        preserve_alpha: false,
+        brush: None,
+        samples: None,
+        layer,
+    };
+    apply_op(&mut world, 1, Edit::AddStroke { stroke: make_stroke(1, 0, vec![[-140.0, 0.0], [140.0, 0.0]], [0.20, 0.45, 0.85, 1.0]) });
+    let exp_rev = world.layers_revision;
+    apply_op(
+        &mut world,
+        2,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "L1 Mul".into(),
+            opacity: 0.85,
+            locked: false,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: false,
+            expected_revision: exp_rev,
+        },
+    );
+    apply_op(&mut world, 3, Edit::AddStroke { stroke: make_stroke(2, 1, vec![[0.0, -120.0], [0.0, 120.0]], [0.92, 0.30, 0.20, 1.0]) });
+
+    let world_init = world.clone();
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)).with_max_steps(32).wgpu_setup(gpu_canvas::wgpu_setup()).wgpu().build_eframe(
+            move |cc| {
+                PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
+                let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), photocraft_ui_egui::Services::default());
+                if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                    app.set_wgpu(rs.clone());
+                }
+                let home = coordinates::home(cid);
+                let world_arc = Arc::new(world_init);
+                let summary = CanvasSummary {
+                    canvas: cid,
+                    name: world_arc.name.clone(),
+                    initial_name: world_arc.name.clone(),
+                    owner,
+                    revision: world_arc.revision,
+                    epoch: 1,
+                    updated_ms: 1,
+                    import_origin: None,
+                };
+                app.session.worlds.activation = 1;
+                app.session.worlds.account = Some(Account { endpoint: "https://loss-test.invalid".into(), profile: owner, device: dev });
+                app.session.worlds.items = vec![summary.clone()];
+                app.session.worlds.people = vec![Person { profile: owner, display_name: "Maya".into() }];
+                app.session.worlds.members = vec![Member { profile: owner, owner: true }];
+                app.session.worlds.active = Some(Canvas {
+                    info: summary,
+                    canonical: Arc::clone(&world_arc),
+                    display: world_arc,
+                    pending: 0,
+                    viewer: Viewer {
+                        camera: home.clone(),
+                        bookmarks: vec![Bookmark { name: "Home".into(), camera: home }],
+                        review: None,
+                        active_layer: 1,
+                        hidden_layers: 0,
+                    },
+                    notice: None,
+                });
+                app.ui.komaphone.enabled = true;
+                app.ui.komaphone.home_open = false;
+                app.ui.komaphone.studio_mode = true;
+                app.ui.world.open = true;
+                app.ui.world.sidebar_collapsed = true;
+                app
+            },
+        )
+    }));
+    let Ok(mut h) = built else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+
+    let settle = |h: &mut egui_kittest::Harness<'static, PhotocraftApp>| {
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            h.run_steps(2);
+            let snap = control::inspect(h.state(), &h.ctx);
+            let ready = !snap["worldRender"]["rendered_revision"].is_null()
+                && snap["worldRender"]["preparing"].as_bool() == Some(false)
+                && snap["worldRender"]["stats"]["is_refining"].as_bool() == Some(false);
+            if ready {
+                return snap;
+            }
+            assert!(Instant::now() < dl, "shared canvas did not settle: {}", snap["worldRender"]);
+            std::thread::sleep(Duration::from_millis(6));
+        }
+    };
+
+    let before = settle(&mut h);
+    assert!(h.state().gpu_active(), "GPU must be active before fault");
+    assert!(before["worldRender"]["stats"]["gpu_pages"].as_u64().unwrap_or(0) > 0, "WorldGpu must allocate atlas pages before fault");
+    h.state_mut().ui.world.message = None;
+
+    // Inject mid-session GPU device loss on the shared DeviceHealth flag.
+    h.state().gpu_health().expect("gpu_health").mark(Fault::Lost("simulated driver reset".into()));
+    h.run_steps(6);
+    assert!(!h.state().gpu_active(), "GPU canvas must fall back to CPU");
+    assert_eq!(h.state().perf.gpu_info.canvas, "cpu");
+    assert!(
+        h.state().ui.world.message.as_deref().is_none_or(|m| !m.contains("GPU device lost")),
+        "shared canvas must not stay stuck with GPU device lost error: {:?}",
+        h.state().ui.world.message
+    );
+
+    // Subsequent edits on the Shared Canvas must render cleanly through CpuTilePresenter.
+    let mut updated = (*h.state().session.worlds.active.as_ref().unwrap().display).clone();
+    apply_op(&mut updated, 10, Edit::AddStroke { stroke: make_stroke(10, 1, vec![[-80.0, 60.0], [80.0, 60.0]], [0.10, 0.90, 0.25, 1.0]) });
+    let expected_rev = updated.revision;
+    let arc = Arc::new(updated);
+    let active = h.state_mut().session.worlds.active.as_mut().unwrap();
+    active.canonical = Arc::clone(&arc);
+    active.display = arc;
+    h.state_mut().ui.world.message = None;
+
+    let after = settle(&mut h);
+    assert!(
+        h.state().ui.world.message.as_deref().is_none_or(|m| !m.contains("GPU device lost")),
+        "post-loss shared canvas edit must render cleanly via CPU fallback: {:?}",
+        h.state().ui.world.message
+    );
+    assert_eq!(after["worldRender"]["rendered_revision"].as_u64(), Some(expected_rev));
+    assert_eq!(after["worldRender"]["stats"]["gpu_pages"].as_u64(), Some(0), "shared canvas must stay on CPU fallback after loss");
+}

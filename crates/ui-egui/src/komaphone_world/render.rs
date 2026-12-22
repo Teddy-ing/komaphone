@@ -125,6 +125,17 @@ pub struct Presentation {
 }
 
 impl Presentation {
+    /// Drop all GPU presenter state (releasing egui-registered textures via `WorldGpu::drop`)
+    /// so subsequent frames render seamlessly through `CpuTilePresenter`.
+    pub(crate) fn drop_gpu(&mut self) {
+        self.gpu = None;
+        self.health = None;
+        self.output.clear();
+        self.texture = None;
+        self.stats.gpu_pages = 0;
+        self.stats.tile_array_bytes = 0;
+    }
+
     pub(crate) fn clear_live_blender(&mut self) {
         if let Some(blender) = self.live_blender.take() {
             blender.worker.cancel();
@@ -711,9 +722,10 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.stats = Default::default();
 }
 
-fn ensure_gpu_initialized(app: &PhotocraftApp, p: &mut Presentation) -> Result<(), String> {
+fn ensure_gpu_initialized(app: &mut PhotocraftApp, p: &mut Presentation) -> Result<(), String> {
     if p.gpu.is_none()
-        && let Some(rs) = app.gpu_render_state.as_ref()
+        && app.gpu_fault.is_none()
+        && let Some(rs) = app.gpu_render_state.clone()
     {
         let health = app
             .window_device
@@ -721,9 +733,26 @@ fn ensure_gpu_initialized(app: &PhotocraftApp, p: &mut Presentation) -> Result<(
             .map(|(_, health)| health.clone())
             .or_else(|| app.gpu_health())
             .ok_or_else(|| "The shared canvas GPU is unavailable".to_owned())?;
+        if let Some(fault) = health.fault() {
+            p.drop_gpu();
+            crate::gpu_status::fall_back_world(app, &fault);
+            return Ok(());
+        }
         p.output.clear();
-        p.gpu = Some(Box::new(crate::komaphone_world_gpu::WorldGpu::new(rs, health.clone())?));
-        p.health = Some(health);
+        match crate::komaphone_world_gpu::WorldGpu::new(&rs, health.clone()) {
+            Ok(gpu) => {
+                p.gpu = Some(Box::new(gpu));
+                p.health = Some(health);
+            }
+            Err(err) => {
+                if let Some(fault) = health.fault() {
+                    p.drop_gpu();
+                    crate::gpu_status::fall_back_world(app, &fault);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
     }
     Ok(())
 }
@@ -774,11 +803,12 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         return Ok(None);
     }
 
-    // Lazily initialize GPU presenter when `gpu_render_state` is present; otherwise use CPU tile fallback.
+    // Lazily initialize GPU presenter when `gpu_render_state` is present and healthy;
+    // otherwise drop GPU state cleanly and render through the per-layer CPU tile fallback.
     ensure_gpu_initialized(app, p)?;
     if let Some(fault) = p.health.as_ref().and_then(photocraft_gpu::DeviceHealth::fault) {
-        p.output.clear();
-        return Err(fault.to_string());
+        p.drop_gpu();
+        crate::gpu_status::fall_back_world(app, &fault);
     }
 
     let budget = p.gpu.as_ref().map_or_else(TileBudget::conservative, |g| g.budget());
@@ -871,20 +901,20 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         None
     };
 
-    let mut resolve_media = |frame: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> {
-        let Some(bytes) = app.session.worlds.assets.bytes(frame)? else {
-            return Ok(None);
-        };
-        match decode_frame(frame, &bytes) {
-            Ok(decoded) => Ok(Some(Arc::new(RgbaFrame::from(decoded)))),
-            Err(_) => Ok(None),
-        }
-    };
-
     let overlay_ref = active_overlay.as_ref().map(OwnedLayerOverlay::as_input);
-    let texture = if let Some(gpu) = p.gpu.as_mut() {
+    let mut mid_frame_fault: Option<photocraft_gpu::Fault> = None;
+    let gpu_texture = if let Some(gpu) = p.gpu.as_mut() {
+        let mut resolve_media = |frame: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> {
+            let Some(bytes) = app.session.worlds.assets.bytes(frame)? else {
+                return Ok(None);
+            };
+            match decode_frame(frame, &bytes) {
+                Ok(decoded) => Ok(Some(Arc::new(RgbaFrame::from(decoded)))),
+                Err(_) => Ok(None),
+            }
+        };
         let live_arg = p.live_tile.as_deref_mut().map(|(_, lb)| lb);
-        let tex = gpu.present_interactive_layers(
+        match gpu.present_interactive_layers(
             mgr,
             InteractivePresentParams {
                 view,
@@ -899,10 +929,42 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
                 retain_stale_for_review,
             },
             &mut resolve_media,
-        )?;
-        p.stats = gpu.stats.clone();
+        ) {
+            Ok(tex) => {
+                p.stats = gpu.stats.clone();
+                Some(tex)
+            }
+            Err(err) => {
+                if let Some(fault) = p.health.as_ref().and_then(photocraft_gpu::DeviceHealth::fault) {
+                    mid_frame_fault = Some(fault);
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let texture = if let Some(tex) = gpu_texture {
         tex
     } else {
+        if let Some(fault) = mid_frame_fault {
+            p.gpu = None;
+            p.health = None;
+            p.output.clear();
+            p.texture = None;
+            crate::gpu_status::fall_back_world(app, &fault);
+        }
+        let mut resolve_media = |frame: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> {
+            let Some(bytes) = app.session.worlds.assets.bytes(frame)? else {
+                return Ok(None);
+            };
+            match decode_frame(frame, &bytes) {
+                Ok(decoded) => Ok(Some(Arc::new(RgbaFrame::from(decoded)))),
+                Err(_) => Ok(None),
+            }
+        };
         present_cpu_fallback(
             ui.ctx(),
             &mut p.cpu_presenter,

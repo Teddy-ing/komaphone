@@ -980,7 +980,7 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
             return;
         }
     };
-    if composed.cancelled || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen {
+    if composed.cancelled || job.cancel.load(Ordering::Relaxed) || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen {
         return;
     }
     if let Some(counter) = ctx.static_baked_by_layer.get(usize::from(job.key.layer)) {
