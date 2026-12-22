@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{PatchAssetRole, PatchId, RasterPatch, SharedStroke};
+use photocraft_scene::shared::{Edit, MAX_EVENT_PAGE, OpId, PatchAssetRole, PatchId, RasterPatch, SharedStroke, WorldState};
 use photocraft_scene::spatial::{
     MAX_TILE_LOD, MAX_VISIBLE_TILES_CONSERVATIVE, MAX_VISIBLE_TILES_DESKTOP, TILE_APRON, TILE_PHYSICAL, TileKey, WorldRect, fallback_quads, patch_world_rect,
     pixel_ticks, tile_bounds_for_rect, tile_span, viewport_world_rect,
@@ -406,6 +406,7 @@ mod pool;
 
 struct LiveHandoffEntry {
     base_world_rev: u64,
+    base_head_op: Option<OpId>,
     strokes: BTreeSet<StrokeId>,
     last_stroke: StrokeId,
     seq: u64,
@@ -416,8 +417,16 @@ struct LiveHandoffEntry {
 struct PatchHandoffEntry {
     min_static_seq: u64,
     base_world_rev: u64,
+    base_head_op: Option<OpId>,
     patch_id: Option<PatchId>,
     rgba8: Arc<Vec<u8>>,
+}
+
+fn world_head_op_id(world: &WorldState, rev: u64) -> Option<OpId> {
+    if rev == 0 {
+        return None;
+    }
+    world.events_after(rev - 1, 1).ok()?.first().map(|ev| ev.op.id)
 }
 
 struct FallbackCandidate {
@@ -645,8 +654,11 @@ impl WorldTileManager {
         {
             self.live_blend_handoff.remove(&oldest);
         }
-        let world_rev = self.scene.as_ref().map_or(0, |s| s.world().revision);
-        self.live_blend_handoff.insert(key, PatchHandoffEntry { min_static_seq, base_world_rev: world_rev, patch_id: None, rgba8 });
+        let (world_rev, head_op) = self.scene.as_ref().map_or((0, None), |s| {
+            let w = s.world();
+            (w.revision, world_head_op_id(w, w.revision))
+        });
+        self.live_blend_handoff.insert(key, PatchHandoffEntry { min_static_seq, base_world_rev: world_rev, base_head_op: head_op, patch_id: None, rgba8 });
     }
 
     pub fn get_live_blend_layer_handoff(&self, key: LayerTileKey) -> Option<&Arc<Vec<u8>>> {
@@ -665,7 +677,10 @@ impl WorldTileManager {
             return;
         };
         let cur_seq = self.layer_edit_seq(patch.layer);
-        let world_rev = self.scene.as_ref().map_or(0, |s| s.world().revision);
+        let (world_rev, head_op) = self.scene.as_ref().map_or((0, None), |s| {
+            let w = s.world();
+            (w.revision, world_head_op_id(w, w.revision))
+        });
         for &tile in visible_tiles {
             if !prect.intersects(&tile.physical_rect()) {
                 continue;
@@ -679,8 +694,16 @@ impl WorldTileManager {
                 {
                     self.live_blend_handoff.remove(&oldest);
                 }
-                self.live_blend_handoff
-                    .insert(key, PatchHandoffEntry { min_static_seq: cur_seq, base_world_rev: world_rev, patch_id: Some(patch.id), rgba8: Arc::new(rgba8) });
+                self.live_blend_handoff.insert(
+                    key,
+                    PatchHandoffEntry {
+                        min_static_seq: cur_seq,
+                        base_world_rev: world_rev,
+                        base_head_op: head_op,
+                        patch_id: Some(patch.id),
+                        rgba8: Arc::new(rgba8),
+                    },
+                );
             }
         }
     }
@@ -966,7 +989,7 @@ impl WorldTileManager {
             if !rects.iter().any(|r| r.intersects(&phys)) {
                 continue;
             }
-            if !self.is_handoff_chain_exact(key, scene, entry.base_world_rev, &entry.strokes) {
+            if !self.is_handoff_chain_exact(key, scene, entry.base_world_rev, entry.base_head_op, &entry.strokes) {
                 drop_keys.push(key);
             }
         }
@@ -976,6 +999,81 @@ impl WorldTileManager {
                 self.live_handoff_lru.remove(pos);
             }
         }
+    }
+
+    /// Return `true` if ANY object on `key.layer` intersecting `key.tile.physical_rect()` changed
+    /// after `base_world_rev` (visible OR hidden/undone, direct OR sub-pixel summary) outside the
+    /// handoff's own `owned_strokes` / `owned_patch`, or if history rebased/exceeded the bounded
+    /// walk window.
+    fn has_unowned_layer_tile_changes_after(
+        key: LayerTileKey,
+        scene: &WorldSceneIndex,
+        base_world_rev: u64,
+        base_head_op: Option<OpId>,
+        owned_strokes: Option<&BTreeSet<StrokeId>>,
+        owned_patch: Option<PatchId>,
+    ) -> bool {
+        let world = scene.world();
+        if world.revision < base_world_rev {
+            return true;
+        }
+        if base_world_rev > 0 && world_head_op_id(world, base_world_rev) != base_head_op {
+            return true;
+        }
+        let delta_revs = world.revision.saturating_sub(base_world_rev);
+        if delta_revs == 0 {
+            return false;
+        }
+        if delta_revs > MAX_EVENT_PAGE as u64 {
+            return true;
+        }
+        let Ok(events) = world.events_after(base_world_rev, delta_revs as usize) else {
+            return true;
+        };
+        if (events.len() as u64) != delta_revs {
+            return true;
+        }
+        let tile_rect = key.tile.physical_rect();
+        for ev in events {
+            let obj = match &ev.op.action {
+                Edit::AddStroke { stroke } | Edit::CopyStroke { stroke, .. } => {
+                    if owned_strokes.is_some_and(|s| s.contains(&stroke.id)) {
+                        continue;
+                    }
+                    SceneObject::Stroke(stroke.id)
+                }
+                Edit::SetStrokeVisible { stroke, .. } => {
+                    if owned_strokes.is_some_and(|s| s.contains(stroke)) {
+                        return true;
+                    }
+                    SceneObject::Stroke(*stroke)
+                }
+                Edit::PlaceMedia { media } => SceneObject::Media(media.id),
+                Edit::SetMediaVisible { media, .. } => SceneObject::Media(*media),
+                Edit::AddPatch { patch } => {
+                    if owned_patch == Some(patch.id) {
+                        continue;
+                    }
+                    SceneObject::Patch(patch.id)
+                }
+                Edit::SetPatchVisible { patch, .. } => {
+                    if owned_patch == Some(*patch) {
+                        return true;
+                    }
+                    SceneObject::Patch(*patch)
+                }
+                Edit::UpdateLayer { .. } | Edit::ReorderLayers { .. } | Edit::Rename { .. } | Edit::PutTour { .. } | Edit::RemoveTour { .. } => {
+                    continue;
+                }
+            };
+            let Some(entry) = scene.entry(obj) else {
+                return true;
+            };
+            if entry.layer == key.layer && entry.rect.intersects(&tile_rect) {
+                return true;
+            }
+        }
+        false
     }
 
     fn invalidate_stale_patch_handoffs_for_layer(&mut self, layer: u8, scene: &WorldSceneIndex, rects: &[WorldRect], cur_seq: u64) {
@@ -993,10 +1091,8 @@ impl WorldTileManager {
                 continue;
             }
             let keep_committed_fill = entry.patch_id.is_some_and(|pid| {
-                world.patches.get(&pid).is_some_and(|p| p.visible)
-                    && !scene.query_tile_layer(key.tile, key.layer).direct.iter().any(|&obj| {
-                        scene.entry(obj).is_some_and(|e| e.changed_rev > entry.base_world_rev && !matches!(obj, SceneObject::Patch(id) if id == pid))
-                    })
+                world.patches.get(&pid).is_some_and(|p| p.visible && p.patch.layer == key.layer)
+                    && !Self::has_unowned_layer_tile_changes_after(key, scene, entry.base_world_rev, entry.base_head_op, None, Some(pid))
             });
             if keep_committed_fill {
                 entry.min_static_seq = entry.min_static_seq.max(cur_seq);
@@ -1009,7 +1105,14 @@ impl WorldTileManager {
         }
     }
 
-    fn is_handoff_chain_exact(&self, key: LayerTileKey, scene: &WorldSceneIndex, base_world_rev: u64, strokes: &BTreeSet<StrokeId>) -> bool {
+    fn is_handoff_chain_exact(
+        &self,
+        key: LayerTileKey,
+        scene: &WorldSceneIndex,
+        base_world_rev: u64,
+        base_head_op: Option<OpId>,
+        strokes: &BTreeSet<StrokeId>,
+    ) -> bool {
         if strokes.is_empty() {
             return false;
         }
@@ -1017,11 +1120,7 @@ impl WorldTileManager {
         if !strokes.iter().all(|sid| world.strokes.get(sid).is_some_and(|s| s.visible && s.stroke.layer == key.layer)) {
             return false;
         }
-        let query = scene.query_tile_layer(key.tile, key.layer);
-        !query.direct.iter().any(|&obj| {
-            let Some(entry) = scene.entry(obj) else { return false };
-            entry.changed_rev > base_world_rev && !matches!(obj, SceneObject::Stroke(sid) if strokes.contains(&sid))
-        })
+        !Self::has_unowned_layer_tile_changes_after(key, scene, base_world_rev, base_head_op, Some(strokes), None)
     }
 
     /// Register a decoded media frame so background tile workers can composite it lock-free,
@@ -1299,6 +1398,8 @@ impl WorldTileManager {
         }
         if let Some(blend) = self.live_blend_handoff.get(&key)
             && entry.validated_seq >= blend.min_static_seq
+            && entry.pending_assets == 0
+            && self.layer_dirty_logs.get(l).is_some_and(|dl| dl.is_tile_valid(key.tile, entry.validated_seq))
         {
             self.live_blend_handoff.remove(&key);
         }
@@ -1382,7 +1483,10 @@ impl WorldTileManager {
         }
         let max_entries = (self.budget.live_handoff_bytes / TILE_RGBA_BYTES).max(32);
         let full_seq = self.layer_dirty_logs.get(l).map_or(0, DirtyLog::full_invalidation_seq);
-        let world_rev = self.scene.as_ref().map_or(0, |s| s.world().revision);
+        let (world_rev, head_op) = self.scene.as_ref().map_or((0, None), |s| {
+            let w = s.world();
+            (w.revision, world_head_op_id(w, w.revision))
+        });
         if let Some(existing) = self.live_handoff.get_mut(&key) {
             if existing.last_stroke == stroke_id {
                 existing.seq = base_seq;
@@ -1396,6 +1500,7 @@ impl WorldTileManager {
             } else {
                 *existing = LiveHandoffEntry {
                     base_world_rev: world_rev,
+                    base_head_op: head_op,
                     strokes: BTreeSet::from([stroke_id]),
                     last_stroke: stroke_id,
                     seq: base_seq,
@@ -1421,6 +1526,7 @@ impl WorldTileManager {
                 key,
                 LiveHandoffEntry {
                     base_world_rev: world_rev,
+                    base_head_op: head_op,
                     strokes: BTreeSet::from([stroke_id]),
                     last_stroke: stroke_id,
                     seq: base_seq,
@@ -1462,14 +1568,14 @@ impl WorldTileManager {
                 if *pre_seq < full_seq {
                     return None;
                 }
-                let exact = self.is_handoff_chain_exact(key, scene, entry.base_world_rev, pre_strokes);
+                let exact = self.is_handoff_chain_exact(key, scene, entry.base_world_rev, entry.base_head_op, pre_strokes);
                 return Some((*pre_seq, Arc::clone(pre_rgba8), exact));
             }
             if entry.strokes.contains(&sid) {
                 return None;
             }
         }
-        let exact = self.is_handoff_chain_exact(key, scene, entry.base_world_rev, &entry.strokes);
+        let exact = self.is_handoff_chain_exact(key, scene, entry.base_world_rev, entry.base_head_op, &entry.strokes);
         Some((entry.seq, Arc::clone(&entry.rgba8), exact))
     }
 
@@ -2206,7 +2312,7 @@ impl WorldTileManager {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.pool.set_active_tiles(active_set);
+            self.pool.set_active_tiles(active_set, req.gpu_satisfied);
             self.enqueue_scheduled_layer_jobs(&scene, req, &plan, (sg, vg));
         }
 

@@ -344,7 +344,7 @@ fn worker_enqueue_coalesces_duplicate_static_jobs_and_throttles_disk_prune() {
     let seq10 = dl.push_rect(key.tile.logical_rect());
     let seq11 = dl.push_rect(key.tile.logical_rect());
     pool.sync_layer_dirty_log(0, &dl, None);
-    pool.set_active_tiles(BTreeSet::from([key]));
+    pool.set_active_tiles(BTreeSet::from([key]), &BTreeSet::new());
 
     let make_job = |seq: u64| pool::TileJob {
         priority: pool::JobPriority::VisibleActiveLayer(0),
@@ -634,7 +634,7 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion_and_isolate_ot
     let mut dl0 = DirtyLog::default();
     let seq1 = dl0.push_rect(tile.logical_rect());
     pool.sync_layer_dirty_log(0, &dl0, Some(&[tile.logical_rect()]));
-    pool.set_active_tiles(BTreeSet::from([k0, k1]));
+    pool.set_active_tiles(BTreeSet::from([k0, k1]), &BTreeSet::new());
 
     let cancel_seq1 = Arc::new(AtomicBool::new(false));
     let cancel_l1 = Arc::new(AtomicBool::new(false));
@@ -741,7 +741,7 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
     let seq1 = dl.push_rect(k_ok.tile.logical_rect());
     let seq1b = dl.push_rect(k_fail.tile.logical_rect());
     pool.sync_layer_dirty_log(0, &dl, Some(&[k_ok.tile.logical_rect(), k_fail.tile.logical_rect()]));
-    pool.set_active_tiles(BTreeSet::from([k_ok, k_fail]));
+    pool.set_active_tiles(BTreeSet::from([k_ok, k_fail]), &BTreeSet::new());
 
     pool.inject_test_compose_failures(k_ok, usize::from(pool::MAX_STATIC_COMPOSE_RETRIES));
     pool.enqueue(pool::TileJob {
@@ -973,7 +973,7 @@ fn followup_static_tile_requires_active_tile_and_checks_7_tier_priority_order() 
     let offscreen = LayerTileKey::new(TileKey::new(94, 50, 50).unwrap(), 0);
     let seq = mgr.layer_dirty_logs[0].push_rect(offscreen.tile.logical_rect());
     mgr.pool.sync_layer_dirty_log(0, &mgr.layer_dirty_logs[0], Some(&[offscreen.tile.logical_rect()]));
-    mgr.pool.set_active_tiles(BTreeSet::new());
+    mgr.pool.set_active_tiles(BTreeSet::new(), &BTreeSet::new());
     mgr.pool.schedule_followup_static_tile(offscreen, pool::JobPriority::Prefetch(3), mgr.scope_gen(), 1, seq, idx);
     assert_eq!(mgr.stats().pending_jobs, 0, "followup for off-screen inactive tile must not enqueue");
 }
@@ -1135,4 +1135,210 @@ fn s02a_set_scope_retains_asset_stores_on_same_canvas_review_toggle_and_purges_o
     mgr.set_scope(live_b_other_act, idx_b);
     assert!(!mgr.has_media_frame(&media_hash));
     assert!(!mgr.has_patch_asset(&patch_hash, PatchAssetRole::Rgba8));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_satisfied_cancels_queued_cold_coarse_and_inflight_static_layer_jobs() {
+    let mut world = WorldState::new(cid(), owner(0), "GpuSatCancel".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[-200.0, -200.0], [200.0, 200.0]], [1.0, 0.0, 0.0, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let paused_pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, Arc::clone(&compose_errors));
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.pool = paused_pool;
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://gpu-sat.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(Arc::clone(&idx));
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 512, height: 512 };
+    let parent_lod = 95u8;
+    let t_sat = TileKey::new(parent_lod, 0, 0).unwrap();
+    let t_other = TileKey::new(parent_lod, -1, 0).unwrap();
+    let k_sat = LayerTileKey::new(t_sat, 0);
+    let k_other = LayerTileKey::new(t_other, 0);
+
+    // Enqueue a queued ColdCoarse job for k_sat plus in-flight static & dynamic tokens.
+    let cold_cancel = Arc::new(AtomicBool::new(false));
+    mgr.pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::ColdCoarse(0),
+        key: k_sat,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: 1,
+        scene: Arc::clone(&idx),
+        cancel: Arc::clone(&cold_cancel),
+        kind: pool::JobKind::StaticLayer,
+    });
+    let inflight_sat_static = Arc::new(AtomicBool::new(false));
+    let inflight_sat_dynamic = Arc::new(AtomicBool::new(false));
+    let inflight_other_static = Arc::new(AtomicBool::new(false));
+    mgr.pool.insert_inflight_cancel_for_test(k_sat, 1, false, Arc::clone(&inflight_sat_static));
+    mgr.pool.insert_inflight_cancel_for_test(k_sat, 1, true, Arc::clone(&inflight_sat_dynamic));
+    mgr.pool.insert_inflight_cancel_for_test(k_other, 1, false, Arc::clone(&inflight_other_static));
+
+    let satisfied = BTreeSet::from([k_sat]);
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: parent_lod,
+        active_layer: 0,
+        visible_layer_mask: 1u8 << 0,
+        visible_tiles: &[t_sat, t_other],
+        gpu_satisfied: &satisfied,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+
+    let queued: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(!queued.contains(&k_sat), "queued ColdCoarse job for gpu_satisfied key must be dropped");
+    assert!(cold_cancel.load(Ordering::Relaxed), "dropped ColdCoarse job cancel token must be set");
+    assert!(inflight_sat_static.load(Ordering::Relaxed), "in-flight StaticLayer job for gpu_satisfied key must be cancelled");
+    assert!(!inflight_sat_dynamic.load(Ordering::Relaxed), "in-flight DynamicLayer job must not be cancelled by static gpu_satisfied");
+    assert!(!inflight_other_static.load(Ordering::Relaxed), "unrelated in-flight StaticLayer job must not be cancelled");
+}
+
+#[test]
+fn handoff_invalidates_on_undone_stroke_and_subpixel_summary_changes_on_same_layer() {
+    let mut world = WorldState::new(cid(), owner(0), "HandoffUndoSubpixel".into()).unwrap();
+    let s1 = make_brush_stroke_on_layer(1, 0, 0, 0, vec![[20.0, 20.0], [80.0, 20.0]], [1.0, 0.0, 0.0, 1.0]);
+    let s1_id = s1.id;
+    append_stroke(&mut world, 0, s1);
+
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://handoff-exact.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let k0 = LayerTileKey::new(tile, 0);
+    let base_l0 = mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    assert!(base_l0.rgba8.is_some());
+
+    // 1. Stroke handoff S2 + committed fill handoff P1 on Layer 0:
+    //    Undoing earlier stroke S1 (SetStrokeVisible { visible: false }) MUST invalidate BOTH handoffs!
+    let s2 = make_brush_stroke_on_layer(2, 0, 0, 0, vec![[20.0, 60.0], [80.0, 60.0]], [0.0, 1.0, 0.0, 1.0]);
+    let p2 = SharedStroke { stroke: s2.clone(), device: dev(0), provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
+    let live2 = mgr.render_live_layer_tiles_nonblocking(0, &[(tile, 0, false, None)], s2.id, 0, std::slice::from_ref(&p2), &mut |_| Ok(None)).unwrap();
+    mgr.record_live_layer_handoff(k0, s2.id, mgr.layer_edit_seq(0), Arc::new(live2[0].1.rgba8.clone().unwrap()));
+
+    let fill_patch = RasterPatch {
+        id: PatchId::new(&hex(901)).unwrap(),
+        canvas: cid(),
+        owner: owner(0),
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [10.0, 10.0],
+        width: 80.0,
+        height: 80.0,
+        pixel_w: 16,
+        pixel_h: 16,
+        kind: PatchKind::Fill { color: Srgba { rgba: [0.1, 0.2, 0.9, 1.0] }, mask_asset: AssetHash::new(&"b".repeat(64)).unwrap(), mask_byte_len: 16 },
+        preserve_alpha: false,
+    };
+    let mask = GrayFrame { width: 16, height: 16, gray: vec![255u8; 256] };
+    mgr.apply_committed_fill_patch_handoff(&fill_patch, &mask, &[tile]);
+    assert!(mgr.get_live_blend_layer_handoff(k0).is_some());
+
+    // Commit S2 & fill patch AND undo earlier S1 on Layer 0.
+    let op_s2 = append_stroke(&mut world, 0, s2);
+    let op_fill = append_edit(&mut world, 0, Edit::AddPatch { patch: Box::new(fill_patch) });
+    let op_undo_s1 = append_edit(&mut world, 0, Edit::SetStrokeVisible { stroke: s1_id, visible: false });
+    let mut delta = idx.apply_accepted(&op_s2).unwrap();
+    delta.merge(idx.apply_accepted(&op_fill).unwrap());
+    delta.merge(idx.apply_accepted(&op_undo_s1).unwrap());
+    mgr.update_scene(Arc::new(idx.clone()), &delta);
+
+    assert!(!mgr.live_handoff.contains_key(&k0), "undoing earlier stroke S1 must drop stale stroke live_handoff");
+    assert!(mgr.get_live_blend_layer_handoff(k0).is_none(), "undoing earlier stroke S1 must drop stale committed fill handoff");
+
+    // 2. Sub-pixel summary change (depth-1 tiny stroke on coarse MAX_TILE_LOD overview tile):
+    //    Not present in `query.direct`, yet MUST invalidate BOTH stroke & fill handoffs!
+    let coarse_tile = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    let k_coarse = LayerTileKey::new(coarse_tile, 0);
+    mgr.render_static_layer_tile_blocking(k_coarse, 0, &mut |_| Ok(None)).unwrap();
+
+    let s3 = make_brush_stroke_on_layer(3, 0, 0, 0, vec![[30.0, 30.0], [90.0, 30.0]], [0.0, 0.0, 1.0, 1.0]);
+    let p3 = SharedStroke { stroke: s3.clone(), device: dev(0), provenance: None, visible: true, created_revision: 5, changed_revision: 5 };
+    let live3 = mgr.render_live_layer_tiles_nonblocking(0, &[(coarse_tile, 0, false, None)], s3.id, 0, std::slice::from_ref(&p3), &mut |_| Ok(None)).unwrap();
+    mgr.record_live_layer_handoff(k_coarse, s3.id, mgr.layer_edit_seq(0), Arc::new(live3[0].1.rgba8.clone().unwrap()));
+
+    let fill2 = RasterPatch {
+        id: PatchId::new(&hex(902)).unwrap(),
+        canvas: cid(),
+        owner: owner(0),
+        layer: 0,
+        anchor: RegionKey::default(),
+        offset: [10.0, 10.0],
+        width: 80.0,
+        height: 80.0,
+        pixel_w: 16,
+        pixel_h: 16,
+        kind: PatchKind::Fill { color: Srgba { rgba: [0.8, 0.8, 0.1, 1.0] }, mask_asset: AssetHash::new(&"c".repeat(64)).unwrap(), mask_byte_len: 16 },
+        preserve_alpha: false,
+    };
+    mgr.apply_committed_fill_patch_handoff(&fill2, &mask, &[coarse_tile]);
+
+    let op_s3 = append_stroke(&mut world, 0, s3);
+    let op_fill2 = append_edit(&mut world, 0, Edit::AddPatch { patch: Box::new(fill2) });
+    // Tiny depth-1 stroke at world (32, 32) -> falls into `query.summaries` at MAX_TILE_LOD (not `query.direct`)!
+    let mut tiny = make_brush_stroke_on_layer(4, 0, 0, 1, vec![[3200.0, 3200.0], [3204.0, 3200.0]], [0.9, 0.1, 0.9, 1.0]);
+    tiny.width = 4.0;
+    tiny.brush = None;
+    let tiny_id = tiny.id;
+    let op_tiny = append_stroke(&mut world, 0, tiny);
+
+    let mut d2 = idx.apply_accepted(&op_s3).unwrap();
+    d2.merge(idx.apply_accepted(&op_fill2).unwrap());
+    d2.merge(idx.apply_accepted(&op_tiny).unwrap());
+    assert!(
+        !idx.query_tile_layer(coarse_tile, 0).direct.contains(&SceneObject::Stroke(tiny_id)),
+        "tiny depth-1 stroke must be in summaries, not direct, at MAX_TILE_LOD"
+    );
+    mgr.update_scene(Arc::new(idx), &d2);
+
+    assert!(!mgr.live_handoff.contains_key(&k_coarse), "sub-pixel summary edit must drop stale stroke live_handoff");
+    assert!(mgr.get_live_blend_layer_handoff(k_coarse).is_none(), "sub-pixel summary edit must drop stale fill handoff");
+}
+
+#[test]
+fn insert_layer_tile_retains_fill_and_blend_handoff_while_pending_assets_or_stale() {
+    let world = WorldState::new(cid(), owner(0), "BlendHandoffRetain".into()).unwrap();
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://blend-retain.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let k0 = LayerTileKey::new(tile, 0);
+    let seq1 = mgr.layer_edit_seq(0);
+    mgr.record_live_blend_layer_handoff(k0, seq1, Arc::new(vec![180u8; TILE_RGBA_BYTES]));
+    assert!(mgr.get_live_blend_layer_handoff(k0).is_some());
+
+    // 1. Static tile completing with `pending_assets > 0` MUST NOT drop the Frame-0 handoff!
+    mgr.insert_layer_tile(
+        k0,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 1, rendered_objects: 1 },
+    );
+    assert!(mgr.get_live_blend_layer_handoff(k0).is_some(), "pending_assets > 0 static tile must retain live_blend_handoff");
+
+    // 2. Static tile completing at a now-stale seq (layer dirty log moved past seq1) MUST NOT drop the handoff!
+    let seq2 = mgr.layer_dirty_logs[0].push_rect(tile.physical_rect());
+    mgr.insert_layer_tile(
+        k0,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![20u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 0, rendered_objects: 1 },
+    );
+    assert!(mgr.get_live_blend_layer_handoff(k0).is_some(), "stale static tile must retain live_blend_handoff");
+
+    // 3. Complete valid static tile at current seq2 with pending_assets == 0 retires the handoff!
+    mgr.insert_layer_tile(
+        k0,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![30u8; TILE_RGBA_BYTES])), validated_seq: seq2, pending_assets: 0, rendered_objects: 1 },
+    );
+    assert!(mgr.get_live_blend_layer_handoff(k0).is_none(), "valid static tile with pending_assets == 0 must retire live_blend_handoff");
 }

@@ -254,14 +254,14 @@ impl WorkerPool {
         });
     }
 
-    pub(super) fn set_active_tiles(&self, active: BTreeSet<LayerTileKey>) {
+    pub(super) fn set_active_tiles(&self, active: BTreeSet<LayerTileKey>, gpu_satisfied: &BTreeSet<LayerTileKey>) {
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let SharedState { pending, active_tiles, active_jobs, retry_ready_at, .. } = &mut *guard;
+        let SharedState { pending, active_tiles, active_jobs, inflight_cancels, retry_ready_at, .. } = &mut *guard;
         *active_tiles = active;
         pending.retain(|j| {
             let keep = match j.kind {
                 JobKind::DynamicLayer { .. } => true,
-                JobKind::StaticLayer => active_tiles.contains(&j.key) || matches!(j.priority, JobPriority::ColdCoarse(_)),
+                JobKind::StaticLayer => !gpu_satisfied.contains(&j.key) && (active_tiles.contains(&j.key) || matches!(j.priority, JobPriority::ColdCoarse(_))),
             };
             if !keep {
                 j.cancel.store(true, Ordering::Relaxed);
@@ -270,6 +270,21 @@ impl WorkerPool {
             }
             keep
         });
+        if !gpu_satisfied.is_empty() {
+            for (&(key, _seq, kind_tag, _sig), cancel) in inflight_cancels.iter() {
+                if kind_tag == KIND_STATIC_LAYER && gpu_satisfied.contains(&key) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_inflight_cancel_for_test(&self, key: LayerTileKey, seq: u64, is_dynamic: bool, cancel: Arc<AtomicBool>) {
+        let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tag = if is_dynamic { KIND_DYNAMIC_LAYER } else { KIND_STATIC_LAYER };
+        let sig = if is_dynamic { 1 } else { 0 };
+        guard.inflight_cancels.insert((key, seq, tag, sig), cancel);
     }
 
     pub(super) fn set_active_dynamic_tiles(&self, active: BTreeSet<LayerTileKey>) {
