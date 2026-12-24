@@ -1,4 +1,6 @@
-use super::rasterize::{AccumTile, BrushTransform, DabSampler, StrokeRenderCtx, deposit_dab_pixel, finalize_single_tile, prepare_assets, sample_texture};
+use super::rasterize::{
+    AccumTile, BrushTransform, DabSampler, StrokeRenderCtx, accumulate_dab_on_tile, deposit_dab_pixel, finalize_single_tile, prepare_assets, sample_texture,
+};
 use super::*;
 use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image};
 use photocraft_color::BlendMode;
@@ -761,4 +763,116 @@ fn live_tile_brush_prepare_tiles_skips_untouched_tiles() {
     assert_eq!(live.last_prepared_tile_count(), 1);
     assert!(live.get_prepared_tile(near).is_some());
     assert!(live.get_prepared_tile(far1).is_none());
+}
+
+#[test]
+fn ew08_chunked_dab_generator_bit_identical_cancels_and_large_sampled_saturation_cull_exact() {
+    use std::sync::atomic::AtomicBool;
+
+    let canvas = CanvasId::new(&"7".repeat(32)).unwrap();
+    let author = OwnerId::new(&"8".repeat(32)).unwrap();
+    let mut b =
+        BrushSettings { size: 48.0, hardness: 0.7, spacing: 0.15, opacity: 0.8, flow: 1.0, tip: TipShape::Sampled(chalk_tip(64, 42)), ..Default::default() };
+    b.smoothing.enabled = true;
+    b.smoothing.amount = 0.35;
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+
+    // 1. Chunked DabGenerator::push (chunks of 64) is bit-identical to single-call push, and
+    //    pre-set cancel token aborts rasterize_world_stroke_in_tile promptly.
+    let pts: Vec<[f64; 2]> = (0..220).map(|i| [f64::from(i) * 1.5, (f64::from(i) * 0.25).sin() * 20.0]).collect();
+    let stroke = Stroke {
+        id: StrokeId::new(&"9".repeat(32)).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 48.0,
+        color: Srgba { rgba: [0.2, 0.4, 0.85, 0.8] },
+        erase: false,
+        brush: Some(Box::new(sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let settings = to_paint_settings(&stroke, &sb).unwrap();
+    let brush_pts = stroke_points_in_brush_space(&stroke, &sb);
+    let mut gen_single = DabGenerator::new(&settings, 1.0);
+    let (mut dabs_single, mut duals_single) = (Vec::new(), Vec::new());
+    gen_single.push(&brush_pts, &mut dabs_single, &mut duals_single);
+    gen_single.finish(&mut dabs_single, &mut duals_single);
+
+    let mut gen_chunked = DabGenerator::new(&settings, 1.0);
+    let (mut dabs_chunked, mut duals_chunked) = (Vec::new(), Vec::new());
+    for chunk in brush_pts.chunks(64) {
+        gen_chunked.push(chunk, &mut dabs_chunked, &mut duals_chunked);
+    }
+    gen_chunked.finish(&mut dabs_chunked, &mut duals_chunked);
+    assert_eq!(dabs_single.len(), dabs_chunked.len(), "chunked push dab count must match");
+    for (a, b) in dabs_single.iter().zip(&dabs_chunked) {
+        assert_eq!(a.center.x.to_bits(), b.center.x.to_bits());
+        assert_eq!(a.center.y.to_bits(), b.center.y.to_bits());
+        assert_eq!(a.radius.to_bits(), b.radius.to_bits());
+        assert_eq!(a.opacity.to_bits(), b.opacity.to_bits());
+        assert_eq!(a.alpha.to_bits(), b.alpha.to_bits());
+        assert_eq!(a.angle.to_bits(), b.angle.to_bits());
+    }
+    assert_eq!(duals_single.len(), duals_chunked.len());
+
+    let tile_key = photocraft_scene::spatial::TileKey::new(94, 0, 0).unwrap();
+    let cancel_true = AtomicBool::new(true);
+    let mut cancel_work = 0u64;
+    let aborted = rasterize_world_stroke_in_tile(&stroke, tile_key, &mut cancel_work, MAX_BRUSH_WORK_SAMPLES, false, Some(&cancel_true)).unwrap();
+    assert!(aborted.is_none(), "cancelled stroke rasterization must abort promptly");
+    assert_eq!(cancel_work, 0, "pre-cancelled stroke must do zero dab work");
+
+    // 2. Zoomed >32 px saturated sampled-tip dab returns bit-identical pixels with work == 1.
+    let mut big_b =
+        BrushSettings { size: 44.0, hardness: 1.0, spacing: 0.25, opacity: 0.75, flow: 1.0, tip: TipShape::Sampled(chalk_tip(64, 7)), ..Default::default() };
+    big_b.smoothing.enabled = false;
+    let big_sb = to_stroke_brush(&big_b, 1.0, false).unwrap();
+    let big_stroke = Stroke {
+        id: StrokeId::new(&"a".repeat(32)).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: vec![[0.0, 0.0]],
+        width: 44.0,
+        color: Srgba { rgba: [0.9, 0.2, 0.1, 0.75] },
+        erase: false,
+        brush: Some(Box::new(big_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let big_view = make_view(canvas, 1.0, 0, [32.0, 32.0]);
+    let xf = BrushTransform::new(&big_stroke, &big_sb, &big_view, 1.0).unwrap();
+    let assets = prepare_assets(&big_sb).unwrap();
+    let ctx = StrokeRenderCtx::new(&big_stroke, &big_sb, assets, xf);
+    let big_settings = to_paint_settings(&big_stroke, &big_sb).unwrap();
+    let mut g = DabGenerator::new(&big_settings, 1.0);
+    let (mut dabs, mut duals) = (Vec::new(), Vec::new());
+    g.push(&stroke_points_in_brush_space(&big_stroke, &big_sb), &mut dabs, &mut duals);
+    g.finish(&mut dabs, &mut duals);
+    // Position dab so its >32 px bbox lands strictly inside tile (0, 0) away from pixel (0, 0).
+    let mut sat_dab = dabs[0];
+    sat_dab.center.x = 32.0 - f64::from(ctx.xf.phys_w) * 0.5 + 32.0;
+    sat_dab.center.y = 32.0 - f64::from(ctx.xf.phys_h) * 0.5 + 32.0;
+    sat_dab.radius = 22.0;
+    let pd = ctx.prepare_dab(&sat_dab, false).expect("prepared sampled dab");
+    assert!(pd.use_sampled_affine, "expected sampled affine path");
+    assert!(pd.x1 - pd.x0 > 32 && pd.y1 - pd.y0 > 32, "expected >32 px sampled dab, got {}x{}", pd.x1 - pd.x0, pd.y1 - pd.y0);
+    let tx = pd.x0 / WORLD_BRUSH_TILE;
+    let ty = pd.y0 / WORLD_BRUSH_TILE;
+    // Pre-saturate tile (tx, ty) everywhere except pixel (0, 0) so tile.min_cov == 0.0 and
+    // the sampled-affine sub-box saturation cull itself is exercised.
+    let mut tile = AccumTile::new_dense(ctx.wet, ctx.per_dab_color, ctx.has_dual);
+    tile.min_cov = 0.0;
+    tile.cov.fill(pd.opacity);
+    tile.cov[0] = 0.0;
+    let before_cov = tile.cov.clone();
+    let w_sat = accumulate_dab_on_tile(&mut tile, &ctx, tx, ty, &pd);
+    assert_eq!(w_sat, 1, "saturated >32 px sampled-tip dab must early-out with work == 1, got {w_sat}");
+    assert_eq!(tile.cov, before_cov, "early-out must leave pixels bit-identical");
 }

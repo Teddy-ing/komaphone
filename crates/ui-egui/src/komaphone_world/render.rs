@@ -1005,6 +1005,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         });
     }
 
+    drain_and_surface_failed_tiles(app, mgr);
+
     // Ordinary live browsing may show temporary fallback while tiles settle.
     // Pixel evidence binds ONLY the exact pinned scene once all target & animated tiles have settled.
     if p.ready.as_ref() == Some(&key) && !p.stats.is_refining && p.stats.anim_pending_tiles == 0 {
@@ -1019,6 +1021,22 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     }
     p.texture_scope = Some(key.scope);
     Ok(Some(texture))
+}
+
+fn drain_and_surface_failed_tiles(app: &mut PhotocraftApp, mgr: &mut WorldTileManager) {
+    let failed_tiles = mgr.drain_failed_tiles();
+    let Some((first_key, first_seq, first_err)) = failed_tiles.first() else {
+        return;
+    };
+    let count = failed_tiles.len();
+    eprintln!("komaphone tile compose exhausted ({count} tile(s), first={first_key:?}, seq={first_seq}): {first_err}");
+    if !app.ui.world.unfinished() {
+        app.ui.world.message = Some(if count == 1 {
+            format!("One canvas tile could not be rendered after retries: {first_err}")
+        } else {
+            format!("{count} canvas tiles could not be rendered after retries (first: {first_err})")
+        });
+    }
 }
 
 pub(super) fn collect_previews(
@@ -1492,7 +1510,10 @@ fn collect_cpu_static_tile(mgr: &mut WorldTileManager, lkey: LayerTileKey, uv: [
         }
         return;
     }
-    acc.pending += 1;
+    let exhausted = mgr.is_layer_tile_exhausted(lkey);
+    if !exhausted {
+        acc.pending += 1;
+    }
     if let Some(stale) = mgr.get_any_layer_tile(lkey) {
         if let Some(rgba8) = stale.rgba8 {
             dst.push((tile.logical_rect(), uv, rgba8));
@@ -1501,7 +1522,9 @@ fn collect_cpu_static_tile(mgr: &mut WorldTileManager, lkey: LayerTileKey, uv: [
         if let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
             dst.push((tile.logical_rect(), uv, fb));
         }
-        acc.missing.push(lkey);
+        if !exhausted {
+            acc.missing.push(lkey);
+        }
     }
 }
 

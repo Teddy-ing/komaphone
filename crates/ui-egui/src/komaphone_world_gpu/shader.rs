@@ -15,7 +15,7 @@ use super::compositor_shader::{
     choose_accum_format,
 };
 use super::geometry::{STAGING_TILE_BYTES, TileQuadBatch};
-use super::{PendingUpload, Result, Stats, WorldGpu};
+use super::{MAX_FALLBACK_COLD_PROBES_PER_FRAME, PendingUpload, Result, Stats, WorldGpu};
 
 impl WorldGpu {
     pub fn new(rs: &RenderState, health: photocraft_gpu::DeviceHealth) -> Result<Self> {
@@ -77,9 +77,15 @@ impl WorldGpu {
             last_zoom_sample: None,
             rapid_zoom_prefetch_frames: 0,
             last_presented_view: None,
+            last_density_bits: 0,
+            last_patch_assets_gen: 0,
+            last_rendered_clean_static: false,
             last_stack: None,
             last_static_baked_total: 0,
             pending_overview_uploads: false,
+            fallback_cold_probes_remaining: MAX_FALLBACK_COLD_PROBES_PER_FRAME,
+            #[cfg(test)]
+            fallback_spatial_queries: 0,
             held_review_frames: 0,
             last_layer_edit_seqs: [0; LAYER_COUNT],
             last_world_rev: 0,
@@ -126,6 +132,9 @@ impl WorldGpu {
         };
         if resized {
             self.last_presented_view = None;
+            self.last_density_bits = 0;
+            self.last_patch_assets_gen = 0;
+            self.last_rendered_clean_static = false;
             self.held_review_frames = 0;
             self.last_active_is_b = false;
         }

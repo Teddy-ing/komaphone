@@ -75,6 +75,7 @@ use mip::{
 const MAX_PIXELS: u64 = 8_388_608;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
 const MAX_FALLBACK_CHILD_QUADS_PER_FRAME: usize = 256;
+pub(super) const MAX_FALLBACK_COLD_PROBES_PER_FRAME: usize = 256;
 pub(super) const RAPID_ZOOM_PARENT_PREFETCH_CAP: usize = 16;
 pub(super) type Result<T> = std::result::Result<T, String>;
 
@@ -180,9 +181,15 @@ pub struct WorldGpu {
     pub(super) last_zoom_sample: Option<(u8, f64)>,
     pub(super) rapid_zoom_prefetch_frames: u8,
     pub(super) last_presented_view: Option<Viewport>,
+    pub(super) last_density_bits: u32,
+    pub(super) last_patch_assets_gen: u64,
+    pub(super) last_rendered_clean_static: bool,
     pub(super) last_stack: Option<LayerStackSpec>,
     pub(super) last_static_baked_total: u64,
     pub(super) pending_overview_uploads: bool,
+    pub(super) fallback_cold_probes_remaining: usize,
+    #[cfg(test)]
+    pub(super) fallback_spatial_queries: usize,
     pub(super) held_review_frames: u32,
     pub(super) last_layer_edit_seqs: [u64; LAYER_COUNT],
     pub(super) last_world_rev: u64,
@@ -234,6 +241,9 @@ impl WorldGpu {
         self.last_zoom_sample = None;
         self.rapid_zoom_prefetch_frames = 0;
         self.last_presented_view = None;
+        self.last_density_bits = 0;
+        self.last_patch_assets_gen = 0;
+        self.last_rendered_clean_static = false;
         self.last_stack = None;
         self.last_static_baked_total = 0;
         self.pending_overview_uploads = false;
@@ -266,6 +276,9 @@ impl WorldGpu {
         self.last_zoom_sample = None;
         self.rapid_zoom_prefetch_frames = 0;
         self.last_presented_view = None;
+        self.last_density_bits = 0;
+        self.last_patch_assets_gen = 0;
+        self.last_rendered_clean_static = false;
         self.last_stack = None;
         self.last_static_baked_total = 0;
         self.pending_overview_uploads = false;
@@ -341,7 +354,7 @@ impl WorldGpu {
             let allow_stale_root = okey.tile.lod == MAX_TILE_LOD;
             if let Some((_, meta)) = self.atlas.peek_slot(LayerTileSlotKey { layer_id: okey.layer, tile: okey.tile, dynamic: false })
                 && meta.scope_gen == scope_gen
-                && meta.pending_assets == 0
+                && is_gpu_satisfied(meta.origin, meta.pending_assets)
                 && (allow_stale_root || mgr.is_layer_tile_valid_at(okey, meta.validated_seq))
             {
                 if self.atlas.mark_overview_pinned(okey.layer, okey.tile, scope_gen, true) {
@@ -459,6 +472,12 @@ impl WorldGpu {
         self.reset_scope_if_changed(scope_gen);
         self.frame_counter = self.frame_counter.saturating_add(1);
         let frame = self.frame_counter;
+        self.atlas.begin_frame(frame);
+        self.fallback_cold_probes_remaining = MAX_FALLBACK_COLD_PROBES_PER_FRAME;
+        #[cfg(test)]
+        {
+            self.fallback_spatial_queries = 0;
+        }
         let hidden_layers_mask = stack.hidden_mask();
         let visible_layer_mask = stack.visible_mask();
         let patch_assets_gen = mgr.patch_assets_gen();
@@ -564,7 +583,72 @@ impl WorldGpu {
         // 5. TRL-09-A O(depth) upward mip propagation for newly uploaded/cleared fine tiles.
         self.propagate_upward_mips(mgr, scope_gen, frame, hidden_layers_mask, patch_assets_gen, &visible, &mut state)?;
 
-        // 6. Schedule async dynamic per-layer jobs (animated media / peer previews).
+        // 6. Fast path for settled unchanged static frames (`IRFP-03`): skip dynamic/static
+        //    scheduling, overview scans, and GPU passes, returning the already-rendered target.
+        let cur_baked_total = mgr.stats().static_tiles_baked_total;
+        let settled_unchanged_frame = self.last_rendered_clean_static
+            && self.targets.as_ref().is_some_and(|t| t.size == size)
+            && self.last_presented_view.as_ref() == Some(view)
+            && self.last_density_bits == density.to_bits()
+            && self.last_patch_assets_gen == patch_assets_gen
+            && self.last_stack.as_ref() == Some(stack)
+            && !any_layer_seq_changed
+            && !retain_stale_for_review
+            && params.overlay.is_none()
+            && previews.is_empty()
+            && live_blend.is_none()
+            && params.live_tile_brush.is_none()
+            && dynamic_items.previews.is_empty()
+            && dynamic_items.anim_media.is_empty()
+            && state.pending_tiles == 0
+            && state.fallback_tiles == 0
+            && state.missing_no_fallback.is_empty()
+            && state.anim_pending_tiles == 0
+            && state.pending_assets == 0
+            && state.async_jobs_to_schedule.is_empty()
+            && state.active_async_set.is_empty()
+            && !state.any_local_brush_tiles
+            && !state.any_live_blend_tiles
+            && state.mip_dispatches.is_empty()
+            && completed_static.is_empty()
+            && state.uploads.is_empty()
+            && !prefetch_parents
+            && !self.pending_overview_uploads
+            && cur_baked_total == self.last_static_baked_total;
+
+        if settled_unchanged_frame {
+            self.held_review_frames = 0;
+            let id = self.targets.as_ref().and_then(|t| t.present_texture_id(self.last_active_is_b)).ok_or("Missing GPU output target")?;
+            let total_vertices: usize = self.layer_quads.iter().map(TileQuadBatch::vertex_count).sum();
+            let total_indices: usize = self.layer_quads.iter().map(|q| q.index_count() as usize).sum();
+            self.stats = Stats {
+                vertices: total_vertices,
+                indices: total_indices,
+                layers: 0,
+                texture_bytes: u64::from(size[0]) * u64::from(size[1]) * 4,
+                uploaded_asset_bytes: 0,
+                pending_assets: 0,
+                tile_array_bytes: self.atlas.vram_bytes(),
+                visible_tiles: visible.len(),
+                resident_tiles: self.atlas.resident_count(),
+                fallback_tiles: 0,
+                pending_tiles: 0,
+                anim_pending_tiles: 0,
+                uploads_this_frame: 0,
+                target_lod,
+                is_refining: false,
+                gpu_pages: self.atlas.current_pages(),
+                mip_syntheses_this_frame: 0,
+                mip_syntheses_total: self.mip_syntheses_total,
+                layer_passes: 0,
+            };
+            if let Some(fault) = self.health.fault() {
+                return Err(fault.to_string());
+            }
+            return Ok(id);
+        }
+
+        // Schedule async dynamic per-layer jobs (animated media / peer previews).
         if !state.async_jobs_to_schedule.is_empty() || !state.active_async_set.is_empty() {
             if let Some(lsid) = live_stroke_id {
                 let peer_only: Vec<SharedStroke> = previews.iter().filter(|p| p.stroke.id != lsid).cloned().collect();
@@ -592,6 +676,11 @@ impl WorldGpu {
             && completed_static.is_empty()
             && state.uploads.is_empty()
             && !prefetch_parents;
+        let allow_prefetch = !pure_metadata_frame
+            && !state.any_local_brush_tiles
+            && !state.any_live_blend_tiles
+            && state.mip_dispatches.is_empty()
+            && !prev_lod.is_some_and(|p| target_lod > p);
 
         if !settled_pure_metadata_frame {
             // 7. Mark resident or fully fine-covered dyadic ancestors (`1..=MAX_AUTHORITATIVE_MIP_DEPTH`)
@@ -641,17 +730,12 @@ impl WorldGpu {
                 gpu_satisfied: &state.gpu_satisfied,
                 missing_no_fallback: &state.missing_no_fallback,
                 stale_same_lod: &stale_same_lod,
-                allow_prefetch: !pure_metadata_frame
-                    && !state.any_local_brush_tiles
-                    && !state.any_live_blend_tiles
-                    && state.mip_dispatches.is_empty()
-                    && !prev_lod.is_some_and(|p| target_lod > p),
+                allow_prefetch,
             });
 
             // 8. Pin & upload available overview tiles for fast zoom-out backdrop coverage.
             //    Pure layer-metadata mutations (hide/unhide, opacity, blend mode, reorder) on a
             //    settled view update pin flags on resident slots only and perform 0 CPU->GPU uploads.
-            let cur_baked_total = mgr.stats().static_tiles_baked_total;
             let allow_overview_uploads = !pure_metadata_frame
                 && (self.last_presented_view.as_ref() != Some(view)
                     || any_layer_seq_changed
@@ -674,6 +758,9 @@ impl WorldGpu {
                 self.last_static_baked_total = cur_baked_total;
             }
         }
+        if pure_metadata_frame && self.last_stack.is_some_and(|prev| (visible_layer_mask & !prev.visible_mask()) != 0) {
+            self.pending_overview_uploads = true;
+        }
         self.last_stack = Some(*stack);
 
         // 9. Submit uploads, then execute mip dispatches + multi-layer GPU compositor passes.
@@ -691,11 +778,30 @@ impl WorldGpu {
             && self.last_presented_view.as_ref() == Some(view);
 
         let (id, layer_passes) = if can_hold_review {
+            self.last_rendered_clean_static = false;
             self.hold_review_frame_and_run_mips(&state.mip_dispatches)?
         } else {
             self.held_review_frames = 0;
+            let has_overlay = params.overlay.is_some();
             let res = self.render_layer_stack(size, stack, &state.layer_has_overlap, params.overlay, &state.mip_dispatches)?;
             self.last_presented_view = Some(view.clone());
+            self.last_density_bits = density.to_bits();
+            self.last_patch_assets_gen = patch_assets_gen;
+            self.last_rendered_clean_static = !has_overlay
+                && allow_prefetch
+                && previews.is_empty()
+                && live_blend.is_none()
+                && params.live_tile_brush.is_none()
+                && dynamic_items.previews.is_empty()
+                && dynamic_items.anim_media.is_empty()
+                && !retain_stale_for_review
+                && state.pending_tiles == 0
+                && state.fallback_tiles == 0
+                && state.missing_no_fallback.is_empty()
+                && state.anim_pending_tiles == 0
+                && state.pending_assets == 0
+                && state.async_jobs_to_schedule.is_empty()
+                && !prefetch_parents;
             res
         };
 
@@ -807,9 +913,14 @@ impl WorldGpu {
                 if self.atlas.scope_gen() == scope_gen && self.atlas.empty_seq(layer_id, anc).is_some_and(|seq| mgr.is_layer_tile_valid_at(anc_key, seq)) {
                     continue;
                 }
-                // Already resident in `atlas`: upward O(depth) GPU mip propagation updates it
-                // automatically when its edited fine child uploads (0 coarse CPU bakes).
-                if self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: anc, dynamic: false }).is_some_and(|(_, m)| m.scope_gen == scope_gen) {
+                // Already resident in `atlas` with a satisfied complete origin: upward O(depth) GPU
+                // mip propagation updates it automatically when its edited fine child uploads (0
+                // coarse CPU bakes). PartialMip / pending-asset slots are never marked satisfied.
+                if self
+                    .atlas
+                    .peek_slot(LayerTileSlotKey { layer_id, tile: anc, dynamic: false })
+                    .is_some_and(|(_, m)| m.scope_gen == scope_gen && is_gpu_satisfied(m.origin, m.pending_assets))
+                {
                     gpu_satisfied.insert(anc_key);
                     continue;
                 }
@@ -1003,7 +1114,10 @@ impl WorldGpu {
                 continue;
             }
             let lkey = LayerTileKey::new(tile, ctx.layer_id);
-            state.pending_tiles += 1;
+            let exhausted = mgr.is_layer_tile_exhausted(lkey);
+            if !exhausted {
+                state.pending_tiles += 1;
+            }
             let fb = self.present_cold_or_stale_layer_tile(
                 mgr,
                 &LayerFallbackCtx {
@@ -1024,7 +1138,7 @@ impl WorldGpu {
             if fb.had_overlap {
                 state.layer_has_overlap[usize::from(ctx.layer_id)] = true;
             }
-            if !fb.fully_covered {
+            if !fb.fully_covered && !exhausted {
                 state.missing_no_fallback.push(lkey);
             }
         }
@@ -1056,7 +1170,9 @@ impl WorldGpu {
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                     batch.push_slot_tile(tile, slot, layout, ctx.view)?;
                 }
-                state.pending_tiles += 1;
+                if !mgr.is_layer_tile_exhausted(lkey) {
+                    state.pending_tiles += 1;
+                }
                 return Ok(true);
             }
             if let Some(slot) = self.allocate_slot(SlotAllocRequest {
@@ -1073,7 +1189,9 @@ impl WorldGpu {
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                     batch.push_slot_tile(tile, slot, layout, ctx.view)?;
                 }
-                state.pending_tiles += 1;
+                if !mgr.is_layer_tile_exhausted(lkey) {
+                    state.pending_tiles += 1;
+                }
                 return Ok(true);
             }
         }
@@ -1086,7 +1204,9 @@ impl WorldGpu {
             if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                 batch.push_slot_tile(tile, slot, layout, ctx.view)?;
             }
-            state.pending_tiles += 1;
+            if !mgr.is_layer_tile_exhausted(lkey) {
+                state.pending_tiles += 1;
+            }
             return Ok(true);
         }
 
@@ -1142,7 +1262,9 @@ impl WorldGpu {
                 {
                     batch.push_slot_tile(tile, slot, layout, ctx.view)?;
                 }
-                state.pending_tiles += 1;
+                if !mgr.is_layer_tile_exhausted(lkey) {
+                    state.pending_tiles += 1;
+                }
                 return Ok(true);
             }
         }
@@ -1268,13 +1390,22 @@ impl WorldGpu {
         }
 
         if let Some(job) = fallback_mip_job {
+            // Never allocate or present unseeded PartialMip slots: their missing quadrants emit
+            // transparent [0,0,0,0], punching holes through upper layers instead of falling back
+            // to Layer-A coarse backdrop + Layer-B resident fine children.
+            if matches!(job.result_origin, SlotOrigin::PartialMip { .. }) && job.seed_slot.is_none() {
+                return Ok(false);
+            }
+            let exhausted = mgr.is_layer_tile_exhausted(lkey);
             let already_exact_partial =
                 self.atlas.peek_slot(skey).is_some_and(|(_, m)| m.scope_gen == scope_gen && m.validated_seq == job.target_seq && m.origin == job.result_origin);
             if already_exact_partial && let Some((slot, _)) = self.atlas.get_slot(skey, frame) {
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                     batch.push_slot_tile(tile, slot, layout, ctx.view)?;
                 }
-                state.pending_tiles += 1;
+                if !exhausted {
+                    state.pending_tiles += 1;
+                }
                 state.fallback_tiles += 1;
                 return Ok(true);
             }
@@ -1294,7 +1425,9 @@ impl WorldGpu {
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                     batch.push_slot_tile(tile, dst_slot, self.atlas.layout(), ctx.view)?;
                 }
-                state.pending_tiles += 1;
+                if !exhausted {
+                    state.pending_tiles += 1;
+                }
                 state.fallback_tiles += 1;
                 return Ok(true);
             }
@@ -1345,6 +1478,9 @@ impl WorldGpu {
                         }
                     }
                     MipPlanOutcome::Synthesize(job) => {
+                        if matches!(job.result_origin, SlotOrigin::PartialMip { .. }) && job.seed_slot.is_none() {
+                            continue;
+                        }
                         let already_exact_partial = !job.authoritative
                             && self
                                 .atlas
@@ -1886,6 +2022,8 @@ impl WorldGpu {
 
         self.frame_counter = self.frame_counter.saturating_add(1);
         let frame = self.frame_counter;
+        self.atlas.begin_frame(frame);
+        self.last_rendered_clean_static = false;
         for q in &mut self.layer_quads {
             q.clear();
         }

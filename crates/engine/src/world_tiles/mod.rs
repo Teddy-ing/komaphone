@@ -152,9 +152,9 @@ impl SceneDirtyDelta {
 
 pub use compose::{
     DecodedPatchAsset, GrayFrame, LayerTileComposeParams, LayerTileComposeResult, LiveBlendPreview, PatchAssetResolver, RgbaFrame, TileComposeParams,
-    TileComposeResult, TileSubsetParams, blend_layer_pixel_over, compose_world_layer_tile, compose_world_tile, compose_world_tile_subset,
-    composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8, composite_live_brush_onto_layer_rgba8, composite_previews_onto_layer_rgba8,
-    decode_patch_asset_png, decode_patch_gray8_png, decode_patch_rgba8_png, flatten_layer_tiles_cpu,
+    TileComposeResult, TileSubsetParams, blend_layer_pixel_over, compose_world_layer_tile, compose_world_layer_tile_with_query, compose_world_tile,
+    compose_world_tile_subset, composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8, composite_live_brush_onto_layer_rgba8,
+    composite_previews_onto_layer_rgba8, decode_patch_asset_png, decode_patch_gray8_png, decode_patch_rgba8_png, flatten_layer_tiles_cpu,
 };
 pub use index::{
     ChronologicalKey, LayerTileQuery, MAX_INTERLEAVED_EXPAND, MAX_SUMMARY_LEVEL, MAX_SUMMARY_NODES_PER_TILE, SceneObject, SummaryEpoch, SummaryKey, TileQuery,

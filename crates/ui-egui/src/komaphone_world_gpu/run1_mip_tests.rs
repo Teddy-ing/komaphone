@@ -532,10 +532,15 @@ fn mip_partial_quadrant_coverage_and_known_empty_siblings() {
             assert!(bl[2] > 180 && bl[0] < 80, "PartialMip bottom-left blue missing: {bl:?}");
         }
 
-        // Settle -> upgrades to CpuStatic and all 4 quadrants render cleanly!
+        // Settle -> upgrades to a complete gpu_satisfied origin (CpuStatic via parent backfill, or
+        // CompleteMip if Layer-B uploaded pan-ring-cached siblings) and all 4 quadrants render cleanly!
         settle_view(&mut gpu, &mut mgr, &v_95, &stack);
         let (_, settled_meta) = gpu.atlas.peek_slot(skey).expect("settled parent");
-        assert_eq!(settled_meta.origin, SlotOrigin::CpuStatic, "PartialMip must upgrade to CpuStatic once CPU backfill finishes");
+        assert!(
+            matches!(settled_meta.origin, SlotOrigin::CpuStatic | SlotOrigin::CompleteMip { .. }),
+            "parent must settle to CpuStatic or CompleteMip (never PartialMip), got {:?}",
+            settled_meta.origin
+        );
         let settled = readback(&gpu);
         assert!(settled[64 * 256 + 64][0] > 180, "red top-left");
         assert!(settled[64 * 256 + 192][1] > 160, "green top-right");
@@ -937,4 +942,162 @@ fn mip_pan_unvisited_vram_cap_lru_and_zero_leak_scope_switch() {
         gpu.purge_slots();
         assert_eq!(gpu.atlas.resident_count(), 0, "purge_slots must drop all resident tiles to 0");
     }
+}
+
+#[test]
+fn ew02_unseeded_partial_mip_preserves_coarse_veil_backdrop_and_guards_pins_and_satisfied() {
+    use photocraft_engine::scene::spatial::MAX_TILE_LOD;
+    use std::collections::BTreeSet;
+
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    // 2-layer stack:
+    // - Layer 0: dark near-black sketch across [0..512, 0..512]
+    // - Layer 1: bright pastel pink veil (alpha = 0.85) across [0..512, 0..512]
+    // If an unseeded PartialMip writes [0,0,0,0] into the 2 missing right-half quadrants of Layer 1,
+    // raw dark Layer 0 punches straight through instead of showing the pastel veil from LOD 97!
+    let cid = canvas(202);
+    let mut world = WorldState::new(cid, owner(1), "EW02-VeilBackdrop".into()).unwrap();
+    update_layer(&mut world, 0, "L0 Dark Sketch", 1.0, LayerBlendMode::Normal);
+    update_layer(&mut world, 1, "L1 Pastel Veil", 1.0, LayerBlendMode::Normal);
+    for y in [64.0, 192.0, 320.0, 448.0] {
+        apply_op(
+            &mut world,
+            1,
+            Edit::AddStroke { stroke: make_stroke(cid, 2000 + y as u128, 0, 0, vec![[0.0, y], [512.0, y]], 150.0, [0.08, 0.08, 0.12, 1.0]) },
+        );
+        apply_op(
+            &mut world,
+            1,
+            Edit::AddStroke { stroke: make_stroke(cid, 3000 + y as u128, 1, 0, vec![[0.0, y], [512.0, y]], 150.0, [0.98, 0.86, 0.92, 0.85]) },
+        );
+    }
+
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew02-veil.invalid", owner(1).as_str(), device(1).as_str(), cid, None), Arc::clone(&idx));
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Pre-render and pin LOD 97 root tiles for Layer 0 and Layer 1 directly into gpu.atlas!
+    let root97 = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    let sg = mgr.scope_gen();
+    let mut root_uploads = Vec::new();
+    for lid in [0u8, 1u8] {
+        let lkey = LayerTileKey::new(root97, lid);
+        let tile = mgr.render_static_layer_tile_blocking(lkey, 0, &mut resolve).unwrap();
+        let rgba8 = tile.rgba8.expect("LOD 97 root must have pixels");
+        let slot = gpu
+            .allocate_slot(super::atlas::SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: lid, tile: root97, dynamic: false },
+                kind: super::atlas::LayerSlotKind::CoarseFallback,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: tile.validated_seq,
+                scope_gen: sg,
+                frame: 1,
+                hidden_layers_mask: 0,
+            })
+            .unwrap()
+            .unwrap();
+        root_uploads.push(super::PendingUpload { slot, rgba8 });
+        assert!(gpu.atlas.mark_overview_pinned(lid, root97, sg, true));
+        gpu.pinned_overview_tiles.insert(lkey);
+    }
+    gpu.upload_pending_tiles(&root_uploads).unwrap();
+
+    // 2. Populate ONLY the left 2 of 4 LOD 94 children ((94,0,0) and (94,0,1)) on Layers 0 & 1
+    //    directly into gpu.atlas (leaving right-half siblings (94,1,0) & (94,1,1) genuinely cold
+    //    on BOTH GPU and CPU so Frame 1 MUST draw the LOD 97 coarse veil backdrop in those quadrants!).
+    let mut left_uploads = Vec::new();
+    for lid in [0u8, 1u8] {
+        for ty in [0i128, 1i128] {
+            let child = TileKey::new(94, 0, ty).unwrap();
+            let tile = mgr.render_static_layer_tile_blocking(LayerTileKey::new(child, lid), 0, &mut resolve).unwrap();
+            let rgba8 = tile.rgba8.expect("left LOD 94 child must have pixels");
+            let slot = gpu
+                .allocate_slot(super::atlas::SlotAllocRequest {
+                    key: LayerTileSlotKey { layer_id: lid, tile: child, dynamic: false },
+                    kind: super::atlas::LayerSlotKind::Static,
+                    origin: SlotOrigin::CpuStatic,
+                    validated_seq: tile.validated_seq,
+                    scope_gen: sg,
+                    frame: 1,
+                    hidden_layers_mask: 0,
+                })
+                .unwrap()
+                .unwrap();
+            left_uploads.push(super::PendingUpload { slot, rgba8 });
+        }
+    }
+    gpu.upload_pending_tiles(&left_uploads).unwrap();
+    let parent95 = TileKey::new(95, 0, 0).unwrap();
+    for lid in [0u8, 1u8] {
+        assert!(mgr.get_any_layer_tile(LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), lid)).is_none(), "right-top sibling must be cold");
+        assert!(mgr.get_any_layer_tile(LayerTileKey::new(TileKey::new(94, 1, 1).unwrap(), lid)).is_none(), "right-bottom sibling must be cold");
+        assert!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: lid, tile: parent95, dynamic: false }).is_none(), "LOD 95 parent must be cold");
+    }
+
+    // 3. Zoom out to LOD 95: Frame 1 MUST skip unseeded PartialMip and show LOD 97 coarse veil
+    //    backdrop across the 2 missing right-half quadrants with ZERO [0,0,0,0] dark holes!
+    let v_95 = view_at(cid, 256, 256, 0, [256.0, 256.0], 0.5);
+    present_once(&mut gpu, &mut mgr, &v_95, &stack);
+
+    for lid in [0u8, 1u8] {
+        let skey = LayerTileSlotKey { layer_id: lid, tile: parent95, dynamic: false };
+        assert!(
+            gpu.atlas.peek_slot(skey).is_none_or(|(_, m)| !matches!(m.origin, SlotOrigin::PartialMip { .. })),
+            "unseeded PartialMip must never be allocated/presented for layer {lid}"
+        );
+    }
+    let f1 = readback(&gpu);
+    // Missing right-half quadrants (x=192, y=64 and y=192) must show pastel veil over dark sketch
+    // (~[216, 189, 203]), NOT raw dark bottom layer (~[20, 20, 31])!
+    for (label, py) in [("top-right missing quadrant", 64usize), ("bottom-right missing quadrant", 192usize)] {
+        let px = f1[py * 256 + 192];
+        assert!(px[0] > 170 && px[1] > 140 && px[2] > 155, "EW-02 {label} exposed raw dark bottom layer (veil hole!): {px:?}");
+    }
+    // Left-half resident quadrants (x=64, y=64 and y=192) also render pastel veil cleanly!
+    for (label, py) in [("top-left resident quadrant", 64usize), ("bottom-left resident quadrant", 192usize)] {
+        let px = f1[py * 256 + 64];
+        assert!(px[0] > 170 && px[1] > 140 && px[2] > 155, "EW-02 {label} wrong color: {px:?}");
+    }
+
+    // 4. Verify a PartialMip slot in atlas is NEVER pinned as overview or marked gpu_satisfied!
+    let partial_tile = TileKey::new(96, 0, 0).unwrap();
+    let partial_lkey = LayerTileKey::new(partial_tile, 1);
+    let partial_skey = LayerTileSlotKey { layer_id: 1, tile: partial_tile, dynamic: false };
+    let seq1 = mgr.layer_edit_seq(1);
+    let _ = gpu
+        .allocate_slot(super::atlas::SlotAllocRequest {
+            key: partial_skey,
+            kind: super::atlas::LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::PartialMip { valid_mask: 0b0101, mip_depth: 1 },
+            validated_seq: seq1,
+            scope_gen: sg,
+            frame: gpu.frame_counter + 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    let mut gpu_sat = BTreeSet::new();
+    gpu.mark_gpu_mip_covered_ancestors(&mgr, sg, 0b11, 94, &[TileKey::new(94, 0, 0).unwrap()], &mut gpu_sat);
+    assert!(!gpu_sat.contains(&partial_lkey), "PartialMip must never enter gpu_satisfied");
+
+    let mut pin_uploads = Vec::new();
+    let mut uploads_used = 0usize;
+    let pag = mgr.patch_assets_gen();
+    let _ = gpu.sync_overview_pins_with_uploads(&mut mgr, 0b11, 0, sg, pag, gpu.frame_counter + 1, false, &mut pin_uploads, &mut uploads_used).unwrap();
+    assert!(gpu.atlas.peek_slot(partial_skey).is_none_or(|(_, m)| !m.pinned_overview), "PartialMip must never be pinned as an overview tile");
+
+    // Clean up synthetic PartialMip and verify settle_view converges cleanly to CpuStatic.
+    gpu.atlas.remove_slot(partial_skey);
+    settle_view(&mut gpu, &mut mgr, &v_95, &stack);
+    for lid in [0u8, 1u8] {
+        let (_, meta) = gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: lid, tile: parent95, dynamic: false }).expect("settled parent95");
+        assert_eq!(meta.origin, SlotOrigin::CpuStatic, "cold right-half parent must settle to CpuStatic on layer {lid}");
+    }
+    assert!(!gpu.stats.is_refining);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

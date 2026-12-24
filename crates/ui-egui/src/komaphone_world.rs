@@ -66,6 +66,7 @@ pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
         app.ui.world.pending_layer_opacity = None;
         app.ui.world.pending_layer_order = None;
         app.ui.world.last_stroke_end = None;
+        app.ui.world.last_presence = None;
         #[cfg(not(target_arch = "wasm32"))]
         app.world_render.clear_live_blender();
         if !app.ui.world.unfinished() {
@@ -330,6 +331,20 @@ pub struct WorldUi {
     pub(crate) pending_layer_order: Option<(CanvasId, [u8; scene::shared::LAYER_COUNT], f64)>,
     #[serde(skip)]
     pub(crate) last_stroke_end: Option<(CanvasId, u8, scene::Point, f32)>,
+    #[serde(skip)]
+    pub(crate) last_presence: Option<Box<LastPresenceState>>,
+}
+
+/// Last dispatched transient presence snapshot for idle delta-gating (`IRFP-03`).
+#[derive(Clone, PartialEq)]
+pub(crate) struct LastPresenceState {
+    pub(crate) epoch: u64,
+    pub(crate) camera: Camera,
+    pub(crate) cursor: Option<scene::Point>,
+    pub(crate) preview: Vec<[f64; 2]>,
+    pub(crate) style: Option<scene::world_protocol::PreviewStyle>,
+    pub(crate) active_layer: u8,
+    pub(crate) dispatched_at: f64,
 }
 
 const MAX_REVIEW_CATCHUP_MS: u64 = 500;
@@ -452,6 +467,7 @@ impl Default for WorldUi {
             pending_layer_opacity: None,
             pending_layer_order: None,
             last_stroke_end: None,
+            last_presence: None,
         }
     }
 }
@@ -1090,6 +1106,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         app.ui.world.pending_layer_opacity = None;
         app.ui.world.pending_layer_order = None;
         app.ui.world.last_stroke_end = None;
+        app.ui.world.last_presence = None;
         app.ui.world.peer_away.clear();
         if let Some(draft) = app.ui.world.draft.as_mut() {
             draft.drawing = false;

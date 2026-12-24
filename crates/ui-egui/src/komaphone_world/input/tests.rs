@@ -1159,3 +1159,45 @@ fn tbf04_alpha_lock_blocks_eraser_with_cursor_toast_and_stamps_preserve_alpha_on
     assert!(shape_patch.preserve_alpha, "shape RasterPatch must carry preserve_alpha=true");
     app.ui.world.shape_draft = None;
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew06_presence_delta_gates_idle_frames_with_heartbeat_and_dispatches_on_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ctx, view) = fixture();
+    app.session.enable_worlds(dir.path().join("world.db"), photocraft_room_client::ClientOptions::default()).unwrap();
+
+    let count_presence = |app: &PhotocraftApp| -> usize { app.session.worlds.presence_requests_pending() };
+
+    let rect = frame(&mut app, &ctx, &view, 1.0, vec![]);
+    assert_eq!(count_presence(&app), 1, "initial frame must dispatch presence once");
+
+    // 10 unchanged idle frames within the 1.0 s heartbeat window must dispatch 0 extra presence commands!
+    for i in 1..=10 {
+        frame(&mut app, &ctx, &view, 1.0 + f64::from(i) * 0.08, vec![]);
+    }
+    assert_eq!(count_presence(&app), 1, "unchanged idle frames within 1.0 s must suppress duplicate presence dispatches");
+
+    // Advancing past the 1.0 s heartbeat dispatches exactly 1 idle heartbeat.
+    frame(&mut app, &ctx, &view, 2.05, vec![]);
+    assert_eq!(count_presence(&app), 2, "idle heartbeat >= 1.0 s must dispatch once");
+
+    // Cursor movement within the heartbeat window dispatches immediately!
+    let pos_a = rect.center();
+    frame(&mut app, &ctx, &view, 2.10, vec![egui::Event::PointerMoved(pos_a)]);
+    assert_eq!(count_presence(&app), 3, "cursor move must dispatch presence immediately");
+
+    // Stationary cursor on subsequent frames is suppressed again!
+    frame(&mut app, &ctx, &view, 2.15, vec![]);
+    assert_eq!(count_presence(&app), 3, "stationary cursor within heartbeat must suppress duplicate dispatch");
+
+    // Camera change dispatches immediately!
+    let mut zoomed = view.clone();
+    zoomed.camera.zoom = 1.5;
+    frame(&mut app, &ctx, &zoomed, 2.20, vec![]);
+    assert_eq!(count_presence(&app), 4, "camera change must dispatch presence immediately");
+
+    // Starting a live stroke draft preview dispatches immediately!
+    frame(&mut app, &ctx, &zoomed, 2.25, vec![button(pos_a, true)]);
+    assert_eq!(count_presence(&app), 5, "live preview change must dispatch presence immediately");
+}

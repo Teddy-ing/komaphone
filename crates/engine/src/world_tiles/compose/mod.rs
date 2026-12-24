@@ -179,8 +179,29 @@ pub fn compose_world_layer_tile(
         return Err(err("LayerTileKey layer index out of bounds"));
     }
     let query = params.index.query_tile_layer(params.key.tile, layer_id);
+    compose_world_layer_tile_with_query(params, &query, resolve_media)
+}
+
+/// Compose one isolated `260×260` per-layer tile reusing a caller-precomputed [`LayerTileQuery`]
+/// for `(params.key.tile, params.key.layer)` so callers that already queried the spatial index
+/// (e.g. for content hashing / disk cache lookup) avoid repeating the exact same spatial query.
+pub fn compose_world_layer_tile_with_query(
+    params: &LayerTileComposeParams<'_>,
+    query: &LayerTileQuery,
+    resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
+) -> Result<LayerTileComposeResult> {
+    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(cancelled_layer_result());
+    }
+    let layer_id = params.key.layer;
+    if usize::from(layer_id) >= LAYER_COUNT {
+        return Err(err("LayerTileKey layer index out of bounds"));
+    }
+    if query.layer != layer_id {
+        return Err(err("Precomputed LayerTileQuery layer does not match LayerTileKey"));
+    }
     let tile_rect = params.key.tile.physical_rect();
-    let plan = build_single_layer_plan(params, &query, tile_rect)?;
+    let plan = build_single_layer_plan(params, query, tile_rect)?;
     if plan.items.is_empty() && !plan.has_live_blend {
         return Ok(LayerTileComposeResult { rgba8: None, pending_assets: BTreeSet::new(), rendered_objects: 0, cancelled: false, used_stale_base: false });
     }
@@ -213,7 +234,7 @@ pub fn compose_world_layer_tile(
     if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(cancelled_layer_result());
     }
-    let all_aliased = is_layer_tile_all_aliased(params.index, &query, params.previews, layer_id, plan.has_live_blend);
+    let all_aliased = is_layer_tile_all_aliased(params.index, query, params.previews, layer_id, plan.has_live_blend);
     let rgba8 = pack_world_layer_tile_rgba8(params.key.tile, layer_id, &scratch, all_aliased);
     Ok(LayerTileComposeResult { rgba8, pending_assets, rendered_objects, cancelled: false, used_stale_base: false })
 }

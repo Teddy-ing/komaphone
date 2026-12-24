@@ -2819,3 +2819,536 @@ fn o1_layer_object_count_undo_clears_handoffs_and_provisional_slots() {
     }
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn ew01_collect_layer_b_children_skips_unpopulated_lods_and_caps_cold_probes() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9971)).unwrap();
+    let author = OwnerId::new(&hex(9972)).unwrap();
+    let device = DeviceId::new(&hex(9973)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW01-LayerB".into()).unwrap();
+    for l in 0..LAYER_COUNT as u8 {
+        let mut s = make_brush_stroke(cid, author, 9980 + u128::from(l), vec![[20.0, 20.0], [420.0, 420.0]], 24.0, [0.2, 0.5, 0.8, 1.0]);
+        s.layer = l;
+        let _ = apply_op(&mut world, author, device, 9990 + u128::from(l), Edit::AddStroke { stroke: s });
+    }
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew01-layerb.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg);
+    let view = Viewport {
+        camera: coordinates::target(cid, coordinates::point(&RegionKey::default(), [256.0, 256.0]).unwrap(), 0, 0.5).unwrap(),
+        width: 256,
+        height: 256,
+    };
+    let target = TileKey::new(95, 0, 0).unwrap();
+
+    // 1. With 0 resident fine children on GPU or CPU across all 8 populated layers,
+    //    collect_layer_b_children and has_fresher_layer_fallback MUST perform 0 spatial-index queries!
+    gpu.fallback_spatial_queries = 0;
+    gpu.fallback_cold_probes_remaining = super::MAX_FALLBACK_COLD_PROBES_PER_FRAME;
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 256usize;
+    for l in 0..LAYER_COUNT as u8 {
+        let (quads, full, all_valid) = gpu
+            .collect_layer_b_children(
+                &mut mgr,
+                &LayerFallbackCtx { layer_id: l, target, view: &view, scope_gen: sg, frame: 1, hidden_layers_mask: 0 },
+                true,
+                false,
+                0,
+                &mut uploads,
+                &mut used,
+                &mut child_budget,
+            )
+            .unwrap();
+        assert!(quads.is_empty() && !full && !all_valid);
+        let mut fresher_queries = 0usize;
+        assert!(!super::fallback::has_fresher_layer_fallback_counted(&mgr, &gpu.atlas, l, target, sg, 0, &mut fresher_queries));
+        assert_eq!(fresher_queries, 0, "has_fresher_layer_fallback must perform 0 spatial queries for unpopulated child LODs (layer {l})");
+    }
+    assert_eq!(gpu.fallback_spatial_queries, 0, "collect_layer_b_children must perform 0 spatial queries when 0 fine children are resident");
+
+    // 2. Even when a distant tile at LOD 94 is resident on Layer 0, probing cold targets whose
+    //    children are not resident must do 0 spatial queries AND decrement the per-frame cold probe cap!
+    let distant_fine = TileKey::new(94, 50, 50).unwrap();
+    let _ = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: distant_fine, dynamic: false },
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: 1,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.fallback_cold_probes_remaining = 8;
+    gpu.fallback_spatial_queries = 0;
+    for tx in 0..10i128 {
+        let cold_t = TileKey::new(95, tx, 0).unwrap();
+        let (quads, _, _) = gpu
+            .collect_layer_b_children(
+                &mut mgr,
+                &LayerFallbackCtx { layer_id: 0, target: cold_t, view: &view, scope_gen: sg, frame: 2, hidden_layers_mask: 0 },
+                true,
+                false,
+                0,
+                &mut uploads,
+                &mut used,
+                &mut child_budget,
+            )
+            .unwrap();
+        assert!(quads.is_empty());
+    }
+    assert_eq!(gpu.fallback_spatial_queries, 0, "non-resident child quads must skip spatial queries completely");
+    assert_eq!(gpu.fallback_cold_probes_remaining, 0, "cold fallback probes must hit the per-frame cap even when child_quads is empty");
+}
+
+#[test]
+fn ew06_settled_unchanged_frame_zero_passes_and_overlay_dismiss_rerenders() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9801)).unwrap();
+    let author = OwnerId::new(&hex(9802)).unwrap();
+    let device = DeviceId::new(&hex(9803)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW06-FastPath".into()).unwrap();
+    let mut s0 = make_brush_stroke(cid, author, 9804, vec![[-80.0, 0.0], [80.0, 0.0]], 50.0, [0.95, 0.10, 0.15, 1.0]);
+    s0.layer = 0;
+    let mut s1 = make_brush_stroke(cid, author, 9805, vec![[0.0, -80.0], [0.0, 80.0]], 40.0, [0.10, 0.25, 0.95, 1.0]);
+    s1.layer = 1;
+    let _ = apply_op(&mut world, author, device, 9806, Edit::AddStroke { stroke: s0 });
+    let _ = apply_op(&mut world, author, device, 9807, Edit::AddStroke { stroke: s1 });
+
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew06-fast.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Settle all visible AND background overview/prefetch jobs so static_tiles_baked_total stabilizes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 0,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        if !gpu.stats.is_refining && mgr.stats().pending_jobs == 0 && gpu.stats.uploads_this_frame == 0 && !gpu.pending_overview_uploads {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "EW06 settle timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let clean_px = readback(&gpu);
+
+    // Consecutive identical settled frame MUST perform 0 layer_passes and 0 uploads with identical pixels!
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(gpu.stats.layer_passes, 0, "settled unchanged frame must perform 0 GPU layer passes");
+    assert_eq!(gpu.stats.uploads_this_frame, 0, "settled unchanged frame must perform 0 uploads");
+    assert_eq!(readback(&gpu), clean_px, "fast path must preserve exact rendered pixels");
+
+    // Presenting an OwnedLayerOverlay (None -> Some) MUST re-render and show the green overlay.
+    let green_buf: Vec<u8> = [10u8, 240, 20, 255].into_iter().cycle().take(64 * 64 * 4).collect();
+    let owned_ov = OwnedLayerOverlay {
+        layer: 1,
+        screen_rect: [0.0, 0.0, 256.0, 256.0],
+        pixel_w: 64,
+        pixel_h: 64,
+        premul_rgba: Arc::new(green_buf),
+        preserve_alpha: false,
+    };
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 1,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: Some(owned_ov.as_input()),
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert!(gpu.stats.layer_passes > 0, "overlay frame must run GPU passes");
+    let overlay_px = readback(&gpu);
+    assert_ne!(overlay_px, clean_px, "overlay pixels must appear on target");
+    assert!(overlay_px[10 * 256 + 10][1] > 210, "expected green overlay pixel");
+
+    // Dismissing the OwnedLayerOverlay (Some -> None) on the exact same view/stack MUST re-render and clear it!
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 1,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert!(gpu.stats.layer_passes > 0, "dismissing overlay must re-render GPU passes");
+    assert_eq!(readback(&gpu), clean_px, "dismissing overlay must restore exact clean static frame");
+
+    // Next identical settled frame returns to 0 layer_passes again!
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 1,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(gpu.stats.layer_passes, 0, "settled frame after overlay dismiss must resume 0-pass fast path");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew06_mip_dispatch_settling_frame_runs_idle_overview_prefetch_before_zero_pass_fast_path() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9841)).unwrap();
+    let author = OwnerId::new(&hex(9842)).unwrap();
+    let device = DeviceId::new(&hex(9843)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW06-MipPrefetch".into()).unwrap();
+    let mut s0 = make_brush_stroke(cid, author, 9844, vec![[16.0, 128.0], [240.0, 128.0]], 240.0, [0.95, 0.10, 0.12, 1.0]);
+    s0.layer = 0;
+    let _ = apply_op(&mut world, author, device, 9846, Edit::AddStroke { stroke: s0 });
+
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew06-mip.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(128 * unit), y: photocraft_engine::scene::Wide(128 * unit) };
+    let fine_view = Viewport { camera: coordinates::target(cid, center, 0, 2.0).unwrap(), width: 480, height: 480 };
+    let coarse_view = Viewport { camera: coordinates::target(cid, center, 0, 0.75).unwrap(), width: 160, height: 160 };
+    assert_eq!(gpu.target_lod(&fine_view, 1.0).unwrap(), 93);
+    assert_eq!(gpu.target_lod(&coarse_view, 1.0).unwrap(), 94);
+    let lod97_tile = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    let lod97_l0 = LayerTileKey::new(lod97_tile, 0);
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+
+    let present = |gpu: &mut WorldGpu,
+                   mgr: &mut WorldTileManager,
+                   view: &Viewport,
+                   resolve: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>| {
+        gpu.present_interactive_layers(
+            mgr,
+            InteractivePresentParams {
+                view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 0,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            resolve,
+        )
+        .unwrap();
+    };
+
+    // 1. Settle LOD 93 and synthesize resident LOD 94 parent so fine edits dispatch upward GPU mips.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
+        if !gpu.stats.is_refining && mgr.stats().pending_jobs == 0 && gpu.stats.uploads_this_frame == 0 && gpu.pinned_overview_tiles.contains(&lod97_l0) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "initial LOD 93 settle timed out");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+
+    // Zooming out (`target_lod > prev_lod`) suppresses `allow_prefetch` and must not arm clean static.
+    present(&mut gpu, &mut mgr, &coarse_view, &mut resolve);
+    assert!(gpu.stats.mip_syntheses_this_frame > 0);
+    assert!(!gpu.last_rendered_clean_static, "zoom-out frame with suppressed allow_prefetch must not arm clean static");
+    present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
+
+    // 2. Edit Layer 0 at LOD 93: `LOD 97` is 4 LODs above `LOD 93` (> MAX_AUTHORITATIVE_MIP_DEPTH = 3),
+    //    so upward GPU mips update LOD 94..96 while dirty `LOD 97` must schedule on the next idle frame.
+    let green = make_brush_stroke(cid, author, 9848, vec![[164.0, 164.0], [224.0, 224.0]], 72.0, [0.05, 0.95, 0.10, 1.0]);
+    let ev = apply_op(&mut world, author, device, 9849, Edit::AddStroke { stroke: green });
+    let dirty = renderer.apply_accepted(&ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &dirty);
+    let seq_after_edit = mgr.layer_edit_seq(0);
+
+    let deadline_mip = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
+        if !gpu.stats.is_refining && gpu.stats.mip_syntheses_this_frame > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline_mip, "waiting for LOD 93 settling frame with mip_dispatches timed out");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert!(!gpu.last_rendered_clean_static, "settling frame with mip_dispatches must NOT arm clean static");
+
+    // Following idle frame MUST NOT short-circuit; it runs scheduling with allow_prefetch=true.
+    present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
+    assert!(gpu.stats.layer_passes > 0, "idle frame after mip_dispatches settling frame must run scheduling/prefetch");
+
+    let deadline_ov = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
+        let ov_updated = gpu
+            .atlas
+            .peek_slot(LayerTileSlotKey { layer_id: 0, tile: lod97_tile, dynamic: false })
+            .is_some_and(|(_, m)| m.validated_seq == seq_after_edit && m.pinned_overview);
+        if ov_updated && mgr.stats().pending_jobs == 0 && gpu.stats.uploads_this_frame == 0 && !gpu.pending_overview_uploads {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline_ov, "dirty LOD 97 overview starved after mip_dispatches settling frame");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
+    assert_eq!(gpu.stats.layer_passes, 0, "idle frame after overview settlement must resume 0-pass fast path");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew06_pure_metadata_unhide_and_opacity_runs_idle_overview_sync_before_zero_pass_fast_path() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9851)).unwrap();
+    let author = OwnerId::new(&hex(9852)).unwrap();
+    let device = DeviceId::new(&hex(9853)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW06-UnhidePrefetch".into()).unwrap();
+    let mut s0 = make_brush_stroke(cid, author, 9854, vec![[16.0, 128.0], [240.0, 128.0]], 200.0, [0.95, 0.10, 0.12, 1.0]);
+    s0.layer = 0;
+    let mut s1 = make_brush_stroke(cid, author, 9855, vec![[32.0, 64.0], [220.0, 192.0]], 48.0, [0.10, 0.25, 0.95, 1.0]);
+    s1.layer = 1;
+    let _ = apply_op(&mut world, author, device, 9856, Edit::AddStroke { stroke: s0 });
+    let _ = apply_op(&mut world, author, device, 9857, Edit::AddStroke { stroke: s1 });
+
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew06-unhide.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(128 * unit), y: photocraft_engine::scene::Wide(128 * unit) };
+    let view = Viewport { camera: coordinates::target(cid, center, 0, 2.0).unwrap(), width: 480, height: 480 };
+    let lod97_tile = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    let lod97_l1 = LayerTileKey::new(lod97_tile, 1);
+    let stack_both = LayerStackSpec::from_world(&world, 0, None, None);
+
+    let present = |gpu: &mut WorldGpu,
+                   mgr: &mut WorldTileManager,
+                   stack: &LayerStackSpec,
+                   resolve: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>| {
+        gpu.present_interactive_layers(
+            mgr,
+            InteractivePresentParams {
+                view: &view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack,
+                active_layer: 0,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            resolve,
+        )
+        .unwrap();
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        present(&mut gpu, &mut mgr, &stack_both, &mut resolve);
+        if !gpu.stats.is_refining && mgr.stats().pending_jobs == 0 && gpu.stats.uploads_this_frame == 0 && gpu.pinned_overview_tiles.contains(&lod97_l1) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "initial settle timed out");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+
+    // Exercise both layer hide/un-hide AND opacity 0.0 -> 1.0 transitions on the settled view.
+    let stack_hide_l1 = LayerStackSpec::from_world(&world, 1u8 << 1, None, None);
+    let stack_op0_l1 = LayerStackSpec::from_world(&world, 0, Some((1, 0.0)), None);
+    for (label, hidden_mask, off_stack) in [("hide_unhide", 1u8 << 1, stack_hide_l1), ("opacity_0_to_1", 0u8, stack_op0_l1)] {
+        mgr.set_hidden_layers(hidden_mask);
+        present(&mut gpu, &mut mgr, &off_stack, &mut resolve);
+        assert_eq!(gpu.stats.uploads_this_frame, 0, "{label}: off toggle frame must stay 0-upload");
+        assert!(!gpu.last_rendered_clean_static, "{label}: off pure_metadata_frame must not arm clean static");
+
+        present(&mut gpu, &mut mgr, &off_stack, &mut resolve);
+        assert!(gpu.stats.layer_passes > 0, "{label}: idle frame after off toggle must run Step 7/8");
+        assert!(!gpu.pinned_overview_tiles.contains(&lod97_l1), "{label}: hidden/0-opacity Layer 1 overview must unpin");
+
+        present(&mut gpu, &mut mgr, &off_stack, &mut resolve);
+        assert_eq!(gpu.stats.layer_passes, 0, "{label}: settled off view must resume 0-pass fast path");
+
+        // Evict Layer 1's unpinned LOD 97 GPU slot while keeping it valid in CPU cache.
+        gpu.atlas.mark_empty(1, lod97_tile, mgr.layer_edit_seq(1));
+        assert!(mgr.get_valid_layer_tile(lod97_l1).is_some());
+
+        // Restore visibility on the exact same settled view (`settled_pure_metadata_frame`).
+        mgr.set_hidden_layers(0);
+        present(&mut gpu, &mut mgr, &stack_both, &mut resolve);
+        assert_eq!(gpu.stats.uploads_this_frame, 0, "{label}: on toggle frame must stay 0-upload");
+        assert!(gpu.stats.layer_passes > 0, "{label}: on toggle frame must re-render");
+        assert!(!gpu.last_rendered_clean_static, "{label}: on pure_metadata_frame must not arm clean static");
+        assert!(!gpu.pinned_overview_tiles.contains(&lod97_l1), "{label}: Step 8 is deferred off the toggle frame");
+
+        // Next idle frame MUST NOT short-circuit; it runs Step 7/8 and re-uploads & pins Layer 1's overview!
+        present(&mut gpu, &mut mgr, &stack_both, &mut resolve);
+        assert!(gpu.stats.layer_passes > 0, "{label}: idle frame after restore must run scheduling/overview sync");
+        assert!(
+            gpu.pinned_overview_tiles.contains(&lod97_l1)
+                && gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 1, tile: lod97_tile, dynamic: false }).is_some_and(|(_, m)| m.pinned_overview),
+            "{label}: idle frame after restore must upload and pin newly visible layer's overview tile"
+        );
+
+        let resume_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            present(&mut gpu, &mut mgr, &stack_both, &mut resolve);
+            if gpu.stats.layer_passes == 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < resume_deadline, "{label}: 0-pass fast path failed to resume");
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew09_compose_retry_exhaustion_clears_pending_refining_and_drains_failed_tiles() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9821)).unwrap();
+    let author = OwnerId::new(&hex(9822)).unwrap();
+    let device = DeviceId::new(&hex(9823)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW09-Exhaust".into()).unwrap();
+
+    // Corrupt sampled-tip PNG bytes fail decode_gray_tile_png on every worker compose attempt,
+    // exercising the real retry loop (>=3 total attempts -> exhausted) without mock hooks!
+    let mut bad_stroke = make_brush_stroke(cid, author, 9824, vec![[20.0, 20.0], [100.0, 100.0]], 24.0, [0.9, 0.1, 0.1, 1.0]);
+    if let Some(sb) = bad_stroke.brush.as_deref_mut() {
+        sb.tip = photocraft_engine::scene::brush::BrushTip::Sampled { width: 8, height: 8, png_b64: "iVBORw0KGgoAAAAA".into() };
+    }
+    let _ = apply_op(&mut world, author, device, 9825, Edit::AddStroke { stroke: bad_stroke });
+
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew09-exhaust.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+
+    let pt = coordinates::point(&RegionKey::default(), [128.0, 128.0]).unwrap();
+    let view = Viewport { camera: coordinates::target(cid, pt, 0, 1.0).unwrap(), width: 256, height: 256 };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        gpu.present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 0,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+        if !gpu.stats.is_refining && gpu.stats.pending_tiles == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "EW09 exhausted tile stayed stuck in is_refining={} pending_tiles={}",
+            gpu.stats.is_refining,
+            gpu.stats.pending_tiles
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let tile0 = TileKey::new(94, 0, 0).unwrap();
+    let lkey0 = LayerTileKey::new(tile0, 0);
+    assert!(mgr.is_layer_tile_exhausted(lkey0), "visible failing tile must be marked exhausted");
+    assert_eq!(gpu.stats.pending_tiles, 0, "exhausted tile must not keep pending_tiles > 0");
+    assert!(!gpu.stats.is_refining, "exhausted tile must not keep is_refining spinning");
+    let failed = mgr.drain_failed_tiles();
+    assert!(failed.iter().any(|(k, _, _)| *k == lkey0), "drain_failed_tiles must report exhausted visible tile once: {failed:?}");
+    assert!(mgr.drain_failed_tiles().is_empty(), "subsequent drain_failed_tiles must be empty");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}

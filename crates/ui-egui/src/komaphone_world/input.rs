@@ -1341,6 +1341,10 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
     app.ui.world.draft = Some(draft);
 }
 fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport) {
+    if !app.session.worlds.available() || !app.session.worlds.connected() || app.session.worlds.active.is_none() {
+        app.ui.world.last_presence = None;
+        return;
+    }
     // Sample the latest input on every real frame. The bounded native worker
     // alone controls network cadence, so a second UI timer cannot stale a draft.
     let cursor = ui
@@ -1405,7 +1409,30 @@ fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport)
             });
         }
     }
-    let active_layer = app.session.worlds.active.as_ref().map_or(0, |a| a.viewer.active_layer);
-    let _ = app
-        .run("komaphone.world.presence", json!({"camera": view.camera, "preview": preview, "cursor": cursor, "stroke": style, "active_layer": active_layer}));
+    const PRESENCE_IDLE_HEARTBEAT_SECS: f64 = 1.0;
+    let now = ui.input(|i| i.time);
+    let (epoch, active_layer) = app.session.worlds.active.as_ref().map_or((0, 0), |a| (a.info.epoch, a.viewer.active_layer));
+    if let Some(prev) = app.ui.world.last_presence.as_deref() {
+        let elapsed = now - prev.dispatched_at;
+        if elapsed.is_finite()
+            && (0.0..PRESENCE_IDLE_HEARTBEAT_SECS).contains(&elapsed)
+            && prev.epoch == epoch
+            && prev.active_layer == active_layer
+            && prev.camera == view.camera
+            && prev.cursor == cursor
+            && prev.preview == preview
+            && prev.style == style
+        {
+            return;
+        }
+    }
+    let ok = app
+        .run("komaphone.world.presence", json!({"camera": view.camera, "preview": preview, "cursor": cursor, "stroke": style, "active_layer": active_layer}))
+        .is_ok();
+    if ok {
+        app.ui.world.last_presence =
+            Some(Box::new(super::LastPresenceState { epoch, camera: view.camera.clone(), cursor, preview, style, active_layer, dispatched_at: now }));
+    } else {
+        app.ui.world.last_presence = None;
+    }
 }

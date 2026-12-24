@@ -15,6 +15,8 @@ use photocraft_scene::spatial::{
 };
 use photocraft_scene::{CanvasId, LAYER_COUNT, StrokeId, Viewport};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::compose::compose_world_layer_tile_with_query;
 use super::compose::{
     DecodedPatchAsset, GrayFrame, LayerTileComposeParams, LayerTileComposeResult, LiveBlendPreview, RgbaFrame, compose_world_layer_tile,
     composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8, composite_previews_onto_layer_rgba8, decode_patch_asset_png,
@@ -464,9 +466,15 @@ pub struct WorldTileManager {
     active_layer: u8,
     layer_dirty_logs: [DirtyLog; LAYER_COUNT],
     cpu_cache: BTreeMap<LayerTileKey, CachedLayerTile>,
+    cpu_layer_lod_counts: BTreeMap<(u8, u8), usize>,
     cpu_lru: VecDeque<LayerTileKey>,
     empty_meta_lru: VecDeque<LayerTileKey>,
     cpu_bytes: usize,
+    current_target_lod: Option<u8>,
+    current_visible_tiles: BTreeSet<TileKey>,
+    current_prefetch_tiles: BTreeSet<TileKey>,
+    #[cfg(test)]
+    last_schedule_content_queries: usize,
     dynamic_cache: BTreeMap<LayerTileKey, CachedDynamicLayerTile>,
     dynamic_lru: VecDeque<LayerTileKey>,
     dynamic_bytes: usize,
@@ -529,9 +537,15 @@ impl WorldTileManager {
             active_layer: 0,
             layer_dirty_logs: std::array::from_fn(|_| DirtyLog::default()),
             cpu_cache: BTreeMap::new(),
+            cpu_layer_lod_counts: BTreeMap::new(),
             cpu_lru: VecDeque::new(),
             empty_meta_lru: VecDeque::new(),
             cpu_bytes: 0,
+            current_target_lod: None,
+            current_visible_tiles: BTreeSet::new(),
+            current_prefetch_tiles: BTreeSet::new(),
+            #[cfg(test)]
+            last_schedule_content_queries: 0,
             dynamic_cache: BTreeMap::new(),
             dynamic_lru: VecDeque::new(),
             dynamic_bytes: 0,
@@ -702,6 +716,42 @@ impl WorldTileManager {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn persistent_compose_error(&self, key: LayerTileKey) -> Option<(u64, String)> {
         self.pool.persistent_compose_error(key)
+    }
+
+    /// Return `true` when static compose retries for `key` at the layer's current edit sequence
+    /// have been exhausted (so GPU/CPU presenters stop treating it as actively refining until a
+    /// subsequent edit or scope reset).
+    pub fn is_layer_tile_exhausted(&self, key: LayerTileKey) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pool.is_tile_compose_exhausted(key, self.layer_edit_seq(key.layer))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    /// O(1) check whether `cpu_cache` currently holds at least one tile (pixel or verified-empty)
+    /// for `(layer, lod)`.
+    pub fn has_cpu_cached_layer_lod(&self, layer: u8, lod: u8) -> bool {
+        self.cpu_layer_lod_counts.get(&(layer, lod)).copied().unwrap_or(0) > 0
+    }
+
+    fn inc_cpu_lod_count(&mut self, key: LayerTileKey) {
+        let count = self.cpu_layer_lod_counts.entry((key.layer, key.tile.lod)).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn dec_cpu_lod_count(&mut self, key: LayerTileKey) {
+        let lod_key = (key.layer, key.tile.lod);
+        if let Some(count) = self.cpu_layer_lod_counts.get_mut(&lod_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.cpu_layer_lod_counts.remove(&lod_key);
+            }
+        }
     }
 
     pub fn record_live_blend_layer_handoff(&mut self, key: LayerTileKey, min_static_seq: u64, rgba8: Arc<Vec<u8>>) {
@@ -970,9 +1020,13 @@ impl WorldTileManager {
         self.scope = None;
         self.scene = None;
         self.cpu_cache.clear();
+        self.cpu_layer_lod_counts.clear();
         self.cpu_lru.clear();
         self.empty_meta_lru.clear();
         self.cpu_bytes = 0;
+        self.current_target_lod = None;
+        self.current_visible_tiles.clear();
+        self.current_prefetch_tiles.clear();
         self.dynamic_cache.clear();
         self.dynamic_lru.clear();
         self.dynamic_bytes = 0;
@@ -1312,6 +1366,7 @@ impl WorldTileManager {
         let pending_cpu: Vec<LayerTileKey> = self.cpu_cache.iter().filter(|(_, c)| c.pending_assets > 0).map(|(&k, _)| k).collect();
         for key in pending_cpu {
             if let Some(old) = self.cpu_cache.remove(&key) {
+                self.dec_cpu_lod_count(key);
                 if old.rgba8.is_some() {
                     self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
                     self.cpu_lru.retain(|k| *k != key);
@@ -1426,23 +1481,41 @@ impl WorldTileManager {
         self.empty_meta_lru.push_back(key);
     }
 
-    /// Choose the next non-empty CPU tile to evict:
-    /// 1. Hidden-layer non-overview tiles (oldest first)
-    /// 2. Visible non-active-layer non-overview tiles
-    /// 3. Active-layer non-overview tiles
-    /// 4. Pinned overview tiles (last resort)
+    /// Choose the next non-empty CPU tile to evict (oldest within the lowest tier):
+    /// 0. Hidden-layer non-overview tiles
+    /// 1. Off-LOD / non-active-set non-overview tiles on non-active layers
+    /// 2. Off-LOD / non-active-set non-overview tiles on active layer
+    /// 3. Current-view prefetch/pan-ring (non-visible) non-overview tiles on non-active layers
+    /// 4. Current-view prefetch/pan-ring (non-visible) non-overview tiles on active layer
+    /// 5. Current-view visible non-overview tiles on non-active layers
+    /// 6. Current-view visible non-overview tiles on active layer
+    /// 7. Pinned overview tiles (last resort)
     fn pick_cpu_eviction_pos(&self) -> Option<usize> {
         if self.cpu_lru.is_empty() {
             return None;
         }
         let hidden = self.hidden_layers;
         let active = self.active_layer;
-        self.cpu_lru
-            .iter()
-            .position(|k| (hidden & (1u8 << k.layer)) != 0 && !self.overview_tiles.contains(&k.tile))
-            .or_else(|| self.cpu_lru.iter().position(|k| k.layer != active && !self.overview_tiles.contains(&k.tile)))
-            .or_else(|| self.cpu_lru.iter().position(|k| !self.overview_tiles.contains(&k.tile)))
-            .or(Some(0))
+        let mut best: Option<(u8, usize)> = None;
+        for (idx, k) in self.cpu_lru.iter().enumerate() {
+            let tier = if self.overview_tiles.contains(&k.tile) {
+                7u8
+            } else if (hidden & (1u8 << k.layer)) != 0 {
+                return Some(idx);
+            } else if self.current_visible_tiles.contains(&k.tile) {
+                if k.layer == active { 6u8 } else { 5u8 }
+            } else if self.current_prefetch_tiles.contains(&k.tile) {
+                if k.layer == active { 4u8 } else { 3u8 }
+            } else if k.layer == active {
+                2u8
+            } else {
+                1u8
+            };
+            if best.is_none_or(|(best_tier, _)| tier < best_tier) {
+                best = Some((tier, idx));
+            }
+        }
+        best.map(|(_, idx)| idx).or(Some(0))
     }
 
     fn insert_layer_tile(&mut self, key: LayerTileKey, entry: CachedLayerTile) {
@@ -1501,7 +1574,9 @@ impl WorldTileManager {
         }
 
         let seq = entry.validated_seq;
-        self.cpu_cache.insert(key, entry);
+        if self.cpu_cache.insert(key, entry).is_none() {
+            self.inc_cpu_lod_count(key);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.pool.set_cpu_validated_seq(key, seq);
         #[cfg(target_arch = "wasm32")]
@@ -1522,6 +1597,7 @@ impl WorldTileManager {
                 break;
             };
             if let Some(removed) = self.cpu_cache.remove(&oldest) {
+                self.dec_cpu_lod_count(oldest);
                 if removed.rgba8.is_some() {
                     self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
                 }
@@ -1537,6 +1613,7 @@ impl WorldTileManager {
                 break;
             };
             if self.cpu_cache.remove(&oldest).is_some() {
+                self.dec_cpu_lod_count(oldest);
                 #[cfg(not(target_arch = "wasm32"))]
                 self.pool.remove_cpu_validated_seq(oldest);
             }
@@ -1653,9 +1730,7 @@ impl WorldTileManager {
     }
 
     fn cpu_cache_has_lod_layer(&self, lod: u8, layer: u8) -> bool {
-        let start = LayerTileKey { tile: TileKey { lod, tx: i128::MIN, ty: i128::MIN }, layer: 0 };
-        let end = LayerTileKey { tile: TileKey { lod, tx: i128::MAX, ty: i128::MAX }, layer: u8::MAX };
-        self.cpu_cache.range(start..=end).any(|(k, _)| k.layer == layer)
+        self.has_cpu_cached_layer_lod(layer, lod)
     }
 
     fn collect_cpu_fallback_for_lod(&self, key: LayerTileKey, f_lod: u8, max_quads: usize) -> Option<FallbackCandidate> {
@@ -2001,6 +2076,7 @@ impl WorldTileManager {
             let sg = self.scope_gen.load(Ordering::Acquire);
             let vg = self.view_gen.load(Ordering::Acquire);
             let shared_previews: Arc<[SharedStroke]> = Arc::from(previews);
+            let mut batch = Vec::with_capacity(jobs.len());
             for (rank, &(key, dynamic_sig, elapsed_ms)) in jobs.iter().enumerate() {
                 if usize::from(key.layer) >= LAYER_COUNT || (self.hidden_layers & (1u8 << key.layer)) != 0 {
                     continue;
@@ -2024,7 +2100,7 @@ impl WorldTileManager {
                 };
                 self.dynamic_req_gen = self.dynamic_req_gen.saturating_add(1);
                 let rgen = self.dynamic_req_gen;
-                self.pool.enqueue(pool::TileJob {
+                batch.push(pool::TileJob {
                     priority: pool::JobPriority::AnimatedMedia(rank as u128),
                     key,
                     scope_gen: sg,
@@ -2035,6 +2111,7 @@ impl WorldTileManager {
                     kind: pool::JobKind::DynamicLayer { elapsed_ms, dynamic_sig, request_gen: rgen, previews: Arc::clone(&shared_previews), fast_static_base },
                 });
             }
+            self.pool.enqueue_batch(batch);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2282,12 +2359,49 @@ impl WorldTileManager {
         (pan_ring, coarse_prefetch)
     }
 
+    fn cached_layer_tile_has_content(
+        &self,
+        scene: &WorldSceneIndex,
+        content_cache: &mut BTreeMap<LayerTileKey, bool>,
+        key: LayerTileKey,
+        #[cfg(test)] query_count: &mut usize,
+    ) -> bool {
+        if let Some(&hit) = content_cache.get(&key) {
+            return hit;
+        }
+        let has = if let Some(cached) = self.cpu_cache.get(&key)
+            && self.layer_dirty_logs.get(usize::from(key.layer)).is_some_and(|dl| dl.is_tile_valid(key.tile, cached.validated_seq))
+        {
+            if cached.rgba8.is_none() && cached.pending_assets == 0 {
+                false
+            } else if cached.rgba8.is_some() && cached.rendered_objects > 0 {
+                true
+            } else {
+                #[cfg(test)]
+                {
+                    *query_count = query_count.saturating_add(1);
+                }
+                scene.layer_tile_has_content(key)
+            }
+        } else {
+            #[cfg(test)]
+            {
+                *query_count = query_count.saturating_add(1);
+            }
+            scene.layer_tile_has_content(key)
+        };
+        content_cache.insert(key, has);
+        has
+    }
+
     fn collect_cold_coarse_layers(
         &mut self,
         scene: &WorldSceneIndex,
         req: &ScheduleViewRequest<'_>,
         effective_mask: u8,
         visible_set: &BTreeSet<TileKey>,
+        content_cache: &mut BTreeMap<LayerTileKey, bool>,
+        #[cfg(test)] query_count: &mut usize,
     ) -> BTreeMap<LayerTileKey, bool> {
         let mut cold_coarse: BTreeMap<LayerTileKey, bool> = BTreeMap::new();
         if req.missing_no_fallback.is_empty() || req.target_lod.saturating_add(2) > MAX_TILE_LOD {
@@ -2298,21 +2412,45 @@ impl WorldTileManager {
             if usize::from(vis_key.layer) >= LAYER_COUNT
                 || (effective_mask & (1u8 << vis_key.layer)) == 0
                 || req.gpu_satisfied.contains(&vis_key)
-                || !scene.layer_tile_has_content(vis_key)
+                || !self.cached_layer_tile_has_content(
+                    scene,
+                    content_cache,
+                    vis_key,
+                    #[cfg(test)]
+                    query_count,
+                )
             {
                 continue;
             }
             let has_stale_same_lod = req.stale_same_lod.contains(&vis_key) || self.cpu_cache.contains_key(&vis_key);
             for (ckey, _, _) in fallback_quads(vis_key.tile, coarse_lod, 4) {
                 let clkey = LayerTileKey::new(ckey, vis_key.layer);
-                if req.gpu_satisfied.contains(&clkey) || !scene.layer_tile_has_content(clkey) || self.get_valid_layer_tile(clkey).is_some() {
+                if req.gpu_satisfied.contains(&clkey)
+                    || !self.cached_layer_tile_has_content(
+                        scene,
+                        content_cache,
+                        clkey,
+                        #[cfg(test)]
+                        query_count,
+                    )
+                    || self.get_valid_layer_tile(clkey).is_some()
+                {
                     continue;
                 }
                 // TRL-09-A: when all populated `target_lod` dyadic descendants of `ckey` on this
                 // layer are already visible (being baked right now), let GPU mip synthesis build
                 // `ckey` instead of preemptively baking a `ColdCoarse` CPU tile.
                 if let Some(desc) = Self::dyadic_descendants_at_lod(ckey, req.target_lod, 2)
-                    && desc.iter().all(|&d| visible_set.contains(&d) || !scene.layer_tile_has_content(LayerTileKey::new(d, vis_key.layer)))
+                    && desc.iter().all(|&d| {
+                        visible_set.contains(&d)
+                            || !self.cached_layer_tile_has_content(
+                                scene,
+                                content_cache,
+                                LayerTileKey::new(d, vis_key.layer),
+                                #[cfg(test)]
+                                query_count,
+                            )
+                    })
                 {
                     continue;
                 }
@@ -2325,7 +2463,14 @@ impl WorldTileManager {
         cold_coarse
     }
 
-    fn build_schedule_active_set(scene: &WorldSceneIndex, req: &ScheduleViewRequest<'_>, plan: &ScheduledLayerPlan<'_>) -> BTreeSet<LayerTileKey> {
+    fn build_schedule_active_set(
+        &self,
+        scene: &WorldSceneIndex,
+        req: &ScheduleViewRequest<'_>,
+        plan: &ScheduledLayerPlan<'_>,
+        content_cache: &mut BTreeMap<LayerTileKey, bool>,
+        #[cfg(test)] query_count: &mut usize,
+    ) -> BTreeSet<LayerTileKey> {
         let mut active_set: BTreeSet<LayerTileKey> = BTreeSet::new();
         for &ckey in plan.cold_coarse.keys() {
             if !req.gpu_satisfied.contains(&ckey) {
@@ -2335,7 +2480,15 @@ impl WorldTileManager {
         for &tile in req.visible_tiles {
             for &layer in plan.ordered_layers {
                 let lkey = LayerTileKey::new(tile, layer);
-                if !req.gpu_satisfied.contains(&lkey) && scene.layer_tile_has_content(lkey) {
+                if !req.gpu_satisfied.contains(&lkey)
+                    && self.cached_layer_tile_has_content(
+                        scene,
+                        content_cache,
+                        lkey,
+                        #[cfg(test)]
+                        query_count,
+                    )
+                {
                     active_set.insert(lkey);
                 }
             }
@@ -2349,7 +2502,15 @@ impl WorldTileManager {
             for &tile in plan.coarse_prefetch.iter().chain(plan.pan_ring.iter()) {
                 for &layer in plan.ordered_layers {
                     let lkey = LayerTileKey::new(tile, layer);
-                    if !req.gpu_satisfied.contains(&lkey) && scene.layer_tile_has_content(lkey) {
+                    if !req.gpu_satisfied.contains(&lkey)
+                        && self.cached_layer_tile_has_content(
+                            scene,
+                            content_cache,
+                            lkey,
+                            #[cfg(test)]
+                            query_count,
+                        )
+                    {
                         active_set.insert(lkey);
                     }
                 }
@@ -2359,8 +2520,15 @@ impl WorldTileManager {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn enqueue_static_layer_job(&self, scene: &Arc<WorldSceneIndex>, key: LayerTileKey, priority: pool::JobPriority, scope_gen: u64, view_gen: u64) {
-        self.pool.enqueue(pool::TileJob {
+    fn make_static_layer_job(
+        &self,
+        scene: &Arc<WorldSceneIndex>,
+        key: LayerTileKey,
+        priority: pool::JobPriority,
+        scope_gen: u64,
+        view_gen: u64,
+    ) -> pool::TileJob {
+        pool::TileJob {
             priority,
             key,
             scope_gen,
@@ -2369,37 +2537,56 @@ impl WorldTileManager {
             scene: Arc::clone(scene),
             cancel: Arc::new(AtomicBool::new(false)),
             kind: pool::JobKind::StaticLayer,
-        });
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn enqueue_scheduled_layer_jobs(&mut self, scene: &Arc<WorldSceneIndex>, req: &ScheduleViewRequest<'_>, plan: &ScheduledLayerPlan<'_>, gens: (u64, u64)) {
+    fn enqueue_scheduled_layer_jobs(
+        &mut self,
+        scene: &Arc<WorldSceneIndex>,
+        req: &ScheduleViewRequest<'_>,
+        plan: &ScheduledLayerPlan<'_>,
+        gens: (u64, u64),
+        content_cache: &mut BTreeMap<LayerTileKey, bool>,
+        #[cfg(test)] query_count: &mut usize,
+    ) {
         let (sg, vg) = gens;
+        let exhausted_seqs = self.pool.exhausted_compose_seqs();
+        let is_exhausted = |key: LayerTileKey, seq: u64| exhausted_seqs.get(&key).is_some_and(|&eseq| eseq >= seq);
+        let mut batch: Vec<pool::TileJob> = Vec::new();
+
         for (rank, (&ckey, &is_truly_cold)) in plan.cold_coarse.iter().enumerate() {
-            if self.pool.is_tile_compose_exhausted(ckey, self.layer_edit_seq(ckey.layer)) {
+            if is_exhausted(ckey, self.layer_edit_seq(ckey.layer)) {
                 continue;
             }
             let priority = if is_truly_cold { pool::JobPriority::ColdCoarse(rank as u128) } else { pool::JobPriority::DeferredCoarse(rank as u128) };
-            self.enqueue_static_layer_job(scene, ckey, priority, sg, vg);
+            batch.push(self.make_static_layer_job(scene, ckey, priority, sg, vg));
         }
 
+        // Tile-major ordering across visible tiles ensures all layers for center tiles complete
+        // together before outer edge tiles and prevents `MAX_QUEUED_JOBS` from starving upper layers.
         let mut missing_visible_count = 0usize;
         let mut active_rank = 0u128;
         let mut other_rank = 0u128;
-        for &layer in plan.ordered_layers {
-            let cur_seq = self.layer_edit_seq(layer);
-            let is_active = layer == self.active_layer;
-            for &tile in req.visible_tiles {
+        for &tile in req.visible_tiles {
+            for &layer in plan.ordered_layers {
                 let lkey = LayerTileKey::new(tile, layer);
+                let cur_seq = self.layer_edit_seq(layer);
                 if req.gpu_satisfied.contains(&lkey)
                     || self.get_valid_layer_tile(lkey).is_some()
-                    || !scene.layer_tile_has_content(lkey)
-                    || self.pool.is_tile_compose_exhausted(lkey, cur_seq)
+                    || !self.cached_layer_tile_has_content(
+                        scene,
+                        content_cache,
+                        lkey,
+                        #[cfg(test)]
+                        query_count,
+                    )
+                    || is_exhausted(lkey, cur_seq)
                 {
                     continue;
                 }
                 missing_visible_count += 1;
-                let priority = if is_active {
+                let priority = if layer == self.active_layer {
                     let r = active_rank;
                     active_rank += 1;
                     pool::JobPriority::VisibleActiveLayer(r)
@@ -2408,40 +2595,71 @@ impl WorldTileManager {
                     other_rank += 1;
                     pool::JobPriority::VisibleOtherLayer(r)
                 };
-                self.enqueue_static_layer_job(scene, lkey, priority, sg, vg);
+                batch.push(self.make_static_layer_job(scene, lkey, priority, sg, vg));
             }
         }
 
         if req.allow_prefetch {
             for (rank, &okey) in plan.overview_layer_keys.iter().enumerate() {
-                if req.gpu_satisfied.contains(&okey)
-                    || self.get_valid_layer_tile(okey).is_some()
-                    || self.pool.is_tile_compose_exhausted(okey, self.layer_edit_seq(okey.layer))
-                {
+                if req.gpu_satisfied.contains(&okey) || self.get_valid_layer_tile(okey).is_some() || is_exhausted(okey, self.layer_edit_seq(okey.layer)) {
                     continue;
                 }
-                self.enqueue_static_layer_job(scene, okey, pool::JobPriority::OverviewPin(rank as u128), sg, vg);
+                batch.push(self.make_static_layer_job(scene, okey, pool::JobPriority::OverviewPin(rank as u128), sg, vg));
             }
         }
 
         if missing_visible_count == 0 && req.allow_prefetch {
+            // Cap prefetch enqueues strictly to available `cpu_cache` headroom beyond protected
+            // overview + visible pixel tiles so idle prefetch converges without self-evicting.
+            let cpu_slot_cap = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
+            let mut protected_keys: BTreeSet<LayerTileKey> = BTreeSet::new();
+            for &k in &self.cpu_lru {
+                if self.overview_tiles.contains(&k.tile) || self.current_visible_tiles.contains(&k.tile) {
+                    protected_keys.insert(k);
+                }
+            }
+            for &okey in plan.overview_layer_keys {
+                if !req.gpu_satisfied.contains(&okey) {
+                    protected_keys.insert(okey);
+                }
+            }
+            let prefetch_slot_budget = cpu_slot_cap.saturating_sub(protected_keys.len());
+            let mut prefetch_slots_claimed = 0usize;
             let mut pf_rank = 0u128;
-            for &tile in plan.coarse_prefetch.iter().chain(plan.pan_ring.iter()) {
+            'prefetch: for &tile in plan.coarse_prefetch.iter().chain(plan.pan_ring.iter()) {
                 for &layer in plan.ordered_layers {
+                    if prefetch_slots_claimed >= prefetch_slot_budget {
+                        break 'prefetch;
+                    }
                     let pkey = LayerTileKey::new(tile, layer);
+                    if protected_keys.contains(&pkey) || req.gpu_satisfied.contains(&pkey) {
+                        continue;
+                    }
+                    if let Some(cached) = self.get_valid_layer_tile(pkey) {
+                        if cached.rgba8.is_some() {
+                            prefetch_slots_claimed = prefetch_slots_claimed.saturating_add(1);
+                        }
+                        continue;
+                    }
                     let cur_seq = self.layer_edit_seq(layer);
-                    if req.gpu_satisfied.contains(&pkey)
-                        || self.get_valid_layer_tile(pkey).is_some()
-                        || !scene.layer_tile_has_content(pkey)
-                        || self.pool.is_tile_compose_exhausted(pkey, cur_seq)
+                    if !self.cached_layer_tile_has_content(
+                        scene,
+                        content_cache,
+                        pkey,
+                        #[cfg(test)]
+                        query_count,
+                    ) || is_exhausted(pkey, cur_seq)
                     {
                         continue;
                     }
-                    self.enqueue_static_layer_job(scene, pkey, pool::JobPriority::Prefetch(pf_rank), sg, vg);
+                    batch.push(self.make_static_layer_job(scene, pkey, pool::JobPriority::Prefetch(pf_rank), sg, vg));
                     pf_rank += 1;
+                    prefetch_slots_claimed = prefetch_slots_claimed.saturating_add(1);
                 }
             }
         }
+
+        self.pool.enqueue_batch(batch);
     }
 
     /// Schedule missing visible per-layer tiles, cold `lod + 2` preview tiles, overview pins, and
@@ -2466,7 +2684,27 @@ impl WorldTileManager {
         let visible_set: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
         let dyadic_1_2 = Self::dyadic_ancestors_of_visible(req.visible_tiles, req.target_lod, 2);
         let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &self.overview_tiles, &dyadic_1_2);
-        let cold_coarse = self.collect_cold_coarse_layers(&scene, req, effective_mask, &visible_set);
+        let prev_lod = self.current_target_lod;
+        self.current_target_lod = Some(req.target_lod);
+        self.current_visible_tiles = visible_set.clone();
+        if req.allow_prefetch {
+            self.current_prefetch_tiles = pan_ring.iter().chain(coarse_prefetch.iter()).copied().collect();
+        } else if prev_lod != Some(req.target_lod) {
+            self.current_prefetch_tiles.clear();
+        }
+
+        let mut content_cache: BTreeMap<LayerTileKey, bool> = BTreeMap::new();
+        #[cfg(test)]
+        let mut query_count = 0usize;
+        let cold_coarse = self.collect_cold_coarse_layers(
+            &scene,
+            req,
+            effective_mask,
+            &visible_set,
+            &mut content_cache,
+            #[cfg(test)]
+            &mut query_count,
+        );
         let overview_layer_keys: BTreeSet<LayerTileKey> = self
             .overview_tiles_for_layers_cached(effective_mask)
             .into_iter()
@@ -2479,29 +2717,50 @@ impl WorldTileManager {
             coarse_prefetch: &coarse_prefetch,
             pan_ring: &pan_ring,
         };
-        let active_set = Self::build_schedule_active_set(&scene, req, &plan);
+        let active_set = self.build_schedule_active_set(
+            &scene,
+            req,
+            &plan,
+            &mut content_cache,
+            #[cfg(test)]
+            &mut query_count,
+        );
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pool.set_active_tiles(active_set, req.gpu_satisfied);
-            self.enqueue_scheduled_layer_jobs(&scene, req, &plan, (sg, vg));
+            self.enqueue_scheduled_layer_jobs(
+                &scene,
+                req,
+                &plan,
+                (sg, vg),
+                &mut content_cache,
+                #[cfg(test)]
+                &mut query_count,
+            );
         }
 
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (vg, cold_coarse, overview_layer_keys, coarse_prefetch, pan_ring, active_set);
             let mut done = 0usize;
-            for &layer in &ordered_layers {
-                if done >= 2 {
-                    break;
-                }
-                let cur_seq = self.layer_edit_seq(layer);
-                for &tile in req.visible_tiles {
+            'wasm_vis: for &tile in req.visible_tiles {
+                for &layer in &ordered_layers {
                     if done >= 2 {
-                        break;
+                        break 'wasm_vis;
                     }
+                    let cur_seq = self.layer_edit_seq(layer);
                     let lkey = LayerTileKey::new(tile, layer);
-                    if req.gpu_satisfied.contains(&lkey) || !scene.layer_tile_has_content(lkey) || self.get_valid_layer_tile(lkey).is_some() {
+                    if req.gpu_satisfied.contains(&lkey)
+                        || self.get_valid_layer_tile(lkey).is_some()
+                        || !self.cached_layer_tile_has_content(
+                            &scene,
+                            &mut content_cache,
+                            lkey,
+                            #[cfg(test)]
+                            &mut query_count,
+                        )
+                    {
                         continue;
                     }
                     let patch_lookup = |hash: AssetHash, role: PatchAssetRole| {
@@ -2543,6 +2802,10 @@ impl WorldTileManager {
                 }
             }
         }
+        #[cfg(test)]
+        {
+            self.last_schedule_content_queries = query_count;
+        }
     }
 
     /// Synchronously compose one isolated static per-layer tile (used by deterministic tests and
@@ -2574,7 +2837,7 @@ impl WorldTileManager {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let query_hash = if elapsed_ms == 0 {
+        let precomputed_query_hash = if elapsed_ms == 0 {
             let query = scene.query_tile_layer(key.tile, key.layer);
             let h = scene.layer_tile_content_hash(key, &query);
             if let Some(dir) = self.pool.disk_dir()
@@ -2585,7 +2848,7 @@ impl WorldTileManager {
                 self.insert_layer_tile(key, cached.clone());
                 return Ok(cached);
             }
-            Some(h)
+            Some((query, h))
         } else {
             None
         };
@@ -2611,15 +2874,21 @@ impl WorldTileManager {
             allow_parallel_brush: true,
             cancel: None,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let composed = match &precomputed_query_hash {
+            Some((query, _)) => compose_world_layer_tile_with_query(&params, query, resolve_media)?,
+            None => compose_world_layer_tile(&params, resolve_media)?,
+        };
+        #[cfg(target_arch = "wasm32")]
         let composed = compose_world_layer_tile(&params, resolve_media)?;
         if let Some(counter) = self.static_baked_by_layer.get(l) {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if composed.pending_assets.is_empty()
-            && let (Some(bytes), Some(h), Some(dir)) = (composed.rgba8.as_deref(), query_hash, self.pool.disk_dir())
+            && let (Some(bytes), Some((_, h)), Some(dir)) = (composed.rgba8.as_deref(), precomputed_query_hash.as_ref(), self.pool.disk_dir())
         {
-            pool::write_disk_tile(dir, &h, bytes, self.pool.disk_max_bytes(), Some(self.pool.prune_state()));
+            pool::write_disk_tile(dir, h, bytes, self.pool.disk_max_bytes(), Some(self.pool.prune_state()));
             self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
         }
         let cached = CachedLayerTile {

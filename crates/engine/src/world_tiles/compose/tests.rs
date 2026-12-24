@@ -589,3 +589,42 @@ fn compose_world_layer_tile_cancel_aborts_cleanly_and_erased_tile_returns_none()
     assert!(!erased_l2.cancelled);
     assert!(erased_l2.rgba8.is_none(), "fully erased layer tile must pack to verified-empty None");
 }
+
+#[test]
+fn ew08_compose_world_layer_tile_with_precomputed_query_is_bit_identical() {
+    let mut world = WorldState::new(cid(), owner(0), "PrecomputedQuery".into()).unwrap();
+    append(
+        &mut world,
+        0,
+        Edit::AddStroke { stroke: brush_stroke(301, 0, 1, [0.85, 0.25, 0.15, 0.75], false, BlendMode::Normal, vec![[20.0, 30.0], [180.0, 140.0]], 26.0) },
+    );
+    append(
+        &mut world,
+        1,
+        Edit::AddStroke { stroke: brush_stroke(302, 1, 1, [0.10, 0.65, 0.90, 0.60], false, BlendMode::Multiply, vec![[160.0, 30.0], [30.0, 160.0]], 22.0) },
+    );
+    let idx = WorldSceneIndex::new(&world).unwrap();
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let params = LayerTileComposeParams {
+        index: &idx,
+        key: LayerTileKey::new(tile, 1),
+        scope_gen: 1,
+        validated_seq: 2,
+        elapsed_ms: 0,
+        previews: &[],
+        live_brush: None,
+        live_blend: None,
+        patch_assets: None,
+        allow_parallel_brush: false,
+        cancel: None,
+    };
+    let fresh = compose_world_layer_tile(&params, &mut |_| Ok(None)).unwrap();
+    let precomputed_query = idx.query_tile_layer(tile, 1);
+    let reused = compose_world_layer_tile_with_query(&params, &precomputed_query, &mut |_| Ok(None)).unwrap();
+    assert_eq!(fresh.rgba8, reused.rgba8, "precomputed query render must be bit-identical");
+    assert_eq!(fresh.rendered_objects, reused.rendered_objects);
+    assert_eq!(fresh.pending_assets, reused.pending_assets);
+
+    let wrong_layer_query = idx.query_tile_layer(tile, 0);
+    assert!(compose_world_layer_tile_with_query(&params, &wrong_layer_query, &mut |_| Ok(None)).is_err(), "mismatched LayerTileQuery layer must return Err");
+}

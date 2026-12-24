@@ -542,7 +542,7 @@ const PARALLEL_TILE_THRESHOLD: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct AccumTile {
-    cov: Vec<f32>,
+    pub(super) cov: Vec<f32>,
     depth: Vec<f32>,
     col: Vec<[f32; 4]>,
     dual: Vec<f32>,
@@ -1032,7 +1032,7 @@ pub(super) struct PreparedDab {
     pub(super) dab_off_x: f64,
     pub(super) dab_off_y: f64,
     pub(super) alpha: f32,
-    opacity: f32,
+    pub(super) opacity: f32,
     color: [f32; 4],
     pub(super) depth: f32,
     pub(super) wet: bool,
@@ -1785,8 +1785,8 @@ fn accumulate_sampled_affine_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, b
     let ly1 = (py1 - tile_y0) as usize;
     let stride = WORLD_BRUSH_TILE as usize;
 
-    // Early sub-box saturation cull before entering mip sampling loops (dense small dabs).
-    if can_early_out && (px1 - px0) <= 32 && (py1 - py0) <= 32 {
+    // Early sub-box saturation cull before entering mip sampling loops.
+    if can_early_out {
         let mut all_saturated = true;
         for ly in ly0..ly1 {
             let row = tile.cov.get(ly * stride + lx0..ly * stride + lx1).unwrap_or_default();
@@ -1796,6 +1796,9 @@ fn accumulate_sampled_affine_tile(tile: &mut AccumTile, ctx: &StrokeRenderCtx, b
             }
         }
         if all_saturated {
+            if px0 == tile_x0 && px1 == tile_x0 + tile_w && py0 == tile_y0 && py1 == tile_y0 + tile_h && pd.opacity > tile.min_cov {
+                tile.min_cov = pd.opacity;
+            }
             return 1;
         }
     }
@@ -2424,7 +2427,15 @@ fn rasterize_with_transform(
     let points = stroke_points_in_brush_space(stroke, brush);
     let mut dabs = Vec::new();
     let mut duals = Vec::new();
-    generator.push(&points, &mut dabs, &mut duals);
+    for chunk in points.chunks(64) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
+        generator.push(chunk, &mut dabs, &mut duals);
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(None);
+    }
     generator.finish(&mut dabs, &mut duals);
 
     let ctx = StrokeRenderCtx::new(stroke, brush, assets, xf);

@@ -283,8 +283,11 @@ pub(crate) struct PerLayerTileAtlas {
     scope_gen: u64,
     current_pages: u32,
     pinned_overview_cap: usize,
+    current_frame: u64,
     slots: Vec<Option<LayerSlotMeta>>,
     lookup: BTreeMap<LayerTileSlotKey, u32>,
+    resident_lod_counts: BTreeMap<(u64, u8, u8), usize>,
+    deferred_free: BTreeMap<u32, u64>,
     empty_tiles: BTreeMap<(u8, TileKey), u64>,
 }
 
@@ -296,9 +299,42 @@ impl PerLayerTileAtlas {
             scope_gen,
             current_pages: config.initial_pages,
             pinned_overview_cap: config.overview_pin_cap,
+            current_frame: 0,
             slots: vec![None; cap],
             lookup: BTreeMap::new(),
+            resident_lod_counts: BTreeMap::new(),
+            deferred_free: BTreeMap::new(),
             empty_tiles: BTreeMap::new(),
+        }
+    }
+
+    /// Advance the atlas frame counter and release any slots whose same-frame deferred free
+    /// has expired (`pinned_frame < frame`).
+    pub fn begin_frame(&mut self, frame: u64) {
+        if frame > self.current_frame {
+            self.current_frame = frame;
+            self.deferred_free.retain(|_, pinned_frame| *pinned_frame >= frame);
+        }
+    }
+
+    /// O(1) check whether at least one slot (static or dynamic) is resident for
+    /// `(scope_gen, layer_id, lod)`.
+    pub fn has_resident_layer_lod(&self, scope_gen: u64, layer_id: u8, lod: u8) -> bool {
+        self.resident_lod_counts.get(&(scope_gen, layer_id, lod)).copied().unwrap_or(0) > 0
+    }
+
+    fn inc_resident_lod(&mut self, scope_gen: u64, layer_id: u8, lod: u8) {
+        let count = self.resident_lod_counts.entry((scope_gen, layer_id, lod)).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn dec_resident_lod(&mut self, scope_gen: u64, layer_id: u8, lod: u8) {
+        let lod_key = (scope_gen, layer_id, lod);
+        if let Some(count) = self.resident_lod_counts.get_mut(&lod_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.resident_lod_counts.remove(&lod_key);
+            }
         }
     }
 
@@ -365,8 +401,11 @@ impl PerLayerTileAtlas {
     /// Atomically purge all resident slots and sparse empty records on canvas/scope reset (`HIC-07`).
     pub fn reset_scope(&mut self, new_scope_gen: u64) {
         self.scope_gen = new_scope_gen;
+        self.current_frame = 0;
         self.slots.fill(None);
         self.lookup.clear();
+        self.resident_lod_counts.clear();
+        self.deferred_free.clear();
         self.empty_tiles.clear();
     }
 
@@ -384,6 +423,7 @@ impl PerLayerTileAtlas {
     }
 
     pub fn get_slot(&mut self, key: LayerTileSlotKey, frame: u64) -> Option<(u32, LayerSlotMeta)> {
+        self.begin_frame(frame);
         let &slot = self.lookup.get(&key)?;
         if let Some(Some(meta)) = self.slots.get_mut(slot as usize) {
             meta.last_frame = frame;
@@ -436,8 +476,13 @@ impl PerLayerTileAtlas {
 
     pub fn remove_slot(&mut self, key: LayerTileSlotKey) -> Option<u32> {
         let slot = self.lookup.remove(&key)?;
-        if let Some(entry) = self.slots.get_mut(slot as usize) {
-            *entry = None;
+        if let Some(entry) = self.slots.get_mut(slot as usize)
+            && let Some(meta) = entry.take()
+        {
+            self.dec_resident_lod(meta.scope_gen, meta.key.layer_id, meta.key.tile.lod);
+            if meta.last_frame >= self.current_frame && meta.last_frame > 0 {
+                self.deferred_free.insert(slot, meta.last_frame);
+            }
         }
         Some(slot)
     }
@@ -483,13 +528,21 @@ impl PerLayerTileAtlas {
     }
 
     pub fn clear_provisional_dynamic_slots(&mut self) {
-        for slot in &mut self.slots {
+        let mut removed: Vec<(u32, LayerSlotMeta)> = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(meta) = *slot
                 && meta.key.dynamic
                 && meta.provisional
             {
                 self.lookup.remove(&meta.key);
                 *slot = None;
+                removed.push((idx as u32, meta));
+            }
+        }
+        for (slot, meta) in removed {
+            self.dec_resident_lod(meta.scope_gen, meta.key.layer_id, meta.key.tile.lod);
+            if meta.last_frame >= self.current_frame && meta.last_frame > 0 {
+                self.deferred_free.insert(slot, meta.last_frame);
             }
         }
     }
@@ -497,12 +550,20 @@ impl PerLayerTileAtlas {
     /// Purge all cached static, dynamic, and empty-tile entries belonging to `layer_id` once
     /// that layer has zero retained objects, previews, or pending handoffs.
     pub fn purge_layer_slots(&mut self, layer_id: u8) {
-        for slot in &mut self.slots {
+        let mut removed: Vec<(u32, LayerSlotMeta)> = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(meta) = *slot
                 && meta.key.layer_id == layer_id
             {
                 self.lookup.remove(&meta.key);
                 *slot = None;
+                removed.push((idx as u32, meta));
+            }
+        }
+        for (slot, meta) in removed {
+            self.dec_resident_lod(meta.scope_gen, meta.key.layer_id, meta.key.tile.lod);
+            if meta.last_frame >= self.current_frame && meta.last_frame > 0 {
+                self.deferred_free.insert(slot, meta.last_frame);
             }
         }
         self.empty_tiles.retain(|&(lid, _), _| lid != layer_id);
@@ -513,6 +574,9 @@ impl PerLayerTileAtlas {
     }
 
     pub fn set_overview_pin_cap(&mut self, cap: usize) {
+        if self.pinned_overview_cap == cap {
+            return;
+        }
         self.pinned_overview_cap = cap;
         let mut pinned: Vec<(u64, usize)> =
             self.slots.iter().enumerate().filter_map(|(idx, s)| s.as_ref().filter(|m| m.pinned_overview).map(|m| (m.last_frame, idx))).collect();
@@ -570,6 +634,7 @@ impl PerLayerTileAtlas {
     /// evicting active working-set tiles. At `max_pages` (or when `allow_grow` is `false`),
     /// applies 7-tier LRU eviction without ever evicting slots touched during `req.frame`.
     pub fn allocate(&mut self, req: SlotAllocRequest, allow_grow: bool) -> AllocOutcome {
+        self.begin_frame(req.frame);
         let mut meta = LayerSlotMeta {
             key: req.key,
             scope_gen: req.scope_gen,
@@ -588,19 +653,26 @@ impl PerLayerTileAtlas {
             self.empty_tiles.remove(&(req.key.layer_id, req.key.tile));
         }
         if let Some(&existing) = self.lookup.get(&req.key) {
+            let old_scope = self.slots.get(existing as usize).and_then(|s| *s).map(|old| (old.scope_gen, old.pinned_overview));
+            if let Some((old_sg, old_pin)) = old_scope {
+                meta.pinned_overview = !req.key.dynamic && old_sg == req.scope_gen && old_pin;
+                if old_sg != req.scope_gen {
+                    self.dec_resident_lod(old_sg, req.key.layer_id, req.key.tile.lod);
+                    self.inc_resident_lod(req.scope_gen, req.key.layer_id, req.key.tile.lod);
+                }
+            }
             if let Some(slot) = self.slots.get_mut(existing as usize) {
-                let keep_pin = !req.key.dynamic && slot.as_ref().is_some_and(|old| old.scope_gen == req.scope_gen && old.pinned_overview);
-                meta.pinned_overview = keep_pin;
                 *slot = Some(meta);
             }
             return AllocOutcome::Ready(existing);
         }
-        if let Some(idx) = self.slots.iter().position(Option::is_none) {
+        if let Some(idx) = self.slots.iter().enumerate().position(|(i, s)| s.is_none() && !self.deferred_free.contains_key(&(i as u32))) {
             let slot = idx as u32;
             if let Some(entry) = self.slots.get_mut(idx) {
                 *entry = Some(meta);
             }
             self.lookup.insert(req.key, slot);
+            self.inc_resident_lod(req.scope_gen, req.key.layer_id, req.key.tile.lod);
             return AllocOutcome::Ready(slot);
         }
         if allow_grow && let Some(target_pages) = self.next_page_count() {
@@ -619,14 +691,16 @@ impl PerLayerTileAtlas {
         let Some(victim) = self.find_eviction_victim(req.frame, req.kind, req.hidden_layers_mask, fallback_count, dynamic_count) else {
             return AllocOutcome::Full;
         };
-        if let Some(Some(old)) = self.slots.get(victim) {
+        if let Some(Some(old)) = self.slots.get(victim).copied() {
             self.lookup.remove(&old.key);
+            self.dec_resident_lod(old.scope_gen, old.key.layer_id, old.key.tile.lod);
         }
         let slot = victim as u32;
         if let Some(entry) = self.slots.get_mut(victim) {
             *entry = Some(meta);
         }
         self.lookup.insert(req.key, slot);
+        self.inc_resident_lod(req.scope_gen, req.key.layer_id, req.key.tile.lod);
         AllocOutcome::Ready(slot)
     }
 
@@ -1056,5 +1130,41 @@ mod tests {
             ),
             AllocOutcome::Ready(0)
         );
+    }
+
+    #[test]
+    fn ew05_same_frame_mark_empty_defers_slot_reclaim_until_next_frame() {
+        let mut atlas = PerLayerTileAtlas::new(AtlasConfig::conservative(8192, 256), 1);
+        let tile_a = TileKey { lod: 94, tx: 1, ty: 2 };
+        let key_a = key(0, 94, 1, 2, false);
+        let key_b = key(1, 94, 3, 4, false);
+        let key_c = key(2, 94, 5, 6, false);
+
+        // Allocate key_a on frame 1 -> gets slot 0.
+        let AllocOutcome::Ready(slot_s) = atlas.allocate(req(key_a, LayerSlotKind::Static, SlotOrigin::CpuStatic, 1, 0), false) else {
+            panic!("expected initial allocation");
+        };
+        assert_eq!(slot_s, 0);
+        assert!(atlas.has_resident_layer_lod(1, 0, 94));
+
+        // Touch slot S on frame 10 via get_slot, then mark_empty on the SAME frame 10.
+        assert!(atlas.get_slot(key_a, 10).is_some());
+        atlas.mark_empty(0, tile_a, 10);
+        assert_eq!(atlas.resident_count(), 0);
+        assert!(!atlas.has_resident_layer_lod(1, 0, 94));
+        assert_eq!(atlas.presence(0, tile_a, false), TilePresence::Empty { validated_seq: 10 });
+
+        // Allocating a foreign key on the SAME frame 10 MUST NOT reclaim slot S!
+        let AllocOutcome::Ready(slot_b) = atlas.allocate(req(key_b, LayerSlotKind::Static, SlotOrigin::CpuStatic, 10, 0), false) else {
+            panic!("expected frame-10 foreign allocation");
+        };
+        assert_ne!(slot_b, slot_s, "same-frame mark_empty must defer freeing slot S so frame-10 allocate cannot overwrite it");
+
+        // Advancing to frame 11 makes slot S cleanly reclaimable!
+        atlas.begin_frame(11);
+        let AllocOutcome::Ready(slot_c) = atlas.allocate(req(key_c, LayerSlotKind::Static, SlotOrigin::CpuStatic, 11, 0), false) else {
+            panic!("expected frame-11 allocation");
+        };
+        assert_eq!(slot_c, slot_s, "slot S must become reclaimable once frame advances to 11");
     }
 }

@@ -1476,3 +1476,397 @@ fn is_layer_tile_empty_fast_cache_and_overview_layers_cache_invalidation() {
     mgr.update_scene(Arc::new(idx), &delta_far);
     assert!(!mgr.is_layer_tile_empty(k0_empty), "newly drawn tile must immediately report non-empty despite prior verified-empty cache entry");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew01_schedule_view_layers_deduplicates_occupancy_queries_and_batches_enqueues() {
+    let mut world = WorldState::new(cid(), owner(0), "EW01-DedupBatch".into()).unwrap();
+    let mut sid = 20_000u128;
+    for l in 0..LAYER_COUNT as u8 {
+        for tx in 0..2 {
+            for ty in 0..2 {
+                let x = f64::from(tx) * 256.0 + 40.0;
+                let y = f64::from(ty) * 256.0 + 40.0;
+                append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[x, y], [x + 80.0, y + 40.0]], [0.4, 0.6, 0.9, 1.0]));
+                sid += 1;
+            }
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let paused_pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, compose_errors);
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.pool = paused_pool;
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://ew01-dedup.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(Arc::clone(&idx));
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 512, height: 512 };
+    let vis = vec![TileKey::new(94, 0, 0).unwrap(), TileKey::new(94, 1, 0).unwrap(), TileKey::new(94, 0, 1).unwrap(), TileKey::new(94, 1, 1).unwrap()];
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    // 4 visible tiles x 8 layers = 32 distinct keys; without deduplication build_schedule_active_set
+    // + enqueue_scheduled_layer_jobs queried 64 times.
+    assert_eq!(mgr.last_schedule_content_queries, vis.len() * LAYER_COUNT, "schedule_view_layers must query each distinct (tile, layer) at most once");
+    let queued = mgr.pool.pending_tiles_for_static();
+    assert_eq!(queued.len(), vis.len() * LAYER_COUNT, "all 32 populated visible layer tiles must be enqueued in batch");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew03_set_active_tiles_cancels_offscreen_inflight_drops_stale_cold_coarse_and_skips_disk_publish() {
+    let mut world = WorldState::new(cid(), owner(0), "EW03-Cancel".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[10.0, 10.0], [180.0, 180.0]], [0.9, 0.2, 0.1, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    // Part 1 & 2a: paused pool checks set_active_tiles cancellation of offscreen static & abandoned ColdCoarse.
+    {
+        let scope_gen = Arc::new(AtomicU64::new(1));
+        let view_gen = Arc::new(AtomicU64::new(1));
+        let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+        let compose_errors = Arc::new(AtomicU64::new(0));
+        let pool = pool::WorkerPool::paused_for_test(scope_gen, view_gen, media, None, 0, compose_errors);
+
+        let k_active = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+        let k_offscreen = LayerTileKey::new(TileKey::new(92, 0, 0).unwrap(), 0);
+        let k_cold_stale = LayerTileKey::new(TileKey::new(96, 0, 0).unwrap(), 0);
+        let k_cold_cur = LayerTileKey::new(TileKey::new(95, 0, 0).unwrap(), 0);
+
+        let cancel_active_stat = Arc::new(AtomicBool::new(false));
+        let cancel_off_stat = Arc::new(AtomicBool::new(false));
+        let cancel_off_dyn = Arc::new(AtomicBool::new(false));
+        pool.insert_inflight_cancel_for_test(k_active, 1, false, Arc::clone(&cancel_active_stat));
+        pool.insert_inflight_cancel_for_test(k_offscreen, 1, false, Arc::clone(&cancel_off_stat));
+        pool.insert_inflight_cancel_for_test(k_offscreen, 1, true, Arc::clone(&cancel_off_dyn));
+
+        let cold_stale_cancel = Arc::new(AtomicBool::new(false));
+        let cold_cur_cancel = Arc::new(AtomicBool::new(false));
+        for (key, cancel) in [(k_cold_stale, Arc::clone(&cold_stale_cancel)), (k_cold_cur, Arc::clone(&cold_cur_cancel))] {
+            pool.enqueue(pool::TileJob {
+                priority: pool::JobPriority::ColdCoarse(0),
+                key,
+                scope_gen: 1,
+                view_gen: 1,
+                validated_seq: 1,
+                scene: Arc::clone(&idx),
+                cancel,
+                kind: pool::JobKind::StaticLayer,
+            });
+        }
+
+        pool.set_active_tiles(BTreeSet::from([k_active, k_cold_cur]), &BTreeSet::new());
+        assert!(!cancel_active_stat.load(Ordering::Relaxed), "active static inflight must stay uncancelled");
+        assert!(cancel_off_stat.load(Ordering::Relaxed), "offscreen static inflight must be cancelled");
+        assert!(!cancel_off_dyn.load(Ordering::Relaxed), "dynamic inflight must not be cancelled by static set_active_tiles");
+        assert!(cold_stale_cancel.load(Ordering::Relaxed), "abandoned ColdCoarse outside active_tiles must be dropped");
+        assert!(!cold_cur_cancel.load(Ordering::Relaxed), "current ColdCoarse inside active_tiles must stay queued");
+        let pending: Vec<LayerTileKey> = pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(pending, vec![k_cold_cur]);
+    }
+
+    // Part 2b & 3: live worker pool verifies view_gen mismatch skips stale ColdCoarse, current
+    // ColdCoarse runs, and cancelled in-flight static job skips disk writes & completed insertion.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let scope_gen = Arc::new(AtomicU64::new(1));
+        let view_gen = Arc::new(AtomicU64::new(2));
+        let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+        let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(1024 * 1024)));
+        let compose_errors = Arc::new(AtomicU64::new(0));
+        let static_baked = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let pool = pool::WorkerPool::start(pool::WorkerPoolConfig {
+            threads: 1,
+            scope_gen: Arc::clone(&scope_gen),
+            view_gen: Arc::clone(&view_gen),
+            media,
+            patches,
+            disk_dir: Some(tmp.path().to_path_buf()),
+            disk_max_bytes: 1024 * 1024,
+            compose_errors,
+            static_baked_by_layer: Arc::clone(&static_baked),
+        });
+
+        let k_stale_cold = LayerTileKey::new(TileKey::new(96, 0, 0).unwrap(), 0);
+        let k_cur_cold = LayerTileKey::new(TileKey::new(95, 0, 0).unwrap(), 0);
+        let k_cancel_disk = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+        pool.set_active_tiles(BTreeSet::from([k_cur_cold, k_cancel_disk]), &BTreeSet::new());
+
+        // Enqueue stale ColdCoarse with old view_gen=1 (not in active_tiles) -> must be skipped!
+        pool.enqueue(pool::TileJob {
+            priority: pool::JobPriority::ColdCoarse(0),
+            key: k_stale_cold,
+            scope_gen: 1,
+            view_gen: 1,
+            validated_seq: 1,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer,
+        });
+        // Enqueue current ColdCoarse with view_gen=2 (in active_tiles) -> must complete!
+        pool.enqueue(pool::TileJob {
+            priority: pool::JobPriority::ColdCoarse(1),
+            key: k_cur_cold,
+            scope_gen: 1,
+            view_gen: 2,
+            validated_seq: 1,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer,
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_cur = false;
+        let mut saw_stale = false;
+        while std::time::Instant::now() < deadline {
+            for done in pool.drain_completed() {
+                if done.key == k_cur_cold {
+                    saw_cur = true;
+                }
+                if done.key == k_stale_cold {
+                    saw_stale = true;
+                }
+            }
+            if saw_cur && pool.pending_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(saw_cur, "current active ColdCoarse job must run and complete");
+        assert!(!saw_stale, "stale-view_gen ColdCoarse outside active_tiles must be skipped");
+
+        // Clear disk directory before Part 3 so any .ktile written would come strictly from k_cancel_disk.
+        for entry in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        pool.set_test_hold_before_publish(Some((k_cancel_disk, 1)));
+        pool.enqueue(pool::TileJob {
+            priority: pool::JobPriority::VisibleActiveLayer(0),
+            key: k_cancel_disk,
+            scope_gen: 1,
+            view_gen: 2,
+            validated_seq: 1,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer,
+        });
+        assert!(pool.wait_for_test_hold_before_publish(k_cancel_disk, 1, std::time::Duration::from_secs(3)));
+        // Remove k_cancel_disk from active_tiles while held -> cancels in-flight token!
+        pool.set_active_tiles(BTreeSet::new(), &BTreeSet::new());
+        pool.set_test_hold_before_publish(None);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline2 && pool.pending_count() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(pool.drain_completed().is_empty(), "cancelled static job must not publish into completed queue");
+        let ktile_count = std::fs::read_dir(tmp.path()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "ktile")).count();
+        assert_eq!(ktile_count, 0, "cancelled static job must skip disk write");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew04_visible_aware_lru_and_idle_prefetch_headroom_cap() {
+    // Part A: historical active-layer (Layer 1) tiles from old LODs must evict BEFORE
+    // current-LOD visible/pan_ring tiles on Layers 2-8.
+    let tiny = TileBudget { cpu_cache_bytes: 6 * TILE_RGBA_BYTES, ..TileBudget::conservative() };
+    let mut world = WorldState::new(cid(), owner(0), "EW04-LRU".into()).unwrap();
+    for l in 1..=4u8 {
+        append_stroke(&mut world, 0, make_brush_stroke_on_layer(u128::from(l), 0, l, 0, vec![[-100.0, -100.0], [400.0, 400.0]], [0.3, 0.5, 0.8, 1.0]));
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(tiny, None);
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    mgr.pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, compose_errors);
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://ew04-lru.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(Arc::clone(&idx));
+
+    let view94 = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let vis_tile = TileKey::new(94, 0, 0).unwrap();
+    let pan_tile = TileKey::new(94, 1, 0).unwrap();
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view94,
+        target_lod: 94,
+        active_layer: 1,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &[vis_tile],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
+    mgr.overview_tiles.clear();
+
+    let dummy = |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: 1, pending_assets: 0, rendered_objects: 1 };
+    let cur_l2 = LayerTileKey::new(vis_tile, 2);
+    let cur_l3 = LayerTileKey::new(vis_tile, 3);
+    let cur_l4_pan = LayerTileKey::new(pan_tile, 4);
+    let old_l1_a = LayerTileKey::new(TileKey::new(91, 0, 0).unwrap(), 1);
+    let old_l1_b = LayerTileKey::new(TileKey::new(92, 0, 0).unwrap(), 1);
+    let old_l1_c = LayerTileKey::new(TileKey::new(93, 0, 0).unwrap(), 1);
+    // Insert current-LOD Layers 2..4 FIRST (oldest in LRU!), then historical old-LOD Layer 1 tiles.
+    for (k, v) in [(cur_l2, 1), (cur_l3, 2), (cur_l4_pan, 3), (old_l1_a, 4), (old_l1_b, 5), (old_l1_c, 6)] {
+        mgr.insert_layer_tile(k, dummy(v));
+    }
+    // Insert 3 new current-LOD tiles -> MUST evict all 3 old-LOD Layer 1 tiles, preserving Layers 2..4!
+    for i in 0..3u8 {
+        mgr.insert_layer_tile(LayerTileKey::new(vis_tile, 5 + i), dummy(10 + i));
+    }
+    assert!(mgr.get_any_layer_tile(old_l1_a).is_none(), "old-LOD Layer 1 tile A must evict first");
+    assert!(mgr.get_any_layer_tile(old_l1_b).is_none(), "old-LOD Layer 1 tile B must evict first");
+    assert!(mgr.get_any_layer_tile(old_l1_c).is_none(), "old-LOD Layer 1 tile C must evict first");
+    assert!(mgr.get_any_layer_tile(cur_l2).is_some(), "current-LOD visible Layer 2 must survive");
+    assert!(mgr.get_any_layer_tile(cur_l3).is_some(), "current-LOD visible Layer 3 must survive");
+    assert!(mgr.get_any_layer_tile(cur_l4_pan).is_some(), "current-LOD pan_ring Layer 4 must survive");
+
+    // Part B: repeated idle schedule_view_layers(allow_prefetch=true) converges with 0 re-enqueue thrash.
+    // Populate a 3x3 grid inside single LOD-97 quadrant (0, 0) across 4 layers:
+    // 4 overview tiles + 4 visible tiles = 8 protected slots, while pan_ring has 3*4 = 12 populated
+    // tiles that exceed the remaining 2 slots of a 10-tile CPU cache.
+    let mut big_world = WorldState::new(cid(), owner(0), "EW04-PrefetchCap".into()).unwrap();
+    let mut sid = 50_000u128;
+    for ty in 0..=2 {
+        for tx in 0..=2 {
+            let x = f64::from(tx) * 256.0 + 40.0;
+            let y = f64::from(ty) * 256.0 + 40.0;
+            for l in 0..4u8 {
+                append_stroke(&mut big_world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[x, y], [x + 80.0, y + 40.0]], [0.2, 0.7, 0.4, 1.0]));
+                sid += 1;
+            }
+        }
+    }
+    let big_idx = Arc::new(WorldSceneIndex::new(&big_world).unwrap());
+    // Cache holds 10 tiles total, while overview + visible + 4-layer pan_ring exceeds 10 tiles.
+    let capped = TileBudget { cpu_cache_bytes: 10 * TILE_RGBA_BYTES, worker_threads: 1, ..TileBudget::conservative() };
+    let mut live_mgr = WorldTileManager::new(capped, None);
+    live_mgr.set_scope(ScopeKey::new(2, "https://ew04-cap.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), big_idx);
+
+    let vis = [TileKey::new(94, 0, 0).unwrap()];
+    let req = ScheduleViewRequest {
+        view: &view94,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0x0F,
+        visible_tiles: &vis,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    };
+    // Settle initial visible + overview + capped prefetch tiles.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _ = live_mgr.poll_completed();
+        live_mgr.schedule_view_layers(&req);
+        if live_mgr.stats().pending_jobs == 0 && (0..4u8).all(|l| live_mgr.has_valid_layer_tile(LayerTileKey::new(vis[0], l))) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "EW04 idle prefetch did not converge");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let bakes_settled = live_mgr.stats().static_tiles_baked_total;
+    for _ in 0..10 {
+        let _ = live_mgr.poll_completed();
+        live_mgr.schedule_view_layers(&req);
+        assert_eq!(live_mgr.stats().pending_jobs, 0, "idle prefetch must converge with 0 re-enqueue thrash");
+    }
+    assert_eq!(live_mgr.stats().static_tiles_baked_total, bakes_settled, "settled idle frames must trigger 0 extra bakes");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
+    let mut world = WorldState::new(cid(), owner(0), "EW07-TileMajor".into()).unwrap();
+    // Populate 8 layers across an 80-tile grid (80 * 8 = 640 > MAX_QUEUED_JOBS = 512).
+    let mut sid = 70_000u128;
+    let mut vis_tiles = Vec::with_capacity(80);
+    for ty in 0..8i128 {
+        for tx in 0..10i128 {
+            let t = TileKey::new(94, tx, ty).unwrap();
+            vis_tiles.push(t);
+            let x = (tx as f64) * 256.0 + 40.0;
+            let y = (ty as f64) * 256.0 + 40.0;
+            for l in 0..LAYER_COUNT as u8 {
+                append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[x, y], [x + 40.0, y + 20.0]], [0.5, 0.3, 0.8, 1.0]));
+                sid += 1;
+            }
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    // 1. Within VisibleOtherLayer, spatial rank r=0 with validated_seq=1 MUST pop before r=5 with validated_seq=20,
+    //    while VisibleActiveLayer still beats VisibleOtherLayer.
+    let mk_job = |priority: pool::JobPriority, layer: u8, validated_seq: u64| pool::TileJob {
+        priority,
+        key: LayerTileKey::new(vis_tiles[0], layer),
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer,
+    };
+    let near_low_seq = mk_job(pool::JobPriority::VisibleOtherLayer(0), 2, 1);
+    let far_high_seq = mk_job(pool::JobPriority::VisibleOtherLayer(5), 3, 20);
+    let active_far = mk_job(pool::JobPriority::VisibleActiveLayer(99), 0, 1);
+    assert!(pool::job_pop_key(&near_low_seq) < pool::job_pop_key(&far_high_seq), "spatial rank r=0 (seq=1) must beat r=5 (seq=20) within same tier");
+    assert!(pool::job_pop_key(&active_far) < pool::job_pop_key(&near_low_seq), "VisibleActiveLayer must remain higher priority than VisibleOtherLayer");
+
+    // 2. Under MAX_QUEUED_JOBS saturation (640 > 512), tile-major scheduling must interleave ALL 8
+    //    layers for center tile 0 before outer edge tiles instead of dropping upper layers!
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, compose_errors);
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://ew07-sat.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(idx);
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 512, height: 512 };
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis_tiles,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let queued = mgr.pool.pending_tiles_for_static();
+    assert_eq!(queued.len(), MAX_QUEUED_JOBS, "queue should saturate at MAX_QUEUED_JOBS");
+    let queued_set: BTreeSet<LayerTileKey> = queued.iter().map(|&(k, _)| k).collect();
+    for l in 0..LAYER_COUNT as u8 {
+        assert!(queued_set.contains(&LayerTileKey::new(vis_tiles[0], l)), "center tile 0 must be queued on layer {l} even under MAX_QUEUED_JOBS saturation");
+    }
+    let first_8_tiles: Vec<TileKey> = queued.iter().take(LAYER_COUNT).map(|&(k, _)| k.tile).collect();
+    assert!(
+        first_8_tiles.iter().all(|&t| t == vis_tiles[0]),
+        "first LAYER_COUNT jobs must cover all layers of center tile 0 before moving to outer tiles: {first_8_tiles:?}"
+    );
+}
