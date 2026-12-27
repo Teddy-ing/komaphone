@@ -1383,13 +1383,44 @@ fn sync_overview_pins_retains_stale_lod97_during_active_edits() {
     gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
     assert!(gpu.pinned_overview_tiles.contains(&lroot));
 
-    // Dirty root97 without re-rendering it: stale LOD 97 must stay pinned.
+    let old_seq = gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: root97, dynamic: false }).unwrap().1.validated_seq;
+
+    // Dirty root97 without re-rendering it: stale LOD 97 must stay pinned without re-uploading.
     mgr.update_scene(Arc::clone(&idx), &SceneDirtyDelta::from_rect(0, root97.logical_rect()));
+    let new_seq = mgr.layer_edit_seq(0);
+    assert!(new_seq > old_seq);
     let mut uploads = Vec::new();
     let mut used = 0;
     let (sg, ag) = (mgr.scope_gen(), mgr.patch_assets_gen());
     gpu.sync_overview_pins(&mut mgr, 0xFF, 0, sg, ag, 99, &mut uploads, &mut used).unwrap();
     assert!(gpu.pinned_overview_tiles.contains(&lroot), "stale LOD 97 overview tile must remain pinned during active edits");
+    assert_eq!(used, 0, "stale LOD 97 must not re-upload before a fresh valid CPU bake lands");
+    assert_eq!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: root97, dynamic: false }).unwrap().1.validated_seq, old_seq);
+
+    // Once a fresh valid LOD 97 bake lands in `mgr.cpu_cache`, `allow_uploads = false` keeps the
+    // stale pin without uploading, while `allow_uploads = true` upgrades the resident slot directly.
+    let _ = mgr.render_static_layer_tile_blocking(lroot, 0, &mut resolve).unwrap();
+    let mut no_uploads = Vec::new();
+    let mut no_used = 0;
+    let _ = gpu.sync_overview_pins_with_uploads(&mut mgr, 0xFF, 0, sg, ag, 100, false, &mut no_uploads, &mut no_used).unwrap();
+    assert_eq!(no_used, 0, "allow_uploads=false must not upload fresh LOD 97 on pure-metadata frames");
+    assert_eq!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: root97, dynamic: false }).unwrap().1.validated_seq, old_seq);
+
+    let mut fresh_uploads = Vec::new();
+    let mut fresh_used = 0;
+    gpu.sync_overview_pins(&mut mgr, 0xFF, 0, sg, ag, 101, &mut fresh_uploads, &mut fresh_used).unwrap();
+    assert_eq!(fresh_used, 1, "fresh valid LOD 97 in cpu_cache must upgrade resident stale LOD 97 slot");
+    assert_eq!(fresh_uploads.len(), 1);
+    let (_, upgraded_meta) = gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: root97, dynamic: false }).unwrap();
+    assert_eq!(upgraded_meta.validated_seq, new_seq);
+    assert!(upgraded_meta.pinned_overview && gpu.pinned_overview_tiles.contains(&lroot));
+
+    // A subsequent sync once upgraded must be a 0-upload no-op.
+    let mut idle_uploads = Vec::new();
+    let mut idle_used = 0;
+    gpu.sync_overview_pins(&mut mgr, 0xFF, 0, sg, ag, 102, &mut idle_uploads, &mut idle_used).unwrap();
+    assert_eq!(idle_used, 0);
+    assert!(idle_uploads.is_empty());
 }
 
 #[test]

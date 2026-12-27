@@ -399,20 +399,27 @@ impl WorldGpu {
         let mut still_pending = false;
         for &okey in &desired_overview {
             let allow_stale_root = okey.tile.lod == MAX_TILE_LOD;
+            let mut has_resident_stale_root = false;
             if let Some((_, meta)) = self.atlas.peek_slot(LayerTileSlotKey { layer_id: okey.layer, tile: okey.tile, dynamic: false })
                 && meta.scope_gen == scope_gen
                 && is_gpu_satisfied(meta.origin, meta.pending_assets)
-                && (allow_stale_root || mgr.is_layer_tile_valid_at(okey, meta.validated_seq))
             {
-                if self.atlas.mark_overview_pinned(okey.layer, okey.tile, scope_gen, true) {
-                    self.pinned_overview_tiles.insert(okey);
+                let valid = mgr.is_layer_tile_valid_at(okey, meta.validated_seq);
+                if valid || allow_stale_root {
+                    if self.atlas.mark_overview_pinned(okey.layer, okey.tile, scope_gen, true) {
+                        self.pinned_overview_tiles.insert(okey);
+                    }
+                    if valid {
+                        continue;
+                    }
+                    has_resident_stale_root = true;
                 }
-                continue;
             }
             if !allow_uploads {
                 continue;
             }
-            if let Some(cpu_tile) = mgr.get_valid_layer_tile(okey).or_else(|| allow_stale_root.then(|| mgr.get_any_layer_tile(okey)).flatten())
+            if let Some(cpu_tile) =
+                mgr.get_valid_layer_tile(okey).or_else(|| (allow_stale_root && !has_resident_stale_root).then(|| mgr.get_any_layer_tile(okey)).flatten())
                 && cpu_tile.pending_assets == 0
                 && let Some(rgba8) = cpu_tile.rgba8
             {
