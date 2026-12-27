@@ -139,6 +139,21 @@ fn safe_gpu_forces_the_cpu_for_one_launch() {
     assert_eq!(backends(&p, Os::Mac), Some(wgpu::Backends::METAL));
 }
 
+#[test]
+fn ew23_12_safe_gpu_and_planned_cpu_suppress_missing_hardware_adapter_diagnostic() {
+    // Intentional --safe-gpu launch must NOT append "No compatible hardware graphics adapter".
+    assert!(!unexpected_software_window(true, RenderingMode::Auto, true, Cpu));
+    assert!(!unexpected_software_window(true, RenderingMode::Gpu, true, Auto));
+    // Planned CPU backend (e.g. crash fallback to CPU) or CPU preference also suppresses it.
+    assert!(!unexpected_software_window(true, RenderingMode::Auto, false, Cpu));
+    assert!(!unexpected_software_window(true, RenderingMode::Cpu, false, Auto));
+    // Hardware window never appends the software diagnostic.
+    assert!(!unexpected_software_window(false, RenderingMode::Auto, false, Auto));
+    // Genuine unexpected software fallback on a hardware-targeting launch MUST still report it.
+    assert!(unexpected_software_window(true, RenderingMode::Auto, false, Auto));
+    assert!(unexpected_software_window(true, RenderingMode::Gpu, false, Dx12));
+}
+
 fn cand(vendor: u32, device_type: wgpu::DeviceType, backend: wgpu::Backend) -> Candidate {
     Candidate { vendor, device_type, backend, surface_ok: true, wanted: false }
 }

@@ -2408,6 +2408,57 @@ pub fn pack_world_layer_tile_rgba8(tile: photocraft_scene::spatial::TileKey, lay
     any_nonzero.then_some(out)
 }
 
+pub(super) fn generate_capped_dabs(
+    generator: &mut DabGenerator,
+    points: &[photocraft_paint::StrokePoint],
+    cancel: Option<&AtomicBool>,
+) -> Option<(Vec<Dab>, Vec<Dab>)> {
+    let mut dabs = Vec::new();
+    let mut duals = Vec::new();
+    let mut chunk_dabs = Vec::new();
+    let mut chunk_duals = Vec::new();
+    let append_capped = |chunk_dabs: &mut Vec<Dab>, chunk_duals: &mut Vec<Dab>, dabs: &mut Vec<Dab>, duals: &mut Vec<Dab>| {
+        let remaining = MAX_STROKE_DABS.saturating_sub(dabs.len());
+        if chunk_dabs.len() > remaining {
+            chunk_dabs.truncate(remaining);
+        }
+        dabs.append(chunk_dabs);
+        let dual_cap = MAX_STROKE_DABS.saturating_sub(dabs.len());
+        if duals.len() > dual_cap {
+            duals.truncate(dual_cap);
+            chunk_duals.clear();
+        } else {
+            let add_duals = dual_cap - duals.len();
+            if chunk_duals.len() > add_duals {
+                chunk_duals.truncate(add_duals);
+            }
+            duals.append(chunk_duals);
+        }
+    };
+    for chunk in points.chunks(64) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        chunk_dabs.clear();
+        chunk_duals.clear();
+        generator.push(chunk, &mut chunk_dabs, &mut chunk_duals);
+        append_capped(&mut chunk_dabs, &mut chunk_duals, &mut dabs, &mut duals);
+        if dabs.len() >= MAX_STROKE_DABS {
+            break;
+        }
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
+    if dabs.len() < MAX_STROKE_DABS {
+        chunk_dabs.clear();
+        chunk_duals.clear();
+        generator.finish(&mut chunk_dabs, &mut chunk_duals);
+        append_capped(&mut chunk_dabs, &mut chunk_duals, &mut dabs, &mut duals);
+    }
+    Some((dabs, duals))
+}
+
 fn rasterize_with_transform(
     stroke: &Stroke,
     brush: &StrokeBrush,
@@ -2425,18 +2476,9 @@ fn rasterize_with_transform(
     let smoothing_zoom = brush.smoothing.as_ref().map_or(1.0, |sm| sm.zoom);
     let mut generator = DabGenerator::new(&settings, smoothing_zoom);
     let points = stroke_points_in_brush_space(stroke, brush);
-    let mut dabs = Vec::new();
-    let mut duals = Vec::new();
-    for chunk in points.chunks(64) {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Ok(None);
-        }
-        generator.push(chunk, &mut dabs, &mut duals);
-    }
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    let Some((dabs, duals)) = generate_capped_dabs(&mut generator, &points, cancel) else {
         return Ok(None);
-    }
-    generator.finish(&mut dabs, &mut duals);
+    };
 
     let ctx = StrokeRenderCtx::new(stroke, brush, assets, xf);
     let mut prepared = Vec::with_capacity(dabs.len().saturating_add(duals.len()).min(MAX_STROKE_DABS));

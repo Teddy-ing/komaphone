@@ -664,3 +664,90 @@ fn oversized_stroke_banner_branches_on_lock_width_in_local_canvas() {
     let locked_err = input::begin_draft(&locked_state, &viewport, [400.0, 300.0]).unwrap_err();
     assert!(locked_err.contains("Unlock thickness"), "locked banner must retain Unlock thickness: {locked_err}");
 }
+
+#[test]
+fn ew23_07_local_canvas_dismisses_open_popup_on_outside_press_without_drawing_or_wheel_zoom() {
+    let (mut app, ctx, rect) = pointer_fixture();
+    let popup_id = egui::Id::unique("ew23-07-local-canvas-popup");
+    egui::Popup::open_id(&ctx, popup_id);
+    assert!(egui::Popup::is_any_open(&ctx));
+
+    let run_with_popup = |app: &mut PhotocraftApp, events: Vec<egui::Event>, time: f64, behavior: egui::PopupCloseBehavior| {
+        ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1024.0, 768.0))), events, time: Some(time), ..Default::default() },
+            |ui| {
+                // Mirror `komaphone_canvas::show`: snapshot popup state before chrome renders.
+                app.ui.canvas.popup_open_at_frame_start = egui::Popup::is_any_open(ui.ctx());
+                let anchor = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 24.0));
+                egui::Popup::new(popup_id, ui.ctx().clone(), anchor.left_bottom(), ui.layer_id()).open_memory(None).close_behavior(behavior).show(|ui| {
+                    ui.label("Popup item");
+                });
+                egui::CentralPanel::default().show(ui, |ui| drawing_area(app, ui));
+            },
+        )
+        .textures_delta
+        .clear();
+    };
+
+    run_with_popup(&mut app, vec![], 0.05, egui::PopupCloseBehavior::CloseOnClick);
+    assert!(egui::Popup::is_any_open(&ctx));
+
+    let start = rect.center();
+    let zoom_before = app.session.canvases.camera.as_ref().unwrap().zoom;
+    run_with_popup(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 3.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ],
+        0.10,
+        egui::PopupCloseBehavior::CloseOnClick,
+    );
+    assert_eq!(app.session.canvases.camera.as_ref().unwrap().zoom, zoom_before, "wheel zoom must not fire while popup is open");
+
+    let drag_end = start + egui::vec2(40.0, 20.0);
+    run_with_popup(
+        &mut app,
+        vec![egui::Event::PointerMoved(start), pointer_button(start, egui::PointerButton::Primary, true)],
+        0.15,
+        egui::PopupCloseBehavior::CloseOnClick,
+    );
+    assert!(!egui::Popup::is_any_open(&ctx), "outside press on local canvas must close CloseOnClick popup");
+    assert!(app.ui.canvas.gesture.is_none(), "dismissing press must not start a stroke");
+    run_with_popup(&mut app, vec![egui::Event::PointerMoved(drag_end)], 0.18, egui::PopupCloseBehavior::CloseOnClick);
+    run_with_popup(
+        &mut app,
+        vec![egui::Event::PointerMoved(drag_end), pointer_button(drag_end, egui::PointerButton::Primary, false)],
+        0.20,
+        egui::PopupCloseBehavior::CloseOnClick,
+    );
+    assert!(app.ui.canvas.gesture.is_none() && app.ui.canvas.unsaved_stroke.is_none(), "dismissing drag must not paint");
+    assert!(app.ui.canvas.dismiss_pointer.is_none());
+
+    // Also verify CloseOnClickOutside (where egui closes the popup before drawing_area runs) does not start a stroke.
+    egui::Popup::open_id(&ctx, popup_id);
+    run_with_popup(&mut app, vec![], 0.25, egui::PopupCloseBehavior::CloseOnClickOutside);
+    assert!(egui::Popup::is_any_open(&ctx));
+    run_with_popup(
+        &mut app,
+        vec![egui::Event::PointerMoved(start), pointer_button(start, egui::PointerButton::Primary, true)],
+        0.30,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+    );
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert!(app.ui.canvas.gesture.is_none(), "CloseOnClickOutside dismissing press must not start a stroke");
+    run_with_popup(
+        &mut app,
+        vec![egui::Event::PointerMoved(drag_end), pointer_button(drag_end, egui::PointerButton::Primary, false)],
+        0.35,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+    );
+    assert!(app.ui.canvas.gesture.is_none() && app.ui.canvas.unsaved_stroke.is_none());
+    assert!(app.ui.canvas.dismiss_pointer.is_none());
+}

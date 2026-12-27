@@ -451,15 +451,22 @@ impl PerLayerTileAtlas {
         self.empty_tiles.get(&(layer_id, tile)).copied()
     }
 
+    /// Returns `true` when `empty_tiles` records `(layer_id, tile)` as verified empty at a
+    /// strictly newer `validated_seq` than `slot_seq` (so any older Dynamic slot is stale).
+    pub fn is_superseded_by_empty(&self, layer_id: u8, tile: TileKey, scope_gen: u64, slot_seq: u64) -> bool {
+        self.scope_gen == scope_gen && self.empty_tiles.get(&(layer_id, tile)).is_some_and(|&eseq| slot_seq < eseq)
+    }
+
     #[cfg(test)]
     pub fn is_empty_at(&self, layer_id: u8, tile: TileKey, required_seq: u64) -> bool {
         self.empty_tiles.get(&(layer_id, tile)).is_some_and(|&seq| seq >= required_seq)
     }
 
     /// Record `(layer_id, tile)` as known empty at `validated_seq` (0 GPU slots allocated),
-    /// freeing any stale static GPU slot previously occupied by that tile.
+    /// freeing any stale static or dynamic GPU slots previously occupied by that tile.
     pub fn mark_empty(&mut self, layer_id: u8, tile: TileKey, validated_seq: u64) {
         self.remove_slot(LayerTileSlotKey { layer_id, tile, dynamic: false });
+        self.remove_slot(LayerTileSlotKey { layer_id, tile, dynamic: true });
         if self.empty_tiles.len() >= MAX_EMPTY_TILE_ENTRIES
             && !self.empty_tiles.contains_key(&(layer_id, tile))
             && let Some(evict_key) = self.empty_tiles.iter().min_by_key(|(_, seq)| **seq).map(|(k, _)| *k)
@@ -527,12 +534,34 @@ impl PerLayerTileAtlas {
         }
     }
 
+    #[cfg(test)]
     pub fn clear_provisional_dynamic_slots(&mut self) {
         let mut removed: Vec<(u32, LayerSlotMeta)> = Vec::new();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(meta) = *slot
                 && meta.key.dynamic
                 && meta.provisional
+            {
+                self.lookup.remove(&meta.key);
+                *slot = None;
+                removed.push((idx as u32, meta));
+            }
+        }
+        for (slot, meta) in removed {
+            self.dec_resident_lod(meta.scope_gen, meta.key.layer_id, meta.key.tile.lod);
+            if meta.last_frame >= self.current_frame && meta.last_frame > 0 {
+                self.deferred_free.insert(slot, meta.last_frame);
+            }
+        }
+    }
+
+    /// Evict ALL `dynamic: true` slots (both provisional and non-provisional) on undo/hide or
+    /// non-monotonic revision barriers so cleared tiles never resurrect prior artwork.
+    pub fn clear_all_dynamic_slots(&mut self) {
+        let mut removed: Vec<(u32, LayerSlotMeta)> = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(meta) = *slot
+                && meta.key.dynamic
             {
                 self.lookup.remove(&meta.key);
                 *slot = None;

@@ -73,6 +73,7 @@ impl WorldGpu {
             targets: None,
             last_active_is_b: false,
             last_scope_gen: 0,
+            last_canvas_scope: None,
             last_lod: None,
             last_zoom_sample: None,
             rapid_zoom_prefetch_frames: 0,
@@ -87,6 +88,7 @@ impl WorldGpu {
             #[cfg(test)]
             fallback_spatial_queries: 0,
             held_review_frames: 0,
+            review_hold_started: None,
             last_layer_edit_seqs: [0; LAYER_COUNT],
             last_world_rev: 0,
             last_visible_objects: 0,
@@ -136,6 +138,7 @@ impl WorldGpu {
             self.last_patch_assets_gen = 0;
             self.last_rendered_clean_static = false;
             self.held_review_frames = 0;
+            self.review_hold_started = None;
             self.last_active_is_b = false;
         }
         if let Some(targets) = self.targets.as_ref() {

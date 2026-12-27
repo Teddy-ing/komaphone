@@ -973,6 +973,7 @@ fn can_start_secondary_press(app: &PhotocraftApp, reviewing: bool, modifiers: eg
         && !reviewing
         && !app.ui.world.unfinished()
         && app.ui.world.pan.is_none()
+        && app.ui.world.dismiss_pointer.is_none()
         && !crate::komaphone_quick_wheel::should_block_canvas_press(app)
 }
 
@@ -982,10 +983,17 @@ fn can_start_canvas_press(app: &PhotocraftApp, button: egui::PointerButton) -> b
         && !app.ui.world.unfinished()
         && app.ui.world.pan.is_none()
         && app.ui.world.brush_resize.is_none()
+        && app.ui.world.dismiss_pointer.is_none()
 }
 
-fn can_navigate_wheel(app: &PhotocraftApp, response: &egui::Response) -> bool {
-    response.hovered() && !app.ui.world.unfinished() && app.ui.world.pan.is_none() && app.ui.world.brush_resize.is_none()
+fn can_navigate_wheel(app: &PhotocraftApp, ctx: &egui::Context, response: &egui::Response) -> bool {
+    response.hovered()
+        && !egui::Popup::is_any_open(ctx)
+        && !app.ui.world.popup_open_at_frame_start
+        && app.ui.world.dismiss_pointer.is_none()
+        && !app.ui.world.unfinished()
+        && app.ui.world.pan.is_none()
+        && app.ui.world.brush_resize.is_none()
 }
 
 fn handle_secondary_press(app: &mut PhotocraftApp, ui: &egui::Ui, pos: egui::Pos2, modifiers: egui::Modifiers) {
@@ -1128,6 +1136,13 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     m.surrender_focus(id);
                 }
             });
+            if egui::Popup::is_any_open(ui.ctx()) || app.ui.world.popup_open_at_frame_start {
+                egui::Popup::close_all(ui.ctx());
+                app.ui.world.popup_open_at_frame_start = false;
+                app.ui.world.dismiss_pointer = Some(button);
+                ui.ctx().request_repaint();
+                continue;
+            }
         }
         match event {
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => {
@@ -1170,6 +1185,10 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                 }
             }
             egui::Event::PointerButton { pos, button, pressed: false, modifiers } => {
+                if app.ui.world.dismiss_pointer == Some(button) {
+                    app.ui.world.dismiss_pointer = None;
+                    continue;
+                }
                 let s = screen(pos);
                 if button == egui::PointerButton::Secondary
                     && let Some(resize) = app.ui.world.brush_resize.take()
@@ -1196,6 +1215,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                 }
             }
             egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                app.ui.world.dismiss_pointer = None;
                 app.ui.world.pan = None;
                 app.ui.world.brush_resize = None;
                 app.ui.world.line_draft = None;
@@ -1203,7 +1223,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                 finish(app);
                 finish_blender(app);
             }
-            egui::Event::MouseWheel { unit, delta, modifiers, .. } if can_navigate_wheel(app, response) => {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if can_navigate_wheel(app, ui.ctx(), response) => {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     let factor = match unit {
                         egui::MouseWheelUnit::Point => 1.0,
@@ -1225,7 +1245,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
                     }
                 }
             }
-            egui::Event::Zoom(factor) if can_navigate_wheel(app, response) => {
+            egui::Event::Zoom(factor) if can_navigate_wheel(app, ui.ctx(), response) => {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     match coordinates::zoom_at(&Viewport { camera: camera.clone(), ..view.clone() }, screen(pos), f64::from(factor)) {
                         Ok(value) => camera = value,

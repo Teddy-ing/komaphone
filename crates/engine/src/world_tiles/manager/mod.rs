@@ -35,7 +35,7 @@ const MAX_QUEUED_DYNAMIC_JOBS: usize = 64;
 const MAX_COARSE_PREFETCH_TILES: usize = 16;
 const OVERVIEW_TILE_CAP_DESKTOP: usize = 16;
 const OVERVIEW_TILE_CAP_CONSERVATIVE: usize = 6;
-const OVERVIEW_PIN_CAP_DESKTOP: usize = 32;
+const OVERVIEW_PIN_CAP_DESKTOP: usize = 64;
 const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 12;
 const MAX_EMPTY_META_ENTRIES: usize = 4096;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
@@ -444,11 +444,27 @@ struct FallbackCandidate {
 struct OverviewLayersCacheKey {
     scope_gen: u64,
     overview_tiles_gen: u64,
+    overview_center_world: (i128, i128),
     world_revision: u64,
     layers_revision: u64,
     active_layer: u8,
     visible_layer_mask: u8,
     layer_edit_seqs: [u64; LAYER_COUNT],
+}
+
+/// Overflow-safe squared radial distance in 1/256-tile units from `center` to `tile`'s center.
+fn tile_radial_dist2(tile: TileKey, center: (i128, i128)) -> u128 {
+    let span = tile_span(tile.lod).max(1);
+    let axis_sub = |t_coord: i128, c: i128| -> u128 {
+        let q = c.div_euclid(span);
+        let r = c.rem_euclid(span);
+        let r_sub = if span >= 256 { r / (span / 256) } else { r.saturating_mul(256) / span };
+        let d_tile = t_coord.saturating_sub(q);
+        d_tile.saturating_mul(256).saturating_add(128).saturating_sub(r_sub).unsigned_abs()
+    };
+    let dx = axis_sub(tile.tx, center.0);
+    let dy = axis_sub(tile.ty, center.1);
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
 }
 
 /// Manages per-layer world-space LOD tiles across scope boundaries, per-layer dirty-rect edits,
@@ -483,6 +499,7 @@ pub struct WorldTileManager {
     live_blend_handoff: BTreeMap<LayerTileKey, PatchHandoffEntry>,
     overview_tiles: BTreeSet<TileKey>,
     overview_tiles_gen: u64,
+    overview_center_world: (i128, i128),
     overview_layers_cache: Option<(OverviewLayersCacheKey, BTreeSet<LayerTileKey>)>,
     active_stroke_tiles: BTreeSet<LayerTileKey>,
     active_local_stroke: Option<(u8, StrokeId)>,
@@ -554,6 +571,7 @@ impl WorldTileManager {
             live_blend_handoff: BTreeMap::new(),
             overview_tiles: BTreeSet::new(),
             overview_tiles_gen: 0,
+            overview_center_world: (0, 0),
             overview_layers_cache: None,
             active_stroke_tiles: BTreeSet::new(),
             active_local_stroke: None,
@@ -579,6 +597,11 @@ impl WorldTileManager {
 
     pub fn scope_gen(&self) -> u64 {
         self.scope_gen.load(Ordering::Acquire)
+    }
+
+    /// Identity of the active `(activation, account_hash, canvas)` scope, independent of `review_end`.
+    pub fn canvas_scope_id(&self) -> Option<(u64, [u8; 32], CanvasId)> {
+        self.scope.as_ref().map(|s| (s.activation, s.account_hash, s.canvas))
     }
 
     pub fn patch_assets_gen(&self) -> u64 {
@@ -645,6 +668,7 @@ impl WorldTileManager {
         OverviewLayersCacheKey {
             scope_gen: self.scope_gen.load(Ordering::Acquire),
             overview_tiles_gen: self.overview_tiles_gen,
+            overview_center_world: self.overview_center_world,
             world_revision: scene.world().revision,
             layers_revision: scene.layers_revision(),
             active_layer: self.active_layer,
@@ -657,8 +681,11 @@ impl WorldTileManager {
         let mut out = BTreeSet::new();
         let cap = self.overview_pin_cap();
         let ordered_layers = self.ordered_populated_layers(scene, visible_layer_mask);
+        let center = self.overview_center_world;
         let mut tiles: Vec<TileKey> = self.overview_tiles.iter().copied().collect();
-        tiles.sort_unstable_by_key(|t| (std::cmp::Reverse(t.lod), t.tx, t.ty));
+        tiles.sort_unstable_by_key(|t| {
+            (std::cmp::Reverse(t.lod), tile_radial_dist2(*t, center), t.tx.unsigned_abs().saturating_add(t.ty.unsigned_abs()), t.tx, t.ty)
+        });
         for tile in tiles {
             for &layer in &ordered_layers {
                 if out.len() >= cap {
@@ -1035,6 +1062,7 @@ impl WorldTileManager {
         self.live_blend_handoff.clear();
         self.overview_tiles.clear();
         self.overview_tiles_gen = self.overview_tiles_gen.saturating_add(1);
+        self.overview_center_world = (0, 0);
         self.overview_layers_cache = None;
         self.active_stroke_tiles.clear();
         self.active_local_stroke = None;
@@ -2673,6 +2701,10 @@ impl WorldTileManager {
         let vg = self.view_gen.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         let sg = self.scope_gen.load(Ordering::Acquire);
 
+        if let Ok(rect) = viewport_world_rect(req.view) {
+            self.overview_center_world =
+                (rect.min_x.saturating_add(rect.max_x.saturating_sub(rect.min_x) / 2), rect.min_y.saturating_add(rect.max_y.saturating_sub(rect.min_y) / 2));
+        }
         let overview_spatial = self.compute_overview_tiles(req.view, req.target_lod);
         if self.overview_tiles != overview_spatial {
             self.overview_tiles = overview_spatial;

@@ -639,7 +639,7 @@ fn main() -> eframe::Result {
                 // Iris Xe on DX12 shows stale memory in all-zero texels (texel_guard.rs).
                 photocraft_ui_egui::texel_guard::install(&cc.egui_ctx, &rs.adapter.get_info());
                 let software_window = rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu;
-                if software_window && mode != photocraft_engine::prefs::RenderingMode::Cpu {
+                if gpu_startup::unexpected_software_window(software_window, mode, safe_gpu, plan.backend) {
                     // Keep an earlier note, such as a requested adapter that couldn't be used.
                     let software = "No compatible hardware graphics adapter; using software graphics.";
                     let fallback = &mut app.perf.gpu_info.fallback;

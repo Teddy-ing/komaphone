@@ -244,6 +244,10 @@ fn shared_canvas_status_copy_pluralization_and_error_clearing() {
     assert!(t2.contains("2 waiting"), "compact sync pill for 2 edits: {t2}");
     assert!(t2.contains("2 edits waiting to sync"), "pluralization for 2 edits: {t2}");
 
+    // Dismiss the open Sync popover before starting a brush stroke (`EW23-07`: first press on canvas while a popup is open closes it without drawing).
+    egui::Popup::close_all(&ctx);
+    run_frame(&mut app, &ctx, size, 0.25, Vec::new());
+
     // Active drag shows compact "Saving..." pill (and never flashes unsaved warning); opening sync popover shows "Drawing · stroke in progress".
     let draw_rect = komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
     let pt = draw_rect.center();
@@ -261,6 +265,8 @@ fn shared_canvas_status_copy_pluralization_and_error_clearing() {
     run_frame(&mut app, &ctx, size, 0.35, vec![Event::PointerButton { pos: pt, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
 
     // Deduplicate worlds.error (status in Sync popover already shows worlds.error, toast/error row must not repeat it).
+    *app.ui.world = Default::default();
+    app.ui.world.open = true;
     app.session.worlds.error = Some("Sync timed out".into());
     app.ui.world.message = None;
     let sync_pos2 = komaphone_workspace::control_rect(&ctx, "world.syncPill").expect("world.syncPill").center();

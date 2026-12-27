@@ -150,10 +150,15 @@ impl WorldGpu {
             if !self.atlas.has_resident_layer_lod(scope_gen, layer_id, f_lod) && !mgr.has_cpu_cached_layer_lod(layer_id, f_lod) {
                 continue;
             }
+            let allow_provisional_dyn = (1..=3).contains(&f_lod.saturating_sub(target.lod));
             let (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(inclusive, f_lod);
             let nx = tx1.saturating_sub(tx0).saturating_add(1);
             let ny = ty1.saturating_sub(ty0).saturating_add(1);
-            if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > 4 || !self.lod_has_any_resident(mgr, layer_id, scope_gen, f_lod, tx0, tx1, ty0, ty1) {
+            if nx <= 0
+                || ny <= 0
+                || nx.saturating_mul(ny) > 4
+                || !self.lod_has_any_resident(mgr, layer_id, scope_gen, f_lod, tx0, tx1, ty0, ty1, allow_provisional_dyn)
+            {
                 continue;
             }
             let quads = fallback_quads(target, f_lod, 4);
@@ -167,11 +172,10 @@ impl WorldGpu {
             for &(fkey, _, _) in &quads {
                 let flkey = LayerTileKey::new(fkey, layer_id);
                 let stat = self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).filter(|(_, m)| m.scope_gen == scope_gen);
-                let dynm =
-                    self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true }).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
+                let dynm = peek_fallback_dynamic_slot(&self.atlas, layer_id, fkey, scope_gen, allow_provisional_dyn);
                 let stat_valid =
                     stat.is_some_and(|(_, m)| !matches!(m.origin, SlotOrigin::PartialMip { .. }) && mgr.is_layer_tile_valid_at(flkey, m.validated_seq));
-                let dyn_valid = dynm.is_some_and(|(_, m)| mgr.is_layer_tile_valid_at(flkey, m.validated_seq));
+                let dyn_valid = dynm.is_some_and(|(_, m)| !m.provisional && mgr.is_layer_tile_valid_at(flkey, m.validated_seq));
                 if stat_valid || dyn_valid {
                     resolved_count += 1;
                     min_seq = min_seq.min(cur_seq);
@@ -238,16 +242,24 @@ impl WorldGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lod_has_any_resident(&self, mgr: &WorldTileManager, layer_id: u8, scope_gen: u64, f_lod: u8, tx0: i128, tx1: i128, ty0: i128, ty1: i128) -> bool {
+    fn lod_has_any_resident(
+        &self,
+        mgr: &WorldTileManager,
+        layer_id: u8,
+        scope_gen: u64,
+        f_lod: u8,
+        tx0: i128,
+        tx1: i128,
+        ty0: i128,
+        ty1: i128,
+        allow_provisional_dyn: bool,
+    ) -> bool {
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let fkey = TileKey { lod: f_lod, tx, ty };
                 let flkey = LayerTileKey::new(fkey, layer_id);
                 if self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).is_some_and(|(_, m)| m.scope_gen == scope_gen)
-                    || self
-                        .atlas
-                        .peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true })
-                        .is_some_and(|(_, m)| m.scope_gen == scope_gen && !m.provisional)
+                    || peek_fallback_dynamic_slot(&self.atlas, layer_id, fkey, scope_gen, allow_provisional_dyn).is_some()
                     || mgr.get_any_layer_tile(flkey).is_some()
                 {
                     return true;
@@ -274,6 +286,7 @@ impl WorldGpu {
         let assets_gen = mgr.patch_assets_gen();
 
         let mut backdrop_quads: Vec<(WorldRect, [f32; 4], u32)> = Vec::new();
+        let allow_provisional_dyn = (1..=3).contains(&candidate.lod.saturating_sub(ctx.target.lod));
         let quads = candidate.quads;
         let expected = quads.len();
         let mut resolved = 0usize;
@@ -282,8 +295,7 @@ impl WorldGpu {
         for (fkey, rect, uv) in quads {
             let flkey = LayerTileKey::new(fkey, layer_id);
             let stat = self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).filter(|(_, m)| m.scope_gen == scope_gen);
-            let dynm =
-                self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true }).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
+            let dynm = peek_fallback_dynamic_slot(&self.atlas, layer_id, fkey, scope_gen, allow_provisional_dyn);
             if let Some((_, m)) = stat
                 && !matches!(m.origin, SlotOrigin::PartialMip { .. })
                 && mgr.is_layer_tile_valid_at(flkey, m.validated_seq)
@@ -295,6 +307,7 @@ impl WorldGpu {
                 continue;
             }
             if let Some((_, m)) = dynm
+                && !m.provisional
                 && mgr.is_layer_tile_valid_at(flkey, m.validated_seq)
                 && let Some((slot, _)) = self.atlas.get_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true }, frame)
             {
@@ -448,10 +461,7 @@ impl WorldGpu {
             let any_resident_quad = quads.iter().any(|&(fkey, _, _)| {
                 let flkey = LayerTileKey::new(fkey, layer_id);
                 self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).is_some_and(|(_, m)| m.scope_gen == scope_gen)
-                    || self
-                        .atlas
-                        .peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true })
-                        .is_some_and(|(_, m)| m.scope_gen == scope_gen && !m.provisional)
+                    || peek_fallback_dynamic_slot(&self.atlas, layer_id, fkey, scope_gen, false).is_some()
                     || mgr.get_any_layer_tile(flkey).is_some_and(|c| c.rgba8.is_some())
             });
             if !any_resident_quad {
@@ -488,8 +498,7 @@ impl WorldGpu {
             for (fkey, rect, uv) in quads {
                 let flkey = LayerTileKey::new(fkey, layer_id);
                 let stat = self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).filter(|(_, m)| m.scope_gen == scope_gen);
-                let dynm =
-                    self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true }).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
+                let dynm = peek_fallback_dynamic_slot(&self.atlas, layer_id, fkey, scope_gen, false);
                 let stat_valid =
                     stat.is_some_and(|(_, m)| !matches!(m.origin, SlotOrigin::PartialMip { .. }) && mgr.is_layer_tile_valid_at(flkey, m.validated_seq));
                 let dyn_valid = dynm.is_some_and(|(_, m)| mgr.is_layer_tile_valid_at(flkey, m.validated_seq));
@@ -623,6 +632,14 @@ impl WorldGpu {
     }
 }
 
+fn peek_fallback_dynamic_slot(atlas: &PerLayerTileAtlas, layer_id: u8, tile: TileKey, scope_gen: u64, allow_provisional: bool) -> Option<(u32, LayerSlotMeta)> {
+    atlas.peek_slot(LayerTileSlotKey { layer_id, tile, dynamic: true }).filter(|(_, m)| {
+        m.scope_gen == scope_gen
+            && !atlas.is_superseded_by_empty(layer_id, tile, scope_gen, m.validated_seq)
+            && (!m.provisional || (allow_provisional && !m.erase_provisional))
+    })
+}
+
 fn best_resident_meta(stat: Option<(u32, LayerSlotMeta)>, dynm: Option<(u32, LayerSlotMeta)>) -> Option<(u32, LayerSlotMeta)> {
     match (stat, dynm) {
         (Some(s), Some(d)) => {
@@ -674,7 +691,7 @@ fn layer_tile_fallback_seq(
 ) -> Option<(bool, u64, bool)> {
     let flkey = LayerTileKey::new(fkey, layer_id);
     let stat = atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).filter(|(_, m)| m.scope_gen == scope_gen);
-    let dynm = atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true }).filter(|(_, m)| m.scope_gen == scope_gen && !m.provisional);
+    let dynm = peek_fallback_dynamic_slot(atlas, layer_id, fkey, scope_gen, false);
     let gpu = best_resident_meta(stat, dynm)
         .map(|(_, m)| (!matches!(m.origin, SlotOrigin::PartialMip { .. }) && mgr.is_layer_tile_valid_at(flkey, m.validated_seq), m.validated_seq, true));
     let cpu = mgr.get_any_layer_tile(flkey).map(|c| (mgr.is_layer_tile_valid_at(flkey, c.validated_seq), c.validated_seq, true));
@@ -735,7 +752,7 @@ fn check_fresher_fallback_lod(
     let any_resident_quad = quads.iter().any(|&(fkey, _, _)| {
         let flkey = LayerTileKey::new(fkey, layer_id);
         atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false }).is_some_and(|(_, m)| m.scope_gen == scope_gen)
-            || atlas.peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: true }).is_some_and(|(_, m)| m.scope_gen == scope_gen && !m.provisional)
+            || peek_fallback_dynamic_slot(atlas, layer_id, fkey, scope_gen, false).is_some()
             || mgr.get_any_layer_tile(flkey).is_some()
     });
     if !any_resident_quad {

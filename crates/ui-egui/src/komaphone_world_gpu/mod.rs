@@ -66,7 +66,7 @@ use fallback::{
 };
 pub use geometry::CpuTilePresenter;
 use geometry::TileQuadBatch;
-pub(crate) use geometry::{CpuLayerQuad, CpuPresentParams};
+pub(crate) use geometry::{CpuLayerQuad, CpuPresentParams, CpuSettledKey};
 use mip::{
     MAX_AUTHORITATIVE_MIP_DEPTH, MAX_MIP_SYNTH_PER_FRAME, MipPlanOutcome, MipQuadrantSource, MipSynthJob, collect_upward_propagation_targets, is_gpu_satisfied,
     job_to_dispatch, plan_parent_mip,
@@ -77,6 +77,7 @@ const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
 const MAX_FALLBACK_CHILD_QUADS_PER_FRAME: usize = 256;
 pub(super) const MAX_FALLBACK_COLD_PROBES_PER_FRAME: usize = 256;
 pub(super) const RAPID_ZOOM_PARENT_PREFETCH_CAP: usize = 16;
+pub(super) const REVIEW_HOLD_MAX: std::time::Duration = std::time::Duration::from_millis(2000);
 pub(super) type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -133,6 +134,7 @@ struct SingleLayerCtx<'a> {
     dynamic_items: &'a DynamicItems,
     live_stroke_id: Option<StrokeId>,
     local_brush_layer: Option<u8>,
+    local_noop_on_empty: bool,
     live_blend_layer: Option<u8>,
     live_blend: Option<LiveBlendInput<'a>>,
     live_tile_brush: Option<&'a LiveTileBrush>,
@@ -177,6 +179,7 @@ pub struct WorldGpu {
     pub(super) targets: Option<CompositorTargets>,
     pub(super) last_active_is_b: bool,
     pub(super) last_scope_gen: u64,
+    pub(super) last_canvas_scope: Option<(u64, [u8; 32], photocraft_engine::scene::CanvasId)>,
     pub(super) last_lod: Option<u8>,
     pub(super) last_zoom_sample: Option<(u8, f64)>,
     pub(super) rapid_zoom_prefetch_frames: u8,
@@ -191,6 +194,7 @@ pub struct WorldGpu {
     #[cfg(test)]
     pub(super) fallback_spatial_queries: usize,
     pub(super) held_review_frames: u32,
+    pub(super) review_hold_started: Option<web_time::Instant>,
     pub(super) last_layer_edit_seqs: [u64; LAYER_COUNT],
     pub(super) last_world_rev: u64,
     pub(super) last_visible_objects: usize,
@@ -224,8 +228,13 @@ impl WorldGpu {
         self.live_blend_handoff.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_provisional_dynamic_slots(&mut self) {
         self.atlas.clear_provisional_dynamic_slots();
+    }
+
+    pub(crate) fn clear_all_dynamic_slots(&mut self) {
+        self.atlas.clear_all_dynamic_slots();
     }
 
     /// Resolve the active target LOD using the presenter's hysteresis state so
@@ -237,6 +246,7 @@ impl WorldGpu {
     pub fn purge_slots(&mut self) {
         let sg = self.last_scope_gen;
         self.atlas.reset_scope(sg);
+        self.last_canvas_scope = None;
         self.last_lod = None;
         self.last_zoom_sample = None;
         self.rapid_zoom_prefetch_frames = 0;
@@ -248,6 +258,7 @@ impl WorldGpu {
         self.last_static_baked_total = 0;
         self.pending_overview_uploads = false;
         self.held_review_frames = 0;
+        self.review_hold_started = None;
         self.last_layer_edit_seqs = [0; LAYER_COUNT];
         self.last_world_rev = 0;
         self.last_visible_objects = 0;
@@ -266,16 +277,20 @@ impl WorldGpu {
         self.live_blend_handoff.insert(key, edit_seq);
     }
 
-    fn reset_scope_if_changed(&mut self, scope_gen: u64) {
+    fn reset_scope_if_changed(&mut self, scope_gen: u64, canvas_scope: Option<(u64, [u8; 32], photocraft_engine::scene::CanvasId)>) {
         if self.last_scope_gen == scope_gen {
             return;
         }
+        let same_canvas_scope = self.last_canvas_scope.is_some() && self.last_canvas_scope == canvas_scope;
         self.atlas.reset_scope(scope_gen);
         self.last_scope_gen = scope_gen;
+        self.last_canvas_scope = canvas_scope;
         self.last_lod = None;
         self.last_zoom_sample = None;
         self.rapid_zoom_prefetch_frames = 0;
-        self.last_presented_view = None;
+        if !same_canvas_scope {
+            self.last_presented_view = None;
+        }
         self.last_density_bits = 0;
         self.last_patch_assets_gen = 0;
         self.last_rendered_clean_static = false;
@@ -283,6 +298,7 @@ impl WorldGpu {
         self.last_static_baked_total = 0;
         self.pending_overview_uploads = false;
         self.held_review_frames = 0;
+        self.review_hold_started = None;
         self.last_layer_edit_seqs = [0; LAYER_COUNT];
         self.last_world_rev = 0;
         self.last_visible_objects = 0;
@@ -469,7 +485,7 @@ impl WorldGpu {
 
         let size = self.validate_frame_inputs(view, density, previews)?;
         let scope_gen = mgr.scope_gen();
-        self.reset_scope_if_changed(scope_gen);
+        self.reset_scope_if_changed(scope_gen, mgr.canvas_scope_id());
         self.frame_counter = self.frame_counter.saturating_add(1);
         let frame = self.frame_counter;
         self.atlas.begin_frame(frame);
@@ -493,6 +509,10 @@ impl WorldGpu {
         }
 
         let any_layer_seq_changed = self.sync_layer_edit_seqs_and_undo(mgr, retain_stale_for_review);
+        if any_layer_seq_changed {
+            self.review_hold_started = None;
+            self.held_review_frames = 0;
+        }
 
         let prev_lod = self.last_lod;
         let target_lod = select_target_lod(view, density, self.budget.max_visible_tiles, prev_lod).map_err(|e| e.to_string())?;
@@ -504,12 +524,17 @@ impl WorldGpu {
         }
         let live_stroke_id = params.live_tile_brush.as_deref().map(LiveTileBrush::stroke_id);
         let local_brush_layer = live_stroke_id.and_then(|lsid| previews.iter().find(|p| p.visible && p.stroke.id == lsid).map(|p| p.stroke.layer));
+        let local_noop_on_empty = live_stroke_id.zip(local_brush_layer).is_some_and(|(lsid, lbl)| {
+            previews.iter().find(|p| p.visible && p.stroke.id == lsid).is_some_and(|p| p.stroke.erase || p.stroke.preserve_alpha)
+                || stack.layers.get(usize::from(lbl)).is_some_and(|l| l.lock_alpha)
+        });
         let live_blend_layer = live_blend.map(|lb| lb.preview.layer);
 
         preregister_visible_anim_frames(mgr, view, elapsed_ms, resolve_media)?;
         let dynamic_items = collect_dynamic_items(mgr, view, previews, elapsed_ms)?;
 
-        // Prepare live brush tiles once across the active local brush layer.
+        // Prepare live brush tiles once across the active local brush layer, skipping empty tiles
+        // under Alpha Lock or Clear when no peer/animated strokes intersect the tile (`EW23-08`).
         let mut all_local_brush_tiles: Vec<TileKey> = Vec::new();
         if let (Some(lsid), Some(lbl)) = (live_stroke_id, local_brush_layer)
             && (visible_layer_mask & (1u8 << lbl)) != 0
@@ -520,6 +545,14 @@ impl WorldGpu {
                     continue;
                 }
                 if dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == lbl && *sid == lsid && r.intersects(&phys)) {
+                    if local_noop_on_empty {
+                        let lkey = LayerTileKey::new(tile, lbl);
+                        let has_peer_or_anim = dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == lbl && *sid != lsid && r.intersects(&phys))
+                            || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == lbl && r.intersects(&phys));
+                        if !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none() {
+                            continue;
+                        }
+                    }
                     all_local_brush_tiles.push(tile);
                 }
             }
@@ -570,6 +603,7 @@ impl WorldGpu {
                     dynamic_items: &dynamic_items,
                     live_stroke_id,
                     local_brush_layer,
+                    local_noop_on_empty,
                     live_blend_layer,
                     live_blend,
                     live_tile_brush: params.live_tile_brush.as_deref(),
@@ -618,6 +652,7 @@ impl WorldGpu {
 
         if settled_unchanged_frame {
             self.held_review_frames = 0;
+            self.review_hold_started = None;
             let id = self.targets.as_ref().and_then(|t| t.present_texture_id(self.last_active_is_b)).ok_or("Missing GPU output target")?;
             let total_vertices: usize = self.layer_quads.iter().map(TileQuadBatch::vertex_count).sum();
             let total_indices: usize = self.layer_quads.iter().map(|q| q.index_count() as usize).sum();
@@ -715,10 +750,11 @@ impl WorldGpu {
                     self.atlas
                         .peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: false })
                         .is_some_and(|(_, m)| m.scope_gen == scope_gen)
-                        || self
-                            .atlas
-                            .peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: true })
-                            .is_some_and(|(_, m)| m.scope_gen == scope_gen && !m.erase_provisional)
+                        || self.atlas.peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: true }).is_some_and(|(_, m)| {
+                            m.scope_gen == scope_gen
+                                && !m.erase_provisional
+                                && !self.atlas.is_superseded_by_empty(lkey.layer, lkey.tile, scope_gen, m.validated_seq)
+                        })
                 })
                 .collect();
             mgr.schedule_view_layers(&ScheduleViewRequest {
@@ -771,17 +807,25 @@ impl WorldGpu {
         self.mip_syntheses_total = self.mip_syntheses_total.saturating_add(mip_count as u64);
 
         let incomplete = state.pending_tiles > 0 || state.fallback_tiles > 0 || (state.anim_pending_tiles > 0 && state.pending_assets == 0);
-        let can_hold_review = retain_stale_for_review
-            && incomplete
-            && self.held_review_frames < 20
-            && self.targets.as_ref().is_some_and(|t| t.size == size)
-            && self.last_presented_view.as_ref() == Some(view);
+        let view_and_target_match = self.targets.as_ref().is_some_and(|t| t.size == size) && self.last_presented_view.as_ref() == Some(view);
+        let can_hold_review = if retain_stale_for_review && incomplete && view_and_target_match {
+            let started = *self.review_hold_started.get_or_insert_with(web_time::Instant::now);
+            started.elapsed() < REVIEW_HOLD_MAX
+        } else {
+            if !retain_stale_for_review || !incomplete || !view_and_target_match {
+                self.review_hold_started = None;
+            }
+            false
+        };
 
         let (id, layer_passes) = if can_hold_review {
             self.last_rendered_clean_static = false;
             self.hold_review_frame_and_run_mips(&state.mip_dispatches)?
         } else {
             self.held_review_frames = 0;
+            if !retain_stale_for_review || !incomplete || !view_and_target_match {
+                self.review_hold_started = None;
+            }
             let has_overlay = params.overlay.is_some();
             let res = self.render_layer_stack(size, stack, &state.layer_has_overlap, params.overlay, &state.mip_dispatches)?;
             self.last_presented_view = Some(view.clone());
@@ -855,7 +899,7 @@ impl WorldGpu {
                     && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)
                 {
                     self.clear_live_blend_handoff();
-                    self.clear_provisional_dynamic_slots();
+                    self.clear_all_dynamic_slots();
                 }
                 self.last_world_rev = world.revision;
                 self.last_visible_objects = vis_count;
@@ -994,16 +1038,20 @@ impl WorldGpu {
                 layer_blend_tiles.push(tile);
                 continue;
             }
+            let has_peer_or_anim =
+                ctx.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && ctx.live_stroke_id != Some(*sid) && r.intersects(&phys))
+                    || ctx.dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
             if ctx.local_brush_layer == Some(layer_id)
                 && ctx
                     .live_stroke_id
                     .is_some_and(|lsid| ctx.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == lsid && r.intersects(&phys)))
             {
-                layer_brush_tiles.push(tile);
-                continue;
+                let lkey = LayerTileKey::new(tile, layer_id);
+                if !(ctx.local_noop_on_empty && !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none()) {
+                    layer_brush_tiles.push(tile);
+                    continue;
+                }
             }
-            let has_peer_or_anim = ctx.dynamic_items.previews.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys))
-                || ctx.dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
             if has_peer_or_anim {
                 layer_async_tiles.push(tile);
                 state.active_async_set.insert(LayerTileKey::new(tile, layer_id));
@@ -1199,6 +1247,7 @@ impl WorldGpu {
             && rec_seq == layer_seq
             && let Some((_, dmeta)) = self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile, dynamic: true })
             && dmeta.scope_gen == scope_gen
+            && !self.atlas.is_superseded_by_empty(layer_id, tile, scope_gen, dmeta.validated_seq)
             && let Some((slot, _)) = self.atlas.get_slot(LayerTileSlotKey { layer_id, tile, dynamic: true }, frame)
         {
             if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
@@ -1556,6 +1605,7 @@ impl WorldGpu {
                 && let Some((slot, meta)) = self.atlas.get_slot(dkey, ctx.frame)
                 && meta.scope_gen == ctx.scope_gen
                 && meta.dynamic_sig == dyn_sig
+                && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
                 && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
             {
                 self.record_live_blend_handoff(lkey, ctx.layer_seq);
@@ -1575,6 +1625,7 @@ impl WorldGpu {
                 let lkey = LayerTileKey::new(tile, ctx.layer_id);
                 pending_assets = pending_assets.saturating_add(composed.pending_assets.len());
                 let Some(rgba_vec) = composed.rgba8 else {
+                    self.atlas.remove_slot(LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true });
                     continue;
                 };
                 let rgba8 = Arc::new(rgba_vec);
@@ -1627,6 +1678,7 @@ impl WorldGpu {
                 && let Some((slot, meta)) = self.atlas.get_slot(dkey, ctx.frame)
                 && meta.scope_gen == ctx.scope_gen
                 && meta.dynamic_sig == dyn_sig
+                && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
                 && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
             {
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
@@ -1668,7 +1720,9 @@ impl WorldGpu {
                     counts.anim_pending_tiles += 1;
                 }
                 let Some(rgba_vec) = composed.rgba8 else {
-                    // Live eraser cleared this layer tile to fully transparent: omit quad so lower layers show.
+                    // Live eraser cleared this layer tile to fully transparent: evict stale dynamic slot
+                    // and omit quad so lower layers show without resurrecting old artwork.
+                    self.atlas.remove_slot(LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true });
                     continue;
                 };
                 let rgba8 = Arc::new(rgba_vec);
@@ -1679,10 +1733,9 @@ impl WorldGpu {
                 // Avoid overwriting a resident non-blank GPU slot with a missing-base provisional tile
                 // while static workers reload the cold CPU base.
                 if mgr.is_live_layer_tile_provisional(lkey) {
-                    let resident_dyn = self
-                        .atlas
-                        .peek_slot(LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true })
-                        .filter(|(_, m)| m.scope_gen == ctx.scope_gen && !m.provisional);
+                    let resident_dyn = self.atlas.peek_slot(LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true }).filter(|(_, m)| {
+                        m.scope_gen == ctx.scope_gen && !m.provisional && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, m.validated_seq)
+                    });
                     let resident_stat =
                         self.atlas.peek_slot(LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: false }).filter(|(_, m)| m.scope_gen == ctx.scope_gen);
                     if let Some((_, meta)) = resident_dyn.or(resident_stat)
@@ -1744,6 +1797,7 @@ impl WorldGpu {
                 && meta.scope_gen == ctx.scope_gen
                 && meta.pending_assets == 0
                 && meta.dynamic_sig == dyn_sig
+                && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
                 && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
             {
                 self.atlas.update_validated_seq(slot, ctx.layer_seq);
@@ -1759,6 +1813,7 @@ impl WorldGpu {
             {
                 counts.pending_assets = counts.pending_assets.saturating_add(dyn_cpu.pending_assets);
                 let Some(rgba8) = dyn_cpu.rgba8 else {
+                    self.atlas.remove_slot(dkey);
                     continue;
                 };
                 if let Some(slot) = self.allocate_slot(SlotAllocRequest {
@@ -1789,6 +1844,7 @@ impl WorldGpu {
             if let Some((slot, meta)) = self.atlas.get_slot(dkey, ctx.frame)
                 && meta.scope_gen == ctx.scope_gen
                 && !meta.provisional
+                && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
                 && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
             {
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
@@ -1866,7 +1922,10 @@ impl WorldGpu {
         let skey = LayerTileSlotKey { layer_id, tile, dynamic: false };
         let dkey = LayerTileSlotKey { layer_id, tile, dynamic: true };
         let stat_peek = self.atlas.peek_slot(skey).filter(|(_, m)| m.scope_gen == scope_gen);
-        let dyn_peek = self.atlas.peek_slot(dkey).filter(|(_, m)| m.scope_gen == scope_gen);
+        let dyn_peek = self
+            .atlas
+            .peek_slot(dkey)
+            .filter(|(_, m)| m.scope_gen == scope_gen && !self.atlas.is_superseded_by_empty(layer_id, tile, scope_gen, m.validated_seq));
 
         if let Some(&handoff_seq) = self.live_blend_handoff.get(&lkey)
             && let Some((_, dmeta)) = dyn_peek

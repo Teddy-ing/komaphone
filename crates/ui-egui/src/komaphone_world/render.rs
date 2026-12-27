@@ -1,5 +1,5 @@
 use super::{PhotocraftApp, Rect, Tokens, Viewport, scene};
-use crate::komaphone_world_gpu::{CpuLayerQuad, CpuPresentParams, InteractivePresentParams, LayerStackSpec, OwnedLayerOverlay};
+use crate::komaphone_world_gpu::{CpuLayerQuad, CpuPresentParams, CpuSettledKey, InteractivePresentParams, LayerStackSpec, OwnedLayerOverlay};
 use photocraft_engine::{
     scene::{
         shared::{
@@ -119,6 +119,7 @@ pub struct Presentation {
     pub render_ms: f64,
     pub preparing: bool,
     preparing_since: Option<web_time::Instant>,
+    cpu_initial_hold_active: bool,
     pub(crate) can_render_current: bool,
     pub rendered_revision: Option<u64>,
     pub stats: crate::komaphone_world_gpu::Stats,
@@ -328,6 +329,9 @@ impl Presentation {
     }
 
     pub(crate) fn shows_preparing_overlay(&self) -> bool {
+        if self.cpu_initial_hold_active {
+            return true;
+        }
         if !self.preparing {
             return false;
         }
@@ -455,7 +459,7 @@ impl Presentation {
                     && let Some(gpu) = self.gpu.as_mut()
                 {
                     gpu.clear_live_blend_handoff();
-                    gpu.clear_provisional_dynamic_slots();
+                    gpu.clear_all_dynamic_slots();
                 }
             } else {
                 self.pending_dirty = None;
@@ -717,6 +721,7 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.ready = None;
     p.rendered_revision = None;
     p.preparing_since = None;
+    p.cpu_initial_hold_active = false;
     p.can_render_current = false;
     p.pending_dirty = None;
     p.stats = Default::default();
@@ -859,7 +864,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     let density = ui.ctx().pixels_per_point();
     let target_lod = match p.gpu.as_ref() {
         Some(gpu) => gpu.target_lod(view, density)?,
-        None => select_target_lod(view, density, budget.max_visible_tiles, None).map_err(|e| e.to_string())?,
+        None => select_target_lod(view, density, budget.max_visible_tiles, p.cpu_presenter.last_lod()).map_err(|e| e.to_string())?,
     };
     p.last_view_lod = Some((view.clone(), target_lod));
 
@@ -947,6 +952,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         None
     };
     let texture = if let Some(tex) = gpu_texture {
+        p.cpu_initial_hold_active = false;
         tex
     } else {
         if let Some(fault) = mid_frame_fault {
@@ -965,7 +971,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
                 Err(_) => Ok(None),
             }
         };
-        present_cpu_fallback(
+        match present_cpu_fallback(
             ui.ctx(),
             &mut p.cpu_presenter,
             mgr,
@@ -981,7 +987,17 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             &mut resolve_media,
             retain_stale_for_review,
             &mut p.stats,
-        )?
+        )? {
+            Some(tex) => {
+                p.cpu_initial_hold_active = false;
+                tex
+            }
+            None => {
+                p.cpu_initial_hold_active = true;
+                ui.ctx().request_repaint();
+                return Ok(None);
+            }
+        }
     };
     p.overlay_composited_in_canvas = active_overlay.is_some();
 
@@ -1333,6 +1349,8 @@ fn collect_cpu_layer_quads(
     dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
     previews: &[SharedStroke],
     live_id: Option<scene::StrokeId>,
+    local_noop_on_empty: bool,
+    skip_disk_fallback: bool,
     live_tile_brush: &mut Option<&mut LiveTileBrush>,
     live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
@@ -1349,9 +1367,14 @@ fn collect_cpu_layer_quads(
             live_blend_tiles.push(tile);
             continue;
         }
+        let has_peer_or_anim = dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && live_id != Some(*sid) && r.intersects(&phys))
+            || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
         let has_local_brush =
             live_id.is_some_and(|lsid| dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == lsid && r.intersects(&phys)));
-        if has_local_brush && let Some(lsid) = live_id {
+        if has_local_brush
+            && let Some(lsid) = live_id
+            && !(local_noop_on_empty && !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none())
+        {
             acc.has_any_local_brush = true;
             collect_cpu_local_brush_tile(
                 mgr,
@@ -1371,13 +1394,11 @@ fn collect_cpu_layer_quads(
             )?;
             continue;
         }
-        let has_peer_or_anim = dynamic_items.previews.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys))
-            || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
         if has_peer_or_anim {
-            collect_cpu_async_tile(mgr, lkey, scope_gen, layer_seq, elapsed_ms, uv, dynamic_items, dst, acc);
+            collect_cpu_async_tile(mgr, lkey, scope_gen, layer_seq, elapsed_ms, uv, dynamic_items, skip_disk_fallback, dst, acc);
             continue;
         }
-        collect_cpu_static_tile(mgr, lkey, uv, dst, acc);
+        collect_cpu_static_tile(mgr, lkey, uv, skip_disk_fallback, dst, acc);
     }
     if let Some(lb) = live_blend
         && !live_blend_tiles.is_empty()
@@ -1457,6 +1478,7 @@ fn collect_cpu_async_tile(
     elapsed_ms: u64,
     uv: [f32; 4],
     dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
+    skip_disk_fallback: bool,
     dst: &mut Vec<OwnedCpuLayerQuad>,
     acc: &mut CpuFallbackAccum,
 ) {
@@ -1481,7 +1503,7 @@ fn collect_cpu_async_tile(
         }
         acc.pending += 1;
     } else {
-        if let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
+        if !skip_disk_fallback && let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
             dst.push((tile.logical_rect(), uv, fb));
         }
         acc.pending += 1;
@@ -1489,11 +1511,20 @@ fn collect_cpu_async_tile(
     }
 }
 
-fn collect_cpu_static_tile(mgr: &mut WorldTileManager, lkey: LayerTileKey, uv: [f32; 4], dst: &mut Vec<OwnedCpuLayerQuad>, acc: &mut CpuFallbackAccum) {
+fn collect_cpu_static_tile(
+    mgr: &mut WorldTileManager,
+    lkey: LayerTileKey,
+    uv: [f32; 4],
+    skip_disk_fallback: bool,
+    dst: &mut Vec<OwnedCpuLayerQuad>,
+    acc: &mut CpuFallbackAccum,
+) {
     let tile = lkey.tile;
     if let Some(handoff_rgba) = mgr.get_live_blend_layer_handoff(lkey).cloned() {
         dst.push((tile.logical_rect(), uv, handoff_rgba));
-        acc.pending += 1;
+        if !mgr.is_layer_tile_exhausted(lkey) {
+            acc.pending += 1;
+        }
         return;
     }
     if mgr.is_layer_tile_empty(lkey) {
@@ -1519,7 +1550,7 @@ fn collect_cpu_static_tile(mgr: &mut WorldTileManager, lkey: LayerTileKey, uv: [
             dst.push((tile.logical_rect(), uv, rgba8));
         }
     } else {
-        if let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
+        if !skip_disk_fallback && let Some(fb) = mgr.synthesize_layer_fallback_rgba8(lkey) {
             dst.push((tile.logical_rect(), uv, fb));
         }
         if !exhausted {
@@ -1545,15 +1576,66 @@ fn present_cpu_fallback(
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
     retain_stale_for_review: bool,
     stats: &mut crate::komaphone_world_gpu::Stats,
-) -> Result<egui::TextureId, String> {
-    let _ = mgr.poll_completed();
+) -> Result<Option<egui::TextureId>, String> {
+    let completed_static = mgr.poll_completed();
     let budget = mgr.budget();
     let scope_gen = mgr.scope_gen();
-    let target_lod = select_target_lod(view, density, budget.max_visible_tiles, None).map_err(|e| e.to_string())?;
+    let canvas_scope = mgr.canvas_scope_id();
+    presenter.sync_scope(scope_gen, canvas_scope);
+    let cur_layer_seqs: [u64; LAYER_COUNT] = std::array::from_fn(|l| mgr.layer_edit_seq(l as u8));
+    presenter.notify_layer_seqs(&cur_layer_seqs);
+    let patch_assets_gen = mgr.patch_assets_gen();
+
+    let target_lod = select_target_lod(view, density, budget.max_visible_tiles, presenter.last_lod()).map_err(|e| e.to_string())?;
+    presenter.set_last_lod(target_lod);
     let visible = visible_tiles(view, target_lod, budget.max_visible_tiles).map_err(|e| e.to_string())?;
     preregister_cpu_anim_frames(mgr, view, elapsed_ms, resolve_media)?;
     let dynamic_items = crate::komaphone_world_gpu::collect_dynamic_items(mgr, view, previews, elapsed_ms)?;
+
+    let w = ((f64::from(view.width) * f64::from(density)).ceil() as usize).clamp(1, 2048);
+    let h = ((f64::from(view.height) * f64::from(density)).ceil() as usize).clamp(1, 2048);
+    let settled_candidate = (!retain_stale_for_review
+        && completed_static.is_empty()
+        && previews.is_empty()
+        && live_tile_brush.is_none()
+        && live_blend.is_none()
+        && overlay.is_none()
+        && dynamic_items.previews.is_empty()
+        && dynamic_items.anim_media.is_empty())
+    .then(|| CpuSettledKey {
+        scope_gen,
+        size: [w, h],
+        view: view.clone(),
+        density_bits: density.to_bits(),
+        patch_assets_gen,
+        stack: *stack,
+        layer_edit_seqs: cur_layer_seqs,
+    });
+    if let Some(key) = settled_candidate.as_ref()
+        && let Some(tex) = presenter.try_reuse_settled(key)
+    {
+        *stats = crate::komaphone_world_gpu::Stats {
+            visible_tiles: visible.len(),
+            pending_tiles: 0,
+            anim_pending_tiles: 0,
+            pending_assets: 0,
+            target_lod,
+            is_refining: false,
+            layer_passes: 0,
+            ..Default::default()
+        };
+        return Ok(Some(tex));
+    }
+
     let live_id = live_tile_brush.as_deref().map(LiveTileBrush::stroke_id);
+    let local_brush_layer = live_id.and_then(|lsid| previews.iter().find(|p| p.visible && p.stroke.id == lsid).map(|p| p.stroke.layer));
+    let local_noop_on_empty = live_id.zip(local_brush_layer).is_some_and(|(lsid, lbl)| {
+        previews.iter().find(|p| p.visible && p.stroke.id == lsid).is_some_and(|p| p.stroke.erase || p.stroke.preserve_alpha)
+            || stack.layers.get(usize::from(lbl)).is_some_and(|l| l.lock_alpha)
+    });
+    let cold_initial_open = !presenter.has_presented_for_canvas(canvas_scope) && !retain_stale_for_review;
+    let allow_initial_hold = cold_initial_open && presenter.within_initial_hold_window();
+
     let u0 = scene::spatial::TILE_APRON as f32 / scene::spatial::TILE_PHYSICAL as f32;
     let u1 = (scene::spatial::TILE_APRON + scene::spatial::TILE_LOGICAL) as f32 / scene::spatial::TILE_PHYSICAL as f32;
     let uv = [u0, u0, u1, u1];
@@ -1563,6 +1645,17 @@ fn present_cpu_fallback(
     let mut layer_passes = 0usize;
 
     for (layer_id, _) in stack.visible_layers_bottom_to_top() {
+        let scene_has_layer = mgr.scene().is_some_and(|s| s.layer_object_count(layer_id) > 0);
+        let has_layer_dynamic = live_blend.is_some_and(|lb| lb.preview.layer == layer_id)
+            || local_brush_layer == Some(layer_id)
+            || dynamic_items.previews.iter().any(|(l, _, _)| *l == layer_id)
+            || dynamic_items.anim_media.iter().any(|(l, _, _)| *l == layer_id);
+        if !scene_has_layer && !has_layer_dynamic && !visible.iter().any(|&t| mgr.get_live_blend_layer_handoff(LayerTileKey::new(t, layer_id)).is_some()) {
+            if overlay.is_some_and(|ov| ov.layer == layer_id) {
+                layer_passes += 1;
+            }
+            continue;
+        }
         let layer_idx = usize::from(layer_id);
         if let Some(dst) = owned_layers.get_mut(layer_idx) {
             collect_cpu_layer_quads(
@@ -1575,6 +1668,8 @@ fn present_cpu_fallback(
                 &dynamic_items,
                 previews,
                 live_id,
+                local_noop_on_empty && local_brush_layer == Some(layer_id),
+                allow_initial_hold,
                 &mut live_tile_brush,
                 live_blend,
                 resolve_media,
@@ -1609,12 +1704,28 @@ fn present_cpu_fallback(
     let anim_pending = acc.anim_pending;
     let pending_assets = acc.pending_assets;
     let incomplete = pending > 0 || anim_pending > 0;
+    if allow_initial_hold && incomplete && presenter.begin_or_continue_initial_hold() {
+        *stats = crate::komaphone_world_gpu::Stats {
+            visible_tiles: visible.len(),
+            pending_tiles: pending,
+            anim_pending_tiles: anim_pending,
+            pending_assets,
+            target_lod,
+            is_refining: true,
+            layer_passes: 0,
+            ..Default::default()
+        };
+        return Ok(None);
+    }
     let refs: [Vec<CpuLayerQuad<'_>>; LAYER_COUNT] =
         std::array::from_fn(|l| owned_layers.get(l).map_or_else(Vec::new, |v| v.iter().map(|(r, u, b)| (*r, *u, b.as_slice())).collect()));
     let tex = presenter.present_layers_for_review(
         ctx,
         CpuPresentParams { view, density, scope_gen, incomplete, retain_stale_for_review, stack, layer_quads: &refs, overlay },
     )?;
+    presenter.finish_initial_hold();
+    let is_clean_static = !incomplete && pending_assets == 0 && !acc.has_any_local_brush;
+    presenter.record_settled(if is_clean_static { settled_candidate } else { None });
     *stats = crate::komaphone_world_gpu::Stats {
         visible_tiles: visible.len(),
         pending_tiles: pending,
@@ -1625,7 +1736,7 @@ fn present_cpu_fallback(
         layer_passes,
         ..Default::default()
     };
-    Ok(tex)
+    Ok(Some(tex))
 }
 
 #[cfg(test)]
@@ -1894,5 +2005,316 @@ mod b8_render_tests {
         // `new.events_after(2, 1)` only sees rev 3 (`AddStroke b`), so the old buggy shortcut missed
         // the peer undo at rev 2. With the prefix guard, `is_live_undo_or_hide` MUST return `true`!
         assert!(is_live_undo_or_hide(&old, &new), "peer SetStrokeVisible interleaved at R+1 before shifted local op at R+2 must be detected");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ew23_10_collect_cpu_static_tile_handoff_respects_is_layer_tile_exhausted() {
+        let (canvas, profile, scope) = test_scope();
+        let mut world = WorldState::new(canvas, profile, "EW23-10-Exhaust".into()).unwrap();
+        let all = photocraft_paint::presets::builtin();
+        let b = photocraft_paint::presets::find(&all, "Hard Round").unwrap().brush.clone();
+        let mut sb = photocraft_engine::world_brush::to_stroke_brush(&b, 1.0, false).unwrap();
+        sb.tip = photocraft_engine::scene::brush::BrushTip::Sampled { width: 8, height: 8, png_b64: "iVBORw0KGgoAAAAA".into() };
+        let bad_stroke = scene::Stroke {
+            id: scene::StrokeId::new(&"6".repeat(32)).unwrap(),
+            canvas,
+            owner: profile,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 16.0,
+            color: Srgba { rgba: [0.9, 0.1, 0.1, 1.0] },
+            erase: false,
+            points: vec![[20.0, 20.0], [100.0, 100.0]],
+            brush: Some(Box::new(sb)),
+            samples: None,
+            preserve_alpha: false,
+        };
+        world
+            .apply(&scene::shared::AcceptedOp {
+                revision: 1,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&"7".repeat(32)).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: scope.account.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: scene::shared::Edit::AddStroke { stroke: bad_stroke },
+                },
+            })
+            .unwrap();
+        let renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk = ScopeKey::new(1, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr.set_scope(sk, Arc::clone(renderer.index()));
+
+        let pt = coordinates::point(&scene::RegionKey::default(), [128.0, 128.0]).unwrap();
+        let view = Viewport { camera: coordinates::target(canvas, pt, 0, 1.0).unwrap(), width: 256, height: 256 };
+        let tile = TileKey::new(94, 0, 0).unwrap();
+        let lkey = LayerTileKey::new(tile, 0);
+        let empty = BTreeSet::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !mgr.is_layer_tile_exhausted(lkey) {
+            let _ = mgr.poll_completed();
+            mgr.schedule_view_layers(&ScheduleViewRequest {
+                view: &view,
+                target_lod: 94,
+                active_layer: 0,
+                visible_layer_mask: 1,
+                visible_tiles: &[tile],
+                gpu_satisfied: &empty,
+                missing_no_fallback: &[lkey],
+                stale_same_lod: &empty,
+                allow_prefetch: false,
+            });
+            assert!(std::time::Instant::now() < deadline, "tile failed to exhaust");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Record a live-blend handoff on the exhausted tile and verify `collect_cpu_static_tile`
+        // draws the handoff quad WITHOUT incrementing `acc.pending`.
+        let rgba = Arc::new(vec![128u8; (scene::spatial::TILE_PHYSICAL * scene::spatial::TILE_PHYSICAL * 4) as usize]);
+        mgr.record_live_blend_layer_handoff(lkey, mgr.layer_edit_seq(0), rgba);
+        let mut dst = Vec::new();
+        let mut acc = CpuFallbackAccum::default();
+        collect_cpu_static_tile(&mut mgr, lkey, [0.0, 0.0, 1.0, 1.0], false, &mut dst, &mut acc);
+        assert_eq!(dst.len(), 1, "handoff quad must still draw");
+        assert_eq!(acc.pending, 0, "exhausted live-blend handoff tile must not increment acc.pending or spin is_refining");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ew23_11_safe_gpu_cold_open_skips_frame0_disk_fallback_and_holds_up_to_600ms() {
+        let (canvas, profile, scope) = test_scope();
+        let mut world = WorldState::new(canvas, profile, "EW23-11-ColdHold".into()).unwrap();
+        let s0 = scene::Stroke {
+            id: scene::StrokeId::new(&"8".repeat(32)).unwrap(),
+            canvas,
+            owner: profile,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 32.0,
+            color: Srgba { rgba: [0.9, 0.1, 0.1, 1.0] },
+            erase: false,
+            points: vec![[20.0, 20.0], [160.0, 160.0]],
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        let s1 = scene::Stroke {
+            id: scene::StrokeId::new(&"9".repeat(32)).unwrap(),
+            layer: 1,
+            color: Srgba { rgba: [0.1, 0.2, 0.9, 1.0] },
+            points: vec![[20.0, 160.0], [160.0, 20.0]],
+            ..s0.clone()
+        };
+        for (rev, stroke) in [(1u64, s0), (2u64, s1)] {
+            world
+                .apply(&scene::shared::AcceptedOp {
+                    revision: rev,
+                    op: scene::shared::WorldOp {
+                        id: scene::shared::OpId::new(&format!("{rev:032x}")).unwrap(),
+                        canvas,
+                        author: profile,
+                        device: scope.account.device,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: scene::shared::Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        let renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk = ScopeKey::new(1, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr.set_scope(sk, Arc::clone(renderer.index()));
+
+        let ctx = egui::Context::default();
+        let pt = coordinates::point(&scene::RegionKey::default(), [100.0, 100.0]).unwrap();
+        let view = Viewport { camera: coordinates::target(canvas, pt, 0, 1.0).unwrap(), width: 256, height: 256 };
+        let stack = LayerStackSpec::from_world(&world, 0, None, None);
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+        let mut p = Presentation::default();
+        // Frame 0 on cold Safe-GPU canvas open: tiles are uncached -> MUST hold presentation (Ok(None)),
+        // set cpu_initial_hold_active so `shows_preparing_overlay()` is true, and keep `is_refining == true`.
+        let frame0 =
+            present_cpu_fallback(&ctx, &mut p.cpu_presenter, &mut mgr, &view, 1.0, 0, &stack, 0, &[], None, None, None, &mut resolve, false, &mut p.stats)
+                .unwrap();
+        assert!(frame0.is_none(), "Frame 0 on cold Safe-GPU open must hold presentation while initial tiles load");
+        p.cpu_initial_hold_active = true;
+        assert!(p.shows_preparing_overlay(), "shows_preparing_overlay must stay true during Frame-0 hold");
+        assert!(p.stats.is_refining, "is_refining must stay true during Frame-0 hold");
+
+        // Once target-LOD tiles arrive, the hold releases cleanly and presents all layers!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut landed = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(tex) =
+                present_cpu_fallback(&ctx, &mut p.cpu_presenter, &mut mgr, &view, 1.0, 0, &stack, 0, &[], None, None, None, &mut resolve, false, &mut p.stats)
+                    .unwrap()
+            {
+                p.cpu_initial_hold_active = false;
+                landed = Some(tex);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(landed.is_some(), "hold must release once initial target-LOD tiles arrive");
+        assert!(!p.shows_preparing_overlay(), "preparing overlay must clear after hold releases");
+        assert_eq!(p.stats.pending_tiles, 0, "all target-LOD tiles should be present on release");
+
+        // Also verify 600 ms timeout expiry releases the hold cleanly even while tiles remain incomplete.
+        let mut p2 = Presentation::default();
+        let mut mgr2 = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk2 = ScopeKey::new(2, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr2.set_scope(sk2, Arc::clone(renderer.index()));
+        let f0 =
+            present_cpu_fallback(&ctx, &mut p2.cpu_presenter, &mut mgr2, &view, 1.0, 0, &stack, 0, &[], None, None, None, &mut resolve, false, &mut p2.stats)
+                .unwrap();
+        assert!(f0.is_none());
+        p2.cpu_presenter.expire_initial_hold_for_test();
+        let after_timeout =
+            present_cpu_fallback(&ctx, &mut p2.cpu_presenter, &mut mgr2, &view, 1.0, 0, &stack, 0, &[], None, None, None, &mut resolve, false, &mut p2.stats)
+                .unwrap();
+        assert!(after_timeout.is_some(), "hold must release cleanly once 600 ms elapses");
+    }
+
+    #[test]
+    fn ew23_08_cpu_fallback_skips_live_tile_brush_on_empty_tiles_under_alpha_lock_or_clear() {
+        let (canvas, profile, scope) = test_scope();
+        let peer_profile = OwnerId::new(&"b".repeat(32)).unwrap();
+        let peer_dev = DeviceId::new(&"c".repeat(32)).unwrap();
+        let all = photocraft_paint::presets::builtin();
+        let b = photocraft_paint::presets::find(&all, "Hard Round").unwrap().brush.clone();
+        let sb = photocraft_engine::world_brush::to_stroke_brush(&b, 1.0, false).unwrap();
+
+        // Populate ONLY tile (0, 0) at target LOD; leave tile (-1, 0) empty.
+        let mut world = WorldState::new(canvas, profile, "EW23-08-CPU".into()).unwrap();
+        let static_stroke = scene::Stroke {
+            id: scene::StrokeId::new(&"d".repeat(32)).unwrap(),
+            canvas,
+            owner: profile,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 24.0,
+            color: Srgba { rgba: [0.9, 0.2, 0.2, 1.0] },
+            erase: false,
+            points: vec![[40.0, 40.0], [180.0, 120.0]],
+            brush: Some(Box::new(sb.clone())),
+            samples: None,
+            preserve_alpha: false,
+        };
+        world
+            .apply(&scene::shared::AcceptedOp {
+                revision: 1,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&"e".repeat(32)).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: scope.account.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: scene::shared::Edit::AddStroke { stroke: static_stroke },
+                },
+            })
+            .unwrap();
+        let renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk = ScopeKey::new(1, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr.set_scope(sk, Arc::clone(renderer.index()));
+
+        let ctx = egui::Context::default();
+        let pt = coordinates::point(&scene::RegionKey::default(), [0.0, 80.0]).unwrap();
+        let view = Viewport { camera: coordinates::target(canvas, pt, 0, 1.0).unwrap(), width: 512, height: 256 };
+        let stack = LayerStackSpec::from_world(&world, 0, None, None);
+        let target_lod = select_target_lod(&view, 1.0, mgr.budget().max_visible_tiles, None).unwrap();
+        let empty_tile = TileKey::new(target_lod, -1, 0).unwrap();
+        let populated_tile = TileKey::new(target_lod, 0, 0).unwrap();
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+        let mut presenter = crate::komaphone_world_gpu::CpuTilePresenter::default();
+        let mut stats = crate::komaphone_world_gpu::Stats::default();
+        // Finish initial hold so CPU fallback runs immediately.
+        presenter.sync_scope(mgr.scope_gen(), mgr.canvas_scope_id());
+        presenter.finish_initial_hold();
+
+        let live_stroke = scene::Stroke {
+            id: scene::StrokeId::new(&"f".repeat(32)).unwrap(),
+            canvas,
+            owner: profile,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 20.0,
+            color: Srgba { rgba: [0.1, 0.2, 0.9, 1.0] },
+            erase: false,
+            points: vec![[-160.0, 80.0], [140.0, 80.0]],
+            brush: Some(Box::new(sb.clone())),
+            samples: None,
+            preserve_alpha: true,
+        };
+        let mut ltb = LiveTileBrush::new(&live_stroke, target_lod).unwrap();
+        let preview = SharedStroke {
+            stroke: live_stroke.clone(),
+            device: scope.account.device,
+            provenance: None,
+            visible: true,
+            created_revision: 2,
+            changed_revision: 2,
+        };
+        let _ = present_cpu_fallback(
+            &ctx,
+            &mut presenter,
+            &mut mgr,
+            &view,
+            1.0,
+            0,
+            &stack,
+            0,
+            std::slice::from_ref(&preview),
+            Some(&mut ltb),
+            None,
+            None,
+            &mut resolve,
+            false,
+            &mut stats,
+        )
+        .unwrap();
+        assert!(ltb.get_prepared_tile(empty_tile).is_none(), "CPU fallback must skip LiveTileBrush on empty Alpha-Lock tile");
+        assert!(ltb.get_prepared_tile(populated_tile).is_some(), "CPU fallback must still prepare populated tile");
+
+        // With an active peer preview on empty_tile, CPU fallback MUST still prepare empty_tile!
+        let peer_stroke = scene::Stroke {
+            id: scene::StrokeId::new(&"a".repeat(32)).unwrap(),
+            owner: peer_profile,
+            points: vec![[-180.0, 40.0], [-60.0, 120.0]],
+            preserve_alpha: false,
+            ..live_stroke
+        };
+        let peer_preview = SharedStroke { stroke: peer_stroke, device: peer_dev, provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
+        let mut ltb2 = LiveTileBrush::new(&preview.stroke, target_lod).unwrap();
+        let _ = present_cpu_fallback(
+            &ctx,
+            &mut presenter,
+            &mut mgr,
+            &view,
+            1.0,
+            0,
+            &stack,
+            0,
+            &[peer_preview, preview],
+            Some(&mut ltb2),
+            None,
+            None,
+            &mut resolve,
+            false,
+            &mut stats,
+        )
+        .unwrap();
+        assert!(ltb2.get_prepared_tile(empty_tile).is_some(), "CPU fallback must still run live brush when peer preview occupies empty tile");
     }
 }

@@ -189,6 +189,12 @@ pub fn backend_to_remember(plan: &Plan) -> Option<GpuBackend> {
     (plan.remember && plan.backend != GpuBackend::Cpu).then_some(plan.backend)
 }
 
+/// Whether a software window adapter represents an unexpected missing-hardware fallback
+/// rather than an intentional CPU rendering preference or `--safe-gpu` launch.
+pub fn unexpected_software_window(software_window: bool, mode: RenderingMode, safe_gpu: bool, plan_backend: GpuBackend) -> bool {
+    software_window && mode != RenderingMode::Cpu && !safe_gpu && plan_backend != GpuBackend::Cpu
+}
+
 /// Instance backends for `plan` (`None`: egui's default, which honours `WGPU_BACKEND`).
 pub fn backends(plan: &Plan, os: Os) -> Option<wgpu::Backends> {
     if plan.env.is_some() {

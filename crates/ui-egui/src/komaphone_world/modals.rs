@@ -274,9 +274,21 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tok
 struct CardSnapshot {
     canvas: scene::CanvasId,
     name: String,
+    left_meta: String,
+    status_token: String,
     sub_status: String,
     is_active: bool,
     currently_open: bool,
+}
+
+fn format_card_metadata(owner_label: &str, item_revision: u64, active_match: Option<(u64, usize)>) -> (String, String, String) {
+    match active_match {
+        Some((_, pending)) if pending > 0 => (owner_label.to_owned(), format!("{pending} pending"), format!("{owner_label} · {pending} waiting to sync")),
+        Some((active_rev, _)) if item_revision > active_rev => {
+            (owner_label.to_owned(), format!("rev {active_rev}->{item_revision}"), format!("{owner_label} · syncing ({active_rev} -> {item_revision})..."))
+        }
+        _ => (format!("{owner_label} · synced"), format!("rev {item_revision}"), format!("{owner_label} · synced (rev {item_revision})")),
+    }
 }
 
 fn canvas_card_grid(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens, close_modal: &mut bool) {
@@ -358,14 +370,10 @@ fn snapshot_cards(app: &PhotocraftApp, start: usize, end: usize) -> Vec<CardSnap
     for item in slice {
         let owner_label = if my_profile == Some(item.owner) { "Owner: You".to_owned() } else { format!("Owner: {}", panels::display_name(app, item.owner)) };
         let active_match = active_info.filter(|(c, _, _)| *c == item.canvas);
-        let sub_status = match active_match {
-            Some((_, _, pending)) if pending > 0 => format!("{owner_label} · {pending} waiting to sync"),
-            Some((_, active_rev, _)) if item.revision > active_rev => format!("{owner_label} · syncing ({active_rev} -> {})...", item.revision),
-            _ => format!("{owner_label} · synced (rev {})", item.revision),
-        };
+        let (left_meta, status_token, sub_status) = format_card_metadata(&owner_label, item.revision, active_match.map(|(_, rev, pending)| (rev, pending)));
         let currently_open = active_match.is_some();
         let is_active = currently_open || app.ui.world.selected == Some(item.canvas);
-        out.push(CardSnapshot { canvas: item.canvas, name: item.name.clone(), sub_status, is_active, currently_open });
+        out.push(CardSnapshot { canvas: item.canvas, name: item.name.clone(), left_meta, status_token, sub_status, is_active, currently_open });
     }
     out
 }
@@ -411,7 +419,22 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, card_rect: Rect,
     footer_ui.spacing_mut().item_spacing.y = 2.0;
     let (title_color, meta_color) = if snap.is_active { tokens.accent_soft_text_pair(tokens.card) } else { (tokens.text, tokens.text_dim) };
     footer_ui.add(egui::Label::new(RichText::new(&snap.name).font(crate::theme::semibold(12.0)).color(title_color)).truncate().selectable(false));
-    footer_ui.add(egui::Label::new(RichText::new(&snap.sub_status).size(10.5).color(meta_color)).truncate().selectable(false));
+    let meta_font = egui::FontId::proportional(10.5);
+    let token_galley = footer_ui.painter().layout_no_wrap(snap.status_token.clone(), meta_font.clone(), meta_color);
+    let token_w = token_galley.size().x;
+    let row_w = footer_ui.available_width().max(1.0);
+    let row_h = token_galley.size().y.max(13.0);
+    let (meta_rect, _) = footer_ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+    let gap = 6.0;
+    let owner_max_w = (meta_rect.width() - token_w - gap).max(0.0);
+    if owner_max_w >= 12.0 {
+        let owner_galley = crate::tab_strip::elided(&footer_ui, &snap.left_meta, meta_font, meta_color, owner_max_w);
+        let owner_pos = pos2(meta_rect.left(), meta_rect.center().y - owner_galley.size().y * 0.5);
+        footer_ui.painter().galley(owner_pos, owner_galley, meta_color);
+    }
+    let token_x = (meta_rect.right() - token_w).max(meta_rect.left());
+    let token_pos = pos2(token_x, meta_rect.center().y - token_galley.size().y * 0.5);
+    footer_ui.painter().galley(token_pos, token_galley, meta_color);
 
     card_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, idle, snap.is_active, &snap.name));
     let card_resp = card_resp.on_hover_text(format!("{}\n{}", snap.name, snap.sub_status));
@@ -728,5 +751,69 @@ mod tests {
         .textures_delta
         .clear();
         assert!(!app.ui.world.share_modal_open);
+    }
+
+    #[test]
+    fn ew23_14_card_footer_right_aligns_non_truncated_revision_token() {
+        assert_eq!(grid_columns(724.0), 4, "4-column layout width must stay unchanged");
+        let (left_a, tok_a, tip_a) = super::format_card_metadata("Owner: VeryLongCollaboratorName", 15264, None);
+        assert_eq!(left_a, "Owner: VeryLongCollaboratorName · synced");
+        assert_eq!(tok_a, "rev 15264");
+        assert_eq!(tip_a, "Owner: VeryLongCollaboratorName · synced (rev 15264)");
+        let (left_b, tok_b, tip_b) = super::format_card_metadata("Owner: You", 11681, None);
+        assert_eq!(left_b, "Owner: You · synced");
+        assert_eq!(tok_b, "rev 11681");
+        assert_eq!(tip_b, "Owner: You · synced (rev 11681)");
+
+        let (owner, account) = test_account();
+        let mut c1 = summary("c", owner, "Big Mural Alpha");
+        c1.revision = 15264;
+        let mut c2 = summary("d", owner, "Sketchbook Beta");
+        c2.revision = 11681;
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.account = Some(account);
+        app.session.worlds.items = vec![c1.clone(), c2.clone()];
+        app.ui.world.open = true;
+        app.ui.world.canvas_gallery_open = true;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        let mut last_out = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+            last_out = Some(out);
+        }
+        let out = last_out.expect("modal rendered");
+
+        // Verify both 5-digit revision tokens render verbatim and unclipped inside the 154 px card footers.
+        let mut found_15264 = false;
+        let mut found_11681 = false;
+        fn scan(clip: Rect, shape: &egui::Shape, f1: &mut bool, f2: &mut bool) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text();
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    if txt == "rev 15264" && r.left() >= clip.left() - 1.0 && r.right() <= clip.right() + 1.0 {
+                        *f1 = true;
+                    }
+                    if txt == "rev 11681" && r.left() >= clip.left() - 1.0 && r.right() <= clip.right() + 1.0 {
+                        *f2 = true;
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| scan(clip, s, f1, f2)),
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            scan(cs.clip_rect, &cs.shape, &mut found_15264, &mut found_11681);
+        }
+        assert!(found_15264, "card footer must render 'rev 15264' unclipped inside ~154 px footer");
+        assert!(found_11681, "card footer must render 'rev 11681' unclipped inside ~154 px footer");
+
+        // Thumbnail dimensions and 4-column card layout remain unchanged.
+        let t1 = crate::komaphone_workspace::control_rect(&ctx, &format!("world.thumbnail.{}", c1.canvas.as_str())).unwrap();
+        assert!((144.0..=160.0).contains(&t1.width()) && (90.0..=100.0).contains(&t1.height()));
     }
 }

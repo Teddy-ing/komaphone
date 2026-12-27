@@ -180,6 +180,8 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     if let Some(act) = action {
         let now = ui.input(|i| i.time);
         apply_action(app, ui.ctx(), canvas, &layer_order, now, act, can_dispatch);
+        ui.ctx().request_discard("world layers panel action");
+        ui.ctx().request_repaint();
     }
 }
 
@@ -759,6 +761,8 @@ fn below_stack_notices(
                 run(app, "komaphone.world.setLayerHidden", json!({ "layer": layer_idx, "hidden": false }));
             }
         }
+        ui.ctx().request_discard("world layers show all");
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1055,5 +1059,63 @@ mod tests {
             }
         }
         assert!(found_tip, "disabled Alpha Lock chip must show 'Included while full layer lock is active' tooltip; saw: {last_texts:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ew23_13_show_all_synchronizes_panel_footer_and_hidden_mask_on_presented_frame() {
+        let (mut app, ctx, _cid, _tmp) = make_sqlite_layers_app();
+        // Hide all 8 layers.
+        app.session.worlds.active.as_mut().unwrap().viewer.hidden_layers = 0xFF;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 500.0));
+
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                visit(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let run_panel = |app: &mut PhotocraftApp, time: f64, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(app, ui, true);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Initial render shows "8 hidden (Show all)" footer badge.
+        let out0 = run_panel(&mut app, 0.0, vec![]);
+        let texts0 = collect_texts(&out0.shapes);
+        assert!(texts0.iter().any(|t| t.contains("8 hidden")), "expected '8 hidden' footer before click: {texts0:?}");
+        let badge_rect = crate::komaphone_workspace::control_rect(&ctx, "world.hiddenLayersBadge").expect("world.hiddenLayersBadge");
+
+        // Click "Show all": because `request_discard` re-runs the frame immediately, BOTH the
+        // `hidden_layers` mask AND the presented panel shapes on THIS VERY FRAME must be synchronized!
+        let out_clicked = run_panel(
+            &mut app,
+            0.1,
+            vec![
+                egui::Event::PointerMoved(badge_rect.center()),
+                egui::Event::PointerButton { pos: badge_rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: badge_rect.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.hidden_layers, 0, "hidden_layers mask must be 0 after Show all");
+        let texts_clicked = collect_texts(&out_clicked.shapes);
+        assert!(
+            !texts_clicked.iter().any(|t| t.contains("hidden")),
+            "presented frame after Show all must immediately drop stale hidden-count footer (zero 1-frame desync): {texts_clicked:?}"
+        );
     }
 }

@@ -23,7 +23,8 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
     let pressed = events
         .iter()
         .any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary | egui::PointerButton::Middle, pressed: true, .. }));
-    if app.ui.canvas.gesture.is_none() && response.hovered() && !pressed {
+    let popup_open = egui::Popup::is_any_open(ui.ctx()) || app.ui.canvas.popup_open_at_frame_start;
+    if app.ui.canvas.gesture.is_none() && app.ui.canvas.dismiss_pointer.is_none() && !popup_open && response.hovered() && !pressed {
         wheel(app, ui, rect, viewport);
     }
     let same_canvas = app.ui.canvas.gesture.as_ref().is_none_or(|gesture| match gesture {
@@ -41,11 +42,25 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
     // append_draft still bounds the saved samples and local coordinate extent.
     let mut pending_camera: Option<Camera> = None;
     for event in events {
+        if let egui::Event::PointerButton { pos, button, pressed: true, .. } = event
+            && matches!(button, egui::PointerButton::Primary | egui::PointerButton::Middle | egui::PointerButton::Secondary)
+            && response.enabled()
+            && rect.intersect(ui.clip_rect()).contains(pos)
+            && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+            && (egui::Popup::is_any_open(ui.ctx()) || app.ui.canvas.popup_open_at_frame_start)
+        {
+            egui::Popup::close_all(ui.ctx());
+            app.ui.canvas.popup_open_at_frame_start = false;
+            app.ui.canvas.dismiss_pointer = Some(button);
+            ui.ctx().request_repaint();
+            continue;
+        }
         match event {
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => space = pressed,
             egui::Event::PointerButton { pos, button, pressed: true, .. }
                 if matches!(button, egui::PointerButton::Primary | egui::PointerButton::Middle)
                     && app.ui.canvas.gesture.is_none()
+                    && app.ui.canvas.dismiss_pointer.is_none()
                     && app.ui.canvas.unsaved_stroke.is_none()
                     && response.enabled()
                     && rect.intersect(ui.clip_rect()).contains(pos)
@@ -68,6 +83,10 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
             }
             egui::Event::PointerMoved(pos) => move_pointer(app, rect, pos, &mut pending_camera),
             egui::Event::PointerButton { pos, button, pressed: false, .. } => {
+                if app.ui.canvas.dismiss_pointer == Some(button) {
+                    app.ui.canvas.dismiss_pointer = None;
+                    continue;
+                }
                 let ends_gesture = match &app.ui.canvas.gesture {
                     Some(Gesture::Draw(_)) => button == egui::PointerButton::Primary,
                     Some(Gesture::Pan { button: held, .. }) => button == *held,
@@ -81,7 +100,10 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
             }
             // Do not connect a later re-entry to an interrupted stroke. Save the
             // valid prefix; a refused save keeps the usual recoverable draft.
-            egui::Event::PointerGone | egui::Event::WindowFocused(false) => finish_pointer(app),
+            egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                app.ui.canvas.dismiss_pointer = None;
+                finish_pointer(app);
+            }
             _ => {}
         }
     }

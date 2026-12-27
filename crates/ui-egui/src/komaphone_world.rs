@@ -333,6 +333,10 @@ pub struct WorldUi {
     pub(crate) last_stroke_end: Option<(CanvasId, u8, scene::Point, f32)>,
     #[serde(skip)]
     pub(crate) last_presence: Option<Box<LastPresenceState>>,
+    #[serde(skip)]
+    pub(super) dismiss_pointer: Option<egui::PointerButton>,
+    #[serde(skip)]
+    pub(super) popup_open_at_frame_start: bool,
 }
 
 /// Last dispatched transient presence snapshot for idle delta-gating (`IRFP-03`).
@@ -468,6 +472,8 @@ impl Default for WorldUi {
             pending_layer_order: None,
             last_stroke_end: None,
             last_presence: None,
+            dismiss_pointer: None,
+            popup_open_at_frame_start: false,
         }
     }
 }
@@ -911,6 +917,8 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.world.line_draft = None;
     app.ui.world.shape_draft = None;
     app.ui.world.last_stroke_end = None;
+    app.ui.world.dismiss_pointer = None;
+    app.ui.world.popup_open_at_frame_start = false;
     forget_controls(ctx);
     crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
 }
@@ -921,6 +929,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     app.ui.komaphone.studio_mode = true;
     sync(app, ui);
+    app.ui.world.popup_open_at_frame_start = egui::Popup::is_any_open(ui.ctx());
     let tokens = Tokens::get(ui.ctx());
     hud::top_bar(app, ui);
     let has_canvas = app.session.worlds.connected() && app.session.worlds.active.is_some();
@@ -1758,7 +1767,7 @@ fn paint_shift_chain_preview(app: &PhotocraftApp, ui: &egui::Ui, rect: Rect, res
 }
 
 pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    if ctx.egui_wants_keyboard_input() {
+    if ctx.egui_wants_keyboard_input() || crate::widgets::dropdown_list_open(ctx) || egui::Popup::is_any_open(ctx) {
         return;
     }
     if (app.ui.world.line_draft.is_some() || app.ui.world.shape_draft.is_some())
@@ -2347,5 +2356,152 @@ mod tests {
         ] {
             assert!(crate::komaphone_workspace::control_rect(&ctx, id).is_none(), "stale rect {id} remained after leaving Shared Canvas");
         }
+    }
+
+    #[test]
+    fn ew23_07_outside_canvas_press_dismisses_popup_without_drawing_and_blocks_wheel_and_shortcuts() {
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let canvas = scene::CanvasId::new(&"2".repeat(32)).unwrap();
+        let world = std::sync::Arc::new(scene::shared::WorldState::new(canvas, owner, "EW23-07".into()).unwrap());
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.world.open = true;
+        app.ui.world.tool = WorldTool::Brush;
+        app.session.worlds.account = Some(test_account("1"));
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                owner,
+                name: world.name.clone(),
+                initial_name: world.name.clone(),
+                revision: 1,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: std::sync::Arc::clone(&world),
+            display: world,
+            pending: 0,
+            viewer: photocraft_engine::worlds::Viewer {
+                camera: scene::coordinates::home(canvas),
+                bookmarks: vec![],
+                review: None,
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+            notice: None,
+        });
+
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+        let run_frame = |app: &mut PhotocraftApp, time: f64, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(time), events, ..Default::default() }, |ui| {
+                show(app, ui);
+                shortcuts(app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // 1. Settle layout and open the Brush Blend Mode dropdown.
+        run_frame(&mut app, 0.0, vec![]);
+        run_frame(&mut app, 0.05, vec![]);
+        let mode_rect = crate::komaphone_workspace::control_rect(&ctx, "world.brush.mode").expect("world.brush.mode");
+        let draw_rect = crate::komaphone_workspace::control_rect(&ctx, "world.drawing").expect("world.drawing");
+        run_frame(
+            &mut app,
+            0.10,
+            vec![
+                egui::Event::PointerMoved(mode_rect.center()),
+                egui::Event::PointerButton { pos: mode_rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: mode_rect.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        let out_open = run_frame(&mut app, 0.15, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "Brush Blend Mode dropdown popup must be open");
+
+        // 2. Wheel zoom over the canvas and shortcuts (Ctrl+Z / E) MUST NOT fire while popup is open.
+        let zoom_before = app.session.worlds.active.as_ref().unwrap().viewer.camera.zoom;
+        let canvas_pt = draw_rect.center();
+        run_frame(
+            &mut app,
+            0.20,
+            vec![
+                egui::Event::PointerMoved(canvas_pt),
+                egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 3.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+                egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL },
+                egui::Event::Key { key: egui::Key::E, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.camera.zoom, zoom_before, "wheel zoom must not fire while popup is open");
+        assert_eq!(app.ui.world.tool, WorldTool::Brush, "tool shortcut E must not fire while popup is open");
+        assert!(egui::Popup::is_any_open(&ctx), "popup must remain open after blocked wheel/shortcuts");
+
+        // 3. Pressing and dragging (> 6 px, 40 px) on the canvas outside the popup closes the popup
+        //    and MUST NOT start a brush stroke!
+        let drag_end = canvas_pt + egui::vec2(40.0, 20.0);
+        run_frame(
+            &mut app,
+            0.25,
+            vec![
+                egui::Event::PointerMoved(canvas_pt),
+                egui::Event::PointerButton { pos: canvas_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert!(!egui::Popup::is_any_open(&ctx), "outside canvas press must immediately close open popup");
+        assert!(app.ui.world.draft.is_none(), "dismissing press must NOT start a brush draft");
+        run_frame(&mut app, 0.28, vec![egui::Event::PointerMoved(drag_end)]);
+        assert!(app.ui.world.draft.is_none(), "dragging >6 px after dismissing press must NOT start a brush draft");
+        run_frame(
+            &mut app,
+            0.30,
+            vec![
+                egui::Event::PointerMoved(drag_end),
+                egui::Event::PointerButton { pos: drag_end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert!(app.ui.world.draft.is_none(), "releasing dismissing drag must NOT commit a brush stroke");
+        assert!(app.ui.world.dismiss_pointer.is_none(), "dismiss_pointer latch must clear on release");
+
+        // 4. Re-open dropdown and click an option ("Multiply") INSIDE the foreground popup list: selects normally!
+        run_frame(
+            &mut app,
+            0.35,
+            vec![
+                egui::Event::PointerMoved(mode_rect.center()),
+                egui::Event::PointerButton { pos: mode_rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: mode_rect.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        let out_reopen = run_frame(&mut app, 0.40, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let find_label_center = |out: &egui::FullOutput, label: &str| -> Option<egui::Pos2> {
+            fn walk(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(Rect::from_min_size(t.pos, t.galley.size()).center()),
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, label)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|cs| walk(&cs.shape, label))
+        };
+        let multiply_pos = find_label_center(&out_reopen, "Multiply").or_else(|| find_label_center(&out_open, "Multiply")).expect("Multiply option in popup");
+        run_frame(
+            &mut app,
+            0.45,
+            vec![
+                egui::Event::PointerMoved(multiply_pos),
+                egui::Event::PointerButton { pos: multiply_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: multiply_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert_eq!(app.session.tools.brush.mode, photocraft_color::BlendMode::Multiply, "clicking inside foreground popup must still select Multiply");
     }
 }

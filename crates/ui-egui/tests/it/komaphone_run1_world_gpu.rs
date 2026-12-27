@@ -416,10 +416,11 @@ fn safe_gpu_cpu_fallback_8layer_16blend_alphalock_and_live_preview_parity() {
     settle_world(&mut harness);
 
     // Confirm Safe-GPU path (`gpu_active() == false` and `gpu_pages == 0`, using CpuTilePresenter).
+    // After `settle_world` (which runs 2 idle frames post-settlement), `EW23-06` reuses the settled CPU frame (`layer_passes == 0`).
     assert!(!harness.state().gpu_active(), "Safe-GPU test must run with gpu_render_state = None");
     let snap = control::inspect(harness.state(), &harness.ctx);
     assert_eq!(snap["worldRender"]["stats"]["gpu_pages"].as_u64(), Some(0), "Safe-GPU must allocate 0 GPU atlas pages");
-    assert!(snap["worldRender"]["stats"]["layer_passes"].as_u64().unwrap_or(0) >= 8, "Safe-GPU must composite all 8 populated layers");
+    assert_eq!(snap["worldRender"]["stats"]["layer_passes"].as_u64(), Some(0), "Safe-GPU settled idle frame must hit 0-pass fast path");
 
     // Verify full 8-layer blended stack matches WorldRenderer CPU oracle within <= 2 LSB (p99 <= 1).
     assert_canvas_matches_world_renderer(&mut harness, &world_ref, 0, "Safe-GPU 8-layer baseline");
@@ -458,6 +459,11 @@ fn safe_gpu_cpu_fallback_8layer_16blend_alphalock_and_live_preview_parity() {
         let active = harness.state_mut().session.worlds.active.as_mut().unwrap();
         active.canonical = Arc::clone(&arc);
         active.display = arc;
+        if mode == LayerBlendMode::Darken {
+            harness.step();
+            let active_snap = control::inspect(harness.state(), &harness.ctx);
+            assert!(active_snap["worldRender"]["stats"]["layer_passes"].as_u64().unwrap_or(0) >= 8, "Safe-GPU must composite all 8 populated layers on change");
+        }
         settle_world(&mut harness);
         assert_canvas_matches_world_renderer(&mut harness, &updated, 0, &format!("Safe-GPU mode {mode:?}"));
     }

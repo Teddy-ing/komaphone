@@ -54,6 +54,10 @@ pub struct CanvasUi {
     pub(super) gesture: Option<Gesture>,
     #[serde(skip)]
     pub(super) unsaved_stroke: Option<DraftStroke>,
+    #[serde(skip)]
+    pub(super) dismiss_pointer: Option<egui::PointerButton>,
+    #[serde(skip)]
+    pub(super) popup_open_at_frame_start: bool,
 }
 
 impl Default for CanvasUi {
@@ -80,6 +84,8 @@ impl Default for CanvasUi {
             locked_width: None,
             gesture: None,
             unsaved_stroke: None,
+            dismiss_pointer: None,
+            popup_open_at_frame_start: false,
         }
     }
 }
@@ -204,6 +210,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ui.disable();
     }
     sync_active(app);
+    app.ui.canvas.popup_open_at_frame_start = egui::Popup::is_any_open(ui.ctx());
     let tokens = Tokens::get(ui.ctx());
     let (caption_left, caption_right) = crate::titlebar::reserved(app, ui.ctx());
     egui::Panel::top("komaphone-canvas-heading")
@@ -485,7 +492,8 @@ pub fn shortcuts(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.ui.canvas.close_prompt {
         return;
     }
-    if !app.ui.canvas.open || ctx.text_edit_focused() || !app.ui.dialogs.is_empty() {
+    if !app.ui.canvas.open || ctx.text_edit_focused() || !app.ui.dialogs.is_empty() || crate::widgets::dropdown_list_open(ctx) || egui::Popup::is_any_open(ctx)
+    {
         return;
     }
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {

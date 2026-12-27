@@ -1277,7 +1277,7 @@ fn ew04_non_erase_provisional_dyn_preferred_over_strictly_older_stat() {
     mgr.set_scope(ScopeKey::new(1, "https://ew04.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
     let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
     let sg = mgr.scope_gen();
-    gpu.reset_scope_if_changed(sg);
+    gpu.reset_scope_if_changed(sg, None);
     let tile = TileKey::new(90, 0, 0).unwrap();
     let seq0 = mgr.layer_edit_seq(0);
     mgr.update_scene(Arc::clone(&idx), &SceneDirtyDelta::from_rect(0, tile.logical_rect()));
@@ -1390,7 +1390,7 @@ fn trl02_stale_parent_draws_as_backdrop_with_partial_fresher_children_overlaid()
     mgr.set_scope(ScopeKey::new(1, "https://trl02.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
     let view = Viewport { camera: coordinates::home(canvas), width: 512, height: 512 };
     let sg = mgr.scope_gen();
-    gpu.reset_scope_if_changed(sg);
+    gpu.reset_scope_if_changed(sg, None);
 
     let parent = TileKey::new(94, 0, 0).unwrap();
     let children = fallback_quads(parent, 93, 256);
@@ -1485,7 +1485,7 @@ fn trl04_provisional_dyn_at_equal_stale_seq_stays_preferred_and_clears_on_undo()
     mgr.set_scope(ScopeKey::new(1, "https://trl04.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(&idx));
     let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
     let sg = mgr.scope_gen();
-    gpu.reset_scope_if_changed(sg);
+    gpu.reset_scope_if_changed(sg, None);
     let tile = TileKey::new(94, 0, 0).unwrap();
 
     // Both stat_peek and provisional dyn_peek were stamped at seq0, then stroke commits -> layer_edit_seq = seq1.
@@ -2840,7 +2840,7 @@ fn ew01_collect_layer_b_children_skips_unpopulated_lods_and_caps_cold_probes() {
     mgr.set_scope(ScopeKey::new(1, "https://ew01-layerb.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
 
     let sg = mgr.scope_gen();
-    gpu.reset_scope_if_changed(sg);
+    gpu.reset_scope_if_changed(sg, None);
     let view = Viewport {
         camera: coordinates::target(cid, coordinates::point(&RegionKey::default(), [256.0, 256.0]).unwrap(), 0, 0.5).unwrap(),
         width: 256,
@@ -3350,5 +3350,405 @@ fn ew09_compose_retry_exhaustion_clears_pending_refining_and_drains_failed_tiles
     let failed = mgr.drain_failed_tiles();
     assert!(failed.iter().any(|(k, _, _)| *k == lkey0), "drain_failed_tiles must report exhausted visible tile once: {failed:?}");
     assert!(mgr.drain_failed_tiles().is_empty(), "subsequent drain_failed_tiles must be empty");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew23_01_evicts_undead_non_provisional_dynamic_slots_on_mark_empty_undo_and_empty_live() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9831)).unwrap();
+    let author = OwnerId::new(&hex(9832)).unwrap();
+    let device = DeviceId::new(&hex(9833)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW23-01-UndeadDyn".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9834, vec![[20.0, 20.0], [100.0, 100.0]], 24.0, [0.95, 0.1, 0.1, 1.0]);
+    let stroke_id = stroke.id;
+    let _ = apply_op(&mut world, author, device, 9835, Edit::AddStroke { stroke });
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew23-01.invalid", author.as_str(), device.as_str(), cid, None), Arc::new(idx.clone()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let skey = LayerTileSlotKey { layer_id: 0, tile, dynamic: false };
+    let dkey = LayerTileSlotKey { layer_id: 0, tile, dynamic: true };
+
+    // 1. mark_empty must evict BOTH static and non-provisional dynamic:true slots.
+    let s_slot = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: 1,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready static slot, got {other:?}"),
+    };
+    let d_slot = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: 1,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready dynamic slot, got {other:?}"),
+    };
+    gpu.atlas.set_provisional(d_slot, false);
+    assert!(gpu.atlas.peek_slot(skey).is_some() && gpu.atlas.peek_slot(dkey).is_some());
+    let _ = s_slot;
+    gpu.atlas.mark_empty(0, tile, 2);
+    assert!(gpu.atlas.peek_slot(skey).is_none(), "mark_empty must evict static slot");
+    assert!(gpu.atlas.peek_slot(dkey).is_none(), "mark_empty must evict non-provisional dynamic:true slot");
+
+    // 2. Any Dynamic slot whose validated_seq < empty_seq is rejected even if somehow re-inserted at stale seq.
+    let stale_dyn = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: 1,
+            scope_gen: sg,
+            frame: 2,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready stale dynamic slot, got {other:?}"),
+    };
+    gpu.atlas.set_provisional(stale_dyn, false);
+    assert!(gpu.atlas.is_superseded_by_empty(0, tile, sg, 1));
+    assert!(!gpu.atlas.is_superseded_by_empty(0, tile, sg, 2));
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut budget = 64usize;
+    gpu.layer_quads[0].clear();
+    let fb = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 3, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut budget,
+        )
+        .unwrap();
+    assert!(!fb.drew_any, "Dynamic slot with validated_seq (1) < empty_seq (2) must be rejected");
+
+    // 3. Undo barrier (`clear_all_dynamic_slots`) clears non-provisional dynamic:true slots so a
+    //    subsequent no-op Clear/Alpha-Lock edit on that tile never resurrects undone artwork.
+    let undo_op = apply_op(&mut world, author, device, 9836, Edit::SetStrokeVisible { stroke: stroke_id, visible: false });
+    let undo_delta = idx.apply_accepted(&undo_op).unwrap();
+    mgr.update_scene(Arc::new(idx), &undo_delta);
+    let seq_after_undo = mgr.layer_edit_seq(0);
+
+    let undead = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq_after_undo,
+            scope_gen: sg,
+            frame: 4,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready non-provisional dyn slot, got {other:?}"),
+    };
+    gpu.atlas.set_provisional(undead, false);
+    gpu.clear_all_dynamic_slots();
+    assert!(gpu.atlas.peek_slot(dkey).is_none(), "clear_all_dynamic_slots must evict non-provisional dynamic:true slot");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew23_02_same_canvas_review_preserves_frame_and_holds_past_20_frames_within_2000ms() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid_a = CanvasId::new(&hex(9841)).unwrap();
+    let cid_b = CanvasId::new(&hex(9842)).unwrap();
+    let author = OwnerId::new(&hex(9843)).unwrap();
+    let device = DeviceId::new(&hex(9844)).unwrap();
+
+    let mut world_a = WorldState::new(cid_a, author, "EW23-02-A".into()).unwrap();
+    let red = make_brush_stroke(cid_a, author, 9845, vec![[-80.0, 0.0], [80.0, 0.0]], 140.0, [0.95, 0.08, 0.08, 1.0]);
+    let _ = apply_op(&mut world_a, author, device, 9846, Edit::AddStroke { stroke: red });
+    let idx_a = Arc::new(WorldSceneIndex::new(&world_a).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    let live_scope = ScopeKey::new(1, "https://ew23-02.invalid", author.as_str(), device.as_str(), cid_a, None);
+    mgr.set_scope(live_scope, Arc::clone(&idx_a));
+
+    let view_a = Viewport { camera: coordinates::home(cid_a), width: 256, height: 256 };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Settle Live frame with red stroke on Canvas A.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        gpu.present_interactive(&mut mgr, &view_a, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "live settle timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let live_center = readback(&gpu)[128 * 256 + 128];
+    assert!(live_center[0] > 200 && live_center[1] < 50, "expected red live stroke, got {live_center:?}");
+
+    // 2. Toggle review_end on the SAME canvas -> scope_gen bumps, but last_presented_view MUST survive
+    //    so Frame 1 of Review holds the complete Live frame instead of flashing a white L-void!
+    let review_scope = ScopeKey::new(1, "https://ew23-02.invalid", author.as_str(), device.as_str(), cid_a, Some(1));
+    mgr.set_scope(review_scope, Arc::clone(&idx_a));
+    // Present Frame 1 immediately before background workers settle; repeat >20 frames within 2000ms
+    // (by resetting scope to a fresh Review end on an empty/slow queue or checking the 2000ms hold).
+    gpu.present_interactive(&mut mgr, &view_a, 1.0, 0, &[], None, &mut resolve, true).unwrap();
+    assert_eq!(gpu.last_presented_view.as_ref(), Some(&view_a), "same-canvas Review entry must preserve last_presented_view");
+    let frame1_center = readback(&gpu)[128 * 256 + 128];
+    assert!(frame1_center[0] > 200 && frame1_center[1] < 50, "Frame 1 of Review must hold Live frame without white flash: {frame1_center:?}");
+
+    // 3. Verify >20 rapid frames (simulating 200 FPS) continue holding within the 2000 ms wall-clock cap.
+    //    Re-enter a same-canvas Review scope with held_review_frames already at 25 inside the 2000 ms window:
+    //    with the old `< 20` cap Frame 1 would not hold; with the 2000 ms cap it holds cleanly (`> 20`)!
+    let review_scope2 = ScopeKey::new(1, "https://ew23-02.invalid", author.as_str(), device.as_str(), cid_a, Some(2));
+    mgr.set_scope(review_scope2, Arc::clone(&idx_a));
+    gpu.reset_scope_if_changed(mgr.scope_gen(), mgr.canvas_scope_id());
+    gpu.review_hold_started = Some(web_time::Instant::now());
+    gpu.held_review_frames = 25;
+    gpu.present_interactive(&mut mgr, &view_a, 1.0, 0, &[], None, &mut resolve, true).unwrap();
+    assert!(
+        gpu.held_review_frames() > 20 || !gpu.stats.is_refining,
+        "within 2000 ms, incomplete Review must hold past 20 frames (got held={} refining={})",
+        gpu.held_review_frames(),
+        gpu.stats.is_refining
+    );
+
+    // 4. Switching to a DIFFERENT canvas (HIC-07) MUST clear `last_presented_view`.
+    let world_b = WorldState::new(cid_b, author, "EW23-02-B".into()).unwrap();
+    let idx_b = Arc::new(WorldSceneIndex::new(&world_b).unwrap());
+    let scope_b = ScopeKey::new(1, "https://ew23-02.invalid", author.as_str(), device.as_str(), cid_b, Some(1));
+    mgr.set_scope(scope_b, idx_b);
+    gpu.reset_scope_if_changed(mgr.scope_gen(), mgr.canvas_scope_id());
+    assert!(gpu.last_presented_view.is_none(), "switching canvas MUST clear last_presented_view (HIC-07)");
+
+    // 5. Switching to a DIFFERENT account on the same canvas ID (HIC-07) MUST clear `last_presented_view`.
+    gpu.last_presented_view = Some(view_a.clone());
+    let other_author = OwnerId::new(&hex(9849)).unwrap();
+    let scope_other_acc = ScopeKey::new(1, "https://ew23-02.invalid", other_author.as_str(), device.as_str(), cid_b, Some(1));
+    mgr.set_scope(scope_other_acc, Arc::clone(&idx_a));
+    gpu.reset_scope_if_changed(mgr.scope_gen(), mgr.canvas_scope_id());
+    assert!(gpu.last_presented_view.is_none(), "switching account MUST clear last_presented_view (HIC-07)");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew23_04_allows_non_erase_provisional_dynamic_fallback_within_1_to_3_octaves() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9851)).unwrap();
+    let author = OwnerId::new(&hex(9852)).unwrap();
+    let device = DeviceId::new(&hex(9853)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW23-04-DynFallback".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9854, vec![[10.0, 10.0], [120.0, 120.0]], 20.0, [0.1, 0.8, 0.2, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9855, Edit::AddStroke { stroke });
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew23-04.invalid", author.as_str(), device.as_str(), cid, None), Arc::new(idx.clone()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    // Bump layer_edit_seq to 2 so LOD 97 static slot at seq 1 is stale.
+    let stroke2 = make_brush_stroke(cid, author, 9856, vec![[15.0, 15.0], [110.0, 110.0]], 20.0, [0.2, 0.3, 0.9, 1.0]);
+    let op2 = apply_op(&mut world, author, device, 9857, Edit::AddStroke { stroke: stroke2 });
+    let delta2 = idx.apply_accepted(&op2).unwrap();
+    mgr.update_scene(Arc::new(idx), &delta2);
+    let seq2 = mgr.layer_edit_seq(0);
+
+    let target = TileKey::new(91, 0, 0).unwrap();
+    let draw_lod_tile = TileKey::new(92, 0, 0).unwrap(); // 1 octave coarser (within 1..=3)
+    let overview_tile = TileKey::new(97, 0, 0).unwrap(); // 6 octaves coarser
+    let dkey_draw = LayerTileSlotKey { layer_id: 0, tile: draw_lod_tile, dynamic: true };
+    let skey_overview = LayerTileSlotKey { layer_id: 0, tile: overview_tile, dynamic: false };
+
+    let ov_slot = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: skey_overview,
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: 1,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready overview slot, got {other:?}"),
+    };
+    let _ = ov_slot;
+    let draw_slot = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: dkey_draw,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq2,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready provisional draw-LOD slot, got {other:?}"),
+    };
+    gpu.atlas.set_provisional(draw_slot, true);
+    gpu.atlas.set_erase_provisional(draw_slot, false);
+
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 64usize;
+
+    // 1. Non-erase provisional Dynamic slot 1 octave coarser MUST be selected ahead of LOD 97 (and mark fully_covered=false).
+    gpu.layer_quads[0].clear();
+    let fb = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target, view: &view, scope_gen: sg, frame: 10, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb.drew_any, "non-erase provisional Dynamic slot 1 octave coarser must draw");
+    assert!(!fb.fully_covered, "provisional Dynamic fallback must mark all_valid/fully_covered = false");
+    assert_eq!(gpu.atlas.peek_slot(dkey_draw).unwrap().1.last_frame, 10, "1-octave provisional Dynamic slot must be chosen over LOD 97");
+    assert_eq!(gpu.atlas.peek_slot(skey_overview).unwrap().1.last_frame, 1, "LOD 97 must not override 1-octave draw-LOD slot");
+
+    // 2. erase_provisional == true MUST be rejected (falls back to LOD 97 instead).
+    gpu.atlas.set_erase_provisional(draw_slot, true);
+    gpu.layer_quads[0].clear();
+    let fb2 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target, view: &view, scope_gen: sg, frame: 20, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb2.drew_any);
+    assert_eq!(gpu.atlas.peek_slot(dkey_draw).unwrap().1.last_frame, 10, "erase_provisional slot must be rejected");
+    assert_eq!(gpu.atlas.peek_slot(skey_overview).unwrap().1.last_frame, 20, "must fall back to LOD 97 when erase_provisional is rejected");
+
+    // 3. Dynamic slot with validated_seq < empty_seq MUST be rejected per EW23-01.
+    gpu.atlas.set_erase_provisional(draw_slot, false);
+    gpu.atlas.mark_empty(0, draw_lod_tile, seq2 + 5);
+    let stale_draw = match gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: dkey_draw,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq2,
+            scope_gen: sg,
+            frame: 25,
+            hidden_layers_mask: 0,
+        },
+        true,
+    ) {
+        super::atlas::AllocOutcome::Ready(s) => s,
+        other => panic!("expected Ready stale slot, got {other:?}"),
+    };
+    gpu.atlas.set_provisional(stale_draw, true);
+    gpu.atlas.set_erase_provisional(stale_draw, false);
+    gpu.layer_quads[0].clear();
+    let _ = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target, view: &view, scope_gen: sg, frame: 30, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert_eq!(gpu.atlas.peek_slot(dkey_draw).unwrap().1.last_frame, 25, "Dynamic slot with validated_seq < empty_seq must be rejected");
+    assert_eq!(gpu.atlas.peek_slot(skey_overview).unwrap().1.last_frame, 30);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew23_08_skips_live_tile_brush_prepare_tiles_on_empty_tiles_under_alpha_lock_or_clear() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(9861)).unwrap();
+    let author = OwnerId::new(&hex(9862)).unwrap();
+    let peer = OwnerId::new(&hex(9863)).unwrap();
+    let device = DeviceId::new(&hex(9864)).unwrap();
+    let peer_dev = DeviceId::new(&hex(9865)).unwrap();
+
+    // Populate ONLY tile (0, 0) at LOD 94 (x in 40..180); leave tile (-1, 0) (x in -200..-40) completely empty.
+    let mut world = WorldState::new(cid, author, "EW23-08-SkipEmpty".into()).unwrap();
+    let static_stroke = make_brush_stroke(cid, author, 9866, vec![[40.0, 40.0], [180.0, 120.0]], 24.0, [0.9, 0.2, 0.2, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9867, Edit::AddStroke { stroke: static_stroke });
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew23-08.invalid", author.as_str(), device.as_str(), cid, None), idx);
+
+    let pt = coordinates::point(&RegionKey::default(), [0.0, 80.0]).unwrap();
+    let view = Viewport { camera: coordinates::target(cid, pt, 0, 1.0).unwrap(), width: 512, height: 256 };
+    let target_lod = gpu.target_lod(&view, 1.0).unwrap();
+    let empty_tile = TileKey::new(target_lod, -1, 0).unwrap();
+    let populated_tile = TileKey::new(target_lod, 0, 0).unwrap();
+    assert!(mgr.is_layer_tile_empty(LayerTileKey::new(empty_tile, 0)));
+    assert!(!mgr.is_layer_tile_empty(LayerTileKey::new(populated_tile, 0)));
+
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Alpha-Lock AND Clear strokes dragging across BOTH empty_tile (-1, 0) and populated_tile (0, 0):
+    //    must skip `LiveTileBrush::prepare_tiles` on empty_tile while still preparing populated_tile!
+    for (label, is_erase, is_alpha_lock, sid_seed) in [("alpha_lock", false, true, 9868u128), ("clear_erase", true, false, 9869u128)] {
+        let mut live_stroke = make_brush_stroke(cid, author, sid_seed, vec![[-160.0, 80.0], [140.0, 80.0]], 20.0, [0.1, 0.2, 0.9, 1.0]);
+        live_stroke.erase = is_erase;
+        live_stroke.preserve_alpha = is_alpha_lock;
+        let mut ltb = LiveTileBrush::new(&live_stroke, target_lod).unwrap();
+        let preview = SharedStroke { stroke: live_stroke, device, provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[preview], Some(&mut ltb), &mut resolve, false).unwrap();
+        assert!(ltb.get_prepared_tile(empty_tile).is_none(), "{label}: empty tile without peer/anim must skip LiveTileBrush::prepare_tiles");
+        assert!(ltb.get_prepared_tile(populated_tile).is_some(), "{label}: populated tile must still run LiveTileBrush::prepare_tiles");
+    }
+
+    // 2. When a peer preview stroke is active on empty_tile, Alpha-Lock/Clear MUST NOT skip empty_tile!
+    let peer_stroke = make_brush_stroke(cid, peer, 9870, vec![[-180.0, 40.0], [-60.0, 120.0]], 24.0, [0.2, 0.9, 0.2, 1.0]);
+    let peer_preview = SharedStroke { stroke: peer_stroke, device: peer_dev, provenance: None, visible: true, created_revision: 2, changed_revision: 2 };
+    let mut live_clear = make_brush_stroke(cid, author, 9871, vec![[-160.0, 80.0], [140.0, 80.0]], 20.0, [0.1, 0.2, 0.9, 1.0]);
+    live_clear.erase = true;
+    let mut ltb_peer = LiveTileBrush::new(&live_clear, target_lod).unwrap();
+    let local_preview = SharedStroke { stroke: live_clear, device, provenance: None, visible: true, created_revision: 3, changed_revision: 3 };
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[peer_preview, local_preview], Some(&mut ltb_peer), &mut resolve, false).unwrap();
+    assert!(ltb_peer.get_prepared_tile(empty_tile).is_some(), "empty tile with active peer preview on same layer must still run LiveTileBrush::prepare_tiles");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

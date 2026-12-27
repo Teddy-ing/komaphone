@@ -1,5 +1,6 @@
 use super::rasterize::{
-    AccumTile, BrushTransform, DabSampler, StrokeRenderCtx, accumulate_dab_on_tile, deposit_dab_pixel, finalize_single_tile, prepare_assets, sample_texture,
+    AccumTile, BrushTransform, DabSampler, StrokeRenderCtx, accumulate_dab_on_tile, deposit_dab_pixel, finalize_single_tile, generate_capped_dabs,
+    prepare_assets, sample_texture,
 };
 use super::*;
 use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image};
@@ -875,4 +876,78 @@ fn ew08_chunked_dab_generator_bit_identical_cancels_and_large_sampled_saturation
     let w_sat = accumulate_dab_on_tile(&mut tile, &ctx, tx, ty, &pd);
     assert_eq!(w_sat, 1, "saturated >32 px sampled-tip dab must early-out with work == 1, got {w_sat}");
     assert_eq!(tile.cov, before_cov, "early-out must leave pixels bit-identical");
+}
+
+#[test]
+fn ew23_05_capped_dab_generation_bounds_allocations_and_is_bit_exact_with_and_without_dual() {
+    let (canvas, author, _) = test_ids();
+    let view = make_view(canvas, 1.0, 0, [64.0, 64.0]);
+
+    // Case A: primary dabs alone exceed MAX_STROKE_DABS (> 40,000 raw dabs).
+    // 200 segments oscillating over [10..110], spacing = 0.01 * size(10) = 0.1 -> clamped step 0.25 px -> ~400 dabs/seg = ~80,000 raw dabs.
+    let dense_pts: Vec<[f64; 2]> = (0..220).map(|i| [if i % 2 == 0 { 10.0 } else { 110.0 }, 20.0 + (i as f64) * 0.25]).collect();
+
+    // Case B: primary dabs < MAX_STROKE_DABS (~19,000), dual dabs push combined total > MAX_STROKE_DABS (~38,000).
+    let dual_pts: Vec<[f64; 2]> = (0..190).map(|i| [if i % 2 == 0 { 10.0 } else { 60.0 }, 20.0 + (i as f64) * 0.25]).collect();
+
+    for (label, enable_dual, pts) in
+        [("primary_over_cap_no_dual", false, &dense_pts), ("primary_over_cap_with_dual", true, &dense_pts), ("combined_dual_over_cap", true, &dual_pts)]
+    {
+        let mut b = BrushSettings { size: 10.0, hardness: 0.8, spacing: 0.025, opacity: 0.5, flow: 0.6, ..Default::default() };
+        b.smoothing.enabled = false;
+        if enable_dual {
+            b.dual_brush.enabled = true;
+            b.dual_brush.size = 6.0;
+            b.dual_brush.spacing = 0.04;
+        }
+        let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+        let stroke = Stroke {
+            id: StrokeId::new(&"b".repeat(32)).unwrap(),
+            canvas,
+            owner: author,
+            revision: 0,
+            anchor: RegionKey::default(),
+            points: pts.clone(),
+            width: f64::from(b.size),
+            color: Srgba { rgba: [0.3, 0.6, 0.9, 0.5] },
+            erase: false,
+            brush: Some(Box::new(sb.clone())),
+            samples: None,
+            layer: 0,
+            preserve_alpha: false,
+        };
+        let settings = to_paint_settings(&stroke, &sb).unwrap();
+        let brush_pts = stroke_points_in_brush_space(&stroke, &sb);
+
+        let mut uncapped_gen = DabGenerator::new(&settings, 1.0);
+        let (mut raw_dabs, mut raw_duals) = (Vec::new(), Vec::new());
+        uncapped_gen.push(&brush_pts, &mut raw_dabs, &mut raw_duals);
+        uncapped_gen.finish(&mut raw_dabs, &mut raw_duals);
+        assert!(
+            raw_dabs.len() + raw_duals.len() > MAX_STROKE_DABS,
+            "{label}: test fixture must exceed MAX_STROKE_DABS (got {} + {})",
+            raw_dabs.len(),
+            raw_duals.len()
+        );
+
+        let mut capped_gen = DabGenerator::new(&settings, 1.0);
+        let (capped_dabs, capped_duals) = generate_capped_dabs(&mut capped_gen, &brush_pts, None).expect("not cancelled");
+        assert!(capped_dabs.len() <= MAX_STROKE_DABS, "{label}: dabs.len()={} > MAX_STROKE_DABS", capped_dabs.len());
+        assert!(capped_duals.len() <= MAX_STROKE_DABS, "{label}: duals.len()={} > MAX_STROKE_DABS", capped_duals.len());
+        assert!(
+            capped_dabs.len() + capped_duals.len() <= MAX_STROKE_DABS,
+            "{label}: combined {} + {} > MAX_STROKE_DABS",
+            capped_dabs.len(),
+            capped_duals.len()
+        );
+
+        let mut work = 0u64;
+        let fast = rasterize_world_stroke(&stroke, &view, 1.0, &mut work, MAX_BRUSH_WORK_SAMPLES).unwrap();
+        let reference = rasterize_reference(&stroke, &view, 1.0);
+        assert_eq!(fast.is_some(), reference.is_some(), "{label}: Some/None presence mismatch");
+        if label != "primary_over_cap_with_dual" {
+            assert!(fast.is_some(), "{label}: expected non-empty raster");
+        }
+        assert!(max_raster_diff(&fast, &reference) <= 1e-5, "{label}: fast raster differed from reference");
+    }
 }

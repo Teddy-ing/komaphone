@@ -1576,6 +1576,8 @@ fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnaps
                     run(app, "komaphone.world.setLayerHidden", json!({"layer": idx, "hidden": false}));
                 }
             }
+            ui.ctx().request_discard("world hud layers show all");
+            ui.ctx().request_repaint();
         }
     } else {
         forget_rect(ui.ctx(), "world.hiddenLayersBadge");
@@ -1583,8 +1585,12 @@ fn hud_layers_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, snap: &HudSnaps
     if !app.ui.world.unfinished() {
         if let Some((layer_id, hidden)) = toggle_hidden {
             run(app, "komaphone.world.setLayerHidden", json!({"layer": layer_id, "hidden": hidden}));
+            ui.ctx().request_discard("world hud layer hidden");
+            ui.ctx().request_repaint();
         } else if let Some(layer_id) = select_layer {
             run(app, "komaphone.world.setActiveLayer", json!({"layer": layer_id}));
+            ui.ctx().request_discard("world hud layer select");
+            ui.ctx().request_repaint();
         }
     }
 }

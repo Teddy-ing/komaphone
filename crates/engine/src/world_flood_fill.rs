@@ -68,11 +68,22 @@ pub enum FloodFillOutcome {
 }
 
 #[inline]
+fn premul_channel(c: u8, a: u8) -> u8 {
+    ((u16::from(c) * u16::from(a) + 127) / 255) as u8
+}
+
+#[inline]
 fn rgba_distance(seed: [u8; 4], px: [u8; 4]) -> u8 {
     if seed[3] == 0 && px[3] == 0 {
         return 0;
     }
-    seed[0].abs_diff(px[0]).max(seed[1].abs_diff(px[1])).max(seed[2].abs_diff(px[2])).max(seed[3].abs_diff(px[3]))
+    let sr = premul_channel(seed[0], seed[3]);
+    let sg = premul_channel(seed[1], seed[3]);
+    let sb = premul_channel(seed[2], seed[3]);
+    let pr = premul_channel(px[0], px[3]);
+    let pg = premul_channel(px[1], px[3]);
+    let pb = premul_channel(px[2], px[3]);
+    sr.abs_diff(pr).max(sg.abs_diff(pg)).max(sb.abs_diff(pb)).max(seed[3].abs_diff(px[3]))
 }
 
 #[inline]
@@ -760,5 +771,66 @@ mod tests {
         assert_eq!(mask_at(6, 4), 0, "pure-black ink border must not receive partial AA halo (color_factor floor 0.0)");
         let gray_cov = mask_at(2, 4);
         assert!(gray_cov > 0 && gray_cov < 255, "mid-gray antialiased border should retain partial coverage, got {gray_cov}");
+    }
+
+    #[test]
+    fn ew23_09_premultiplied_rgba_distance_eliminates_transparent_aa_fringe_cliff() {
+        // 1. Alpha=1/255 red anti-aliased fringe against transparent seed has premul dist <= 2 (not 250).
+        let fringe_dist = rgba_distance([0, 0, 0, 0], [250, 0, 0, 1]);
+        assert!(fringe_dist <= 2, "premultiplied distance to alpha=1 fringe must be <= 2, got {fringe_dist}");
+        assert_eq!(rgba_distance([0, 0, 0, 0], [255, 128, 64, 0]), 0, "fully transparent pixels match with distance 0");
+
+        // 2. Opaque-to-opaque color distance is unchanged.
+        assert_eq!(rgba_distance([255, 255, 255, 255], [223, 255, 255, 255]), 32);
+        assert_eq!(rgba_distance([255, 255, 255, 255], [222, 255, 255, 255]), 33);
+        assert_eq!(rgba_distance([10, 20, 30, 255], [210, 50, 10, 255]), 200);
+
+        // 3. Filling inside an anti-aliased red ellipse on a transparent layer at default Tolerance=32,
+        //    Expand=0 px fills cleanly into low-alpha inner fringe pixels without leaking outside opaque walls.
+        let w = 65u32;
+        let h = 65u32;
+        let cx = 32.0_f32;
+        let cy = 32.0_f32;
+        let rx = 20.0_f32;
+        let ry = 16.0_f32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut low_alpha_fringe_coords = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - cx) / rx;
+                let dy = (y as f32 - cy) / ry;
+                let r = (dx * dx + dy * dy).sqrt();
+                // Thick opaque stroke ring centered at r == 1.0 with smooth inner/outer AA falloff.
+                let ring_dist = (r - 1.0).abs();
+                let alpha = if ring_dist <= 0.14 {
+                    255u8
+                } else if ring_dist <= 0.40 {
+                    let t = 1.0 - (ring_dist - 0.14) / 0.26;
+                    (t * 255.0).round().clamp(1.0, 254.0) as u8
+                } else {
+                    0u8
+                };
+                if alpha > 0 {
+                    let off = ((y * w + x) * 4) as usize;
+                    buf[off..off + 4].copy_from_slice(&[250, 0, 0, alpha]);
+                    if r < 1.0 && alpha <= 24 {
+                        low_alpha_fringe_coords.push((x, y));
+                    }
+                }
+            }
+        }
+        assert!(!low_alpha_fringe_coords.is_empty(), "fixture must include low-alpha inner fringe pixels");
+
+        let outcome = flood_fill_rgba8(&buf, w, h, 32, 32, FloodFillOptions::default()).unwrap();
+        let FloodFillOutcome::Filled { bbox, mask_gray8, width, .. } = outcome else {
+            panic!("expected closed fill inside AA red ellipse, got {outcome:?}");
+        };
+        assert!(bbox[0] > 0 && bbox[1] > 0 && bbox[2] < w && bbox[3] < h, "fill must not leak outside opaque ellipse wall: {bbox:?}");
+        let mask_at = |x: u32, y: u32| -> u8 {
+            if x < bbox[0] || x >= bbox[2] || y < bbox[1] || y >= bbox[3] { 0 } else { mask_gray8[((y - bbox[1]) * width + (x - bbox[0])) as usize] }
+        };
+        for &(fx, fy) in &low_alpha_fringe_coords {
+            assert_eq!(mask_at(fx, fy), 255, "low-alpha inner fringe pixel ({fx}, {fy}) must be cleanly filled without halo gap");
+        }
     }
 }

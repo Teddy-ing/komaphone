@@ -1870,3 +1870,53 @@ fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
         "first LAYER_COUNT jobs must cover all layers of center tile 0 before moving to outer tiles: {first_8_tiles:?}"
     );
 }
+
+#[test]
+fn ew23_03_overview_pin_cap_is_64_and_sorts_radially_from_center() {
+    // 1. Desktop overview pin cap aligns with atlas.rs (64) without collapsing to 12.
+    let desktop = WorldTileManager::new(TileBudget::desktop(), None);
+    assert_eq!(desktop.overview_pin_cap(), 64, "desktop overview_pin_cap must be 64 (matching reserved_fallback_slots=64)");
+    let conservative = WorldTileManager::new(TileBudget::conservative(), None);
+    assert_eq!(conservative.overview_pin_cap(), OVERVIEW_PIN_CAP_CONSERVATIVE);
+
+    // 2. Radial sorting around origin/active view center prioritizes symmetric center tiles
+    //    over far-left (-tx) outer corners rather than systematically evicting +tx tiles.
+    let mut world = WorldState::new(cid(), owner(0), "EW23-03-Radial".into()).unwrap();
+    let span94 = tile_span(94) as f64;
+    let unit0 = photocraft_scene::coordinates::local_unit(0).unwrap() as f64;
+    let tile_px = span94 / unit0;
+    let mut sid = 80_000u128;
+    // Populate 6 tiles along x = -3..=2 on 4 layers (24 populated LayerTileKeys > conservative cap 12).
+    // At origin (0, 0), inner tiles are tx = -1 and tx = 0 (dist = 0.5 tile), next ring is tx = -2 and tx = 1 (dist = 1.5 tile),
+    // outer ring is tx = -3 and tx = 2 (dist = 2.5 tile).
+    let mut spatial = BTreeSet::new();
+    for tx in -3i128..=2 {
+        let t = TileKey::new(94, tx, 0).unwrap();
+        spatial.insert(t);
+        let cx = (tx as f64 + 0.5) * tile_px;
+        let cy = 0.5 * tile_px;
+        for l in 0..4u8 {
+            append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[cx - 20.0, cy], [cx + 20.0, cy]], [0.8, 0.2, 0.4, 1.0]));
+            sid += 1;
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None); // cap = 12 (3 tiles * 4 layers)
+    mgr.set_scope(ScopeKey::new(1, "https://ew23-03.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+    mgr.overview_tiles = spatial;
+    mgr.overview_tiles_gen = 1;
+
+    // Centered at origin (0, 0): MUST include inner symmetric pair tx=-1 and tx=0, and exclude far-left tx=-3!
+    mgr.overview_center_world = (0, 0);
+    let pinned_origin = mgr.overview_tiles_for_layers(0x0F);
+    assert_eq!(pinned_origin.len(), 12);
+    let pinned_tx_origin: BTreeSet<i128> = pinned_origin.iter().map(|k| k.tile.tx).collect();
+    assert!(pinned_tx_origin.contains(&-1) && pinned_tx_origin.contains(&0), "origin radial sort must pin inner symmetric tiles (-1, 0): {pinned_tx_origin:?}");
+    assert!(!pinned_tx_origin.contains(&-3), "far-left tx=-3 must NOT beat inner right-side tx=0: {pinned_tx_origin:?}");
+
+    // Panned right to center of tile tx=1 (+1.5 * span94): MUST pin right-side tiles (tx=0, 1, 2) and drop far-left (-3, -2, -1)!
+    mgr.overview_center_world = (tile_span(94) + tile_span(94) / 2, tile_span(94) / 2);
+    let pinned_right = mgr.overview_tiles_for_layers(0x0F);
+    let pinned_tx_right: BTreeSet<i128> = pinned_right.iter().map(|k| k.tile.tx).collect();
+    assert_eq!(pinned_tx_right, BTreeSet::from([0, 1, 2]), "right-centered view must prioritize right-side +tx tiles radially: {pinned_tx_right:?}");
+}
