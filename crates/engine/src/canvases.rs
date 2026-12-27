@@ -72,6 +72,8 @@ pub struct Canvases {
     camera_changed: Option<web_time::Instant>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<native::Worker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 
 impl Canvases {
@@ -86,6 +88,35 @@ impl Canvases {
     }
     pub fn has_pending(&self) -> bool {
         self.busy() || self.camera_dirty || self.view_inflight || self.desired_view.is_some()
+    }
+    /// Exact remaining duration until a debounced local camera save is ready to dispatch, or
+    /// `None` when idle or while another canvas worker operation is already in flight.
+    pub fn camera_save_remaining(&self) -> Option<std::time::Duration> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.configured
+                || self.loading
+                || self.error.is_some()
+                || self.inflight.is_some()
+                || self.view_inflight
+                || self.link_state.committing
+                || !self.camera_dirty
+                || !self.flight.as_ref().is_none_or(|f| f.paused)
+            {
+                return None;
+            }
+            let changed = self.camera_changed?;
+            let wait = std::time::Duration::from_millis(200).saturating_sub(changed.elapsed());
+            Some(wait.max(std::time::Duration::from_millis(1)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup));
     }
     pub fn status_text(&self) -> String {
         if let Some(error) = &self.error {
@@ -129,7 +160,7 @@ impl Session {
         if self.canvases.worker.is_some() {
             return Err(err("Canvas storage is already configured"));
         }
-        self.canvases.worker = Some(native::Worker::start(path.as_ref().to_path_buf(), options, credentials)?);
+        self.canvases.worker = Some(native::Worker::start(path.as_ref().to_path_buf(), options, credentials, self.canvases.wakeup.clone())?);
         self.canvases.loading = true;
         self.canvases.configured = true;
         Ok(())

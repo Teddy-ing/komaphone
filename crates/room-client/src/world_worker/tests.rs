@@ -60,6 +60,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator, CanvasId) {
             ws_stopped: false,
             patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
             patch_lane: patch::PatchTransferLane::default(),
+            ui_wakeup: crate::WakeupNotifier::default(),
         },
         canvas,
     )
@@ -418,6 +419,7 @@ fn account_pause_bypasses_full_queue_and_preserves_durable_receipts() {
         priority: Arc::new(Priority::default()),
         presence_slot: Arc::new(Mutex::new(None)),
         wakeup: Arc::new(Wakeup::default()),
+        ui_wakeup: crate::WakeupNotifier::default(),
         patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
     };
     worker.send(Command::Retry).unwrap();
@@ -562,6 +564,7 @@ fn rapid_presence_calls_coalesce_without_blocking_edit_and_disconnected_maps_to_
         priority: Arc::new(Priority::default()),
         presence_slot: Arc::new(Mutex::new(None)),
         wakeup: Arc::new(Wakeup::default()),
+        ui_wakeup: crate::WakeupNotifier::default(),
         patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
     };
     let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
@@ -681,6 +684,7 @@ fn pending_cache_stays_consistent_across_enqueue_ack_and_restart() {
         ws_stopped: false,
         patch_cache: Arc::new(Mutex::new(patch::PatchBlobCache::default())),
         patch_lane: patch::PatchTransferLane::default(),
+        ui_wakeup: crate::WakeupNotifier::default(),
     };
     reopened.command(100, Command::Open(canvas)).unwrap();
     assert_eq!(reopened.pending_cache[&canvas].len(), 4);
@@ -1060,4 +1064,56 @@ fn batch_assembly_respects_count_byte_cap_and_remix_or_patch_boundaries() {
     // 5. External Command::Request(Action::AppendBatch { .. }) is blocked.
     let op = state3.pending_cache[&canvas3][0].clone();
     assert!(state3.command(99, Command::Request(Action::AppendBatch { operations: vec![op] })).is_err());
+}
+
+#[test]
+fn world_worker_invokes_wakeup_on_outbound_events_and_keeps_background_cadence() {
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Real background WorldWorker invokes wakeup immediately on outbound events.
+    let dir = tempfile::tempdir().unwrap();
+    let worker = WorldWorker::start(dir.path().join("world-queue.sqlite3"), None).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let (sig_tx, sig_rx) = mpsc::sync_channel::<()>(16);
+    let wakes_cb = Arc::clone(&wakes);
+    worker.set_wakeup(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+        let _ = sig_tx.try_send(());
+    }));
+    let seq = worker.send(Command::Access(None)).unwrap();
+    sig_rx.recv_timeout(Duration::from_secs(2)).expect("WorldWorker must invoke wakeup immediately on Command::Access");
+    assert!(wakes.load(Ordering::Relaxed) >= 1);
+    let mut saw_activated = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Event::Activated { sequence, scope: None }) = worker.poll()
+            && sequence == seq
+        {
+            saw_activated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_activated, "expected Event::Activated after wakeup");
+
+    // 2. Coordinator::flush_outbound fires wakeup once per non-empty flush and zero times when empty.
+    let (_root, mut state, canvas) = fixture();
+    let flush_wakes = Arc::new(AtomicUsize::new(0));
+    let flush_wakes_cb = Arc::clone(&flush_wakes);
+    state.ui_wakeup.set(Some(Arc::new(move || {
+        flush_wakes_cb.fetch_add(1, Ordering::Relaxed);
+    })));
+    let (tx, rx) = mpsc::sync_channel::<Stamped<Event>>(16);
+    state.outbound.clear();
+    assert!(state.flush_outbound(&tx));
+    assert_eq!(flush_wakes.load(Ordering::Relaxed), 0, "empty flush must not invoke UI wakeup");
+    state.outbound.push_back(Event::Response { sequence: 0, response: Response::Peers { peers: vec![] } });
+    assert!(state.flush_outbound(&tx));
+    assert_eq!(flush_wakes.load(Ordering::Relaxed), 1, "outbound peers flush must invoke UI wakeup once");
+    assert!(matches!(rx.try_recv().unwrap().value, Event::Response { sequence: 0, response: Response::Peers { .. } }));
+    assert_eq!(state.selected, Some(canvas));
+
+    // 3. Autonomous background HTTP fallback (500 ms) and WS safety-net (30 s) cadence remain intact.
+    assert_eq!(HTTP_POLL_FALLBACK, Duration::from_millis(500));
+    assert_eq!(HTTP_POLL_WS_SAFETY_NET, Duration::from_secs(30));
 }

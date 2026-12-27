@@ -221,9 +221,28 @@ pub fn system_info_json(app: &PhotocraftApp) -> serde_json::Value {
     })
 }
 
+/// Prefix marking an intentional `--safe-gpu` launch notice stored in `ui.gpu_fallback_notice`
+/// so `show_fallback` renders the calm, non-persisting informational dialog instead of the
+/// unexpected GPU-failure recovery warning.
+pub const SAFE_GPU_NOTICE_PREFIX: &str = "--safe-gpu:";
+
+/// Queue the session-only informational notice for an intentional `--safe-gpu` launch.
+/// Dismissing this notice never mutates saved graphics preferences (`prefs.json`).
+pub fn queue_safe_gpu_notice(app: &mut PhotocraftApp, reason: impl Into<String>) {
+    let reason = reason.into();
+    let stored = if reason.starts_with(SAFE_GPU_NOTICE_PREFIX) { reason } else { format!("{SAFE_GPU_NOTICE_PREFIX} {reason}") };
+    app.ui.gpu_fallback_notice = Some(stored);
+}
+
 /// Queue the same recovery warning for startup and runtime failures.
 pub fn queue_fallback_notice(app: &mut PhotocraftApp, reason: impl Into<String>) {
-    app.ui.gpu_fallback_notice = Some(reason.into());
+    let reason = reason.into();
+    let stored = if reason.starts_with(SAFE_GPU_NOTICE_PREFIX) { format!("GPU fallback: {reason}") } else { reason };
+    app.ui.gpu_fallback_notice = Some(stored);
+}
+
+fn is_intentional_safe_gpu(app: &PhotocraftApp, reason: &str) -> bool {
+    app.gpu_fault.is_none() && app.perf.gpu_info.lost.is_none() && reason.starts_with(SAFE_GPU_NOTICE_PREFIX)
 }
 
 /// Whether Retry GPU can build a new GPU canvas now: the canvas was dropped after an error (out
@@ -282,10 +301,44 @@ fn choose_recovery(app: &mut PhotocraftApp, retry: bool) -> Result<(), String> {
 }
 
 /// Recovery is an explicit choice; the CPU document renderer stays active while the user works.
+/// Intentional `--safe-gpu` launches show a calm informational dialog whose `OK` button dismisses
+/// the notice for this session only without persisting CPU mode to `prefs.json`.
 pub fn show_fallback(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some(reason) = app.ui.gpu_fallback_notice.clone() else { return };
-    let retry_now = can_retry_now(app);
     let t = crate::theme::Tokens::get(ctx);
+    if is_intentional_safe_gpu(app, &reason) {
+        let mut dismiss = false;
+        egui::Window::new(tl!("Safe-GPU mode (CPU rendering)"))
+            .id(egui::Id::unique("gpu-fallback-warning"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(tl!("Running in Safe-GPU CPU mode for this session only. Your saved graphics settings are unchanged.")).color(t.text),
+                );
+                ui.label(tl!(
+                    "Komaphone is using the CPU image compositor for this launch. Restart normally without --safe-gpu to use your graphics processor."
+                ));
+                ui.collapsing(tl!("Details"), |ui| {
+                    ui.label(&reason);
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    use crate::widgets::{ButtonRole, DialogButton};
+                    let buttons = [DialogButton::new(ButtonRole::Default, tl!("OK"), 100.0)];
+                    if crate::widgets::dialog_buttons(ui, &buttons).is_some() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if dismiss {
+            app.ui.gpu_fallback_notice = None;
+        }
+        return;
+    }
+    let retry_now = can_retry_now(app);
     let mut choice = None;
     egui::Window::new(tl!("Switched to CPU rendering"))
         .id(egui::Id::unique("gpu-fallback-warning"))
@@ -495,12 +548,12 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn safe_gpu_fallback_modal_names_komaphone_and_keeps_recovery_controls() {
+    fn gpu_fallback_modal_names_komaphone_and_keeps_recovery_controls() {
         use egui_kittest::kittest::Queryable;
         let services = crate::Services { save_prefs: Some(Box::new(|_| Ok(()))), ..Default::default() };
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
         app.ui.komaphone.enabled = true;
-        queue_fallback_notice(&mut app, "--safe-gpu: CPU renderer for this launch");
+        queue_fallback_notice(&mut app, "No compatible hardware graphics adapter; using software graphics.");
         let mut styled = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 640.0)).build_ui_state(
             move |ui, app: &mut PhotocraftApp| {
@@ -526,7 +579,7 @@ mod tests {
         assert!(h.state().ui.gpu_fallback_notice.is_none());
         assert!(!h.state().session.prefs().performance.use_gpu);
         // Retry GPU schedules a restart notice naming Komaphone when a live device is unavailable.
-        queue_fallback_notice(h.state_mut(), "--safe-gpu: CPU renderer for this launch");
+        queue_fallback_notice(h.state_mut(), "the previous start didn't finish on dx12; using cpu");
         h.run_steps(3);
         h.get_by_label("Retry GPU").click();
         h.run_steps(3);
@@ -537,5 +590,57 @@ mod tests {
             "restart notice must name Komaphone: {:?}",
             h.state().ui.notices
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn intentional_safe_gpu_modal_is_informational_and_never_mutates_prefs() {
+        use egui_kittest::kittest::Queryable;
+        let saves = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let count = saves.clone();
+        let services = crate::Services {
+            save_prefs: Some(Box::new(move |_| {
+                count.set(count.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+        app.ui.komaphone.enabled = true;
+        let initial_mode = app.session.prefs().get("performance.renderingMode");
+        let initial_effective = app.session.prefs().performance.effective_rendering_mode();
+        let initial_use_gpu = app.session.prefs().performance.use_gpu;
+        assert!(initial_use_gpu, "default prefs enable GPU");
+        assert_eq!(initial_effective, photocraft_engine::prefs::RenderingMode::Auto);
+
+        queue_safe_gpu_notice(&mut app, "--safe-gpu: CPU renderer for this launch");
+        let mut styled = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 640.0)).build_ui_state(
+            move |ui, app: &mut PhotocraftApp| {
+                if !styled {
+                    PhotocraftApp::setup_context(ui.ctx(), app.ui.theme);
+                    styled = true;
+                    return;
+                }
+                show_fallback(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert!(
+            h.query_by_label("Running in Safe-GPU CPU mode for this session only. Your saved graphics settings are unchanged.").is_some(),
+            "intentional --safe-gpu must show calm session-only copy"
+        );
+        assert!(h.query_by_label("Keep Using CPU").is_none(), "intentional --safe-gpu must not offer Keep Using CPU");
+        assert!(h.query_by_label("Retry GPU").is_none(), "intentional --safe-gpu must not offer Retry GPU");
+        assert!(h.query_by_label("GPU acceleration could not continue. Your documents are unchanged.").is_none());
+
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert!(h.state().ui.gpu_fallback_notice.is_none(), "OK must dismiss the informational modal");
+        assert_eq!(h.state().session.prefs().performance.use_gpu, initial_use_gpu, "prefs.use_gpu must remain unchanged");
+        assert_eq!(h.state().session.prefs().get("performance.renderingMode"), initial_mode, "prefs.renderingMode must remain unchanged");
+        assert!(h.state().ui.notices.is_empty(), "dismissing --safe-gpu notice must not post a restart notice");
+        assert_eq!(saves.get(), 0, "dismissing --safe-gpu notice must never save prefs.json");
     }
 }

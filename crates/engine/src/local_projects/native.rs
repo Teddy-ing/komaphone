@@ -67,7 +67,7 @@ impl Worker {
         self.tx.try_send(request)
     }
 
-    fn start(path: PathBuf, options: StoreOptions) -> Result<Self> {
+    fn start(path: PathBuf, options: StoreOptions, wakeup: photocraft_room_client::WakeupNotifier) -> Result<Self> {
         let (tx, requests) = mpsc::sync_channel(8);
         let (responses, rx) = mpsc::sync_channel(8);
         std::thread::Builder::new()
@@ -177,7 +177,9 @@ impl Worker {
                     if responses.send(response).is_err() {
                         break;
                     }
+                    wakeup.wake();
                 }
+                wakeup.wake();
             })
             .map_err(|e| EngineError::Other(format!("Cannot start local save worker: {e}")))?;
         Ok(Self { tx, rx })
@@ -236,7 +238,7 @@ impl Session {
             return Err(EngineError::Other("Local storage is already configured".into()));
         }
         self.enable_gallery(database.clone(), options, exports_dir)?;
-        self.local_projects.worker = Some(Worker::start(database, options)?);
+        self.local_projects.worker = Some(Worker::start(database, options, self.local_projects.wakeup.clone())?);
         self.local_projects.configured = true;
         self.local_replay.enable();
         self.list_local_projects()

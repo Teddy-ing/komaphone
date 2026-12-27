@@ -550,6 +550,10 @@ fn main() -> eframe::Result {
             let session = Session::new();
             PhotocraftApp::install_type_reset_hooks(&cc.egui_ctx);
             let mut app = PhotocraftApp::new(session, services);
+            {
+                let wake_ctx = cc.egui_ctx.clone();
+                app.session.set_wakeup(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+            }
             app.ui.komaphone.enabled = true;
             app.ui.tool = photocraft_ui_egui::Tool::Brush;
             if let Some(endpoint) = komaphone_env::service_endpoint_raw() {
@@ -660,13 +664,15 @@ fn main() -> eframe::Result {
                     app.watch_window_device(&rs.device);
                 }
             }
-            let fallback_reason = std::env::var("PHOTOCRAFT_GPU_STARTUP_FAILURE").ok().or_else(|| {
-                (app.perf.gpu_info.canvas == "cpu" && mode != photocraft_engine::prefs::RenderingMode::Cpu)
-                    .then(|| app.perf.gpu_info.fallback.clone())
-                    .flatten()
-            });
-            if let Some(reason) = fallback_reason {
-                photocraft_ui_egui::gpu_status::queue_fallback_notice(&mut app, &reason);
+            let startup_failure = std::env::var("PHOTOCRAFT_GPU_STARTUP_FAILURE").ok();
+            if let Some((intentional_safe_gpu, reason)) =
+                gpu_startup::startup_cpu_notice(safe_gpu, startup_failure.as_deref(), &app.perf.gpu_info.canvas, mode, app.perf.gpu_info.fallback.as_deref())
+            {
+                if intentional_safe_gpu {
+                    photocraft_ui_egui::gpu_status::queue_safe_gpu_notice(&mut app, &reason);
+                } else {
+                    photocraft_ui_egui::gpu_status::queue_fallback_notice(&mut app, &reason);
+                }
             }
             app.perf.span("gpuSentinel", sentinel_ms);
             // CPU rendering after a failed GPU start is temporary. Only the

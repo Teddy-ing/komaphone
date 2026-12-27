@@ -216,6 +216,7 @@ pub struct Worker {
     completion: Arc<Priority<CommandEnvelope>>,
     signout_requested: Arc<AtomicBool>,
     status: Arc<Priority<Stamped<ClientEvent>>>,
+    wakeup: crate::WakeupNotifier,
 }
 struct RoomControl {
     login_cancel: Arc<AtomicBool>,
@@ -224,6 +225,7 @@ struct RoomControl {
     completion: Arc<Priority<CommandEnvelope>>,
     signout_requested: Arc<AtomicBool>,
     status: Arc<Priority<Stamped<ClientEvent>>>,
+    wakeup: crate::WakeupNotifier,
 }
 struct CommandEnvelope {
     sequence: u64,
@@ -250,6 +252,8 @@ impl Worker {
         let alive = Arc::new(AtomicBool::new(true));
         let running = Arc::clone(&alive);
         let status = Arc::new(Priority::default());
+        let wakeup = crate::WakeupNotifier::default();
+        let exit_wakeup = wakeup.clone();
         let control = RoomControl {
             login_cancel: cancel_worker,
             auth_fence: worker_fence,
@@ -257,15 +261,33 @@ impl Worker {
             completion: worker_completion,
             signout_requested: Arc::clone(&signout_requested),
             status: Arc::clone(&status),
+            wakeup: wakeup.clone(),
         };
         std::thread::Builder::new()
             .name("komaphone-rooms".into())
             .spawn(move || {
                 run(database, options, credentials, commands, events, control);
                 running.store(false, Ordering::Release);
+                exit_wakeup.wake();
             })
             .map_err(|e| Error::Storage(format!("Cannot start room worker: {e}")))?;
-        Ok(Self { tx, rx, sequence: AtomicU64::new(1), login_cancel, canceled_through, auth_fence, priority, completion, signout_requested, status, alive })
+        Ok(Self {
+            tx,
+            rx,
+            sequence: AtomicU64::new(1),
+            login_cancel,
+            canceled_through,
+            auth_fence,
+            priority,
+            completion,
+            signout_requested,
+            status,
+            alive,
+            wakeup,
+        })
+    }
+    pub fn set_wakeup(&self, wakeup: crate::WakeupCallback) {
+        self.wakeup.set(Some(wakeup));
     }
     pub fn pause_authenticated(&self) {
         self.auth_fence.pause();
@@ -347,8 +369,9 @@ fn run(
     event_tx: SyncSender<Stamped<ClientEvent>>,
     control: RoomControl,
 ) {
-    let RoomControl { login_cancel, auth_fence, priority, completion, signout_requested, status } = control;
-    let mut events = RoomEvents { tx: event_tx, ticket: auth_fence.ticket(), fence: Arc::clone(&auth_fence), status };
+    let RoomControl { login_cancel, auth_fence, priority, completion, signout_requested, status, wakeup } = control;
+    let mut events =
+        RoomEvents { tx: event_tx, ticket: auth_fence.ticket(), fence: Arc::clone(&auth_fence), status, wakeup, last_status: std::cell::RefCell::new(None) };
     let opened =
         Outbox::open(database, credentials).and_then(|store| Transport::new(options.trusted_certificate_pem.as_deref()).map(|transport| (store, transport)));
     let (mut store, transport) = match opened {
@@ -873,7 +896,7 @@ fn run(
                     next_network = Instant::now() + Duration::from_millis(250 * (1u64 << failures));
                 }
             }
-            publish(&store, &events, handled_sequence);
+            publish_if_changed(&store, &events, handled_sequence);
         }
         let _ = room_ws.sync_and_poll(&store, &options, &auth_fence, events.ticket, room_http_polls, &last_poll, &mut force_room_poll, &mut next_network);
     }
@@ -884,6 +907,8 @@ struct RoomEvents {
     ticket: u64,
     fence: Arc<AuthFence>,
     status: Arc<Priority<Stamped<ClientEvent>>>,
+    wakeup: crate::WakeupNotifier,
+    last_status: std::cell::RefCell<Option<(u64, u64, ClientStatus)>>,
 }
 fn finish_shutdown(store: &mut Outbox, options: &ClientOptions, fence: &AuthFence, signout_requested: &AtomicBool) {
     let _ = consume_signout(store, options, signout_requested);
@@ -896,12 +921,19 @@ impl RoomEvents {
     fn try_send(&self, value: ClientEvent) -> std::result::Result<(), mpsc::TrySendError<ClientEvent>> {
         if matches!(value, ClientEvent::Status { .. }) {
             self.status.put(Stamped { ticket: self.ticket, value });
+            self.wakeup.wake();
             return Ok(());
         }
-        self.tx.try_send(Stamped { ticket: self.ticket, value }).map_err(|error| match error {
-            mpsc::TrySendError::Full(value) => mpsc::TrySendError::Full(value.value),
-            mpsc::TrySendError::Disconnected(value) => mpsc::TrySendError::Disconnected(value.value),
-        })
+        match self.tx.try_send(Stamped { ticket: self.ticket, value }) {
+            Ok(()) => {
+                self.wakeup.wake();
+                Ok(())
+            }
+            Err(error) => Err(match error {
+                mpsc::TrySendError::Full(value) => mpsc::TrySendError::Full(value.value),
+                mpsc::TrySendError::Disconnected(value) => mpsc::TrySendError::Disconnected(value.value),
+            }),
+        }
     }
 }
 fn sign_out_and_revoke(store: &mut Outbox, options: &ClientOptions) -> Result<()> {
@@ -977,7 +1009,7 @@ fn run_local_session_auth(
     result
 }
 
-fn publish(store: &Outbox, events: &RoomEvents, handled_sequence: u64) {
+fn build_status(store: &Outbox, events: &RoomEvents) -> ClientStatus {
     let mut status = store.status();
     if events.fence.paused() {
         status.connected = false;
@@ -993,5 +1025,76 @@ fn publish(store: &Outbox, events: &RoomEvents, handled_sequence: u64) {
         status.submission_project = None;
         status.removed_notice = None;
     }
+    status
+}
+
+fn publish(store: &Outbox, events: &RoomEvents, handled_sequence: u64) {
+    let status = build_status(store, events);
+    *events.last_status.borrow_mut() = Some((events.ticket, handled_sequence, status.clone()));
     let _ = events.try_send(ClientEvent::Status { handled_sequence, status: Box::new(status) });
+}
+
+fn publish_if_changed(store: &Outbox, events: &RoomEvents, handled_sequence: u64) {
+    let status = build_status(store, events);
+    let unchanged = events.last_status.borrow().as_ref().is_some_and(|(t, seq, prev)| *t == events.ticket && *seq == handled_sequence && *prev == status);
+    if unchanged {
+        return;
+    }
+    *events.last_status.borrow_mut() = Some((events.ticket, handled_sequence, status.clone()));
+    let _ = events.try_send(ClientEvent::Status { handled_sequence, status: Box::new(status) });
+}
+
+#[cfg(test)]
+mod wakeup_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct NullCredentials;
+    impl CredentialStore for NullCredentials {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn room_worker_invokes_wakeup_on_events_and_is_silent_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker::start_with_credentials(dir.path().join("rooms.sqlite3"), ClientOptions::default(), Box::new(NullCredentials)).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (sig_tx, sig_rx) = mpsc::sync_channel::<()>(16);
+        let wakes_cb = Arc::clone(&wakes);
+        worker.set_wakeup(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+            let _ = sig_tx.try_send(());
+        }));
+
+        // Trigger an immediate command so the worker emits a fresh status event after wakeup is installed.
+        let _ = worker.send(ClientCommand::SignOut).unwrap();
+        sig_rx.recv_timeout(Duration::from_secs(2)).expect("RoomWorker must invoke wakeup callback immediately on events");
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+        // Drain all resulting events and settle briefly, then confirm the 1000 ms idle network
+        // cadence emits zero spurious wakeups while status is unchanged.
+        let settle_deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < settle_deadline {
+            while worker.poll().is_ok() {}
+            while sig_rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let baseline = wakes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1250));
+        assert_eq!(wakes.load(Ordering::Relaxed), baseline, "idle RoomWorker must emit 0 spurious wakeups across its 1000 ms loop");
+        assert!(matches!(worker.poll(), Err(TryRecvError::Empty)), "idle RoomWorker must not emit unchanged duplicate ClientEvent::Status");
+
+        // Sending a new command wakes the UI immediately again.
+        let _ = worker.send(ClientCommand::WorldAccess).unwrap();
+        sig_rx.recv_timeout(Duration::from_secs(2)).expect("RoomWorker must wake UI immediately on follow-up event");
+        assert!(wakes.load(Ordering::Relaxed) > baseline);
+    }
 }

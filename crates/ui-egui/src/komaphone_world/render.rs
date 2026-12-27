@@ -61,12 +61,21 @@ pub(super) struct ActiveBlender {
     pub(super) start_time: f64,
     pub(super) latest_preview: Option<Arc<LiveBlendSnapshot>>,
     pub(super) finish_requested: bool,
+    wakeup_wired: bool,
 }
 
 impl ActiveBlender {
     pub(super) fn new(account: photocraft_engine::worlds::Account, canvas: scene::CanvasId, worker: AsyncWorldBlender, start_time: f64) -> Self {
         let id = NEXT_LIVE_BLEND_ID.fetch_add(1, Ordering::Relaxed);
-        Self { id, account, canvas, worker, start_time, latest_preview: None, finish_requested: false }
+        Self { id, account, canvas, worker, start_time, latest_preview: None, finish_requested: false, wakeup_wired: false }
+    }
+
+    pub(super) fn ensure_wakeup(&mut self, ctx: &egui::Context) {
+        if !self.wakeup_wired {
+            let wake_ctx = ctx.clone();
+            self.worker.set_wakeup(Arc::new(move || wake_ctx.request_repaint()));
+            self.wakeup_wired = true;
+        }
     }
 
     pub(super) fn push_screen_point(&mut self, pt: photocraft_paint::StrokePoint) -> bool {
@@ -675,7 +684,8 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
             painter.rect_filled(backing, 4.0, tokens.card);
             painter.rect_stroke(backing, 4.0, egui::Stroke::new(1.0, tokens.card_border), egui::StrokeKind::Inside);
             painter.galley(at, galley, tokens.text);
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            let remaining = std::time::Duration::from_millis(2200).saturating_sub(started.elapsed());
+            ui.ctx().request_repaint_after(remaining.max(std::time::Duration::from_millis(16)));
         } else {
             app.ui.world.cursor_toast = None;
         }
@@ -762,6 +772,31 @@ fn ensure_gpu_initialized(app: &mut PhotocraftApp, p: &mut Presentation) -> Resu
     Ok(())
 }
 
+fn ensure_worker_wakeup(p: &mut Presentation, ctx: &egui::Context) -> Result<(), String> {
+    if p.worker.is_none() {
+        let wake_ctx = ctx.clone();
+        p.worker = Some(Worker::start_with_wakeup(Arc::new(move || wake_ctx.request_repaint()))?);
+    } else if let Some(worker) = p.worker.as_ref()
+        && !worker.has_wakeup()
+    {
+        let wake_ctx = ctx.clone();
+        worker.set_wakeup(Arc::new(move || wake_ctx.request_repaint()));
+    }
+    Ok(())
+}
+
+fn schedule_review_preparing_deadline(p: &Presentation, ctx: &egui::Context, key: &Key) {
+    if p.preparing
+        && p.can_render_current
+        && matches!(key.revision, Revision::Review { .. })
+        && let Some(since) = p.preparing_since
+        && let Some(remaining) = std::time::Duration::from_millis(300).checked_sub(since.elapsed())
+        && !remaining.is_zero()
+    {
+        ctx.request_repaint_after(remaining);
+    }
+}
+
 fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport, p: &mut Presentation) -> Result<Option<egui::TextureId>, String> {
     let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas".to_owned())?;
     let active_canvas_id = active.info.canvas;
@@ -779,16 +814,12 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     if p.key.as_ref().is_some_and(|previous| previous.scope != key.scope) || p.texture_scope.as_ref().is_some_and(|prev| *prev != key.scope) {
         reset_scope_presentation(&mut app.ui.world.blender_active, p);
     }
-    if p.worker.is_none() {
-        p.worker = Some(Worker::start()?);
-    }
+    ensure_worker_wakeup(p, ui.ctx())?;
     if cursor.is_some() && !active.canonical.has_full_history() {
         // Wait for `world_ensure_full_history` to load/backfill events `1..=base_revision` instead
         // of queuing a `replay_to` job that would fail with a checkpoint error.
+        // Completion wakes the UI through `WorldWorker`'s wakeup callback.
         p.prepare_error = None;
-        if app.session.worlds.world_history_loading(active_canvas_id) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-        }
         return Ok(None);
     }
     let source_world = if cursor.is_some() { Arc::clone(&active.canonical) } else { Arc::clone(&active.display) };
@@ -800,10 +831,10 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     if let Some(error) = &p.prepare_error {
         return Err(error.clone());
     }
-    if p.preparing {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
-    }
     p.can_render_current = p.can_render(&key);
+    // `Presentation::worker` wakes the UI directly on completion; arm only a single finite
+    // deadline when in Review mode so the 300 ms "Preparing…" pill appears if preparation runs long.
+    schedule_review_preparing_deadline(p, ui.ctx(), &key);
     if !p.can_render_current {
         return Ok(None);
     }
@@ -819,6 +850,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     let budget = p.gpu.as_ref().map_or_else(TileBudget::conservative, |g| g.budget());
     if p.tile_manager.is_none() {
         let mut mgr = WorldTileManager::new(budget, app.services.komaphone_tile_cache_dir.clone());
+        let wake_ctx = ui.ctx().clone();
+        mgr.set_wakeup(Arc::new(move || wake_ctx.request_repaint()));
         if let (Some(ready), Some(renderer)) = (p.ready.as_ref(), p.renderer.as_ref()) {
             let r_end = match ready.revision {
                 Revision::Live { .. } => None,
@@ -890,10 +923,11 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         }
     }
 
-    if let Some(blender) = p.live_blender.as_deref_mut()
-        && let Some(err) = blender.poll()
-    {
-        app.ui.world.message = Some(err);
+    if let Some(blender) = p.live_blender.as_deref_mut() {
+        blender.ensure_wakeup(ui.ctx());
+        if let Some(err) = blender.poll() {
+            app.ui.world.message = Some(err);
+        }
     }
     let retain_stale_for_review = review_end.is_some();
     let live_blend_input = if cursor.is_none()
@@ -1030,9 +1064,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     }
     if p.stats.is_refining || p.stats.anim_pending_tiles > 0 {
         ui.ctx().request_repaint();
-    } else if p.stats.pending_assets > 0 {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-    } else if animated || !previews.is_empty() || p.live_blender.is_some() {
+    } else if animated {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
     p.texture_scope = Some(key.scope);

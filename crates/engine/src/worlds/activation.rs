@@ -34,6 +34,9 @@ impl Session {
             && let Some((path, cert)) = self.worlds.worker_config.clone()
         {
             let worker = photocraft_room_client::world_worker::WorldWorker::start(path, cert).map_err(error)?;
+            if let Some(wakeup) = self.worlds.wakeup.get() {
+                worker.set_wakeup(wakeup);
+            }
             self.worlds.worker = Some(worker);
             self.worlds.worker_stopped = false;
             self.worlds.access_request = None;

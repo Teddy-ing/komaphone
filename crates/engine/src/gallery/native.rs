@@ -67,7 +67,12 @@ fn error(error: impl std::fmt::Display) -> EngineError {
 }
 
 impl Worker {
-    fn start(drafts: PathBuf, options: StoreOptions, initial_exports: Option<PathBuf>) -> Result<(Self, Option<String>)> {
+    fn start(
+        drafts: PathBuf,
+        options: StoreOptions,
+        initial_exports: Option<PathBuf>,
+        wakeup: photocraft_room_client::WakeupNotifier,
+    ) -> Result<(Self, Option<String>)> {
         let root = drafts.parent().ok_or_else(|| error("Gallery data directory is missing"))?;
         let env_exports = std::env::var_os("KOMAPHONE_EXPORTS_DIR").map(PathBuf::from);
         let initial_resolved = match initial_exports {
@@ -106,7 +111,9 @@ impl Worker {
                     if responses.send(result.unwrap_or_else(|e| Response::Error(e.to_string()))).is_err() {
                         break;
                     }
+                    wakeup.wake();
                 }
+                wakeup.wake();
             })
             .map_err(error)?;
         Ok((Self { tx, rx, cancel_export, exports_dir }, display_exports))
@@ -978,7 +985,7 @@ fn cover(bundle: &GalleryBundle) -> Result<crate::rooms::media::RoomImage> {
 impl Session {
     pub(crate) fn enable_gallery(&mut self, database: PathBuf, options: StoreOptions, explicit_exports: Option<PathBuf>) -> Result<()> {
         let initial_exports = explicit_exports.or_else(|| self.gallery.configured_exports_dir.clone());
-        let (worker, exports_display) = Worker::start(database, options, initial_exports)?;
+        let (worker, exports_display) = Worker::start(database, options, initial_exports, self.gallery.wakeup.clone())?;
         self.gallery.worker = Some(worker);
         if self.gallery.exports_dir.is_none() {
             self.gallery.exports_dir = exports_display;

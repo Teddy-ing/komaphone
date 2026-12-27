@@ -236,6 +236,8 @@ pub struct Gallery {
     incoming: Option<Box<photocraft_party::gallery::GalleryBundle>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) incoming_notes: Option<(ProjectId, Vec<(photocraft_party::AssignmentId, String)>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 
 impl Gallery {
@@ -247,6 +249,10 @@ impl Gallery {
     }
     pub fn exporting(&self) -> bool {
         self.exporting
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup));
     }
 }
 

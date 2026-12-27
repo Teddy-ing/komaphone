@@ -195,6 +195,22 @@ pub fn unexpected_software_window(software_window: bool, mode: RenderingMode, sa
     software_window && mode != RenderingMode::Cpu && !safe_gpu && plan_backend != GpuBackend::Cpu
 }
 
+/// Classify the startup CPU notice shown to the user:
+/// - `Some((true, reason))` = intentional `--safe-gpu` launch (session-only informational notice;
+///   must not persist CPU rendering mode into `prefs.json`),
+/// - `Some((false, reason))` = genuine unexpected GPU startup failure / fallback (recovery dialog),
+/// - `None` = GPU canvas active or user already configured CPU rendering in preferences.
+pub fn startup_cpu_notice(safe_gpu: bool, startup_failure: Option<&str>, canvas: &str, mode: RenderingMode, fallback: Option<&str>) -> Option<(bool, String)> {
+    if let Some(failure) = startup_failure {
+        return Some((false, failure.to_owned()));
+    }
+    if canvas != "cpu" || mode == RenderingMode::Cpu {
+        return None;
+    }
+    let reason = fallback?.to_owned();
+    Some((safe_gpu, reason))
+}
+
 /// Instance backends for `plan` (`None`: egui's default, which honours `WGPU_BACKEND`).
 pub fn backends(plan: &Plan, os: Os) -> Option<wgpu::Backends> {
     if plan.env.is_some() {
@@ -578,3 +594,31 @@ pub fn read_rendering_prefs(path: Option<&Path>) -> (GpuBackend, RenderingMode) 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod startup_notice_tests {
+    use super::*;
+
+    #[test]
+    fn startup_cpu_notice_distinguishes_intentional_safe_gpu_from_failures() {
+        // 1. Intentional `--safe-gpu` launch (no startup failure env) -> informational session-only notice.
+        assert_eq!(
+            startup_cpu_notice(true, None, "cpu", RenderingMode::Auto, Some("--safe-gpu: CPU renderer for this launch")),
+            Some((true, "--safe-gpu: CPU renderer for this launch".into()))
+        );
+        // 2. Explicit simulated startup failure always routes to genuine recovery dialog, even with `--safe-gpu`.
+        assert_eq!(
+            startup_cpu_notice(true, Some("simulated driver crash"), "cpu", RenderingMode::Auto, Some("--safe-gpu: CPU renderer for this launch")),
+            Some((false, "simulated driver crash".into()))
+        );
+        // 3. Unexpected fallback / software adapter without `--safe-gpu` -> genuine recovery dialog.
+        assert_eq!(
+            startup_cpu_notice(false, None, "cpu", RenderingMode::Auto, Some("No compatible hardware graphics adapter; using software graphics.")),
+            Some((false, "No compatible hardware graphics adapter; using software graphics.".into()))
+        );
+        // 4. User already configured CPU rendering in prefs -> no modal.
+        assert_eq!(startup_cpu_notice(true, None, "cpu", RenderingMode::Cpu, Some("--safe-gpu: CPU renderer for this launch")), None);
+        // 5. Normal GPU launch -> no modal.
+        assert_eq!(startup_cpu_notice(false, None, "gpu", RenderingMode::Auto, None), None);
+    }
+}

@@ -36,9 +36,6 @@ pub(super) fn show_sized(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: sce
     let size = egui::vec2(if size.x.is_finite() { size.x.clamp(1.0, 160.0) } else { 64.0 }, if size.y.is_finite() { size.y.clamp(1.0, 100.0) } else { 40.0 });
     let image = app.session.world_thumbnail(canvas).ok().flatten();
     let response = if let Some(image) = image.filter(|image| image.width == 160 && image.height == 100 && image.rgba.len() == 64_000) {
-        if app.session.worlds.thumbnails.is_pending(canvas) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        }
         let cached = ui.ctx().data(|data| data.get_temp::<Cache>(cache_id()).and_then(|cache| cache.images.get(&canvas).cloned()));
         let handle = match cached {
             Some(cached) if Arc::ptr_eq(&cached.image, &image) => cached.handle,
@@ -61,7 +58,6 @@ pub(super) fn show_sized(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: sce
         });
         ui.add(egui::Image::new(&handle).fit_to_exact_size(size))
     } else {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
         let tokens = Tokens::get(ui.ctx());
         let text = if app.session.worlds.thumbnails.error(canvas).is_some() { "Unavailable" } else { "Loading…" };

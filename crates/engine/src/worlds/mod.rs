@@ -112,7 +112,7 @@ pub struct Worlds {
     evicted_presence_seq: u64,
     pub(crate) selected: Option<CanvasId>,
     auto_open: BTreeSet<u64>,
-    peers_received: Option<web_time::Instant>,
+    pub peers_received: Option<web_time::Instant>,
     fresh_catalog: bool,
     worker_stopped: bool,
     local_mru_ms: BTreeMap<CanvasId, u64>,
@@ -132,6 +132,8 @@ pub struct Worlds {
     access_request: Option<activation::Request>,
     #[cfg(not(target_arch = "wasm32"))]
     relocation_pending: Option<(u64, photocraft_party::RequestId)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wakeup: photocraft_room_client::WakeupNotifier,
     history_backfill: Option<(CanvasId, u64)>,
 }
 impl Worlds {
@@ -149,6 +151,31 @@ impl Worlds {
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
+    }
+    /// Exact remaining duration until the earliest armed peer TTL (`peers_received` 6 s TTL
+    /// or any `retained_peer_previews` 5 s TTL) expires, or `None` when none are armed.
+    pub fn next_peer_ttl_remaining(&self) -> Option<std::time::Duration> {
+        let now = web_time::Instant::now();
+        let mut earliest: Option<std::time::Duration> = None;
+        if let Some(received_at) = self.peers_received {
+            let ttl = std::time::Duration::from_secs(6);
+            let rem = ttl.saturating_sub(now.saturating_duration_since(received_at)).max(std::time::Duration::from_millis(1));
+            earliest = Some(earliest.map_or(rem, |prev| prev.min(rem)));
+        }
+        for entry in self.retained_peer_previews.values() {
+            let rem = RETAINED_PREVIEW_TTL.saturating_sub(now.saturating_duration_since(entry.last_seen)).max(std::time::Duration::from_millis(1));
+            earliest = Some(earliest.map_or(rem, |prev| prev.min(rem)));
+        }
+        earliest
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup.clone()));
+        if let Some(worker) = &self.worker {
+            worker.set_wakeup(wakeup.clone());
+        }
+        self.assets.set_wakeup(wakeup.clone());
+        self.thumbnails.set_wakeup(wakeup);
     }
     /// True when local mutation/upload requests other than viewport/review state checkpoints are in flight.
     pub fn has_pending_edits(&self) -> bool {
@@ -372,8 +399,11 @@ impl Session {
         self.configure_canvas_linking(options.trusted_certificate_pem.clone());
         self.enable_world_assets(path.with_extension("media"))?;
         self.enable_world_thumbnails(path.with_extension("thumbnails"), options.trusted_certificate_pem.clone())?;
-        self.worlds.worker =
-            Some(photocraft_room_client::world_worker::WorldWorker::start(path.clone(), options.trusted_certificate_pem.clone()).map_err(error)?);
+        let worker = photocraft_room_client::world_worker::WorldWorker::start(path.clone(), options.trusted_certificate_pem.clone()).map_err(error)?;
+        if let Some(wakeup) = self.worlds.wakeup.get() {
+            worker.set_wakeup(wakeup);
+        }
+        self.worlds.worker = Some(worker);
         self.worlds.worker_config = Some((path, options.trusted_certificate_pem));
         self.worlds.worker_stopped = false;
         self.worlds.evicted_presence_seq = 0;
@@ -674,7 +704,7 @@ impl Session {
         self.poll_world_assets();
         self.poll_world_thumbnails();
         // Matches server `PEER_TTL_MS = 6_000` (Batch 7 #3 / SK-A10) paired with EW-23 idle heartbeat.
-        if self.worlds.peers_received.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(6)) {
+        if self.worlds.peers_received.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(6)) {
             for (evicted_seq, _) in self.worlds.presence_requests.drain(..) {
                 self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
             }

@@ -21,8 +21,30 @@ impl PhotocraftApp {
 }
 
 impl PhotocraftApp {
+    /// Schedule ONLY genuine finite Komaphone deadline/animation timers.
+    /// Background workers wake the UI immediately through their installed wakeup callbacks,
+    /// so settled idle Home and Shared Canvas views schedule zero unconditional timers (`0 Hz`).
+    pub(crate) fn schedule_komaphone_idle_deadlines(&self, ctx: &egui::Context) {
+        if self.session.local_replay_needs_dispatch() {
+            ctx.request_repaint();
+        }
+        if self.session.canvases.flight.as_ref().is_some_and(|flight| !flight.paused) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if let Some(remaining) = self.session.canvases.camera_save_remaining() {
+            ctx.request_repaint_after(remaining);
+        }
+        if let Some(remaining) = self.session.worlds.thumbnails.next_debounce_remaining() {
+            ctx.request_repaint_after(remaining);
+        }
+        if let Some(remaining) = self.session.worlds.next_peer_ttl_remaining() {
+            ctx.request_repaint_after(remaining);
+        }
+    }
+
     /// Shared logic body. A wrapping host owns the final reset tail after its own work.
     pub fn logic_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.ensure_session_wakeup(ctx);
         self.session.poll_local_projects();
         self.session.poll_rooms();
         if let Some(url) = self.session.rooms.take_browser_url() {
@@ -39,20 +61,7 @@ impl PhotocraftApp {
         crate::komaphone_world::sync_account_transition(self);
         crate::komaphone_gallery::prune_textures(self, ctx);
         crate::komaphone_game_view::sync(self, ctx);
-        if self.session.rooms.available() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        if self.session.local_projects.has_pending()
-            || self.session.local_replay.pending_len() > 0
-            || self.session.gallery.busy()
-            || self.session.gallery.downloading
-            || self.session.canvases.has_pending()
-            || self.session.canvases.flight.is_some()
-            || self.session.worlds.busy()
-            || (self.ui.world.open && self.session.worlds.active.is_some())
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(25));
-        }
+        self.schedule_komaphone_idle_deadlines(ctx);
         self.cap_frame_rate();
         i18n::set_current(i18n::Lang::from_pref(&self.session.prefs().interface.language));
         // Caps Lock state read from the OS once per frame (see `Services::caps_lock`): the canvas
@@ -273,6 +282,8 @@ impl PhotocraftApp {
         // A menu or dialog can start a filter after `jobs_ui::tick` ran in this frame. Keep
         // polling it even when the platform would otherwise put the event loop to sleep.
         jobs_ui::keep_polling(self, &ctx);
+        // Edits or camera changes made during `ui_frame` may arm a finite Komaphone deadline.
+        self.schedule_komaphone_idle_deadlines(&ctx);
         // Menus and buttons in this frame may have asked for a file dialog.
         self.poll_file_dialog(&ctx, Some(frame));
         // The Type tool's IME descriptor is the last writer of this pass: every panel and the
@@ -487,5 +498,227 @@ impl PhotocraftApp {
             ctx.set_cursor_icon(egui::CursorIcon::Wait);
         }
         true
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod idle_wakeup_tests {
+    use super::*;
+    use photocraft_engine::scene::{
+        self, CanvasId, OwnerId,
+        shared::{DeviceId, WorldState},
+        world_protocol::{CanvasSummary, Peer},
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn repaint_delay(mut out: egui::FullOutput) -> Duration {
+        out.textures_delta.clear();
+        out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay)
+    }
+
+    fn make_active_world(app: &mut PhotocraftApp) -> (CanvasId, OwnerId, DeviceId) {
+        let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+        let owner = OwnerId::new(&"2".repeat(32)).unwrap();
+        let my_device = DeviceId::new(&"3".repeat(32)).unwrap();
+        let world = Arc::new(WorldState::new(canvas, owner, "Idle Shared Canvas".into()).unwrap());
+        app.session.worlds.account = Some(photocraft_engine::worlds::Account { endpoint: "https://example.invalid".into(), profile: owner, device: my_device });
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: CanvasSummary {
+                canvas,
+                owner,
+                name: world.name.clone(),
+                initial_name: world.name.clone(),
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: Arc::clone(&world),
+            display: world,
+            pending: 0,
+            viewer: photocraft_engine::worlds::Viewer {
+                camera: scene::coordinates::home(canvas),
+                bookmarks: vec![],
+                review: None,
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+            notice: None,
+        });
+        (canvas, owner, my_device)
+    }
+
+    fn run_idle_pass(ctx: &egui::Context, app: &mut PhotocraftApp, time: f64, render_ui: impl FnMut(&mut PhotocraftApp, &mut egui::Ui)) -> egui::FullOutput {
+        let mut render_ui = render_ui;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 720.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx().clone();
+            app.ensure_session_wakeup(&ctx);
+            app.session.poll_local_projects();
+            app.session.poll_rooms();
+            app.session.poll_gallery();
+            app.session.poll_canvases();
+            app.session.poll_worlds();
+            crate::komaphone_world::prune(app, &ctx);
+            crate::komaphone_gallery::prune_textures(app, &ctx);
+            crate::komaphone_game_view::sync(app, &ctx);
+            app.schedule_komaphone_idle_deadlines(&ctx);
+            render_ui(app, ui);
+            app.schedule_komaphone_idle_deadlines(&ctx);
+        })
+    }
+
+    #[test]
+    fn settled_idle_home_schedules_zero_repaint_timers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        app.styled = true;
+        app.fonts_ready = true;
+        app.ensure_session_wakeup(&ctx);
+        app.session.enable_rooms(dir.path().join("rooms.sqlite3"), Default::default()).unwrap();
+        app.session.enable_local_projects(dir.path().join("drafts.sqlite3"), Default::default()).unwrap();
+        app.session.enable_canvases(dir.path().join("canvases.sqlite3"), Default::default()).unwrap();
+        app.session.enable_worlds(dir.path().join("world-queue.sqlite3"), Default::default()).unwrap();
+        assert!(app.session.rooms.available(), "rooms worker must be active");
+
+        // Let initial startup worker responses (initial status + draft/canvas listings) drain cleanly.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut t = 1.0;
+        let mut last_delay = Duration::ZERO;
+        while Instant::now() < deadline {
+            let out = run_idle_pass(&ctx, &mut app, t, |app, ui| {
+                crate::komaphone_workspace::chrome(app, ui);
+                let tokens = theme::Tokens::get(ui.ctx());
+                egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tokens.canvas)).show(ui, |ui| {
+                    crate::komaphone_workspace::home(app, ui);
+                });
+            });
+            last_delay = repaint_delay(out);
+            if !app.session.local_projects.has_pending() && !app.session.canvases.has_pending() && last_delay == Duration::MAX {
+                break;
+            }
+            t += 0.05;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(last_delay, Duration::MAX, "settled idle Home screen with rooms.available() must schedule 0 Hz (Duration::MAX)");
+    }
+
+    #[test]
+    fn settled_idle_shared_canvas_schedules_zero_unconditional_timers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.world.open = true;
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        app.styled = true;
+        app.fonts_ready = true;
+        app.ensure_session_wakeup(&ctx);
+        app.session.enable_rooms(dir.path().join("rooms.sqlite3"), Default::default()).unwrap();
+        let _ = make_active_world(&mut app);
+        assert!(app.session.rooms.available(), "rooms worker must be active");
+        assert!(app.ui.world.open && app.session.worlds.active.is_some(), "shared canvas must be open and active");
+
+        // Pump frames until Presentation::worker, CPU tile presenter, and initial egui panel
+        // layout settle on the active Shared Canvas.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut t = 1.0;
+        let mut settled = false;
+        let mut last_delay = Duration::ZERO;
+        while Instant::now() < deadline {
+            let out = run_idle_pass(&ctx, &mut app, t, |app, ui| {
+                crate::komaphone_world::show(app, ui);
+            });
+            last_delay = repaint_delay(out);
+            if app.world_render.can_render_current
+                && !app.world_render.preparing
+                && !app.world_render.stats.is_refining
+                && app.world_render.stats.pending_tiles == 0
+                && app.world_render.stats.anim_pending_tiles == 0
+                && app.session.worlds.requests_pending() == 0
+                && last_delay == Duration::MAX
+            {
+                settled = true;
+                break;
+            }
+            t += 0.05;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            settled,
+            "Shared Canvas presentation must settle to 0 Hz (last_delay={last_delay:?}, can_render={}, preparing={}, refining={}, reqs={})",
+            app.world_render.can_render_current,
+            app.world_render.preparing,
+            app.world_render.stats.is_refining,
+            app.session.worlds.requests_pending(),
+        );
+
+        // Two consecutive settled idle frames must schedule ZERO unconditional 25 ms / 100 ms timers!
+        for step in 1..=2 {
+            t += 0.5;
+            let out = run_idle_pass(&ctx, &mut app, t, |app, ui| {
+                crate::komaphone_world::show(app, ui);
+            });
+            assert_eq!(repaint_delay(out), Duration::MAX, "settled idle Shared Canvas pass {step} must schedule 0 Hz (Duration::MAX)");
+        }
+    }
+
+    #[test]
+    fn armed_peer_ttl_schedules_exact_finite_deadline_and_expires_to_zero_hz() {
+        let ctx = egui::Context::default();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.world.open = true;
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        app.styled = true;
+        app.fonts_ready = true;
+        let (canvas, owner, _my_device) = make_active_world(&mut app);
+
+        // Settle egui's initial font/context-setup repaint passes before measuring idle deadlines.
+        for step in 0..3 {
+            let out = ctx.run_ui(egui::RawInput { time: Some(f64::from(step) * 0.1), ..Default::default() }, |_ui| {});
+            let _ = repaint_delay(out);
+        }
+
+        let peer_device = DeviceId::new(&"9".repeat(32)).unwrap();
+        app.session.worlds.peers = vec![Peer {
+            profile: owner,
+            device: peer_device,
+            camera: scene::coordinates::home(canvas),
+            preview: vec![],
+            cursor: None,
+            stroke: None,
+            expires_at_ms: u64::MAX,
+            active_layer: 0,
+        }];
+        app.session.worlds.peers_received = Some(web_time::Instant::now());
+
+        let out_armed = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |ui| {
+            app.schedule_komaphone_idle_deadlines(ui.ctx());
+        });
+        let armed_delay = repaint_delay(out_armed);
+        assert!(
+            armed_delay > Duration::from_secs(1) && armed_delay <= Duration::from_secs(6),
+            "armed peer TTL must schedule exact finite ~6 s deadline (not 25 ms/100 ms poll), got {armed_delay:?}"
+        );
+
+        // Expire the peer TTL, poll worlds, and verify clean return to 0 Hz (`Duration::MAX`).
+        app.session.worlds.peers_received = Some(web_time::Instant::now() - Duration::from_secs(7));
+        app.session.poll_worlds();
+        assert!(app.session.worlds.peers.is_empty(), "expired peers must clear");
+        assert!(app.session.worlds.peers_received.is_none(), "expired peers_received timestamp must clear");
+
+        let out_expired = ctx.run_ui(egui::RawInput { time: Some(8.0), ..Default::default() }, |ui| {
+            app.schedule_komaphone_idle_deadlines(ui.ctx());
+        });
+        assert_eq!(repaint_delay(out_expired), Duration::MAX, "after peer TTL expires, scheduler must return cleanly to 0 Hz");
     }
 }

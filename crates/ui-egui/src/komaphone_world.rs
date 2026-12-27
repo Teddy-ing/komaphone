@@ -1051,7 +1051,7 @@ fn sync_pending_state(app: &mut PhotocraftApp) {
     }
 }
 
-fn sync_review_history_backfill(app: &mut PhotocraftApp, ui: &egui::Ui) {
+fn sync_review_history_backfill(app: &mut PhotocraftApp) {
     let review_history_needed = app.session.worlds.active.as_ref().and_then(|active| {
         let interval = active.viewer.review.as_ref()?.interval.as_ref()?;
         (!active.canonical.has_full_history()).then_some((app.session.worlds.activation, active.info.canvas, interval.end_inclusive))
@@ -1062,9 +1062,6 @@ fn sync_review_history_backfill(app: &mut PhotocraftApp, ui: &egui::Ui) {
             if let Err(error) = app.session.world_ensure_full_history(canvas) {
                 app.ui.world.message = Some(error.to_string());
             }
-        }
-        if app.session.worlds.world_history_loading(canvas) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
     } else if app.session.worlds.active.as_ref().is_none_or(|a| a.canonical.has_full_history() || a.viewer.review.as_ref().is_none_or(|r| r.interval.is_none()))
     {
@@ -1088,6 +1085,10 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     sync_pending_state(app);
     if !app.ui.world.unfinished() && app.ui.world.tool == WorldTool::Blender {
         app.ui.world.tool = WorldTool::Brush;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(blender) = app.world_render.live_blender.as_deref_mut() {
+        blender.ensure_wakeup(ui.ctx());
     }
     #[cfg(not(target_arch = "wasm32"))]
     input::poll_pending_blender(app, ui.ctx());
@@ -1184,6 +1185,11 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         let rendered = true;
         same_account && same_canvas && same_scope && within_ttl && !undone && !rendered
     });
+    if let Some(min_remaining) =
+        app.ui.world.retained_visual_drafts.iter().map(|entry| std::time::Duration::from_secs(5).saturating_sub(entry.retained_at.elapsed())).min()
+    {
+        ui.ctx().request_repaint_after(min_remaining.max(std::time::Duration::from_millis(1)));
+    }
     let now = ui.input(|input| input.time);
     let delta = app.ui.world.last_time.replace(now).map_or(0.0, |last| (now - last).clamp(0.0, 0.25));
     sync_notices_peers_and_layers(app, ui.ctx(), selected, now);
@@ -1217,7 +1223,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
             app.ui.world.message = Some(error.to_string());
         }
     }
-    sync_review_history_backfill(app, ui);
+    sync_review_history_backfill(app);
     advance_review_playback(app, ui, ms);
     if let Some(active) = app.session.worlds.active.as_mut()
         && let Some(playback) = app.session.worlds.tour_playback.as_mut()

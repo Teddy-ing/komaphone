@@ -55,6 +55,7 @@ struct Cached {
 #[derive(Default)]
 pub(super) struct Assets {
     worker: Option<Worker>,
+    wakeup: photocraft_room_client::WakeupNotifier,
     scope: Option<Scope>,
     generation: u64,
     cache: BTreeMap<AssetHash, Cached>,
@@ -66,11 +67,14 @@ pub(super) struct Assets {
     import_reply: Option<(u64, ImportReply)>,
 }
 impl Assets {
+    pub(super) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup));
+    }
     pub(super) fn start(&mut self, path: PathBuf) -> Result<()> {
         if self.worker.is_some() {
             return Err(error("World media storage is already configured"));
         }
-        let worker = Worker::start(path)?;
+        let worker = Worker::start_with_wakeup(path, self.wakeup.clone())?;
         worker.generation.store(self.generation, Ordering::Release);
         self.worker = Some(worker);
         Ok(())
@@ -340,12 +344,16 @@ struct Worker {
     generation: Arc<AtomicU64>,
 }
 impl Worker {
+    #[cfg(test)]
     fn start(root: PathBuf) -> Result<Self> {
+        Self::start_with_wakeup(root, photocraft_room_client::WakeupNotifier::default())
+    }
+    fn start_with_wakeup(root: PathBuf, wakeup: photocraft_room_client::WakeupNotifier) -> Result<Self> {
         let (commands, rx) = mpsc::sync_channel(32);
         let (tx, events) = mpsc::sync_channel(32);
         let generation = Arc::new(AtomicU64::new(0));
         let check = Arc::clone(&generation);
-        std::thread::Builder::new().name("komaphone-world-assets".into()).spawn(move || run(root, rx, tx, check)).map_err(error)?;
+        std::thread::Builder::new().name("komaphone-world-assets".into()).spawn(move || run(root, rx, tx, check, wakeup)).map_err(error)?;
         Ok(Self { commands, events, generation })
     }
     fn send(&self, command: Command) -> Result<()> {
@@ -397,7 +405,13 @@ struct PendingJob {
     next: usize,
 }
 
-fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, generation: Arc<AtomicU64>) {
+fn emit_event(events: &SyncSender<Event>, wakeup: &photocraft_room_client::WakeupNotifier, event: Event) -> Result<()> {
+    events.send(event).map_err(error)?;
+    wakeup.wake();
+    Ok(())
+}
+
+fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, generation: Arc<AtomicU64>, wakeup: photocraft_room_client::WakeupNotifier) {
     let mut downloads = BTreeMap::<AssetHash, Download>::new();
     let mut pending: Option<PendingJob> = None;
     while let Ok(command) = commands.recv() {
@@ -405,19 +419,22 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
         if pending.as_ref().is_some_and(|job| !alive(&job.job, &generation))
             && let Some(job) = pending.take()
             && current(&job.job.scope, &generation)
-            && events
-                .send(Event::Progress {
+            && emit_event(
+                &events,
+                &wakeup,
+                Event::Progress {
                     scope: job.job.scope,
                     status: ExportStatus { busy: false, completed: 0, total: 0, message: "Export cancelled; saved artwork is unchanged".into() },
-                })
-                .is_err()
+                },
+            )
+            .is_err()
         {
             return;
         }
         let (scope, hash, result) = match command {
             Command::Import(job) => {
                 let scope = job.scope.clone();
-                let result = restore::run(job, &events, &generation);
+                let result = restore::run_with_wakeup(job, &events, &generation, &wakeup);
                 (scope, None, result)
             }
             Command::Load(ticket) => {
@@ -426,7 +443,7 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
                 }
                 let scope = ticket.scope.clone();
                 let hash = ticket.frame.hash;
-                let result = load(&root, ticket, true, &mut downloads, &events);
+                let result = load_with_wakeup(&root, ticket, true, &mut downloads, &events, &wakeup);
                 (scope, Some(hash), result)
             }
             Command::Chunk { ticket, bytes, total } => {
@@ -435,7 +452,7 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
                 }
                 let scope = ticket.scope.clone();
                 let hash = ticket.frame.hash;
-                let result = chunk(&root, ticket, bytes, total, &mut downloads, &events);
+                let result = chunk_with_wakeup(&root, ticket, bytes, total, &mut downloads, &events, &wakeup);
                 (scope, Some(hash), result)
             }
             Command::Failure { ticket, message } => {
@@ -460,26 +477,29 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
             if let Some(hash) = hash {
                 downloads.remove(&hash);
             }
-            if events.send(Event::Failed { scope: scope.clone(), hash, message: error.to_string() }).is_err() {
+            if emit_event(&events, &wakeup, Event::Failed { scope: scope.clone(), hash, message: error.to_string() }).is_err() {
                 return;
             }
             if pending.as_ref().is_some_and(|job| job.job.scope == scope && hash.is_none_or(|failed| job.frames.iter().any(|frame| frame.hash == failed))) {
                 pending = None;
-                let _ = events
-                    .send(Event::Progress { scope: scope.clone(), status: ExportStatus { busy: false, completed: 0, total: 0, message: error.to_string() } });
+                let _ = emit_event(
+                    &events,
+                    &wakeup,
+                    Event::Progress { scope: scope.clone(), status: ExportStatus { busy: false, completed: 0, total: 0, message: error.to_string() } },
+                );
             }
         }
         if let Some(mut job) = pending.take() {
-            match advance(&root, &mut job, &mut downloads, &events, &generation) {
+            match advance(&root, &mut job, &mut downloads, &events, &generation, &wakeup) {
                 Ok(false) => pending = Some(job),
                 Ok(true) => {}
                 Err(error) => {
-                    if events
-                        .send(Event::Progress {
-                            scope: job.job.scope,
-                            status: ExportStatus { busy: false, completed: 0, total: 0, message: error.to_string() },
-                        })
-                        .is_err()
+                    if emit_event(
+                        &events,
+                        &wakeup,
+                        Event::Progress { scope: job.job.scope, status: ExportStatus { busy: false, completed: 0, total: 0, message: error.to_string() } },
+                    )
+                    .is_err()
                     {
                         return;
                     }
@@ -575,7 +595,18 @@ fn save_with_role(root: &Path, scope: &Scope, frame: &MediaFrame, role: PatchAss
 fn save(root: &Path, scope: &Scope, frame: &MediaFrame, bytes: &[u8]) -> Result<()> {
     save_with_role(root, scope, frame, PatchAssetRole::Rgba8, bytes)
 }
+#[cfg(test)]
 fn load(root: &Path, ticket: Ticket, display: bool, downloads: &mut BTreeMap<AssetHash, Download>, events: &SyncSender<Event>) -> Result<()> {
+    load_with_wakeup(root, ticket, display, downloads, events, &photocraft_room_client::WakeupNotifier::default())
+}
+fn load_with_wakeup(
+    root: &Path,
+    ticket: Ticket,
+    display: bool,
+    downloads: &mut BTreeMap<AssetHash, Download>,
+    events: &SyncSender<Event>,
+    wakeup: &photocraft_room_client::WakeupNotifier,
+) -> Result<()> {
     if let Some(download) = downloads.get_mut(&ticket.frame.hash) {
         if download.ticket.scope != ticket.scope || download.ticket.role != ticket.role || !same_frame(&download.ticket.frame, &ticket.frame) {
             return Err(error("Conflicting active media request"));
@@ -585,18 +616,30 @@ fn load(root: &Path, ticket: Ticket, display: bool, downloads: &mut BTreeMap<Ass
     }
     if let Some(bytes) = read_with_role(&cache_path(root, &ticket.scope, &ticket.frame)?, &ticket.frame, ticket.role)? {
         if display {
-            events.send(Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(bytes) }).map_err(error)?;
+            emit_event(events, wakeup, Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(bytes) })?;
         }
         return Ok(());
     }
     if downloads.len() >= MAX_DOWNLOADS {
         return Err(error("Too many concurrent media downloads; retry shortly"));
     }
-    events.send(Event::Need(ticket.clone())).map_err(error)?;
+    emit_event(events, wakeup, Event::Need(ticket.clone()))?;
     downloads.insert(ticket.frame.hash, Download { ticket, bytes: Vec::new(), display });
     Ok(())
 }
+#[cfg(test)]
 fn chunk(root: &Path, ticket: Ticket, bytes: Vec<u8>, total: u64, downloads: &mut BTreeMap<AssetHash, Download>, events: &SyncSender<Event>) -> Result<()> {
+    chunk_with_wakeup(root, ticket, bytes, total, downloads, events, &photocraft_room_client::WakeupNotifier::default())
+}
+fn chunk_with_wakeup(
+    root: &Path,
+    ticket: Ticket,
+    bytes: Vec<u8>,
+    total: u64,
+    downloads: &mut BTreeMap<AssetHash, Download>,
+    events: &SyncSender<Event>,
+    wakeup: &photocraft_room_client::WakeupNotifier,
+) -> Result<()> {
     let download = downloads.get_mut(&ticket.frame.hash).ok_or_else(|| error("Unsolicited media chunk"))?;
     if download.ticket.scope != ticket.scope
         || download.ticket.role != ticket.role
@@ -615,13 +658,13 @@ fn chunk(root: &Path, ticket: Ticket, bytes: Vec<u8>, total: u64, downloads: &mu
         world_media::decode_asset_png(&ticket.frame, &download.bytes, ticket.role)?;
         save_with_role(root, &ticket.scope, &ticket.frame, ticket.role, &download.bytes)?;
         if download.display {
-            events.send(Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(download.bytes) }).map_err(error)?;
+            emit_event(events, wakeup, Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(download.bytes) })?;
         }
     } else {
         let mut next = ticket;
         next.offset = download.bytes.len() as u64;
         download.ticket = next.clone();
-        events.send(Event::Need(next)).map_err(error)?;
+        emit_event(events, wakeup, Event::Need(next))?;
     }
     Ok(())
 }
@@ -720,6 +763,7 @@ fn advance(
     downloads: &mut BTreeMap<AssetHash, Download>,
     events: &SyncSender<Event>,
     generation: &AtomicU64,
+    wakeup: &photocraft_room_client::WakeupNotifier,
 ) -> Result<bool> {
     let job = &pending.job;
     if !alive(job, generation) {
@@ -728,9 +772,11 @@ fn advance(
     while let Some(frame) = pending.frames.get(pending.next) {
         let role = pending.roles.get(&frame.hash).copied().unwrap_or(PatchAssetRole::Rgba8);
         if read_with_role(&cache_path(root, &job.scope, frame)?, frame, role)?.is_none() {
-            load(root, Ticket { scope: job.scope.clone(), frame: frame.clone(), role, offset: 0 }, false, downloads, events)?;
-            events
-                .send(Event::Progress {
+            load_with_wakeup(root, Ticket { scope: job.scope.clone(), frame: frame.clone(), role, offset: 0 }, false, downloads, events, wakeup)?;
+            emit_event(
+                events,
+                wakeup,
+                Event::Progress {
                     scope: job.scope.clone(),
                     status: ExportStatus {
                         busy: true,
@@ -738,8 +784,8 @@ fn advance(
                         total: pending.frames.len() as u32,
                         message: "Downloading verified export media…".into(),
                     },
-                })
-                .map_err(error)?;
+                },
+            )?;
             return Ok(false);
         }
         pending.next = pending.next.saturating_add(1);
@@ -762,12 +808,15 @@ fn advance(
     };
     let mut progress = |completed, total| {
         alive(job, generation)
-            && events
-                .send(Event::Progress {
+            && emit_event(
+                events,
+                wakeup,
+                Event::Progress {
                     scope: job.scope.clone(),
                     status: ExportStatus { busy: true, completed, total, message: format!("Exporting frozen revision {}…", job.world.revision) },
-                })
-                .is_ok()
+                },
+            )
+            .is_ok()
     };
     if !alive(job, generation) {
         return Err(error("Export cancelled"));
@@ -800,12 +849,14 @@ fn advance(
         }
         files.finish()?;
     }
-    events
-        .send(Event::Progress {
+    emit_event(
+        events,
+        wakeup,
+        Event::Progress {
             scope: job.scope.clone(),
             status: ExportStatus { busy: false, completed: 1, total: 1, message: format!("Exported accepted revision {}", job.world.revision) },
-        })
-        .map_err(error)?;
+        },
+    )?;
     Ok(true)
 }
 

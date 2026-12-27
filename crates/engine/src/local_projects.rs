@@ -66,6 +66,8 @@ pub struct LocalProjects {
     opened_projects: HashSet<ProjectId>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<native::Worker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 
 impl LocalProjects {
@@ -110,6 +112,10 @@ impl LocalProjects {
     pub fn has_pending(&self) -> bool {
         self.pending.is_some() || self.loading || self.preparing_room || self.states.values().any(|s| s.pending > 0)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup));
+    }
 }
 
 pub(crate) enum RoomCanvasPolicy {
@@ -118,6 +124,28 @@ pub(crate) enum RoomCanvasPolicy {
 }
 
 impl Session {
+    /// Whether an unblocked local replay edit is queued and ready to be dispatched to the
+    /// background save worker on the next frame.
+    pub fn local_replay_needs_dispatch(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.local_projects.available()
+                || self.local_projects.error.is_some()
+                || self.local_projects.writing
+                || self.local_projects.pending.is_some()
+                || self.local_replay.pending_len() == 0
+            {
+                return false;
+            }
+            let blocked: HashSet<_> = self.local_projects.failed.keys().copied().collect();
+            self.local_replay.peek_unblocked(&blocked).is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     pub(crate) fn room_canvas_policy(&self) -> Option<RoomCanvasPolicy> {
         let room = self.rooms.status.room.as_ref()?;
         let assignment = room.assignment.as_ref()?;

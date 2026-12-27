@@ -138,6 +138,7 @@ struct WorkerCtx {
     compose_errors: Arc<AtomicU64>,
     static_baked_by_layer: Arc<[AtomicU64; LAYER_COUNT]>,
     last_error_warn: Arc<Mutex<Option<std::time::Instant>>>,
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 
 pub(super) struct WorkerPoolConfig {
@@ -160,6 +161,7 @@ pub(super) struct WorkerPool {
     disk_max_bytes: u64,
     prune_state: Arc<Mutex<DiskPruneState>>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 
 impl WorkerPool {
@@ -206,6 +208,7 @@ impl WorkerPool {
             }),
             Condvar::new(),
         ));
+        let wakeup = photocraft_room_client::WakeupNotifier::default();
         let mut handles = Vec::with_capacity(threads);
         for i in 0..threads.max(1) {
             let ctx = WorkerCtx {
@@ -220,12 +223,17 @@ impl WorkerPool {
                 compose_errors: Arc::clone(&compose_errors),
                 static_baked_by_layer: Arc::clone(&static_baked_by_layer),
                 last_error_warn: Arc::clone(&last_error_warn),
+                wakeup: wakeup.clone(),
             };
             if let Ok(handle) = std::thread::Builder::new().name(format!("komaphone-tile-{i}")).spawn(move || worker_loop(ctx)) {
                 handles.push(handle);
             }
         }
-        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, handles }
+        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, handles, wakeup }
+    }
+
+    pub(super) fn set_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        self.wakeup.set(Some(wakeup));
     }
 
     /// Drop queued (non-inflight) jobs for layers whose bit is set in `hidden_mask`.
@@ -676,7 +684,7 @@ impl WorkerPool {
         ));
         let _ = (scope_gen, view_gen, compose_errors);
         let patches = Arc::new(Mutex::new(DecodedPatchStore::new(1024 * 1024)));
-        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, handles: Vec::new() }
+        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, wakeup: photocraft_room_client::WakeupNotifier::default(), handles: Vec::new() }
     }
 
     #[cfg(test)]
@@ -895,6 +903,7 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
 
     let query = job.scene.query_tile_layer(job.key.tile, job.key.layer);
     if !inject_fail && query.is_empty() {
+        let mut published = false;
         if !job.cancel.load(Ordering::Relaxed) && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen {
             let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.closed && !job.cancel.load(Ordering::Relaxed) && !is_static_job_stale(&guard, job.key, job.validated_seq) {
@@ -913,7 +922,11 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
                     rendered_objects: 0,
                     from_disk: false,
                 });
+                published = true;
             }
+        }
+        if published {
+            ctx.wakeup.wake();
         }
         return;
     }
@@ -927,6 +940,7 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
         && let Some(dir) = ctx.disk_dir.as_deref()
         && let Some(rgba8) = read_disk_tile(dir, &content_hash)
     {
+        let mut published = false;
         if !job.cancel.load(Ordering::Relaxed) && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen {
             let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.closed && !job.cancel.load(Ordering::Relaxed) && !is_static_job_stale(&guard, job.key, job.validated_seq) {
@@ -945,7 +959,11 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
                     rendered_objects: 0,
                     from_disk: true,
                 });
+                published = true;
             }
+        }
+        if published {
+            ctx.wakeup.wake();
         }
         return;
     }
@@ -979,51 +997,62 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
         Ok(c) => c,
         Err(e) => {
             record_compose_error(&ctx.compose_errors, &ctx.last_error_warn, "static", job.key, job.validated_seq, &e);
-            let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.closed || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen || is_static_job_stale(&guard, job.key, job.validated_seq) {
-                return;
+            let mut published_failure = false;
+            {
+                let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.closed || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen || is_static_job_stale(&guard, job.key, job.validated_seq) {
+                    return;
+                }
+                let err_str = e.to_string();
+                let prev_retries = match guard.compose_failures.get(&job.key) {
+                    Some(rec) if rec.validated_seq >= job.validated_seq => rec.retries_used,
+                    _ => 0,
+                };
+                let next_retry = prev_retries.saturating_add(1);
+                if next_retry <= MAX_STATIC_COMPOSE_RETRIES {
+                    let backoff = std::time::Duration::from_millis(10u64 << u32::from(next_retry - 1));
+                    let ready_at = std::time::Instant::now() + backoff;
+                    guard
+                        .compose_failures
+                        .insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: next_retry, exhausted: false });
+                    let valid = guard.layer_dirty_logs.get(usize::from(job.key.layer)).is_some_and(|dl| dl.is_tile_valid(job.key.tile, job.validated_seq));
+                    let superseded = guard.latest_static_seq.get(&job.key).is_some_and(|&s| s > job.validated_seq) || !valid;
+                    let static_queued = guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer)).count();
+                    if !superseded && static_queued < MAX_QUEUED_JOBS {
+                        let key = (job.key, job.validated_seq, KIND_STATIC_LAYER, 0);
+                        guard.active_jobs.insert(key);
+                        guard.retry_ready_at.insert((job.key, job.validated_seq), ready_at);
+                        guard.pending.push(TileJob {
+                            priority: job.priority,
+                            key: job.key,
+                            scope_gen: job.scope_gen,
+                            view_gen: job.view_gen,
+                            validated_seq: job.validated_seq,
+                            scene: Arc::clone(&job.scene),
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            kind: JobKind::StaticLayer,
+                        });
+                        ctx.state.1.notify_one();
+                    }
+                } else {
+                    guard
+                        .compose_failures
+                        .insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: prev_retries, exhausted: true });
+                    if guard.persistent_compose_errors.len() >= MAX_PERSISTENT_ERRORS
+                        && let Some(first_key) = guard.persistent_compose_errors.keys().next().copied()
+                    {
+                        guard.persistent_compose_errors.remove(&first_key);
+                    }
+                    guard.persistent_compose_errors.insert(job.key, (job.validated_seq, err_str.clone()));
+                    if guard.failed_tiles.len() >= MAX_PERSISTENT_ERRORS {
+                        guard.failed_tiles.pop_front();
+                    }
+                    guard.failed_tiles.push_back((job.key, job.validated_seq, err_str));
+                    published_failure = true;
+                }
             }
-            let err_str = e.to_string();
-            let prev_retries = match guard.compose_failures.get(&job.key) {
-                Some(rec) if rec.validated_seq >= job.validated_seq => rec.retries_used,
-                _ => 0,
-            };
-            let next_retry = prev_retries.saturating_add(1);
-            if next_retry <= MAX_STATIC_COMPOSE_RETRIES {
-                let backoff = std::time::Duration::from_millis(10u64 << u32::from(next_retry - 1));
-                let ready_at = std::time::Instant::now() + backoff;
-                guard.compose_failures.insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: next_retry, exhausted: false });
-                let valid = guard.layer_dirty_logs.get(usize::from(job.key.layer)).is_some_and(|dl| dl.is_tile_valid(job.key.tile, job.validated_seq));
-                let superseded = guard.latest_static_seq.get(&job.key).is_some_and(|&s| s > job.validated_seq) || !valid;
-                let static_queued = guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer)).count();
-                if !superseded && static_queued < MAX_QUEUED_JOBS {
-                    let key = (job.key, job.validated_seq, KIND_STATIC_LAYER, 0);
-                    guard.active_jobs.insert(key);
-                    guard.retry_ready_at.insert((job.key, job.validated_seq), ready_at);
-                    guard.pending.push(TileJob {
-                        priority: job.priority,
-                        key: job.key,
-                        scope_gen: job.scope_gen,
-                        view_gen: job.view_gen,
-                        validated_seq: job.validated_seq,
-                        scene: Arc::clone(&job.scene),
-                        cancel: Arc::new(AtomicBool::new(false)),
-                        kind: JobKind::StaticLayer,
-                    });
-                    ctx.state.1.notify_one();
-                }
-            } else {
-                guard.compose_failures.insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: prev_retries, exhausted: true });
-                if guard.persistent_compose_errors.len() >= MAX_PERSISTENT_ERRORS
-                    && let Some(first_key) = guard.persistent_compose_errors.keys().next().copied()
-                {
-                    guard.persistent_compose_errors.remove(&first_key);
-                }
-                guard.persistent_compose_errors.insert(job.key, (job.validated_seq, err_str.clone()));
-                if guard.failed_tiles.len() >= MAX_PERSISTENT_ERRORS {
-                    guard.failed_tiles.pop_front();
-                }
-                guard.failed_tiles.push_back((job.key, job.validated_seq, err_str));
+            if published_failure {
+                ctx.wakeup.wake();
             }
             return;
         }
@@ -1059,27 +1088,35 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
     {
         write_disk_tile(dir, &content_hash, bytes, ctx.disk_max_bytes, Some(&ctx.prune_state));
     }
-    let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !guard.closed
-        && !job.cancel.load(Ordering::Relaxed)
-        && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen
-        && !is_static_job_stale(&guard, job.key, job.validated_seq)
-    {
-        let near_current = is_static_job_near_current(&guard, job.key, job.validated_seq);
-        guard.compose_failures.remove(&job.key);
-        guard.persistent_compose_errors.remove(&job.key);
-        guard.completed.push_back(CompletedLayerTile {
-            key: job.key,
-            priority: job.priority,
-            scope_gen: job.scope_gen,
-            validated_seq: job.validated_seq,
-            near_current,
-            dynamic_sig: None,
-            rgba8: composed.rgba8.map(Arc::new),
-            pending_assets: composed.pending_assets.len(),
-            rendered_objects: composed.rendered_objects,
-            from_disk: false,
-        });
+    let published = {
+        let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.closed
+            && !job.cancel.load(Ordering::Relaxed)
+            && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen
+            && !is_static_job_stale(&guard, job.key, job.validated_seq)
+        {
+            let near_current = is_static_job_near_current(&guard, job.key, job.validated_seq);
+            guard.compose_failures.remove(&job.key);
+            guard.persistent_compose_errors.remove(&job.key);
+            guard.completed.push_back(CompletedLayerTile {
+                key: job.key,
+                priority: job.priority,
+                scope_gen: job.scope_gen,
+                validated_seq: job.validated_seq,
+                near_current,
+                dynamic_sig: None,
+                rgba8: composed.rgba8.map(Arc::new),
+                pending_assets: composed.pending_assets.len(),
+                rendered_objects: composed.rendered_objects,
+                from_disk: false,
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if published {
+        ctx.wakeup.wake();
     }
 }
 
@@ -1149,20 +1186,28 @@ fn run_dynamic_layer_job(
     if ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen {
         return;
     }
-    let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !guard.closed && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen {
-        guard.completed.push_back(CompletedLayerTile {
-            key: job.key,
-            priority: job.priority,
-            scope_gen: job.scope_gen,
-            validated_seq: job.validated_seq,
-            near_current: false,
-            dynamic_sig: Some((dynamic_sig, request_gen)),
-            rgba8,
-            pending_assets,
-            rendered_objects,
-            from_disk: false,
-        });
+    let published = {
+        let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.closed && ctx.scope_gen.load(Ordering::Acquire) == job.scope_gen {
+            guard.completed.push_back(CompletedLayerTile {
+                key: job.key,
+                priority: job.priority,
+                scope_gen: job.scope_gen,
+                validated_seq: job.validated_seq,
+                near_current: false,
+                dynamic_sig: Some((dynamic_sig, request_gen)),
+                rgba8,
+                pending_assets,
+                rendered_objects,
+                from_disk: false,
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if published {
+        ctx.wakeup.wake();
     }
 }
 
@@ -1274,5 +1319,107 @@ fn prune_disk_dir_if_needed(dir: &Path, max_bytes: u64) {
         if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(len);
         }
+    }
+}
+
+impl super::WorldTileManager {
+    /// Install a UI wakeup callback fired whenever a background tile worker publishes a
+    /// completed or permanently failed tile. Always invoked after releasing the pool mutex.
+    pub fn set_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        self.pool.set_wakeup(wakeup);
+    }
+}
+
+#[cfg(test)]
+mod wakeup_tests {
+    use super::super::{ScheduleViewRequest, ScopeKey, TileBudget, WorldTileManager};
+    use super::*;
+    use photocraft_scene::{
+        CanvasId, OwnerId, Srgba, Stroke, StrokeId, Viewport, coordinates,
+        shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, WorldState},
+        spatial::{select_target_lod, visible_tiles},
+    };
+    use std::sync::{atomic::AtomicUsize, mpsc};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tile_worker_pool_invokes_wakeup_without_deadlock_on_completion() {
+        let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+        let owner = OwnerId::new(&"2".repeat(32)).unwrap();
+        let device = DeviceId::new(&"3".repeat(32)).unwrap();
+        let mut world = WorldState::new(canvas, owner, "Wakeup tile test".into()).unwrap();
+        world
+            .apply(&AcceptedOp {
+                revision: 1,
+                op: WorldOp {
+                    id: OpId::new(&"4".repeat(32)).unwrap(),
+                    canvas,
+                    author: owner,
+                    device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke {
+                        stroke: Stroke {
+                            id: StrokeId::new(&"5".repeat(32)).unwrap(),
+                            canvas,
+                            owner,
+                            revision: 0,
+                            anchor: Default::default(),
+                            points: vec![[0.0, 0.0], [16.0, 16.0]],
+                            width: 4.0,
+                            color: Srgba { rgba: [0.1, 0.2, 0.8, 1.0] },
+                            erase: false,
+                            preserve_alpha: false,
+                            brush: None,
+                            samples: None,
+                            layer: 0,
+                        },
+                    },
+                },
+            })
+            .unwrap();
+        let index = Arc::new(WorldSceneIndex::new(&world).unwrap());
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::sync_channel::<()>(16);
+        let wakes_cb = Arc::clone(&wakes);
+        // Re-acquiring `pool.state.0` from inside the wakeup callback proves no mutex is held when firing.
+        let pool_state = Arc::clone(&mgr.pool.state);
+        mgr.set_wakeup(Arc::new(move || {
+            let _guard = pool_state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.try_send(());
+        }));
+        mgr.set_scope(ScopeKey::new(1, "https://example.invalid", owner.as_str(), device.as_str(), canvas, None), index);
+
+        let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        let lod = select_target_lod(&view, 1.0, mgr.budget().max_visible_tiles, None).unwrap();
+        let tiles = visible_tiles(&view, lod, mgr.budget().max_visible_tiles).unwrap();
+        let missing: Vec<LayerTileKey> = tiles.iter().map(|&t| LayerTileKey::new(t, 0)).collect();
+        let empty = BTreeSet::new();
+        mgr.schedule_view_layers(&ScheduleViewRequest {
+            view: &view,
+            target_lod: lod,
+            visible_tiles: &tiles,
+            visible_layer_mask: 1,
+            active_layer: 0,
+            missing_no_fallback: &missing,
+            stale_same_lod: &empty,
+            gpu_satisfied: &empty,
+            allow_prefetch: false,
+        });
+
+        rx.recv_timeout(Duration::from_secs(5)).expect("WorldTileManager::WorkerPool must wake UI immediately on tile completion");
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = 0usize;
+        while Instant::now() < deadline {
+            completed += mgr.poll_completed().len();
+            if completed > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(completed > 0, "expected completed tiles after wakeup");
     }
 }

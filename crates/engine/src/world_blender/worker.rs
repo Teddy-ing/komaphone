@@ -73,6 +73,7 @@ mod imp {
         mailbox: Mutex<WorkerMailbox>,
         wake: Condvar,
         done: Condvar,
+        ui_wakeup: photocraft_room_client::WakeupNotifier,
     }
 
     fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, WorkerMailbox> {
@@ -145,6 +146,7 @@ mod imp {
                 }),
                 wake: Condvar::new(),
                 done: Condvar::new(),
+                ui_wakeup: photocraft_room_client::WakeupNotifier::default(),
             });
             let worker_shared = Arc::clone(&shared);
             let worker_spec = spec.clone();
@@ -157,6 +159,10 @@ mod imp {
 
         pub fn layer(&self) -> u8 {
             self.layer
+        }
+
+        pub fn set_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+            self.shared.ui_wakeup.set(Some(wakeup));
         }
 
         pub fn capture_spec(&self) -> &BlenderCaptureSpec {
@@ -287,29 +293,38 @@ mod imp {
             Ok(s) => s,
             Err(e) => {
                 let msg = e.to_string();
-                let mut mailbox = lock(&shared);
-                mailbox.error = Some(msg.clone());
-                mailbox.status = AsyncBlenderStatus::Failed(msg.clone());
-                if mailbox.finish_req.is_some() && mailbox.finish_result.is_none() {
-                    mailbox.finish_result = Some(Err(error(msg)));
+                {
+                    let mut mailbox = lock(&shared);
+                    mailbox.error = Some(msg.clone());
+                    mailbox.status = AsyncBlenderStatus::Failed(msg.clone());
+                    if mailbox.finish_req.is_some() && mailbox.finish_result.is_none() {
+                        mailbox.finish_result = Some(Err(error(msg)));
+                    }
+                    shared.done.notify_all();
                 }
-                shared.done.notify_all();
+                shared.ui_wakeup.wake();
                 return;
             }
         };
 
-        {
+        let initialized_cancelled = {
             let mut mailbox = lock(&shared);
             if mailbox.cancelled {
                 shared.done.notify_all();
-                return;
-            }
-            if mailbox.finish_req.is_some() {
-                mailbox.status = AsyncBlenderStatus::Finishing;
+                true
             } else {
-                mailbox.status = AsyncBlenderStatus::Ready;
+                if mailbox.finish_req.is_some() {
+                    mailbox.status = AsyncBlenderStatus::Finishing;
+                } else {
+                    mailbox.status = AsyncBlenderStatus::Ready;
+                }
+                false
             }
+        };
+        if initialized_cancelled {
+            return;
         }
+        shared.ui_wakeup.wake();
 
         let mut rev = 0u64;
         let mut total_dirty: Option<WorldRect> = None;
@@ -347,12 +362,18 @@ mod imp {
                         dirty_stamps.push((dirty, rev));
                     }
                     if let Some(snapshot) = session.live_preview_snapshot(rev, total_dirty, dirty_stamps.clone()) {
-                        let mut mailbox = lock(&shared);
-                        if mailbox.cancelled {
-                            shared.done.notify_all();
-                            return;
+                        let published = {
+                            let mut mailbox = lock(&shared);
+                            if mailbox.cancelled {
+                                shared.done.notify_all();
+                                return;
+                            }
+                            mailbox.latest_snapshot = Some(Arc::new(snapshot));
+                            true
+                        };
+                        if published {
+                            shared.ui_wakeup.wake();
                         }
-                        mailbox.latest_snapshot = Some(Arc::new(snapshot));
                     }
                 }
                 continue;
@@ -360,17 +381,20 @@ mod imp {
 
             if let Some((id, canvas, owner)) = finish_req {
                 let result = session.finish_with_decoded(id, canvas, owner);
-                let mut mailbox = lock(&shared);
-                match &result {
-                    Ok(_) => mailbox.status = AsyncBlenderStatus::Finished,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        mailbox.error = Some(msg.clone());
-                        mailbox.status = AsyncBlenderStatus::Failed(msg);
+                {
+                    let mut mailbox = lock(&shared);
+                    match &result {
+                        Ok(_) => mailbox.status = AsyncBlenderStatus::Finished,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            mailbox.error = Some(msg.clone());
+                            mailbox.status = AsyncBlenderStatus::Failed(msg);
+                        }
                     }
+                    mailbox.finish_result = Some(result);
+                    shared.done.notify_all();
                 }
-                mailbox.finish_result = Some(result);
-                shared.done.notify_all();
+                shared.ui_wakeup.wake();
                 return;
             }
         }
@@ -440,6 +464,8 @@ mod imp {
         pub fn layer(&self) -> u8 {
             self.layer
         }
+
+        pub fn set_wakeup(&self, _wakeup: Arc<dyn Fn() + Send + Sync>) {}
 
         pub fn capture_spec(&self) -> &BlenderCaptureSpec {
             &self.spec

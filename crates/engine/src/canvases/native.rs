@@ -37,7 +37,12 @@ pub(super) struct Worker {
     _join: JoinHandle<()>,
 }
 impl Worker {
-    pub fn start(path: PathBuf, options: StoreOptions, mut credentials: Box<dyn photocraft_room_client::CredentialStore>) -> Result<Self> {
+    pub fn start(
+        path: PathBuf,
+        options: StoreOptions,
+        mut credentials: Box<dyn photocraft_room_client::CredentialStore>,
+        wakeup: photocraft_room_client::WakeupNotifier,
+    ) -> Result<Self> {
         let (tx, requests) = mpsc::sync_channel(1);
         let (replies, rx) = mpsc::sync_channel(2);
         let join = std::thread::Builder::new()
@@ -48,12 +53,14 @@ impl Worker {
                     Ok(store) => store,
                     Err(error) => {
                         let _ = replies.send(Reply::Ready(Err(error.to_string())));
+                        wakeup.wake();
                         return;
                     }
                 };
                 if replies.send(Reply::Ready(snapshot(&store).map(Box::new))).is_err() {
                     return;
                 }
+                wakeup.wake();
                 while let Ok(request) = requests.recv() {
                     let reply = match request {
                         Request::Link(proof) => {
@@ -67,7 +74,9 @@ impl Worker {
                     if replies.send(reply).is_err() {
                         break;
                     }
+                    wakeup.wake();
                 }
+                wakeup.wake();
             })
             .map_err(|e| err(format!("Cannot start canvas storage: {e}")))?;
         Ok(Self { tx, rx, _join: join })

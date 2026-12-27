@@ -56,7 +56,13 @@ impl Job {
     fn check(&self, generation: &AtomicU64) -> Result<()> {
         if self.alive(generation) { Ok(()) } else { Err(error("Archive restore cancelled; original files are unchanged")) }
     }
-    fn request(&self, action: wire::Action, events: &SyncSender<Event>, generation: &AtomicU64) -> Result<wire::Response> {
+    fn request(
+        &self,
+        action: wire::Action,
+        events: &SyncSender<Event>,
+        generation: &AtomicU64,
+        wakeup: &photocraft_room_client::WakeupNotifier,
+    ) -> Result<wire::Response> {
         self.check(generation)?;
         let committing = matches!(action, wire::Action::ImportCommit { .. });
         if committing {
@@ -64,6 +70,7 @@ impl Job {
         }
         let (reply, receive) = mpsc::sync_channel(1);
         events.send(Event::Import { scope: self.scope.clone(), action: Box::new(action), reply, cancel: Arc::clone(&self.cancel) }).map_err(error)?;
+        wakeup.wake();
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             self.check(generation)?;
@@ -82,13 +89,23 @@ impl Job {
             }
         }
     }
-    fn progress(&self, events: &SyncSender<Event>, completed: u64, total: u64, message: String, busy: bool) -> Result<()> {
+    fn progress(
+        &self,
+        events: &SyncSender<Event>,
+        wakeup: &photocraft_room_client::WakeupNotifier,
+        completed: u64,
+        total: u64,
+        message: String,
+        busy: bool,
+    ) -> Result<()> {
         events
             .send(Event::Progress {
                 scope: self.scope.clone(),
                 status: ExportStatus { busy, completed: u32::try_from(completed).map_err(error)?, total: u32::try_from(total).map_err(error)?, message },
             })
-            .map_err(error)
+            .map_err(error)?;
+        wakeup.wake();
+        Ok(())
     }
 }
 
@@ -115,8 +132,23 @@ fn completed(info: &wire::CanvasSummary, expected: &WorldState) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn upload_file(
+    job: &Job,
+    path: &Path,
+    object: wire::ImportObject,
+    id: OpId,
+    total: u64,
+    offset: u64,
+    events: &SyncSender<Event>,
+    generation: &AtomicU64,
+) -> Result<()> {
+    upload_file_with_wakeup(job, path, object, id, total, offset, events, generation, &photocraft_room_client::WakeupNotifier::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_file_with_wakeup(
     job: &Job,
     path: &Path,
     object: wire::ImportObject,
@@ -125,6 +157,7 @@ fn upload_file(
     mut offset: u64,
     events: &SyncSender<Event>,
     generation: &AtomicU64,
+    wakeup: &photocraft_room_client::WakeupNotifier,
 ) -> Result<()> {
     let mut file = world_media::archive_regular_file(path)?;
     if file.metadata().map_err(error)?.len() != total {
@@ -137,14 +170,19 @@ fn upload_file(
         file.seek(SeekFrom::Start(offset)).map_err(error)?;
         let chunk = bytes.get_mut(..length).ok_or_else(|| error("Invalid upload chunk length"))?;
         file.read_exact(chunk).map_err(error)?;
-        let response = job.request(wire::Action::ImportChunk { id, object: object.clone(), offset, bytes: chunk.to_vec() }, events, generation)?;
+        let response = job.request(wire::Action::ImportChunk { id, object: object.clone(), offset, bytes: chunk.to_vec() }, events, generation, wakeup)?;
         offset = uploaded(response, id, &object, offset.saturating_add(length as u64), total)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn run(job: Job, events: &SyncSender<Event>, generation: &AtomicU64) -> Result<()> {
-    let result = run_inner(&job, events, generation);
+    run_with_wakeup(job, events, generation, &photocraft_room_client::WakeupNotifier::default())
+}
+
+pub(super) fn run_with_wakeup(job: Job, events: &SyncSender<Event>, generation: &AtomicU64, wakeup: &photocraft_room_client::WakeupNotifier) -> Result<()> {
+    let result = run_inner(&job, events, generation, wakeup);
     if result.is_err()
         && current(&job.scope, generation)
         && !job.commit_started.load(Ordering::Acquire)
@@ -163,13 +201,14 @@ pub(super) fn run(job: Job, events: &SyncSender<Event>, generation: &AtomicU64) 
             })
             .is_ok()
         {
+            wakeup.wake();
             let _ = receive.recv_timeout(Duration::from_secs(2));
         }
     }
     result
 }
 
-fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64) -> Result<()> {
+fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64, wakeup: &photocraft_room_client::WakeupNotifier) -> Result<()> {
     job.check(generation)?;
     let mut prepared = job.files.as_ref().map(|files| files.prepare(&job.action)).transpose()?;
     let action = prepared.as_ref().map_or_else(|| job.action.clone(), |files| files.action());
@@ -191,15 +230,16 @@ fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64) -> R
         },
         events,
         generation,
+        wakeup,
     )?;
     if let wire::Response::Canvas { info } = &begin {
         completed(info, &expected)?;
     } else {
         let offset = uploaded(begin, id, &wire::ImportObject::Manifest {}, 0, upload.manifest_bytes)?;
-        upload_file(job, &path.join("world.json"), wire::ImportObject::Manifest {}, id, upload.manifest_bytes, offset, events, generation)?;
+        upload_file_with_wakeup(job, &path.join("world.json"), wire::ImportObject::Manifest {}, id, upload.manifest_bytes, offset, events, generation, wakeup)?;
         let mut sent = upload.manifest_bytes;
         for frame in &upload.assets {
-            upload_file(
+            upload_file_with_wakeup(
                 job,
                 &path.join(format!("{}.png", frame.hash.as_str())),
                 wire::ImportObject::Asset { hash: frame.hash },
@@ -208,13 +248,14 @@ fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64) -> R
                 0,
                 events,
                 generation,
+                wakeup,
             )?;
             sent = sent.saturating_add(frame.byte_len);
-            job.progress(events, sent, upload.total_bytes, "Uploading verified archive objects…".into(), true)?;
+            job.progress(events, wakeup, sent, upload.total_bytes, "Uploading verified archive objects…".into(), true)?;
         }
         // After this request is queued the UI disallows cancellation: a network
         // failure cannot prove whether the atomic service commit took place.
-        match job.request(wire::Action::ImportCommit { id }, events, generation)? {
+        match job.request(wire::Action::ImportCommit { id }, events, generation, wakeup)? {
             wire::Response::Canvas { info } => completed(&info, &expected)?,
             _ => return Err(error("Invalid final archive restore response; inspect the destination before retrying")),
         }
@@ -222,7 +263,14 @@ fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64) -> R
     if let Some(files) = &mut prepared {
         files.finish()?;
     }
-    job.progress(events, upload.total_bytes, upload.total_bytes, format!("Restored private canvas {}; original archive is unchanged", canvas.as_str()), false)
+    job.progress(
+        events,
+        wakeup,
+        upload.total_bytes,
+        upload.total_bytes,
+        format!("Restored private canvas {}; original archive is unchanged", canvas.as_str()),
+        false,
+    )
 }
 
 #[cfg(test)]

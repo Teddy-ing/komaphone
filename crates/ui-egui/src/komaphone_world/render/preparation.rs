@@ -80,26 +80,49 @@ struct Mailbox {
     pending_dirty: Option<(Scope, SceneDirtyDelta)>,
     closed: bool,
 }
+type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct Shared {
     mailbox: Mutex<Mailbox>,
     wake: Condvar,
+    on_complete: Mutex<Option<WakeupCallback>>,
 }
 fn lock(shared: &Shared) -> MutexGuard<'_, Mailbox> {
     shared.mailbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn wake_ui(shared: &Shared) {
+    let cb = shared.on_complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 pub(super) struct Worker {
     shared: Arc<Shared>,
 }
 impl Worker {
+    #[cfg(test)]
     pub fn start() -> Result<Self, String> {
         Self::start_with(|_| {})
     }
+    pub fn start_with_wakeup(on_complete: WakeupCallback) -> Result<Self, String> {
+        Self::start_inner(|_| {}, Some(on_complete))
+    }
+    #[cfg(test)]
     fn start_with(before: impl FnMut(&Key) + Send + 'static) -> Result<Self, String> {
-        let shared = Arc::new(Shared::default());
+        Self::start_inner(before, None)
+    }
+    fn start_inner(before: impl FnMut(&Key) + Send + 'static, on_complete: Option<WakeupCallback>) -> Result<Self, String> {
+        let shared = Arc::new(Shared { on_complete: Mutex::new(on_complete), ..Shared::default() });
         let thread = Arc::clone(&shared);
         std::thread::Builder::new().name("komaphone-world-view".into()).spawn(move || run(thread, before)).map_err(|e| e.to_string())?;
         Ok(Self { shared })
+    }
+    pub fn set_wakeup(&self, on_complete: WakeupCallback) {
+        *self.shared.on_complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on_complete);
+    }
+    pub fn has_wakeup(&self) -> bool {
+        self.shared.on_complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
     }
     pub fn request(&self, key: Key, source: Arc<WorldState>) -> Result<(), String> {
         let mut mailbox = lock(&self.shared);
@@ -142,41 +165,48 @@ fn run(shared: Arc<Shared>, mut before: impl FnMut(&Key)) {
         };
         before(&request.key);
         let (result, mut dirty) = prepare_incremental(&request, &mut cached);
-        let mut mailbox = lock(&shared);
-        if mailbox.closed {
-            return;
-        }
-        let store = mailbox.serial == serial || (result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| request.key.may_show_before(&latest.key)));
-        if store {
-            if result.is_ok() {
-                if let Some((p_scope, p_dirty)) = mailbox.pending_dirty.take()
-                    && p_scope == request.key.scope
-                {
-                    dirty = merge_dirty_delta(p_dirty, dirty);
-                }
-                if let Some(prev) = mailbox.result.take()
+        let mut stored = false;
+        {
+            let mut mailbox = lock(&shared);
+            if mailbox.closed {
+                return;
+            }
+            let store = mailbox.serial == serial || (result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| request.key.may_show_before(&latest.key)));
+            if store {
+                if result.is_ok() {
+                    if let Some((p_scope, p_dirty)) = mailbox.pending_dirty.take()
+                        && p_scope == request.key.scope
+                    {
+                        dirty = merge_dirty_delta(p_dirty, dirty);
+                    }
+                    if let Some(prev) = mailbox.result.take()
+                        && prev.key.scope == request.key.scope
+                        && prev.result.is_ok()
+                    {
+                        dirty = merge_dirty_delta(prev.dirty, dirty);
+                    }
+                } else if let Some(prev) = mailbox.result.take()
                     && prev.key.scope == request.key.scope
                     && prev.result.is_ok()
                 {
-                    dirty = merge_dirty_delta(prev.dirty, dirty);
+                    let merged = match mailbox.pending_dirty.take() {
+                        Some((s, existing)) if s == request.key.scope => merge_dirty_delta(existing, prev.dirty),
+                        _ => prev.dirty,
+                    };
+                    mailbox.pending_dirty = Some((request.key.scope.clone(), merged));
                 }
-            } else if let Some(prev) = mailbox.result.take()
-                && prev.key.scope == request.key.scope
-                && prev.result.is_ok()
-            {
+                mailbox.result = Some(Completed { key: request.key, result, dirty });
+                stored = true;
+            } else if result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| latest.key.scope == request.key.scope) {
                 let merged = match mailbox.pending_dirty.take() {
-                    Some((s, existing)) if s == request.key.scope => merge_dirty_delta(existing, prev.dirty),
-                    _ => prev.dirty,
+                    Some((s, existing)) if s == request.key.scope => merge_dirty_delta(existing, dirty),
+                    _ => dirty,
                 };
-                mailbox.pending_dirty = Some((request.key.scope.clone(), merged));
+                mailbox.pending_dirty = Some((request.key.scope, merged));
             }
-            mailbox.result = Some(Completed { key: request.key, result, dirty });
-        } else if result.is_ok() && mailbox.request.as_ref().is_some_and(|latest| latest.key.scope == request.key.scope) {
-            let merged = match mailbox.pending_dirty.take() {
-                Some((s, existing)) if s == request.key.scope => merge_dirty_delta(existing, dirty),
-                _ => dirty,
-            };
-            mailbox.pending_dirty = Some((request.key.scope, merged));
+        }
+        if stored {
+            wake_ui(&shared);
         }
     }
 }
@@ -455,3 +485,41 @@ fn prepare(request: &Request) -> Result<WorldRenderer, String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wakeup_tests {
+    use super::*;
+    use photocraft_engine::scene::{OwnerId, shared::DeviceId};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn preparation_worker_invokes_wakeup_without_holding_mailbox_lock() {
+        let canvas = CanvasId::new(&"a".repeat(32)).unwrap();
+        let owner = OwnerId::new(&"b".repeat(32)).unwrap();
+        let device = DeviceId::new(&"c".repeat(32)).unwrap();
+        let world = Arc::new(WorldState::new(canvas, owner, "Wakeup prep".into()).unwrap());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::sync_channel::<()>(8);
+        let wakes_cb = Arc::clone(&wakes);
+        let worker = Worker::start_with_wakeup(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.try_send(());
+        }))
+        .unwrap();
+        assert!(worker.has_wakeup());
+        let req_key = Key {
+            scope: Scope { activation: 1, account: Account { endpoint: "https://example.invalid".into(), profile: owner, device }, canvas },
+            revision: Revision::Live { canonical: 0, display: 0, pending: 0 },
+        };
+        worker.request(req_key.clone(), world).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).expect("Presentation::worker must invoke wakeup on completion");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        let completed = worker.take().expect("completed result must already be stored before wakeup fires");
+        assert_eq!(completed.key, req_key);
+        assert!(completed.result.is_ok());
+    }
+}

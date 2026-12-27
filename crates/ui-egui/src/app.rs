@@ -225,6 +225,16 @@ impl PhotocraftApp {
         photocraft_engine::automate_cmds::fire_event(&mut app.session, "startApplication");
         app
     }
+
+    pub(crate) fn ensure_session_wakeup(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.session.has_wakeup() {
+            let wake_ctx = ctx.clone();
+            self.session.set_wakeup(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
 }
 
 impl eframe::App for PhotocraftApp {

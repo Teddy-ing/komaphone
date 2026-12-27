@@ -75,12 +75,14 @@ pub(super) fn begin(session: &mut Session, rollback: bool) -> Result<()> {
     let certificate = state.certificate.clone();
     let generation = state.generation.load(Ordering::Acquire);
     let active = Arc::clone(&state.generation);
+    let wakeup = session.canvases.wakeup.clone();
     let (sender, reply) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("komaphone-canvas-link-verify".into())
         .spawn(move || {
             if active.load(Ordering::Acquire) != generation {
                 let _ = sender.send(Err("Account changed before verification; local artwork remains unlinked".into()));
+                wakeup.wake();
                 return;
             }
             let result = access.verify_identity(certificate.as_deref()).map_err(|e| e.to_string()).and_then(|proof| {
@@ -91,6 +93,7 @@ pub(super) fn begin(session: &mut Session, rollback: bool) -> Result<()> {
                 }
             });
             let _ = sender.send(result);
+            wakeup.wake();
         })
         .map_err(error)?;
     state.pending = Some(Pending { owner, rollback, generation, reply, verified: None });

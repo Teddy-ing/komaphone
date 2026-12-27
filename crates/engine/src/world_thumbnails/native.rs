@@ -129,6 +129,7 @@ struct Shared {
     mailbox: Mutex<Mailbox>,
     wake: Condvar,
     disk_index: Mutex<DiskIndex>,
+    ui_wakeup: photocraft_room_client::WakeupNotifier,
 }
 fn lock(shared: &Shared) -> MutexGuard<'_, Mailbox> {
     shared.mailbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -148,8 +149,12 @@ struct Worker {
     shared: Arc<Shared>,
 }
 impl Worker {
+    #[cfg(test)]
     fn start(path: PathBuf, certificate: Option<Vec<u8>>) -> Result<Self> {
-        let shared = Arc::new(Shared::default());
+        Self::start_with_wakeup(path, certificate, photocraft_room_client::WakeupNotifier::default())
+    }
+    fn start_with_wakeup(path: PathBuf, certificate: Option<Vec<u8>>, ui_wakeup: photocraft_room_client::WakeupNotifier) -> Result<Self> {
+        let shared = Arc::new(Shared { ui_wakeup, ..Shared::default() });
         let thread = Arc::clone(&shared);
         std::thread::Builder::new().name("komaphone-world-thumbnails".into()).spawn(move || work(thread, path, certificate)).map_err(error)?;
         Ok(Self { shared })
@@ -177,6 +182,7 @@ pub(super) struct State {
     debounced: BTreeMap<CanvasId, Option<Arc<WorldState>>>,
     disk_miss: BTreeSet<(CanvasId, u64)>,
     active_canvas: Option<CanvasId>,
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 fn same_grant(stored: &Key, current: &Key) -> bool {
     stored.scope == current.scope
@@ -197,9 +203,26 @@ impl State {
             return Err(error("Canvas thumbnails already configured"));
         }
         let canonical = canonicalize_cache_root(&path)?;
-        self.worker = Some(Worker::start(canonical.clone(), certificate)?);
+        self.worker = Some(Worker::start_with_wakeup(canonical.clone(), certificate, self.wakeup.clone())?);
         self.cache_root = Some(canonical);
         Ok(())
+    }
+    pub fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup));
+    }
+    pub fn next_debounce_remaining(&self) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for canvas in self.debounced.keys() {
+            if self.pending.contains_key(canvas) {
+                continue;
+            }
+            let rem = self
+                .last_observe_at
+                .get(canvas)
+                .map_or(Duration::from_millis(1), |at| OBSERVE_DEBOUNCE.saturating_sub(at.elapsed()).max(Duration::from_millis(1)));
+            earliest = Some(earliest.map_or(rem, |prev| prev.min(rem)));
+        }
+        earliest
     }
     /// Clears all presentation and cancels work. The separately managed opaque
     /// credential handoff survives the Session event's presentation reset.
@@ -597,14 +620,27 @@ fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
             Ok((thumb, has_ink)) => (has_ink, Ok(thumb)),
             Err(e) => (false, Err(e)),
         };
-        let mut state = lock(&shared);
-        state.in_flight = None;
-        if !state.closed && state.generation == job.generation && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed)) {
-            // Completed outcomes are small decoded previews; the UI drains this
-            // bounded mailbox, never a whole scene or a secret-bearing job.
-            if state.completed.len() < JOBS {
-                state.completed.push_back(Completed { key: job.key, generation: job.generation, has_visible_ink, result });
+        let published = {
+            let mut state = lock(&shared);
+            state.in_flight = None;
+            if !state.closed
+                && state.generation == job.generation
+                && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed))
+            {
+                // Completed outcomes are small decoded previews; the UI drains this
+                // bounded mailbox, never a whole scene or a secret-bearing job.
+                if state.completed.len() < JOBS {
+                    state.completed.push_back(Completed { key: job.key, generation: job.generation, has_visible_ink, result });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if published {
+            shared.ui_wakeup.wake();
         }
     }
 }

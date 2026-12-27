@@ -23,6 +23,7 @@ fn cancel_reaches_a_busy_login_without_waiting_for_the_command_queue() {
         completion: Arc::new(Priority::default()),
         signout_requested: Arc::new(AtomicBool::new(false)),
         status: Arc::new(Priority::default()),
+        wakeup: crate::WakeupNotifier::default(),
     };
     worker.send(ClientCommand::WorldAccess).unwrap();
     assert_eq!(worker.send(ClientCommand::CancelSignIn).unwrap(), 2, "cancellation has a separate priority slot");
@@ -36,7 +37,14 @@ fn cancel_reaches_a_busy_login_without_waiting_for_the_command_queue() {
     worker.send(ClientCommand::Connect { endpoint: "invalid".into(), display_name: "Replacement".into() }).unwrap();
     assert!(worker.signout_requested.load(Ordering::Acquire), "coalescing never discards sign-out cleanup");
     assert!(matches!(worker.priority.take().unwrap().command, ClientCommand::Connect { .. }));
-    let events = RoomEvents { tx: _events, ticket: worker.auth_fence.ticket(), fence: Arc::clone(&worker.auth_fence), status: Arc::clone(&worker.status) };
+    let events = RoomEvents {
+        tx: _events,
+        ticket: worker.auth_fence.ticket(),
+        fence: Arc::clone(&worker.auth_fence),
+        status: Arc::clone(&worker.status),
+        wakeup: worker.wakeup.clone(),
+        last_status: std::cell::RefCell::new(None),
+    };
     assert!(events.try_send(ClientEvent::MediaError("queue full".into())).is_ok());
     assert!(events.try_send(ClientEvent::Status { handled_sequence: 4, status: Box::default() }).is_ok());
     assert!(matches!(worker.poll().unwrap(), ClientEvent::Status { handled_sequence: 4, .. }), "transition status survives a full media channel");

@@ -260,6 +260,7 @@ pub struct WorldWorker {
     priority: Arc<Priority<Envelope>>,
     presence_slot: Arc<Mutex<Option<PresenceEnvelope>>>,
     wakeup: Arc<Wakeup>,
+    ui_wakeup: crate::WakeupNotifier,
     patch_cache: Arc<Mutex<patch::PatchBlobCache>>,
 }
 fn other(value: impl std::fmt::Display) -> Error {
@@ -286,11 +287,14 @@ impl WorldWorker {
         let priority = Arc::new(Priority::default());
         let presence_slot = Arc::new(Mutex::new(None));
         let wakeup = Arc::new(Wakeup::default());
+        let ui_wakeup = crate::WakeupNotifier::default();
         let patch_cache = Arc::new(Mutex::new(patch::PatchBlobCache::default()));
         let worker_fence = Arc::clone(&auth_fence);
         let worker_priority = Arc::clone(&priority);
         let worker_presence = Arc::clone(&presence_slot);
         let worker_wakeup = Arc::clone(&wakeup);
+        let worker_ui_wakeup = ui_wakeup.clone();
+        let exit_ui_wakeup = ui_wakeup.clone();
         let worker_patch_cache = Arc::clone(&patch_cache);
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let running = Arc::clone(&alive);
@@ -306,15 +310,20 @@ impl WorldWorker {
                     worker_priority,
                     worker_presence,
                     worker_wakeup,
+                    worker_ui_wakeup,
                     worker_patch_cache,
                 ) {
                     running.store(false, Ordering::Release);
                     let _ = events.try_send(Stamped { ticket: worker_fence.ticket(), value: Event::Stopped { message: error.to_string() } });
                 }
                 running.store(false, Ordering::Release);
+                exit_ui_wakeup.wake();
             })
             .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, presence_slot, wakeup, alive, patch_cache })
+        Ok(Self { tx, rx, sequence: AtomicU64::new(1), _join: join, auth_fence, priority, presence_slot, wakeup, ui_wakeup, alive, patch_cache })
+    }
+    pub fn set_wakeup(&self, wakeup: crate::WakeupCallback) {
+        self.ui_wakeup.set(Some(wakeup));
     }
     pub fn load_full_history(&self, canvas: CanvasId) -> Result<u64> {
         self.send(Command::LoadFullHistory(canvas))
@@ -598,6 +607,7 @@ struct Coordinator {
     ws_stopped: bool,
     patch_cache: Arc<Mutex<patch::PatchBlobCache>>,
     patch_lane: patch::PatchTransferLane,
+    ui_wakeup: crate::WakeupNotifier,
 }
 mod directory;
 mod patch;
@@ -911,15 +921,21 @@ impl Coordinator {
         }
     }
     fn flush_outbound(&mut self, events: &SyncSender<Stamped<Event>>) -> bool {
+        let mut sent_any = false;
         while let Some(event) = self.outbound.pop_front() {
             match events.try_send(Stamped { ticket: self.auth_ticket, value: event }) {
-                Ok(()) => {}
+                Ok(()) => {
+                    sent_any = true;
+                }
                 Err(mpsc::TrySendError::Full(event)) => {
                     self.outbound.push_front(event.value);
                     break;
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => return false,
             }
+        }
+        if sent_any {
+            self.ui_wakeup.wake();
         }
         true
     }
@@ -2138,6 +2154,7 @@ fn run(
     priority: Arc<Priority<Envelope>>,
     presence_slot: Arc<Mutex<Option<PresenceEnvelope>>>,
     wakeup: Arc<Wakeup>,
+    ui_wakeup: crate::WakeupNotifier,
     patch_cache: Arc<Mutex<patch::PatchBlobCache>>,
 ) -> Result<()> {
     let queue = WorldOutbox::open(database)?;
@@ -2192,6 +2209,7 @@ fn run(
         ws_stopped: false,
         patch_cache,
         patch_lane: patch::PatchTransferLane::default(),
+        ui_wakeup,
     };
     loop {
         if !auth_fence.current(state.auth_ticket) {

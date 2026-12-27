@@ -101,6 +101,10 @@ impl Assets {
         #[cfg(not(target_arch = "wasm32"))]
         self.inner.reset();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.inner.set_wakeup(wakeup);
+    }
     /// Cache-only lookup; never performs I/O or decoding on the UI thread.
     pub fn bytes(&self, frame: &MediaFrame) -> Result<Option<Arc<Vec<u8>>>> {
         frame.validate().map_err(error)?;

@@ -37,6 +37,8 @@ pub struct Rooms {
     pub auth_config: Option<(String, bool)>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<photocraft_room_client::Worker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wakeup: photocraft_room_client::WakeupNotifier,
 }
 
 impl Rooms {
@@ -45,6 +47,17 @@ impl Rooms {
     }
     pub fn busy(&self) -> bool {
         self.sending.is_some() || self.status.pending > 0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.wakeup.set(Some(wakeup.clone()));
+        if let Some(worker) = &self.worker {
+            worker.set_wakeup(wakeup);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_wakeup(&self) -> bool {
+        self.wakeup.is_set()
     }
     /// Returns `Some(true/false)` when `endpoint` was probed via `/v1/auth/config`, or `None` if unknown.
     pub fn local_auth_enabled_for(&self, endpoint: &str) -> Option<bool> {
@@ -159,7 +172,11 @@ impl Session {
         if self.rooms.configured {
             return Err(EngineError::Other("Room storage is already configured".into()));
         }
-        self.rooms.worker = Some(photocraft_room_client::Worker::start(database, options).map_err(|e| EngineError::Other(e.to_string()))?);
+        let worker = photocraft_room_client::Worker::start(database, options).map_err(|e| EngineError::Other(e.to_string()))?;
+        if let Some(wakeup) = self.rooms.wakeup.get() {
+            worker.set_wakeup(wakeup);
+        }
+        self.rooms.worker = Some(worker);
         self.rooms.configured = true;
         Ok(())
     }

@@ -65,6 +65,22 @@ impl Thumbnails {
             None
         }
     }
+    /// Exact remaining duration until a debounced thumbnail edit burst is ready to enqueue,
+    /// or `None` when idle.
+    pub fn next_debounce_remaining(&self) -> Option<std::time::Duration> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.next_debounce_remaining()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
+        self.inner.set_wakeup(wakeup);
+    }
 }
 impl Session {
     #[cfg(not(target_arch = "wasm32"))]

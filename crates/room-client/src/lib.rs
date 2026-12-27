@@ -7,7 +7,7 @@ use photocraft_party::room::RoomView;
 use photocraft_party::{AssignmentId, Participant, ProjectId, RequestId, RoomId};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientStatus {
     pub endpoint: Option<String>,
@@ -38,7 +38,7 @@ pub struct ClientStatus {
 }
 
 /// Locally remembered account labels only; private room/canvas views are excluded.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSlot {
     pub id: String,
@@ -191,3 +191,40 @@ pub use store::Outbox;
 pub use transport::{Transport, normalize_endpoint};
 #[cfg(not(target_arch = "wasm32"))]
 pub use worker::{ClientCommand, ClientEvent, ClientOptions, Worker};
+
+/// Lightweight, zero-dependency callback used by background workers to wake the UI event loop.
+pub type WakeupCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Thread-safe, deadlock-free slot holding an optional UI wakeup callback.
+///
+/// The internal mutex is only held briefly to clone or replace the callback `Arc`; the
+/// callback itself is always invoked after releasing the lock.
+#[derive(Clone, Default)]
+pub struct WakeupNotifier {
+    slot: std::sync::Arc<std::sync::Mutex<Option<WakeupCallback>>>,
+}
+
+impl WakeupNotifier {
+    pub fn new(callback: WakeupCallback) -> Self {
+        Self { slot: std::sync::Arc::new(std::sync::Mutex::new(Some(callback))) }
+    }
+
+    pub fn set(&self, callback: Option<WakeupCallback>) {
+        *self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = callback;
+    }
+
+    pub fn get(&self) -> Option<WakeupCallback> {
+        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+
+    pub fn wake(&self) {
+        let cb = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}

@@ -111,6 +111,7 @@ fn superseded_signout_revokes_staged_destination_before_failed_connect() {
         completion: Arc::new(Priority::default()),
         signout_requested: Arc::new(AtomicBool::new(false)),
         status: Arc::new(Priority::default()),
+        wakeup: crate::WakeupNotifier::default(),
     };
     worker.send(ClientCommand::Retry).unwrap();
     worker.send(ClientCommand::SignOut).unwrap();
