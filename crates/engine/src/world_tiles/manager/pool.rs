@@ -234,6 +234,13 @@ impl WorkerPool {
 
     pub(super) fn set_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
         self.wakeup.set(Some(wakeup));
+        let has_ready = {
+            let guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            !guard.completed.is_empty() || !guard.failed_tiles.is_empty()
+        };
+        if has_ready {
+            self.wakeup.wake();
+        }
     }
 
     /// Drop queued (non-inflight) jobs for layers whose bit is set in `hidden_mask`.

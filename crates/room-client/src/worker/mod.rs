@@ -288,6 +288,9 @@ impl Worker {
     }
     pub fn set_wakeup(&self, wakeup: crate::WakeupCallback) {
         self.wakeup.set(Some(wakeup));
+        if !self.alive.load(Ordering::Acquire) {
+            self.wakeup.wake();
+        }
     }
     pub fn pause_authenticated(&self) {
         self.auth_fence.pause();

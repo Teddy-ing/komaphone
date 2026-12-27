@@ -324,6 +324,9 @@ impl WorldWorker {
     }
     pub fn set_wakeup(&self, wakeup: crate::WakeupCallback) {
         self.ui_wakeup.set(Some(wakeup));
+        if !self.alive.load(Ordering::Acquire) {
+            self.ui_wakeup.wake();
+        }
     }
     pub fn load_full_history(&self, canvas: CanvasId) -> Result<u64> {
         self.send(Command::LoadFullHistory(canvas))

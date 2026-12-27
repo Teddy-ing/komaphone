@@ -120,6 +120,10 @@ impl Worker {
     }
     pub fn set_wakeup(&self, on_complete: WakeupCallback) {
         *self.shared.on_complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on_complete);
+        let has_result = lock(&self.shared).result.is_some();
+        if has_result {
+            wake_ui(&self.shared);
+        }
     }
     pub fn has_wakeup(&self) -> bool {
         self.shared.on_complete.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()

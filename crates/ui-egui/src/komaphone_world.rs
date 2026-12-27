@@ -1596,6 +1596,10 @@ fn drawing_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Rect {
     };
     let camera_before_input = viewport.camera.clone();
     input::pointer(app, ui, rect, &response, &viewport);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(blender) = app.world_render.live_blender.as_deref_mut() {
+        blender.ensure_wakeup(ui.ctx());
+    }
     let viewport = Viewport {
         camera: app.session.worlds.active.as_ref().map_or(viewport.camera, |a| a.viewer.camera.clone()),
         width: viewport.width,

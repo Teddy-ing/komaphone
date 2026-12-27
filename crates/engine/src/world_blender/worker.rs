@@ -163,6 +163,13 @@ mod imp {
 
         pub fn set_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
             self.shared.ui_wakeup.set(Some(wakeup));
+            let has_ready = {
+                let mailbox = lock(&self.shared);
+                mailbox.latest_snapshot.is_some() || mailbox.error.is_some() || mailbox.finish_result.is_some()
+            };
+            if has_ready {
+                self.shared.ui_wakeup.wake();
+            }
         }
 
         pub fn capture_spec(&self) -> &BlenderCaptureSpec {
@@ -397,6 +404,52 @@ mod imp {
                 shared.ui_wakeup.wake();
                 return;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod wakeup_tests {
+        use super::*;
+        use photocraft_scene::{Viewport, coordinates};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn set_wakeup_fires_immediately_without_holding_mailbox_when_result_already_published() {
+            let canvas = CanvasId::new(&"1".repeat(32)).unwrap();
+            let owner = OwnerId::new(&"2".repeat(32)).unwrap();
+            let patch_id = PatchId::new(&"3".repeat(32)).unwrap();
+            let view = Viewport { camera: coordinates::home(canvas), width: 64, height: 64 };
+            let spec = BlenderCaptureSpec::from_viewport(&view, 1.0).unwrap();
+            let pixels = vec![[0.5, 0.2, 0.1, 1.0]; (spec.pixel_w as usize) * (spec.pixel_h as usize)];
+            let brush = BrushSettings::default();
+            let smudge = SmudgeSettings::default();
+
+            // Start blender with NO wakeup installed yet, push a stroke and finish it BEFORE `set_wakeup`.
+            let blender = AsyncWorldBlender::start_with_buffers(0, spec, pixels, None, &brush, smudge, [1.0, 0.0, 0.0, 1.0]).unwrap();
+            assert!(blender.push_screen_points(&[StrokePoint::new(10.0, 10.0, 1.0), StrokePoint::new(20.0, 20.0, 1.0)]));
+            blender.request_finish(patch_id, canvas, owner).unwrap();
+
+            // Wait until the worker finishes publishing `finish_result` while `ui_wakeup` is still None.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while blender.status() != AsyncBlenderStatus::Finished {
+                assert!(Instant::now() < deadline, "blender worker did not finish in time: {:?}", blender.status());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Installing `set_wakeup` must immediately fire for the pre-published `finish_result`,
+            // and re-acquiring `shared.mailbox` inside the callback proves no lock is held during wake.
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let wakes_cb = Arc::clone(&wakes);
+            let shared_cb = Arc::clone(&blender.shared);
+            blender.set_wakeup(Arc::new(move || {
+                let guard = lock(&shared_cb);
+                assert!(guard.finish_result.is_some());
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }));
+            assert_eq!(wakes.load(Ordering::Relaxed), 1, "set_wakeup must immediately wake UI when finish_result is already ready");
+            let finished = blender.poll_finish().expect("finish_result must still be available to drain").unwrap();
+            assert!(finished.is_some());
         }
     }
 }
