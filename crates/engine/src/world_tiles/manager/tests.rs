@@ -1400,16 +1400,91 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
         );
     }
 
-    // 2. Queued static jobs at LOD 94 must NOT preemptively enqueue dyadic delta 1..=2 ancestors
-    //    (LOD 95 / 96) as OverviewPin/Prefetch, while preserving sparse LOD 97 root overview pins!
-    let queued: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    // 2. EW-10: When populated offscreen siblings exist (`(94,0,1)` and `(94,1,1)` are populated
+    //    outside `vis94`), `delta = 1..=2` ancestors (`LOD 95`/`96`) MUST NOT be unconditionally
+    //    deferred — they are allowed to pre-bake alongside the `LOD 97` root overview pin!
+    let queued_partial: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
     assert!(
-        queued.iter().all(|k| k.tile.lod != 95 && k.tile.lod != 96),
-        "LOD 94 view must defer LOD 95/96 dyadic ancestors to GPU mip synthesis; queued={queued:?}"
+        queued_partial.iter().any(|k| k.tile == TileKey::new(MAX_TILE_LOD, 0, 0).unwrap()),
+        "sparse LOD 94 view must still keep unvisited LOD 97 root overview pin active"
     );
     assert!(
-        queued.iter().any(|k| k.tile == TileKey::new(MAX_TILE_LOD, 0, 0).unwrap()),
-        "sparse LOD 94 view must still keep unvisited LOD 97 root overview pin active"
+        queued_partial.iter().any(|k| k.tile.lod == 95 || k.tile.lod == 96),
+        "EW-10: delta = 1..=2 ancestors with populated offscreen siblings must be allowed to pre-bake; queued={queued_partial:?}"
+    );
+
+    // 3. When ALL 4 populated LOD 94 children of `(95, 0, 0)` ARE visible, `(95, 0, 0)` MUST still
+    //    defer to GPU mip synthesis, while `(96, 0, 0)` (which still has populated offscreen
+    //    grandchildren) and `LOD 97 (0, 0)` remain allowed to pre-bake!
+    let scope_gen_d = Arc::new(AtomicU64::new(2));
+    let view_gen_d = Arc::new(AtomicU64::new(1));
+    let media_d = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors_d = Arc::new(AtomicU64::new(0));
+    let mut mgr_desk = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr_desk.pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen_d), Arc::clone(&view_gen_d), media_d, None, 0, compose_errors_d);
+    mgr_desk.scope_gen = scope_gen_d;
+    mgr_desk.view_gen = view_gen_d;
+    mgr_desk.scope = Some(ScopeKey::new(2, "https://coarsest-desk.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr_desk.scene = Some(Arc::clone(&idx));
+
+    let center_quad = photocraft_scene::Point { x: photocraft_scene::Wide(256_i128 * unit), y: photocraft_scene::Wide(256_i128 * unit) };
+    let view94_quad = Viewport { camera: photocraft_scene::coordinates::target(cid(), center_quad, 0, 1.0).unwrap(), width: 512, height: 512 };
+    let vis94_quad = vec![TileKey::new(94, 0, 0).unwrap(), TileKey::new(94, 1, 0).unwrap(), TileKey::new(94, 0, 1).unwrap(), TileKey::new(94, 1, 1).unwrap()];
+    mgr_desk.schedule_view_layers(&ScheduleViewRequest {
+        view: &view94_quad,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis94_quad,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
+    let queued_quad: BTreeSet<LayerTileKey> = mgr_desk.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(
+        queued_quad.iter().all(|k| k.tile != TileKey::new(95, 0, 0).unwrap()),
+        "LOD 95 (0, 0) with all 4 populated LOD 94 children visible must defer to GPU mip; queued={queued_quad:?}"
+    );
+    assert!(
+        queued_quad.iter().any(|k| k.tile == TileKey::new(96, 0, 0).unwrap()),
+        "EW-10: LOD 96 (0, 0) with populated offscreen grandchildren must be allowed to pre-bake; queued={queued_quad:?}"
+    );
+    assert!(
+        queued_quad.iter().any(|k| k.tile == TileKey::new(MAX_TILE_LOD, 0, 0).unwrap()),
+        "LOD 97 (0, 0) with populated offscreen descendants must remain active"
+    );
+
+    // 4. On a sparse world where ONLY the 4 visible LOD 94 children have content (offscreen
+    //    siblings are empty), BOTH LOD 95 (delta=1) and LOD 96 (delta=2) defer to GPU mip!
+    let mut sparse_world = WorldState::new(cid(), owner(0), "SparseDefer".into()).unwrap();
+    append_stroke(&mut sparse_world, 0, make_brush_stroke_on_layer(90_001, 0, 0, 0, vec![[40.0, 40.0], [320.0, 320.0]], [0.8, 0.2, 0.2, 1.0]));
+    let sparse_idx = Arc::new(WorldSceneIndex::new(&sparse_world).unwrap());
+    let scope_gen_s = Arc::new(AtomicU64::new(3));
+    let view_gen_s = Arc::new(AtomicU64::new(1));
+    let media_s = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors_s = Arc::new(AtomicU64::new(0));
+    let mut mgr_sparse = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr_sparse.pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen_s), Arc::clone(&view_gen_s), media_s, None, 0, compose_errors_s);
+    mgr_sparse.scope_gen = scope_gen_s;
+    mgr_sparse.view_gen = view_gen_s;
+    mgr_sparse.scope = Some(ScopeKey::new(3, "https://coarsest-sparse.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr_sparse.scene = Some(sparse_idx);
+    mgr_sparse.schedule_view_layers(&ScheduleViewRequest {
+        view: &view94_quad,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0x01,
+        visible_tiles: &vis94_quad,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
+    let queued_sparse: BTreeSet<LayerTileKey> = mgr_sparse.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(
+        queued_sparse.iter().all(|k| k.tile.lod != 95 && k.tile.lod != 96),
+        "when all populated descendants are visible, LOD 95/96 must still defer to GPU mip; queued={queued_sparse:?}"
     );
 }
 
@@ -1797,11 +1872,12 @@ fn ew04_visible_aware_lru_and_idle_prefetch_headroom_cap() {
 #[test]
 fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
     let mut world = WorldState::new(cid(), owner(0), "EW07-TileMajor".into()).unwrap();
-    // Populate 8 layers across an 80-tile grid (80 * 8 = 640 > MAX_QUEUED_JOBS = 512).
+    // Populate 8 layers across a 140-tile grid (140 * 8 = 1120 > MAX_QUEUED_JOBS = 1024),
+    // centered around (0, 0) so every stroke stays well within MAX_STROKE_LOCAL.
     let mut sid = 70_000u128;
-    let mut vis_tiles = Vec::with_capacity(80);
-    for ty in 0..8i128 {
-        for tx in 0..10i128 {
+    let mut vis_tiles = Vec::with_capacity(140);
+    for ty in -5..5i128 {
+        for tx in -7..7i128 {
             let t = TileKey::new(94, tx, ty).unwrap();
             vis_tiles.push(t);
             let x = (tx as f64) * 256.0 + 40.0;
@@ -1812,6 +1888,7 @@ fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
             }
         }
     }
+    vis_tiles.sort_by_key(|t| (t.tx.unsigned_abs().saturating_add(t.ty.unsigned_abs()), t.ty, t.tx));
     let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
 
     // 1. Within VisibleOtherLayer, spatial rank r=0 with validated_seq=1 MUST pop before r=5 with validated_seq=20,
@@ -1832,7 +1909,7 @@ fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
     assert!(pool::job_pop_key(&near_low_seq) < pool::job_pop_key(&far_high_seq), "spatial rank r=0 (seq=1) must beat r=5 (seq=20) within same tier");
     assert!(pool::job_pop_key(&active_far) < pool::job_pop_key(&near_low_seq), "VisibleActiveLayer must remain higher priority than VisibleOtherLayer");
 
-    // 2. Under MAX_QUEUED_JOBS saturation (640 > 512), tile-major scheduling must interleave ALL 8
+    // 2. Under MAX_QUEUED_JOBS saturation (1120 > 1024), tile-major scheduling must interleave ALL 8
     //    layers for center tile 0 before outer edge tiles instead of dropping upper layers!
     let scope_gen = Arc::new(AtomicU64::new(1));
     let view_gen = Arc::new(AtomicU64::new(1));
@@ -1873,9 +1950,15 @@ fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
 
 #[test]
 fn ew23_03_overview_pin_cap_is_64_and_sorts_radially_from_center() {
-    // 1. Desktop overview pin cap aligns with atlas.rs (64) without collapsing to 12.
-    let desktop = WorldTileManager::new(TileBudget::desktop(), None);
-    assert_eq!(desktop.overview_pin_cap(), 64, "desktop overview_pin_cap must be 64 (matching reserved_fallback_slots=64)");
+    // 1. Desktop overview pin cap aligns with atlas.rs (96 under SKIP-02) without collapsing to 12.
+    let desktop_budget = TileBudget::desktop();
+    assert_eq!(desktop_budget.gpu_layers, 1024);
+    assert_eq!(desktop_budget.cpu_cache_bytes, 256 * 1024 * 1024);
+    assert_eq!(desktop_budget.reserved_fallback_slots, 96);
+    assert_eq!(desktop_budget.max_uploads_per_frame, 32);
+    assert!(desktop_budget.reserved_fallback_slots >= OVERVIEW_PIN_CAP_DESKTOP);
+    let desktop = WorldTileManager::new(desktop_budget, None);
+    assert_eq!(desktop.overview_pin_cap(), 96, "desktop overview_pin_cap must be 96 (matching reserved_fallback_slots=96)");
     let conservative = WorldTileManager::new(TileBudget::conservative(), None);
     assert_eq!(conservative.overview_pin_cap(), OVERVIEW_PIN_CAP_CONSERVATIVE);
 

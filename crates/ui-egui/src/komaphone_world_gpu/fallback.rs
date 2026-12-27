@@ -16,11 +16,23 @@ use super::atlas::{LayerSlotKind, LayerSlotMeta, LayerTileSlotKey, PerLayerTileA
 use super::mip::MAX_AUTHORITATIVE_MIP_DEPTH;
 use super::{PendingUpload, RAPID_ZOOM_PARENT_PREFETCH_CAP, Result, WorldGpu};
 
+/// Maximum octave delta above `target.lod` for a valid Layer-A coarse ancestor backdrop to mark
+/// `fully_covered = true` without triggering `ColdCoarse` (`target.lod + 2`) previews (`SKIP-04`).
+const MAX_BACKDROP_FULLY_COVERED_LOD_DELTA: u8 = 2;
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct FallbackResult {
     pub(super) drew_any: bool,
     pub(super) fully_covered: bool,
     pub(super) had_overlap: bool,
+}
+
+#[derive(Default)]
+struct LayerABackdrop {
+    quads: Vec<(WorldRect, [f32; 4], u32)>,
+    all_valid: bool,
+    min_seq: u64,
+    lod: Option<u8>,
 }
 
 pub(super) struct LayerFallbackCtx<'a> {
@@ -50,13 +62,13 @@ impl WorldGpu {
         static_uploads_used: &mut usize,
         child_quad_budget: &mut usize,
     ) -> Result<FallbackResult> {
-        let (backdrop_quads, backdrop_all_valid, backdrop_min_seq) = self.collect_layer_a_backdrop(mgr, ctx, uploads, static_uploads_used)?;
+        let backdrop = self.collect_layer_a_backdrop(mgr, ctx, uploads, static_uploads_used)?;
         let (child_quads, children_full, children_all_valid) = self.collect_layer_b_children(
             mgr,
             ctx,
-            backdrop_quads.is_empty(),
-            backdrop_all_valid,
-            backdrop_min_seq,
+            backdrop.quads.is_empty(),
+            backdrop.all_valid,
+            backdrop.min_seq,
             uploads,
             static_uploads_used,
             child_quad_budget,
@@ -66,34 +78,35 @@ impl WorldGpu {
         let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) else {
             return Ok(FallbackResult::default());
         };
-        let drew_backdrop = !children_full && !backdrop_quads.is_empty();
+        let drew_backdrop = !children_full && !backdrop.quads.is_empty();
         if drew_backdrop {
-            for &(rect, local_uv, slot) in &backdrop_quads {
+            for &(rect, local_uv, slot) in &backdrop.quads {
                 batch.push_slot_rect(rect, local_uv, slot, layout, ctx.view)?;
             }
         }
         for &(rect, local_uv, slot) in &child_quads {
             batch.push_slot_rect(rect, local_uv, slot, layout, ctx.view)?;
         }
+        let backdrop_covers_target =
+            backdrop.all_valid && backdrop.lod.is_some_and(|lod| lod <= ctx.target.lod.saturating_add(MAX_BACKDROP_FULLY_COVERED_LOD_DELTA));
         Ok(FallbackResult {
             drew_any: drew_backdrop || !child_quads.is_empty(),
-            fully_covered: backdrop_all_valid || children_all_valid,
+            fully_covered: backdrop_covers_target || children_all_valid,
             had_overlap: drew_backdrop && !child_quads.is_empty(),
         })
     }
 
-    #[allow(clippy::type_complexity)]
     fn collect_layer_a_backdrop(
         &mut self,
         mgr: &mut WorldTileManager,
         ctx: &LayerFallbackCtx<'_>,
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
-    ) -> Result<(Vec<(WorldRect, [f32; 4], u32)>, bool, u64)> {
+    ) -> Result<LayerABackdrop> {
         let has_any_ancestor_lod = (ctx.target.lod.saturating_add(1)..=MAX_TILE_LOD)
             .any(|f_lod| self.atlas.has_resident_layer_lod(ctx.scope_gen, ctx.layer_id, f_lod) || mgr.has_cpu_cached_layer_lod(ctx.layer_id, f_lod));
         if !has_any_ancestor_lod {
-            return Ok((Vec::new(), false, 0));
+            return Ok(LayerABackdrop::default());
         }
         #[cfg(test)]
         let mut empty_queries = 0usize;
@@ -119,7 +132,7 @@ impl WorldGpu {
             self.fallback_spatial_queries = self.fallback_spatial_queries.saturating_add(empty_queries);
         }
         let Some(best_backdrop) = best_backdrop else {
-            return Ok((Vec::new(), false, 0));
+            return Ok(LayerABackdrop::default());
         };
         self.materialize_backdrop_quads(mgr, ctx, target_populated, best_backdrop, uploads, static_uploads_used)
     }
@@ -269,7 +282,6 @@ impl WorldGpu {
         false
     }
 
-    #[allow(clippy::type_complexity)]
     fn materialize_backdrop_quads(
         &mut self,
         mgr: &mut WorldTileManager,
@@ -278,7 +290,7 @@ impl WorldGpu {
         candidate: BackdropCandidate,
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
-    ) -> Result<(Vec<(WorldRect, [f32; 4], u32)>, bool, u64)> {
+    ) -> Result<LayerABackdrop> {
         let layer_id = ctx.layer_id;
         let scope_gen = ctx.scope_gen;
         let frame = ctx.frame;
@@ -286,7 +298,8 @@ impl WorldGpu {
         let assets_gen = mgr.patch_assets_gen();
 
         let mut backdrop_quads: Vec<(WorldRect, [f32; 4], u32)> = Vec::new();
-        let allow_provisional_dyn = (1..=3).contains(&candidate.lod.saturating_sub(ctx.target.lod));
+        let candidate_lod = candidate.lod;
+        let allow_provisional_dyn = (1..=3).contains(&candidate_lod.saturating_sub(ctx.target.lod));
         let quads = candidate.quads;
         let expected = quads.len();
         let mut resolved = 0usize;
@@ -414,7 +427,8 @@ impl WorldGpu {
         let backdrop_full = resolved == expected && expected > 0;
         let backdrop_all_valid = backdrop_full && all_valid;
         let backdrop_min_seq = if resolved == 0 { 0 } else { min_seq };
-        Ok((backdrop_quads, backdrop_all_valid, backdrop_min_seq))
+        let lod = (resolved > 0).then_some(candidate_lod);
+        Ok(LayerABackdrop { quads: backdrop_quads, all_valid: backdrop_all_valid, min_seq: backdrop_min_seq, lod })
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

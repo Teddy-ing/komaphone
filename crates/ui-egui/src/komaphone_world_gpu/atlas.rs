@@ -2,8 +2,8 @@
 //!
 //! Stores per-layer `260×260` (`TILE_PHYSICAL`) premultiplied RGBA8 tiles inside
 //! `8×8` (`2080×2080`, `64` tiles/page) or downlevel `7×7` (`1820×1820`, `49`
-//! tiles/page) pages of a single `Texture2DArray` (`P <= 12` slices), with lazy
-//! page growth (`4->8->12` desktop, `2->4` conservative), one-time transparent
+//! tiles/page) pages of a single `Texture2DArray` (`P <= 16` slices), with lazy
+//! page growth (`4->8->12->16` desktop, `2->4` conservative), one-time transparent
 //! slice clears (Intel Iris Xe DX12 `#3552` mitigation), sparse empty-tile
 //! tracking, and 7-tier LRU eviction.
 
@@ -20,15 +20,15 @@ pub(crate) const STANDARD_PAGE_GRID: u32 = 8;
 pub(crate) const DOWNLEVEL_PAGE_GRID: u32 = 7;
 
 pub(crate) const DESKTOP_INITIAL_PAGES: u32 = 4;
-pub(crate) const DESKTOP_MAX_PAGES: u32 = 12;
+pub(crate) const DESKTOP_MAX_PAGES: u32 = 16;
 pub(crate) const CONSERVATIVE_INITIAL_PAGES: u32 = 2;
 pub(crate) const CONSERVATIVE_MAX_PAGES: u32 = 4;
 
-pub(crate) const OVERVIEW_PIN_CAP_DESKTOP: usize = 64;
+pub(crate) const OVERVIEW_PIN_CAP_DESKTOP: usize = 96;
 pub(crate) const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 16;
 
-const RESERVED_FALLBACK_DESKTOP: usize = 64;
-const RESERVED_DYNAMIC_DESKTOP: usize = 32;
+const RESERVED_FALLBACK_DESKTOP: usize = 96;
+const RESERVED_DYNAMIC_DESKTOP: usize = 48;
 const RESERVED_FALLBACK_CONSERVATIVE: usize = 24;
 const RESERVED_DYNAMIC_CONSERVATIVE: usize = 16;
 
@@ -125,7 +125,7 @@ pub(crate) struct AtlasConfig {
     pub layout: PageLayout,
     pub initial_pages: u32,
     pub max_pages: u32,
-    pub growth_steps: [u32; 3],
+    pub growth_steps: [u32; 4],
     pub growth_step_count: usize,
     pub reserved_fallback_slots: usize,
     pub reserved_dynamic_slots: usize,
@@ -150,9 +150,8 @@ impl AtlasConfig {
         if conservative {
             let initial = CONSERVATIVE_INITIAL_PAGES.min(layer_cap).max(1);
             let max_p = CONSERVATIVE_MAX_PAGES.min(layer_cap).max(initial);
-            let mut steps = [initial, max_p, max_p];
+            let steps = [initial, max_p, max_p, max_p];
             let count = if max_p > initial { 2 } else { 1 };
-            steps[0] = initial;
             Self {
                 layout,
                 initial_pages: initial,
@@ -166,13 +165,16 @@ impl AtlasConfig {
             }
         } else {
             let initial = DESKTOP_INITIAL_PAGES.min(layer_cap).max(1);
-            let mid = 8u32.min(layer_cap).max(initial);
-            let max_p = DESKTOP_MAX_PAGES.min(layer_cap).max(mid);
-            let mut steps = [0u32; 3];
+            let step8 = 8u32.min(layer_cap).max(initial);
+            let step12 = 12u32.min(layer_cap).max(step8);
+            let max_p = DESKTOP_MAX_PAGES.min(layer_cap).max(step12);
+            let mut steps = [0u32; 4];
             let mut count = 0usize;
-            for candidate in [initial, mid, max_p] {
-                if count == 0 || steps[count - 1] < candidate {
-                    steps[count] = candidate;
+            for candidate in [initial, step8, step12, max_p] {
+                if count == 0 || steps.get(count - 1).is_some_and(|&prev| prev < candidate) {
+                    if let Some(slot) = steps.get_mut(count) {
+                        *slot = candidate;
+                    }
                     count += 1;
                 }
             }
@@ -283,6 +285,7 @@ pub(crate) struct PerLayerTileAtlas {
     scope_gen: u64,
     current_pages: u32,
     pinned_overview_cap: usize,
+    active_populated_layers: usize,
     current_frame: u64,
     slots: Vec<Option<LayerSlotMeta>>,
     lookup: BTreeMap<LayerTileSlotKey, u32>,
@@ -299,6 +302,7 @@ impl PerLayerTileAtlas {
             scope_gen,
             current_pages: config.initial_pages,
             pinned_overview_cap: config.overview_pin_cap,
+            active_populated_layers: 1,
             current_frame: 0,
             slots: vec![None; cap],
             lookup: BTreeMap::new(),
@@ -341,6 +345,30 @@ impl PerLayerTileAtlas {
     #[cfg(test)]
     pub const fn overview_pin_cap(&self) -> usize {
         self.pinned_overview_cap
+    }
+
+    pub const fn active_populated_layers(&self) -> usize {
+        self.active_populated_layers
+    }
+
+    pub fn set_active_populated_layers(&mut self, populated_layers: usize) {
+        self.active_populated_layers = populated_layers.clamp(1, 8);
+    }
+
+    /// Compute the effective per-layer visible spatial tile cap so
+    /// `visible_tiles * populated_layers` fits comfortably inside usable GPU atlas static slots
+    /// and CPU tile cache headroom (preventing `AllocOutcome::Full` evict-rebake livelocks on
+    /// multi-layer canvases while keeping 1..6-layer desktop canvases at full `max_visible_tiles`).
+    pub fn effective_max_visible_tiles(&self, base_max_visible_tiles: usize, cpu_cache_bytes: usize, populated_layers: usize) -> usize {
+        let layers = populated_layers.clamp(1, 8);
+        let gpu_max_slots = (self.config.max_pages as usize).saturating_mul(self.config.layout.tiles_per_page as usize);
+        let gpu_reserved = self.pinned_overview_cap.max(self.config.reserved_fallback_slots).saturating_add(self.config.reserved_dynamic_slots);
+        let gpu_usable_static = gpu_max_slots.saturating_sub(gpu_reserved);
+        let tile_bytes = (TILE_PHYSICAL as usize).saturating_mul(TILE_PHYSICAL as usize).saturating_mul(4).max(1);
+        let cpu_max_slots = cpu_cache_bytes / tile_bytes;
+        let cpu_usable_static = cpu_max_slots.saturating_sub(self.pinned_overview_cap);
+        let working_set_cap = gpu_usable_static.min(cpu_usable_static);
+        base_max_visible_tiles.min((working_set_cap / layers).max(4))
     }
 
     #[cfg(test)]
@@ -401,6 +429,7 @@ impl PerLayerTileAtlas {
     /// Atomically purge all resident slots and sparse empty records on canvas/scope reset (`HIC-07`).
     pub fn reset_scope(&mut self, new_scope_gen: u64) {
         self.scope_gen = new_scope_gen;
+        self.active_populated_layers = 1;
         self.current_frame = 0;
         self.slots.fill(None);
         self.lookup.clear();
@@ -658,7 +687,7 @@ impl PerLayerTileAtlas {
     /// Allocate or reuse a slot for `req.key`.
     ///
     /// When `allow_grow` is `true` and all currently allocated pages are full while a higher
-    /// lazy growth step exists (`4->8->12` desktop / `2->4` conservative), returns
+    /// lazy growth step exists (`4->8->12->16` desktop / `2->4` conservative), returns
     /// [`AllocOutcome::NeedsGrow`] so the caller can grow the GPU `Texture2DArray` before
     /// evicting active working-set tiles. At `max_pages` (or when `allow_grow` is `false`),
     /// applies 7-tier LRU eviction without ever evicting slots touched during `req.frame`.
@@ -926,9 +955,10 @@ mod tests {
         assert_eq!(std_layout.page_grid, 8);
         assert_eq!(std_layout.tiles_per_page, 64);
         assert_eq!(std_layout.page_side, 2080);
-        // 4 pages = 69,222,400 B (~66.02 MiB), 12 pages = 207,667,200 B (~198.05 MiB)
+        // 4 pages = 69,222,400 B (~66.02 MiB), 16 pages = 276,889,600 B (~264.06 MiB)
         assert_eq!(std_layout.bytes_for_pages(4), 69_222_400);
         assert_eq!(std_layout.bytes_for_pages(12), 207_667_200);
+        assert_eq!(std_layout.bytes_for_pages(16), 276_889_600);
         assert_eq!(std_layout.bytes_for_pages(2), 34_611_200);
 
         let exact = PageLayout::for_max_texture_dimension_2d(2080);
@@ -945,10 +975,11 @@ mod tests {
     fn lazy_page_growth_steps_desktop_and_conservative() {
         let desktop = AtlasConfig::desktop(8192, 256);
         assert_eq!(desktop.initial_pages, 4);
-        assert_eq!(desktop.max_pages, 12);
+        assert_eq!(desktop.max_pages, 16);
         assert_eq!(desktop.next_page_count(4), Some(8));
         assert_eq!(desktop.next_page_count(8), Some(12));
-        assert_eq!(desktop.next_page_count(12), None);
+        assert_eq!(desktop.next_page_count(12), Some(16));
+        assert_eq!(desktop.next_page_count(16), None);
 
         let mut atlas = PerLayerTileAtlas::new(desktop, 1);
         assert_eq!(atlas.capacity(), 256);
@@ -973,6 +1004,17 @@ mod tests {
         atlas.commit_growth(12).unwrap();
         assert_eq!(atlas.current_pages(), 12);
         assert_eq!(atlas.capacity(), 768);
+        assert!(atlas.can_grow());
+        for i in 0..256i128 {
+            let out = atlas.allocate(req(key(2, 10, i, 0, false), LayerSlotKind::Static, SlotOrigin::CpuStatic, 3, 0), true);
+            assert_eq!(out, AllocOutcome::Ready((512 + i) as u32));
+        }
+        // 769th slot triggers lazy growth 12 -> 16.
+        let grow3 = atlas.allocate(req(key(3, 10, 0, 0, false), LayerSlotKind::Static, SlotOrigin::CpuStatic, 4, 0), true);
+        assert_eq!(grow3, AllocOutcome::NeedsGrow { target_pages: 16 });
+        atlas.commit_growth(16).unwrap();
+        assert_eq!(atlas.current_pages(), 16);
+        assert_eq!(atlas.capacity(), 1024);
         assert!(!atlas.can_grow());
 
         // Conservative: 2 -> 4.

@@ -74,7 +74,9 @@ use mip::{
 
 const MAX_PIXELS: u64 = 8_388_608;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
-const MAX_FALLBACK_CHILD_QUADS_PER_FRAME: usize = 256;
+const MAX_MIP_SYNTH_PER_FRAME_DESKTOP: usize = 48;
+const MAX_FALLBACK_CHILD_QUADS_PER_FRAME_DESKTOP: usize = 384;
+const MAX_FALLBACK_CHILD_QUADS_PER_FRAME_CONSERVATIVE: usize = 256;
 pub(super) const MAX_FALLBACK_COLD_PROBES_PER_FRAME: usize = 256;
 pub(super) const RAPID_ZOOM_PARENT_PREFETCH_CAP: usize = 16;
 pub(super) const REVIEW_HOLD_MAX: std::time::Duration = std::time::Duration::from_millis(2000);
@@ -122,7 +124,7 @@ pub(crate) struct InteractivePresentParams<'a> {
     pub retain_stale_for_review: bool,
 }
 
-struct SingleLayerCtx<'a> {
+struct TileLayerPassCtx<'a> {
     layer_id: u8,
     view: &'a Viewport,
     scope_gen: u64,
@@ -130,8 +132,18 @@ struct SingleLayerCtx<'a> {
     elapsed_ms: u64,
     hidden_layers_mask: u8,
     patch_assets_gen: u64,
-    visible: &'a [TileKey],
     dynamic_items: &'a DynamicItems,
+}
+
+struct InteractiveFrameCtx<'a> {
+    view: &'a Viewport,
+    stack: &'a LayerStackSpec,
+    scope_gen: u64,
+    frame: u64,
+    elapsed_ms: u64,
+    hidden_layers_mask: u8,
+    patch_assets_gen: u64,
+    active_layer: u8,
     live_stroke_id: Option<StrokeId>,
     local_brush_layer: Option<u8>,
     local_noop_on_empty: bool,
@@ -139,6 +151,14 @@ struct SingleLayerCtx<'a> {
     live_blend: Option<LiveBlendInput<'a>>,
     live_tile_brush: Option<&'a LiveTileBrush>,
     previews: &'a [SharedStroke],
+    dynamic_items: &'a DynamicItems,
+}
+
+struct ClassifiedLayerTiles {
+    layer_seqs: [u64; LAYER_COUNT],
+    tile_static_mask: Vec<u8>,
+    tile_async_mask: Vec<u8>,
+    fair_layers: Vec<u8>,
 }
 
 struct InteractiveFrameState {
@@ -237,10 +257,21 @@ impl WorldGpu {
         self.atlas.clear_all_dynamic_slots();
     }
 
+    #[inline]
+    const fn max_mip_synth_per_frame(&self) -> usize {
+        if self.conservative { MAX_MIP_SYNTH_PER_FRAME } else { MAX_MIP_SYNTH_PER_FRAME_DESKTOP }
+    }
+
+    #[inline]
+    const fn max_fallback_child_quads_per_frame(&self) -> usize {
+        if self.conservative { MAX_FALLBACK_CHILD_QUADS_PER_FRAME_CONSERVATIVE } else { MAX_FALLBACK_CHILD_QUADS_PER_FRAME_DESKTOP }
+    }
+
     /// Resolve the active target LOD using the presenter's hysteresis state so
     /// `LiveTileBrush` and `present_interactive_layers` always target the exact same LOD.
     pub fn target_lod(&self, view: &Viewport, density: f32) -> Result<u8> {
-        select_target_lod(view, density, self.budget.max_visible_tiles, self.last_lod).map_err(|e| e.to_string())
+        let max_vis = self.atlas.effective_max_visible_tiles(self.budget.max_visible_tiles, self.budget.cpu_cache_bytes, self.atlas.active_populated_layers());
+        select_target_lod(view, density, max_vis, self.last_lod).map_err(|e| e.to_string())
     }
 
     pub fn purge_slots(&mut self) {
@@ -514,11 +545,17 @@ impl WorldGpu {
             self.held_review_frames = 0;
         }
 
+        let populated_visible_layers =
+            mgr.scene().map_or(1, |s| (0..LAYER_COUNT).filter(|&l| (visible_layer_mask & (1u8 << l)) != 0 && s.layer_object_count(l as u8) > 0).count().max(1));
+        self.atlas.set_active_populated_layers(populated_visible_layers);
+        let effective_max_visible =
+            self.atlas.effective_max_visible_tiles(self.budget.max_visible_tiles, self.budget.cpu_cache_bytes, populated_visible_layers);
+
         let prev_lod = self.last_lod;
-        let target_lod = select_target_lod(view, density, self.budget.max_visible_tiles, prev_lod).map_err(|e| e.to_string())?;
+        let target_lod = select_target_lod(view, density, effective_max_visible, prev_lod).map_err(|e| e.to_string())?;
         self.last_lod = Some(target_lod);
         let prefetch_parents = self.update_rapid_zoom_prefetch(view, prev_lod, target_lod);
-        let visible = visible_tiles(view, target_lod, self.budget.max_visible_tiles).map_err(|e| e.to_string())?;
+        let visible = visible_tiles(view, target_lod, effective_max_visible).map_err(|e| e.to_string())?;
         if let Some(lb) = params.live_tile_brush.as_deref_mut() {
             lb.ensure_lod(target_lod);
         }
@@ -535,33 +572,13 @@ impl WorldGpu {
 
         // Prepare live brush tiles once across the active local brush layer, skipping empty tiles
         // under Alpha Lock or Clear when no peer/animated strokes intersect the tile (`EW23-08`).
-        let mut all_local_brush_tiles: Vec<TileKey> = Vec::new();
-        if let (Some(lsid), Some(lbl)) = (live_stroke_id, local_brush_layer)
-            && (visible_layer_mask & (1u8 << lbl)) != 0
-        {
-            for &tile in &visible {
-                let phys = tile.physical_rect();
-                if live_blend.is_some_and(|lb| lb.preview.layer == lbl && lb.total_dirty.intersects(&phys)) {
-                    continue;
-                }
-                if dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == lbl && *sid == lsid && r.intersects(&phys)) {
-                    if local_noop_on_empty {
-                        let lkey = LayerTileKey::new(tile, lbl);
-                        let has_peer_or_anim = dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == lbl && *sid != lsid && r.intersects(&phys))
-                            || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == lbl && r.intersects(&phys));
-                        if !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none() {
-                            continue;
-                        }
-                    }
-                    all_local_brush_tiles.push(tile);
-                }
-            }
-            if !all_local_brush_tiles.is_empty()
-                && let Some(lb) = params.live_tile_brush.as_deref_mut()
-            {
-                lb.prepare_tiles(&all_local_brush_tiles).map_err(|e| e.to_string())?;
-            }
-        }
+        prepare_local_brush_tiles(
+            mgr,
+            &visible,
+            visible_layer_mask,
+            LocalBrushPrep { live_stroke_id, local_brush_layer, local_noop_on_empty, live_blend, dynamic_items: &dynamic_items },
+            params.live_tile_brush.as_deref_mut(),
+        )?;
 
         for q in &mut self.layer_quads {
             q.clear();
@@ -582,37 +599,37 @@ impl WorldGpu {
             pending_tiles: 0,
             anim_pending_tiles: 0,
             pending_assets: 0,
-            fallback_child_quads_remaining: MAX_FALLBACK_CHILD_QUADS_PER_FRAME,
+            fallback_child_quads_remaining: self.max_fallback_child_quads_per_frame(),
             any_live_blend_tiles: false,
             any_local_brush_tiles: false,
         };
 
-        let visible_layers: Vec<u8> = stack.visible_layers_bottom_to_top().map(|(id, _)| id).collect();
-        for layer_id in visible_layers {
-            self.present_single_visible_layer(
-                mgr,
-                SingleLayerCtx {
-                    layer_id,
-                    view,
-                    scope_gen,
-                    frame,
-                    elapsed_ms,
-                    hidden_layers_mask,
-                    patch_assets_gen,
-                    visible: &visible,
-                    dynamic_items: &dynamic_items,
-                    live_stroke_id,
-                    local_brush_layer,
-                    local_noop_on_empty,
-                    live_blend_layer,
-                    live_blend,
-                    live_tile_brush: params.live_tile_brush.as_deref(),
-                    previews,
-                },
-                resolve_media,
-                &mut state,
-            )?;
-        }
+        let fctx = InteractiveFrameCtx {
+            view,
+            stack,
+            scope_gen,
+            frame,
+            elapsed_ms,
+            hidden_layers_mask,
+            patch_assets_gen,
+            active_layer: params.active_layer,
+            live_stroke_id,
+            local_brush_layer,
+            local_noop_on_empty,
+            live_blend_layer,
+            live_blend,
+            live_tile_brush: params.live_tile_brush.as_deref(),
+            previews,
+            dynamic_items: &dynamic_items,
+        };
+
+        // Phase 1: purge empty layers, classify per-layer dynamic vs static tiles, and run
+        // Rayon-batched live-blend / local-brush overlays immediately.
+        let mut classified = self.classify_and_present_layer_overlays(mgr, &fctx, &visible, resolve_media, &mut state)?;
+
+        // Phase 2a + 2b: zero-alloc resident pin pass followed by tile-major (center-out) fair
+        // allocation across all visible layers (`SKIP-02`).
+        self.present_fair_visible_tiles(mgr, &fctx, &visible, &mut classified, &mut state)?;
 
         // 5. TRL-09-A O(depth) upward mip propagation for newly uploaded/cleared fine tiles.
         self.propagate_upward_mips(mgr, scope_gen, frame, hidden_layers_mask, patch_assets_gen, &visible, &mut state)?;
@@ -878,6 +895,248 @@ impl WorldGpu {
         Ok(id)
     }
 
+    fn classify_dynamic_layer_tiles(
+        mgr: &WorldTileManager,
+        fctx: &InteractiveFrameCtx<'_>,
+        layer_id: u8,
+        visible: &[TileKey],
+        tile_static_mask: &mut [u8],
+        tile_async_mask: &mut [u8],
+        active_async_set: &mut BTreeSet<LayerTileKey>,
+    ) -> (Vec<TileKey>, Vec<TileKey>, bool) {
+        let bit = 1u8 << layer_id;
+        let mut layer_blend_tiles: Vec<TileKey> = Vec::new();
+        let mut layer_brush_tiles: Vec<TileKey> = Vec::new();
+        let mut any_static_or_async = false;
+        for (idx, &tile) in visible.iter().enumerate() {
+            let phys = tile.physical_rect();
+            if fctx.live_blend.is_some_and(|lb| lb.preview.layer == layer_id && lb.total_dirty.intersects(&phys)) {
+                layer_blend_tiles.push(tile);
+                continue;
+            }
+            let has_peer_or_anim =
+                fctx.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && fctx.live_stroke_id != Some(*sid) && r.intersects(&phys))
+                    || fctx.dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
+            if fctx.local_brush_layer == Some(layer_id)
+                && fctx
+                    .live_stroke_id
+                    .is_some_and(|lsid| fctx.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == lsid && r.intersects(&phys)))
+            {
+                let lkey = LayerTileKey::new(tile, layer_id);
+                if !(fctx.local_noop_on_empty && !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none()) {
+                    layer_brush_tiles.push(tile);
+                    continue;
+                }
+            }
+            if has_peer_or_anim {
+                if let Some(m) = tile_async_mask.get_mut(idx) {
+                    *m |= bit;
+                }
+                active_async_set.insert(LayerTileKey::new(tile, layer_id));
+            } else if let Some(m) = tile_static_mask.get_mut(idx) {
+                *m |= bit;
+            }
+            any_static_or_async = true;
+        }
+        (layer_blend_tiles, layer_brush_tiles, any_static_or_async)
+    }
+
+    fn classify_and_present_layer_overlays(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        fctx: &InteractiveFrameCtx<'_>,
+        visible: &[TileKey],
+        resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
+        state: &mut InteractiveFrameState,
+    ) -> Result<ClassifiedLayerTiles> {
+        let visible_layers: Vec<u8> = fctx.stack.visible_layers_bottom_to_top().map(|(id, _)| id).collect();
+        let mut layer_seqs = [0u64; LAYER_COUNT];
+        let mut tile_static_mask: Vec<u8> = vec![0u8; visible.len()];
+        let mut tile_async_mask: Vec<u8> = vec![0u8; visible.len()];
+        let mut active_layers: Vec<u8> = Vec::with_capacity(visible_layers.len());
+
+        for &layer_id in &visible_layers {
+            let layer_seq = mgr.layer_edit_seq(layer_id);
+            if let Some(slot) = layer_seqs.get_mut(usize::from(layer_id)) {
+                *slot = layer_seq;
+            }
+            let scene_has_layer = mgr.scene().is_some_and(|s| s.layer_object_count(layer_id) > 0);
+            let has_layer_dynamic = fctx.live_blend_layer == Some(layer_id)
+                || fctx.local_brush_layer == Some(layer_id)
+                || fctx.dynamic_items.previews.iter().any(|(l, _, _)| *l == layer_id)
+                || fctx.dynamic_items.anim_media.iter().any(|(l, _, _)| *l == layer_id);
+            if !scene_has_layer
+                && !has_layer_dynamic
+                && !visible.iter().any(|&t| {
+                    let lk = LayerTileKey::new(t, layer_id);
+                    mgr.get_live_blend_layer_handoff(lk).is_some() || self.live_blend_handoff.contains_key(&lk)
+                })
+            {
+                self.atlas.purge_layer_slots(layer_id);
+                self.pinned_overview_tiles.retain(|k| k.layer != layer_id);
+                self.live_blend_handoff.retain(|k, _| k.layer != layer_id);
+                continue;
+            }
+            if !has_layer_dynamic {
+                let bit = 1u8 << layer_id;
+                for mask in &mut tile_static_mask {
+                    *mask |= bit;
+                }
+                active_layers.push(layer_id);
+                continue;
+            }
+
+            let (layer_blend_tiles, layer_brush_tiles, any_static_or_async) =
+                Self::classify_dynamic_layer_tiles(mgr, fctx, layer_id, visible, &mut tile_static_mask, &mut tile_async_mask, &mut state.active_async_set);
+            if any_static_or_async {
+                active_layers.push(layer_id);
+            }
+
+            if let Some(lb) = fctx.live_blend
+                && !layer_blend_tiles.is_empty()
+            {
+                state.any_live_blend_tiles = true;
+                let bp = self.present_live_blend_layer_tiles(
+                    mgr,
+                    LayerLiveBlendCtx {
+                        layer_id,
+                        view: fctx.view,
+                        scope_gen: fctx.scope_gen,
+                        layer_seq,
+                        frame: fctx.frame,
+                        elapsed_ms: fctx.elapsed_ms,
+                        hidden_layers_mask: fctx.hidden_layers_mask,
+                        tiles: &layer_blend_tiles,
+                        dynamic_items: fctx.dynamic_items,
+                        live_blend: lb,
+                        previews: fctx.previews,
+                    },
+                    resolve_media,
+                    &mut state.uploads,
+                )?;
+                state.pending_assets = state.pending_assets.saturating_add(bp);
+            }
+
+            if !layer_brush_tiles.is_empty()
+                && let Some(lsid) = fctx.live_stroke_id
+            {
+                state.any_local_brush_tiles = true;
+                let lc = self.present_local_brush_layer_tiles(
+                    mgr,
+                    LayerLocalBrushCtx {
+                        layer_id,
+                        view: fctx.view,
+                        scope_gen: fctx.scope_gen,
+                        layer_seq,
+                        frame: fctx.frame,
+                        elapsed_ms: fctx.elapsed_ms,
+                        hidden_layers_mask: fctx.hidden_layers_mask,
+                        tiles: &layer_brush_tiles,
+                        dynamic_items: fctx.dynamic_items,
+                        live_stroke_id: lsid,
+                        live_tile_brush: fctx.live_tile_brush,
+                        previews: fctx.previews,
+                    },
+                    resolve_media,
+                    &mut state.uploads,
+                    &mut state.active_async_set,
+                    &mut state.async_jobs_to_schedule,
+                )?;
+                state.pending_assets = state.pending_assets.saturating_add(lc.pending_assets);
+                state.anim_pending_tiles = state.anim_pending_tiles.saturating_add(lc.anim_pending_tiles);
+                state.pending_tiles = state.pending_tiles.saturating_add(lc.pending_tiles);
+            }
+        }
+
+        // Order visible layers fairly for tile-major allocation (active layer first, then top-to-bottom).
+        let mut fair_layers: Vec<u8> = Vec::with_capacity(active_layers.len());
+        if active_layers.contains(&fctx.active_layer) {
+            fair_layers.push(fctx.active_layer);
+        }
+        for &layer_id in active_layers.iter().rev() {
+            if layer_id != fctx.active_layer {
+                fair_layers.push(layer_id);
+            }
+        }
+
+        Ok(ClassifiedLayerTiles { layer_seqs, tile_static_mask, tile_async_mask, fair_layers })
+    }
+
+    fn present_fair_visible_tiles(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        fctx: &InteractiveFrameCtx<'_>,
+        visible: &[TileKey],
+        classified: &mut ClassifiedLayerTiles,
+        state: &mut InteractiveFrameState,
+    ) -> Result<()> {
+        // Phase 2a: zero-allocation resident/empty pin pass across all visible tiles & layers so
+        // every already-resident visible slot stamps `last_frame = frame` BEFORE Phase 2b allocates
+        // any new slot (preventing same-frame mutual eviction across visible tiles).
+        for (idx, &tile) in visible.iter().enumerate() {
+            let smask = classified.tile_static_mask.get(idx).copied().unwrap_or(0);
+            let amask = classified.tile_async_mask.get(idx).copied().unwrap_or(0);
+            if smask == 0 && amask == 0 {
+                continue;
+            }
+            for &layer_id in &classified.fair_layers {
+                let bit = 1u8 << layer_id;
+                let layer_seq = classified.layer_seqs.get(usize::from(layer_id)).copied().unwrap_or(0);
+                let pass_ctx = TileLayerPassCtx {
+                    layer_id,
+                    view: fctx.view,
+                    scope_gen: fctx.scope_gen,
+                    frame: fctx.frame,
+                    elapsed_ms: fctx.elapsed_ms,
+                    hidden_layers_mask: fctx.hidden_layers_mask,
+                    patch_assets_gen: fctx.patch_assets_gen,
+                    dynamic_items: fctx.dynamic_items,
+                };
+                if (smask & bit) != 0 && self.try_present_static_resident_no_alloc(mgr, &pass_ctx, layer_seq, tile, state)? {
+                    if let Some(m) = classified.tile_static_mask.get_mut(idx) {
+                        *m &= !bit;
+                    }
+                } else if (amask & bit) != 0
+                    && self.try_present_async_dynamic_resident_no_alloc(mgr, &pass_ctx, layer_seq, tile)?
+                    && let Some(m) = classified.tile_async_mask.get_mut(idx)
+                {
+                    *m &= !bit;
+                }
+            }
+        }
+
+        // Phase 2b: tile-major (center-out) fair allocation across all visible layers so uploads,
+        // GPU mip syntheses, and fallback child quads are distributed evenly across layers instead
+        // of starving upper layers behind bottom layers (`SKIP-02`).
+        for (idx, &tile) in visible.iter().enumerate() {
+            let smask = classified.tile_static_mask.get(idx).copied().unwrap_or(0);
+            let amask = classified.tile_async_mask.get(idx).copied().unwrap_or(0);
+            if smask == 0 && amask == 0 {
+                continue;
+            }
+            for &layer_id in &classified.fair_layers {
+                let bit = 1u8 << layer_id;
+                let layer_seq = classified.layer_seqs.get(usize::from(layer_id)).copied().unwrap_or(0);
+                let pass_ctx = TileLayerPassCtx {
+                    layer_id,
+                    view: fctx.view,
+                    scope_gen: fctx.scope_gen,
+                    frame: fctx.frame,
+                    elapsed_ms: fctx.elapsed_ms,
+                    hidden_layers_mask: fctx.hidden_layers_mask,
+                    patch_assets_gen: fctx.patch_assets_gen,
+                    dynamic_items: fctx.dynamic_items,
+                };
+                if (smask & bit) != 0 {
+                    self.present_single_static_tile_alloc_or_fallback(mgr, &pass_ctx, layer_seq, tile, state)?;
+                } else if (amask & bit) != 0 {
+                    self.present_single_async_dynamic_tile_alloc_or_fallback(mgr, &pass_ctx, layer_seq, tile, state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sync_layer_edit_seqs_and_undo(&mut self, mgr: &WorldTileManager, retain_stale_for_review: bool) -> bool {
         let mut cur_layer_seqs = [0u64; LAYER_COUNT];
         let mut any_layer_seq_changed = false;
@@ -996,199 +1255,163 @@ impl WorldGpu {
         Ok((held_id, 0))
     }
 
-    fn present_single_visible_layer(
+    fn try_present_static_resident_no_alloc(
         &mut self,
         mgr: &mut WorldTileManager,
-        ctx: SingleLayerCtx<'_>,
-        resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
-        state: &mut InteractiveFrameState,
-    ) -> Result<()> {
-        let layer_id = ctx.layer_id;
-        let layer_seq = mgr.layer_edit_seq(layer_id);
-        let scene_has_layer = mgr.scene().is_some_and(|s| s.layer_object_count(layer_id) > 0);
-        let has_layer_dynamic = ctx.live_blend_layer == Some(layer_id)
-            || ctx.local_brush_layer == Some(layer_id)
-            || ctx.dynamic_items.previews.iter().any(|(l, _, _)| *l == layer_id)
-            || ctx.dynamic_items.anim_media.iter().any(|(l, _, _)| *l == layer_id);
-        if !scene_has_layer
-            && !has_layer_dynamic
-            && !ctx.visible.iter().any(|&t| {
-                let lk = LayerTileKey::new(t, layer_id);
-                mgr.get_live_blend_layer_handoff(lk).is_some() || self.live_blend_handoff.contains_key(&lk)
-            })
-        {
-            self.atlas.purge_layer_slots(layer_id);
-            self.pinned_overview_tiles.retain(|k| k.layer != layer_id);
-            self.live_blend_handoff.retain(|k, _| k.layer != layer_id);
-            return Ok(());
-        }
-
-        if !has_layer_dynamic {
-            return self.present_static_layer_tiles(mgr, &ctx, layer_seq, ctx.visible, state);
-        }
-
-        let mut layer_blend_tiles: Vec<TileKey> = Vec::new();
-        let mut layer_brush_tiles: Vec<TileKey> = Vec::new();
-        let mut layer_async_tiles: Vec<TileKey> = Vec::new();
-        let mut layer_static_tiles: Vec<TileKey> = Vec::with_capacity(ctx.visible.len());
-
-        for &tile in ctx.visible {
-            let phys = tile.physical_rect();
-            if ctx.live_blend.is_some_and(|lb| lb.preview.layer == layer_id && lb.total_dirty.intersects(&phys)) {
-                layer_blend_tiles.push(tile);
-                continue;
-            }
-            let has_peer_or_anim =
-                ctx.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && ctx.live_stroke_id != Some(*sid) && r.intersects(&phys))
-                    || ctx.dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
-            if ctx.local_brush_layer == Some(layer_id)
-                && ctx
-                    .live_stroke_id
-                    .is_some_and(|lsid| ctx.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == lsid && r.intersects(&phys)))
-            {
-                let lkey = LayerTileKey::new(tile, layer_id);
-                if !(ctx.local_noop_on_empty && !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none()) {
-                    layer_brush_tiles.push(tile);
-                    continue;
-                }
-            }
-            if has_peer_or_anim {
-                layer_async_tiles.push(tile);
-                state.active_async_set.insert(LayerTileKey::new(tile, layer_id));
-            } else {
-                layer_static_tiles.push(tile);
-            }
-        }
-
-        if let Some(lb) = ctx.live_blend
-            && !layer_blend_tiles.is_empty()
-        {
-            state.any_live_blend_tiles = true;
-            let bp = self.present_live_blend_layer_tiles(
-                mgr,
-                LayerLiveBlendCtx {
-                    layer_id,
-                    view: ctx.view,
-                    scope_gen: ctx.scope_gen,
-                    layer_seq,
-                    frame: ctx.frame,
-                    elapsed_ms: ctx.elapsed_ms,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                    tiles: &layer_blend_tiles,
-                    dynamic_items: ctx.dynamic_items,
-                    live_blend: lb,
-                    previews: ctx.previews,
-                },
-                resolve_media,
-                &mut state.uploads,
-            )?;
-            state.pending_assets = state.pending_assets.saturating_add(bp);
-        }
-
-        if !layer_brush_tiles.is_empty()
-            && let Some(lsid) = ctx.live_stroke_id
-        {
-            state.any_local_brush_tiles = true;
-            let lc = self.present_local_brush_layer_tiles(
-                mgr,
-                LayerLocalBrushCtx {
-                    layer_id,
-                    view: ctx.view,
-                    scope_gen: ctx.scope_gen,
-                    layer_seq,
-                    frame: ctx.frame,
-                    elapsed_ms: ctx.elapsed_ms,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                    tiles: &layer_brush_tiles,
-                    dynamic_items: ctx.dynamic_items,
-                    live_stroke_id: lsid,
-                    live_tile_brush: ctx.live_tile_brush,
-                    previews: ctx.previews,
-                },
-                resolve_media,
-                &mut state.uploads,
-                &mut state.active_async_set,
-                &mut state.async_jobs_to_schedule,
-            )?;
-            state.pending_assets = state.pending_assets.saturating_add(lc.pending_assets);
-            state.anim_pending_tiles = state.anim_pending_tiles.saturating_add(lc.anim_pending_tiles);
-            state.pending_tiles = state.pending_tiles.saturating_add(lc.pending_tiles);
-        }
-
-        if !layer_async_tiles.is_empty() {
-            let dc = self.present_async_dynamic_layer_tiles(
-                mgr,
-                LayerAsyncDynCtx {
-                    layer_id,
-                    view: ctx.view,
-                    scope_gen: ctx.scope_gen,
-                    layer_seq,
-                    frame: ctx.frame,
-                    elapsed_ms: ctx.elapsed_ms,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                    tiles: &layer_async_tiles,
-                    dynamic_items: ctx.dynamic_items,
-                },
-                &mut state.uploads,
-                &mut state.static_uploads_used,
-                &mut state.async_dyn_uploads_used,
-                &mut state.missing_no_fallback,
-                &mut state.async_jobs_to_schedule,
-                &mut state.fallback_child_quads_remaining,
-                &mut state.layer_has_overlap[usize::from(layer_id)],
-            )?;
-            state.pending_assets = state.pending_assets.saturating_add(dc.pending_assets);
-            state.anim_pending_tiles = state.anim_pending_tiles.saturating_add(dc.anim_pending_tiles);
-            state.pending_tiles = state.pending_tiles.saturating_add(dc.pending_tiles);
-            state.fallback_tiles = state.fallback_tiles.saturating_add(dc.fallback_tiles);
-        }
-
-        self.present_static_layer_tiles(mgr, &ctx, layer_seq, &layer_static_tiles, state)
-    }
-
-    fn present_static_layer_tiles(
-        &mut self,
-        mgr: &mut WorldTileManager,
-        ctx: &SingleLayerCtx<'_>,
+        ctx: &TileLayerPassCtx<'_>,
         layer_seq: u64,
-        tiles: &[TileKey],
+        tile: TileKey,
         state: &mut InteractiveFrameState,
-    ) -> Result<()> {
-        for &tile in tiles {
-            if self.try_present_static_handoff_or_resident(mgr, ctx, layer_seq, tile, state)? {
-                continue;
+    ) -> Result<bool> {
+        let layer_id = ctx.layer_id;
+        let scope_gen = ctx.scope_gen;
+        let frame = ctx.frame;
+        let layout = self.atlas.layout();
+        let lkey = LayerTileKey::new(tile, layer_id);
+        let skey = LayerTileSlotKey { layer_id, tile, dynamic: false };
+
+        if let Some(handoff_rgba) = mgr.get_live_blend_layer_handoff(lkey) {
+            let hkey = LayerTileSlotKey { layer_id, tile, dynamic: true };
+            let hsig = (Arc::as_ptr(handoff_rgba) as usize as u64) ^ layer_seq.rotate_left(17);
+            let reuse = self.atlas.peek_slot(hkey).is_some_and(|(_, m)| {
+                m.scope_gen == scope_gen && m.origin == SlotOrigin::PostCommitHandoff && m.dynamic_sig == hsig && m.validated_seq == layer_seq
+            });
+            if reuse && let Some((slot, _)) = self.atlas.get_slot(hkey, frame) {
+                if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
+                    batch.push_slot_tile(tile, slot, layout, ctx.view)?;
+                }
+                if !mgr.is_layer_tile_exhausted(lkey) {
+                    state.pending_tiles += 1;
+                }
+                return Ok(true);
             }
-            if self.try_present_static_cpu_or_mip(mgr, ctx, layer_seq, tile, state)? {
-                continue;
+            return Ok(false);
+        }
+        if let Some(&rec_seq) = self.live_blend_handoff.get(&lkey)
+            && rec_seq == layer_seq
+            && let Some((_, dmeta)) = self.atlas.peek_slot(LayerTileSlotKey { layer_id, tile, dynamic: true })
+            && dmeta.scope_gen == scope_gen
+            && !self.atlas.is_superseded_by_empty(layer_id, tile, scope_gen, dmeta.validated_seq)
+            && let Some((slot, _)) = self.atlas.get_slot(LayerTileSlotKey { layer_id, tile, dynamic: true }, frame)
+        {
+            if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
+                batch.push_slot_tile(tile, slot, layout, ctx.view)?;
             }
-            let lkey = LayerTileKey::new(tile, ctx.layer_id);
-            let exhausted = mgr.is_layer_tile_exhausted(lkey);
-            if !exhausted {
+            if !mgr.is_layer_tile_exhausted(lkey) {
                 state.pending_tiles += 1;
             }
-            let fb = self.present_cold_or_stale_layer_tile(
-                mgr,
-                &LayerFallbackCtx {
-                    layer_id: ctx.layer_id,
-                    target: tile,
-                    view: ctx.view,
-                    scope_gen: ctx.scope_gen,
-                    frame: ctx.frame,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                },
-                &mut state.uploads,
-                &mut state.static_uploads_used,
-                &mut state.fallback_child_quads_remaining,
-            )?;
-            if fb.drew_any {
-                state.fallback_tiles += 1;
+            return Ok(true);
+        }
+
+        if self.atlas.scope_gen() == scope_gen
+            && let Some(eseq) = self.atlas.empty_seq(layer_id, tile)
+            && mgr.is_layer_tile_valid_at(lkey, eseq)
+        {
+            if eseq < layer_seq {
+                self.atlas.mark_empty(layer_id, tile, layer_seq);
             }
-            if fb.had_overlap {
-                state.layer_has_overlap[usize::from(ctx.layer_id)] = true;
+            state.gpu_satisfied.insert(lkey);
+            return Ok(true);
+        }
+
+        if let Some((_, meta)) = self.atlas.peek_slot(skey)
+            && meta.scope_gen == scope_gen
+            && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
+        {
+            if meta.kind == LayerSlotKind::CoarseFallback
+                && meta.origin == SlotOrigin::CpuStatic
+                && let MipPlanOutcome::Synthesize(job) =
+                    plan_parent_mip(&self.atlas, layer_id, tile, scope_gen, layer_seq, |lid, t, seq| mgr.is_layer_tile_valid_at(LayerTileKey::new(t, lid), seq))
+                && job.authoritative
+            {
+                // Pin mip input children now and let Phase 2b upgrade via GPU mip if mip budget allows.
+                self.pin_mip_job_inputs(&job, frame);
+                let _ = self.atlas.get_slot(skey, frame);
+                return Ok(false);
             }
-            if !fb.fully_covered && !exhausted {
-                state.missing_no_fallback.push(lkey);
+            if is_gpu_satisfied(meta.origin, meta.pending_assets)
+                && let Some((slot, _)) = self.atlas.get_slot(skey, frame)
+            {
+                self.live_blend_handoff.remove(&lkey);
+                if meta.validated_seq < layer_seq {
+                    self.atlas.update_validated_seq(slot, layer_seq);
+                }
+                state.gpu_satisfied.insert(lkey);
+                if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
+                    batch.push_slot_tile(tile, slot, layout, ctx.view)?;
+                }
+                return Ok(true);
             }
+            if matches!(meta.origin, SlotOrigin::CompleteMip { .. }) && meta.pending_assets == 0 && !mgr.has_valid_layer_tile(lkey) {
+                if let Some((slot, _)) = self.atlas.get_slot(skey, frame)
+                    && let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id))
+                {
+                    batch.push_slot_tile(tile, slot, layout, ctx.view)?;
+                }
+                if !mgr.is_layer_tile_exhausted(lkey) {
+                    state.pending_tiles += 1;
+                }
+                return Ok(true);
+            }
+        }
+
+        if mgr.is_layer_tile_empty(lkey) {
+            let transitioned_empty = self.atlas.peek_slot(skey).is_some()
+                || self.atlas.scope_gen() != scope_gen
+                || self.atlas.empty_seq(layer_id, tile).is_none_or(|seq| !mgr.is_layer_tile_valid_at(lkey, seq));
+            self.atlas.mark_empty(layer_id, tile, layer_seq);
+            if transitioned_empty {
+                state.uploaded_static_for_mip.push((layer_id, tile));
+            }
+            state.gpu_satisfied.insert(lkey);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn present_single_static_tile_alloc_or_fallback(
+        &mut self,
+        mgr: &mut WorldTileManager,
+        ctx: &TileLayerPassCtx<'_>,
+        layer_seq: u64,
+        tile: TileKey,
+        state: &mut InteractiveFrameState,
+    ) -> Result<()> {
+        if self.try_present_static_handoff_or_resident(mgr, ctx, layer_seq, tile, state)? {
+            return Ok(());
+        }
+        if self.try_present_static_cpu_or_mip(mgr, ctx, layer_seq, tile, state)? {
+            return Ok(());
+        }
+        let lkey = LayerTileKey::new(tile, ctx.layer_id);
+        let exhausted = mgr.is_layer_tile_exhausted(lkey);
+        if !exhausted {
+            state.pending_tiles += 1;
+        }
+        let fb = self.present_cold_or_stale_layer_tile(
+            mgr,
+            &LayerFallbackCtx {
+                layer_id: ctx.layer_id,
+                target: tile,
+                view: ctx.view,
+                scope_gen: ctx.scope_gen,
+                frame: ctx.frame,
+                hidden_layers_mask: ctx.hidden_layers_mask,
+            },
+            &mut state.uploads,
+            &mut state.static_uploads_used,
+            &mut state.fallback_child_quads_remaining,
+        )?;
+        if fb.drew_any {
+            state.fallback_tiles += 1;
+        }
+        if fb.had_overlap
+            && let Some(slot) = state.layer_has_overlap.get_mut(usize::from(ctx.layer_id))
+        {
+            *slot = true;
+        }
+        if !fb.fully_covered && !exhausted {
+            state.missing_no_fallback.push(lkey);
         }
         Ok(())
     }
@@ -1196,7 +1419,7 @@ impl WorldGpu {
     fn try_present_static_handoff_or_resident(
         &mut self,
         mgr: &mut WorldTileManager,
-        ctx: &SingleLayerCtx<'_>,
+        ctx: &TileLayerPassCtx<'_>,
         layer_seq: u64,
         tile: TileKey,
         state: &mut InteractiveFrameState,
@@ -1259,10 +1482,6 @@ impl WorldGpu {
             return Ok(true);
         }
 
-        // Atlas-first check: settled valid empty or resident VRAM tiles bypass `mgr.is_layer_tile_empty`
-        // completely (O(log atlas) instead of querying the spatial index). Any edit/erase on `layer_id`
-        // touching `tile` invalidates `is_layer_tile_valid_at` and falls through to `is_layer_tile_empty`
-        // -> `mark_empty` -> upward mip propagation cleanly.
         if self.atlas.scope_gen() == scope_gen
             && let Some(eseq) = self.atlas.empty_seq(layer_id, tile)
             && mgr.is_layer_tile_valid_at(lkey, eseq)
@@ -1284,7 +1503,7 @@ impl WorldGpu {
             // upgrade it via `TRL-09-A` GPU mip synthesis so the mip pyramid stays active.
             let upgrade_speculative_overview_via_mip = meta.kind == LayerSlotKind::CoarseFallback
                 && meta.origin == SlotOrigin::CpuStatic
-                && state.mip_dispatches.len() < MAX_MIP_SYNTH_PER_FRAME
+                && state.mip_dispatches.len() < self.max_mip_synth_per_frame()
                 && matches!(
                     plan_parent_mip(&self.atlas, layer_id, tile, scope_gen, layer_seq, |lid, t, seq| {
                         mgr.is_layer_tile_valid_at(LayerTileKey::new(t, lid), seq)
@@ -1335,7 +1554,7 @@ impl WorldGpu {
     fn try_present_static_cpu_or_mip(
         &mut self,
         mgr: &mut WorldTileManager,
-        ctx: &SingleLayerCtx<'_>,
+        ctx: &TileLayerPassCtx<'_>,
         layer_seq: u64,
         tile: TileKey,
         state: &mut InteractiveFrameState,
@@ -1351,7 +1570,7 @@ impl WorldGpu {
         // live fine children over speculative coarse `CpuStatic` cache entries; retain non-authoritative
         // `PartialMip` / `mip_depth > 3` so completed CPU backfill upgrades them cleanly.
         let mut fallback_mip_job: Option<MipSynthJob> = None;
-        if state.mip_dispatches.len() < MAX_MIP_SYNTH_PER_FRAME {
+        if state.mip_dispatches.len() < self.max_mip_synth_per_frame() {
             match plan_parent_mip(&self.atlas, layer_id, tile, scope_gen, layer_seq, |lid, t, seq| mgr.is_layer_tile_valid_at(LayerTileKey::new(t, lid), seq)) {
                 MipPlanOutcome::AllEmpty => {
                     self.atlas.mark_empty(layer_id, tile, layer_seq);
@@ -1495,11 +1714,12 @@ impl WorldGpu {
         visible: &[TileKey],
         state: &mut InteractiveFrameState,
     ) -> Result<()> {
-        let remaining_mip_budget = MAX_MIP_SYNTH_PER_FRAME.saturating_sub(state.mip_dispatches.len());
+        let max_mips = self.max_mip_synth_per_frame();
+        let remaining_mip_budget = max_mips.saturating_sub(state.mip_dispatches.len());
         if remaining_mip_budget > 0 && !state.uploaded_static_for_mip.is_empty() {
             let prop_targets = collect_upward_propagation_targets(&self.atlas, &state.uploaded_static_for_mip, scope_gen, remaining_mip_budget);
             for (lid, parent_tile) in prop_targets {
-                if state.mip_dispatches.len() >= MAX_MIP_SYNTH_PER_FRAME {
+                if state.mip_dispatches.len() >= max_mips {
                     break;
                 }
                 let plkey = LayerTileKey::new(parent_tile, lid);
@@ -1769,141 +1989,147 @@ impl WorldGpu {
         Ok(counts)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn present_async_dynamic_layer_tiles(
+    fn try_present_async_dynamic_resident_no_alloc(
+        &mut self,
+        mgr: &WorldTileManager,
+        ctx: &TileLayerPassCtx<'_>,
+        layer_seq: u64,
+        tile: TileKey,
+    ) -> Result<bool> {
+        let phys = tile.physical_rect();
+        let lkey = LayerTileKey::new(tile, ctx.layer_id);
+        let dkey = LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true };
+        let dyn_sig = compute_dynamic_layer_tile_sig(ctx.scope_gen, layer_seq, ctx.layer_id, None, 0, phys, ctx.dynamic_items);
+        if dyn_sig != 0
+            && self.atlas.peek_slot(dkey).is_some_and(|(_, meta)| {
+                meta.scope_gen == ctx.scope_gen
+                    && meta.pending_assets == 0
+                    && meta.dynamic_sig == dyn_sig
+                    && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
+                    && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
+            })
+            && let Some((slot, _)) = self.atlas.get_slot(dkey, ctx.frame)
+        {
+            self.atlas.update_validated_seq(slot, layer_seq);
+            if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
+                batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn present_single_async_dynamic_tile_alloc_or_fallback(
         &mut self,
         mgr: &mut WorldTileManager,
-        ctx: LayerAsyncDynCtx<'_>,
-        uploads: &mut Vec<PendingUpload>,
-        static_uploads_used: &mut usize,
-        async_dyn_uploads_used: &mut usize,
-        missing_no_fallback: &mut Vec<LayerTileKey>,
-        async_jobs_to_schedule: &mut Vec<(LayerTileKey, u64, u64)>,
-        fallback_child_quads_remaining: &mut usize,
-        layer_had_overlap: &mut bool,
-    ) -> Result<AsyncDynCounts> {
-        let mut counts = AsyncDynCounts::default();
-        let patch_assets_gen = mgr.patch_assets_gen();
+        ctx: &TileLayerPassCtx<'_>,
+        layer_seq: u64,
+        tile: TileKey,
+        state: &mut InteractiveFrameState,
+    ) -> Result<()> {
+        let phys = tile.physical_rect();
+        let lkey = LayerTileKey::new(tile, ctx.layer_id);
+        let dkey = LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true };
+        let dyn_sig = compute_dynamic_layer_tile_sig(ctx.scope_gen, layer_seq, ctx.layer_id, None, 0, phys, ctx.dynamic_items);
 
-        for &tile in ctx.tiles {
-            let phys = tile.physical_rect();
-            let lkey = LayerTileKey::new(tile, ctx.layer_id);
-            let dkey = LayerTileSlotKey { layer_id: ctx.layer_id, tile, dynamic: true };
-            let dyn_sig = compute_dynamic_layer_tile_sig(ctx.scope_gen, ctx.layer_seq, ctx.layer_id, None, 0, phys, ctx.dynamic_items);
-
-            // Resident GPU dynamic slot with exact up-to-date signature.
-            if dyn_sig != 0
-                && let Some((slot, meta)) = self.atlas.get_slot(dkey, ctx.frame)
-                && meta.scope_gen == ctx.scope_gen
-                && meta.pending_assets == 0
-                && meta.dynamic_sig == dyn_sig
-                && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
-                && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
-            {
-                self.atlas.update_validated_seq(slot, ctx.layer_seq);
+        // Completed async dynamic layer tile ready in CPU cache.
+        if state.async_dyn_uploads_used < self.budget.max_uploads_per_frame
+            && let Some(dyn_cpu) = mgr.get_valid_dynamic_layer_tile(lkey, dyn_sig)
+        {
+            state.pending_assets = state.pending_assets.saturating_add(dyn_cpu.pending_assets);
+            let Some(rgba8) = dyn_cpu.rgba8 else {
+                self.atlas.remove_slot(dkey);
+                return Ok(());
+            };
+            if let Some(slot) = self.allocate_slot(SlotAllocRequest {
+                key: dkey,
+                kind: LayerSlotKind::Dynamic,
+                origin: SlotOrigin::Dynamic,
+                validated_seq: dyn_cpu.validated_seq,
+                scope_gen: ctx.scope_gen,
+                frame: ctx.frame,
+                hidden_layers_mask: ctx.hidden_layers_mask,
+            })? {
+                let cached_sig = if dyn_cpu.pending_assets == 0 { dyn_sig } else { 0 };
+                self.atlas.set_dynamic_sig(slot, cached_sig);
+                self.atlas.set_pending_assets(slot, dyn_cpu.pending_assets, ctx.patch_assets_gen);
+                state.uploads.push(PendingUpload { slot, rgba8 });
+                state.async_dyn_uploads_used += 1;
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
                     batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
                 }
-                continue;
-            }
-
-            // Completed async dynamic layer tile ready in CPU cache.
-            if *async_dyn_uploads_used < self.budget.max_uploads_per_frame
-                && let Some(dyn_cpu) = mgr.get_valid_dynamic_layer_tile(lkey, dyn_sig)
-            {
-                counts.pending_assets = counts.pending_assets.saturating_add(dyn_cpu.pending_assets);
-                let Some(rgba8) = dyn_cpu.rgba8 else {
-                    self.atlas.remove_slot(dkey);
-                    continue;
-                };
-                if let Some(slot) = self.allocate_slot(SlotAllocRequest {
-                    key: dkey,
-                    kind: LayerSlotKind::Dynamic,
-                    origin: SlotOrigin::Dynamic,
-                    validated_seq: dyn_cpu.validated_seq,
-                    scope_gen: ctx.scope_gen,
-                    frame: ctx.frame,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                })? {
-                    let cached_sig = if dyn_cpu.pending_assets == 0 { dyn_sig } else { 0 };
-                    self.atlas.set_dynamic_sig(slot, cached_sig);
-                    self.atlas.set_pending_assets(slot, dyn_cpu.pending_assets, patch_assets_gen);
-                    uploads.push(PendingUpload { slot, rgba8 });
-                    *async_dyn_uploads_used += 1;
-                    if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
-                        batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
-                    }
-                    continue;
-                }
-            }
-
-            // Schedule async recomposition and hold last valid presentation seamlessly.
-            async_jobs_to_schedule.push((lkey, dyn_sig, ctx.elapsed_ms));
-            counts.anim_pending_tiles += 1;
-
-            if let Some((slot, meta)) = self.atlas.get_slot(dkey, ctx.frame)
-                && meta.scope_gen == ctx.scope_gen
-                && !meta.provisional
-                && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
-                && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
-            {
-                if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
-                    batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
-                }
-                continue;
-            }
-            if *async_dyn_uploads_used < self.budget.max_uploads_per_frame
-                && let Some(prev_dyn) = mgr.get_any_valid_dynamic_layer_tile(lkey)
-            {
-                let Some(rgba8) = prev_dyn.rgba8 else {
-                    continue;
-                };
-                if let Some(slot) = self.allocate_slot(SlotAllocRequest {
-                    key: dkey,
-                    kind: LayerSlotKind::Dynamic,
-                    origin: SlotOrigin::Dynamic,
-                    validated_seq: prev_dyn.validated_seq,
-                    scope_gen: ctx.scope_gen,
-                    frame: ctx.frame,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                })? {
-                    self.atlas.set_dynamic_sig(slot, prev_dyn.dynamic_sig);
-                    self.atlas.set_pending_assets(slot, prev_dyn.pending_assets, patch_assets_gen);
-                    uploads.push(PendingUpload { slot, rgba8 });
-                    *async_dyn_uploads_used += 1;
-                    if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
-                        batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
-                    }
-                    continue;
-                }
-            }
-
-            counts.pending_tiles += 1;
-            let fb = self.present_cold_or_stale_layer_tile(
-                mgr,
-                &LayerFallbackCtx {
-                    layer_id: ctx.layer_id,
-                    target: tile,
-                    view: ctx.view,
-                    scope_gen: ctx.scope_gen,
-                    frame: ctx.frame,
-                    hidden_layers_mask: ctx.hidden_layers_mask,
-                },
-                uploads,
-                static_uploads_used,
-                fallback_child_quads_remaining,
-            )?;
-            if fb.drew_any {
-                counts.fallback_tiles += 1;
-            }
-            if fb.had_overlap {
-                *layer_had_overlap = true;
-            }
-            if !fb.fully_covered {
-                missing_no_fallback.push(lkey);
+                return Ok(());
             }
         }
-        Ok(counts)
+
+        // Schedule async recomposition and hold last valid presentation seamlessly.
+        state.async_jobs_to_schedule.push((lkey, dyn_sig, ctx.elapsed_ms));
+        state.anim_pending_tiles = state.anim_pending_tiles.saturating_add(1);
+
+        if let Some((slot, meta)) = self.atlas.get_slot(dkey, ctx.frame)
+            && meta.scope_gen == ctx.scope_gen
+            && !meta.provisional
+            && !self.atlas.is_superseded_by_empty(ctx.layer_id, tile, ctx.scope_gen, meta.validated_seq)
+            && mgr.is_layer_tile_valid_at(lkey, meta.validated_seq)
+        {
+            if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
+                batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
+            }
+            return Ok(());
+        }
+        if state.async_dyn_uploads_used < self.budget.max_uploads_per_frame
+            && let Some(prev_dyn) = mgr.get_any_valid_dynamic_layer_tile(lkey)
+        {
+            let Some(rgba8) = prev_dyn.rgba8 else {
+                return Ok(());
+            };
+            if let Some(slot) = self.allocate_slot(SlotAllocRequest {
+                key: dkey,
+                kind: LayerSlotKind::Dynamic,
+                origin: SlotOrigin::Dynamic,
+                validated_seq: prev_dyn.validated_seq,
+                scope_gen: ctx.scope_gen,
+                frame: ctx.frame,
+                hidden_layers_mask: ctx.hidden_layers_mask,
+            })? {
+                self.atlas.set_dynamic_sig(slot, prev_dyn.dynamic_sig);
+                self.atlas.set_pending_assets(slot, prev_dyn.pending_assets, ctx.patch_assets_gen);
+                state.uploads.push(PendingUpload { slot, rgba8 });
+                state.async_dyn_uploads_used += 1;
+                if let Some(batch) = self.layer_quads.get_mut(usize::from(ctx.layer_id)) {
+                    batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
+                }
+                return Ok(());
+            }
+        }
+
+        state.pending_tiles = state.pending_tiles.saturating_add(1);
+        let fb = self.present_cold_or_stale_layer_tile(
+            mgr,
+            &LayerFallbackCtx {
+                layer_id: ctx.layer_id,
+                target: tile,
+                view: ctx.view,
+                scope_gen: ctx.scope_gen,
+                frame: ctx.frame,
+                hidden_layers_mask: ctx.hidden_layers_mask,
+            },
+            &mut state.uploads,
+            &mut state.static_uploads_used,
+            &mut state.fallback_child_quads_remaining,
+        )?;
+        if fb.drew_any {
+            state.fallback_tiles = state.fallback_tiles.saturating_add(1);
+        }
+        if fb.had_overlap
+            && let Some(slot) = state.layer_has_overlap.get_mut(usize::from(ctx.layer_id))
+        {
+            *slot = true;
+        }
+        if !fb.fully_covered {
+            state.missing_no_fallback.push(lkey);
+        }
+        Ok(())
     }
 
     fn present_cold_or_stale_layer_tile(
@@ -2227,6 +2453,53 @@ impl WorldGpu {
     }
 }
 
+struct LocalBrushPrep<'a> {
+    live_stroke_id: Option<StrokeId>,
+    local_brush_layer: Option<u8>,
+    local_noop_on_empty: bool,
+    live_blend: Option<LiveBlendInput<'a>>,
+    dynamic_items: &'a DynamicItems,
+}
+
+fn prepare_local_brush_tiles(
+    mgr: &WorldTileManager,
+    visible: &[TileKey],
+    visible_layer_mask: u8,
+    prep: LocalBrushPrep<'_>,
+    live_tile_brush: Option<&mut LiveTileBrush>,
+) -> Result<()> {
+    let (Some(lsid), Some(lbl)) = (prep.live_stroke_id, prep.local_brush_layer) else {
+        return Ok(());
+    };
+    if (visible_layer_mask & (1u8 << lbl)) == 0 {
+        return Ok(());
+    }
+    let mut all_local_brush_tiles: Vec<TileKey> = Vec::new();
+    for &tile in visible {
+        let phys = tile.physical_rect();
+        if prep.live_blend.is_some_and(|lb| lb.preview.layer == lbl && lb.total_dirty.intersects(&phys)) {
+            continue;
+        }
+        if prep.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == lbl && *sid == lsid && r.intersects(&phys)) {
+            if prep.local_noop_on_empty {
+                let lkey = LayerTileKey::new(tile, lbl);
+                let has_peer_or_anim = prep.dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == lbl && *sid != lsid && r.intersects(&phys))
+                    || prep.dynamic_items.anim_media.iter().any(|(l, r, _)| *l == lbl && r.intersects(&phys));
+                if !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none() {
+                    continue;
+                }
+            }
+            all_local_brush_tiles.push(tile);
+        }
+    }
+    if !all_local_brush_tiles.is_empty()
+        && let Some(lb) = live_tile_brush
+    {
+        lb.prepare_tiles(&all_local_brush_tiles).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 struct LayerLiveBlendCtx<'a> {
     layer_id: u8,
     view: &'a Viewport,
@@ -2254,18 +2527,6 @@ struct LayerLocalBrushCtx<'a> {
     live_stroke_id: StrokeId,
     live_tile_brush: Option<&'a LiveTileBrush>,
     previews: &'a [SharedStroke],
-}
-
-struct LayerAsyncDynCtx<'a> {
-    layer_id: u8,
-    view: &'a Viewport,
-    scope_gen: u64,
-    layer_seq: u64,
-    frame: u64,
-    elapsed_ms: u64,
-    hidden_layers_mask: u8,
-    tiles: &'a [TileKey],
-    dynamic_items: &'a DynamicItems,
 }
 
 /// Per-layer active preview strokes and animated media items intersecting the viewport.
@@ -2423,5 +2684,4 @@ struct AsyncDynCounts {
     pending_assets: usize,
     anim_pending_tiles: usize,
     pending_tiles: usize,
-    fallback_tiles: usize,
 }

@@ -29,13 +29,13 @@ use crate::{EngineError, Result};
 const TILE_RGBA_BYTES: usize = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
 const MAX_DIRTY_LOG: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_QUEUED_JOBS: usize = 512;
+const MAX_QUEUED_JOBS: usize = 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_QUEUED_DYNAMIC_JOBS: usize = 64;
 const MAX_COARSE_PREFETCH_TILES: usize = 16;
 const OVERVIEW_TILE_CAP_DESKTOP: usize = 16;
 const OVERVIEW_TILE_CAP_CONSERVATIVE: usize = 6;
-const OVERVIEW_PIN_CAP_DESKTOP: usize = 64;
+const OVERVIEW_PIN_CAP_DESKTOP: usize = 96;
 const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 12;
 const MAX_EMPTY_META_ENTRIES: usize = 4096;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
@@ -53,7 +53,7 @@ fn err(msg: impl Into<String>) -> EngineError {
 }
 
 /// Reconciled GPU + CPU + Disk capacity budget (Desktop vs Conservative / Safe-GPU).
-/// Total CPU tile + dynamic + handoff caches stay within `<= 192 MiB` desktop / `<= 116 MiB` conservative.
+/// Total CPU tile + dynamic + handoff caches stay within `<= 288 MiB` desktop / `<= 116 MiB` conservative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileBudget {
     pub gpu_layers: u32,
@@ -75,13 +75,13 @@ impl TileBudget {
     pub fn desktop() -> Self {
         let cores = available_cores();
         Self {
-            gpu_layers: 768,
+            gpu_layers: 1024,
             max_visible_tiles: MAX_VISIBLE_TILES_DESKTOP,
-            reserved_fallback_slots: 64,
+            reserved_fallback_slots: 96,
             reserved_dynamic_slots: 48,
-            max_uploads_per_frame: 24,
+            max_uploads_per_frame: 32,
             staging_ring_bytes: 8 * 1024 * 1024,
-            cpu_cache_bytes: 160 * 1024 * 1024,
+            cpu_cache_bytes: 256 * 1024 * 1024,
             dynamic_tile_cache_bytes: 16 * 1024 * 1024,
             live_handoff_bytes: 16 * 1024 * 1024,
             decoded_media_bytes: 32 * 1024 * 1024,
@@ -2280,35 +2280,11 @@ impl WorldTileManager {
         Some(cur)
     }
 
-    fn dyadic_ancestors_of_visible(visible_tiles: &[TileKey], target_lod: u8, max_steps: u8) -> BTreeSet<TileKey> {
-        let mut out = BTreeSet::new();
-        for &tile in visible_tiles {
-            if tile.lod != target_lod {
-                continue;
-            }
-            let mut cur = tile;
-            for _ in 0..max_steps {
-                let Some(parent) = cur.dyadic_parent() else {
-                    break;
-                };
-                out.insert(parent);
-                cur = parent;
-            }
-        }
-        out
-    }
-
-    /// Return `true` when an `OverviewPin` tile should defer to `TRL-09-A` GPU mip synthesis
-    /// instead of preemptively CPU-baking coarse tiles (`delta = 1..=2` dyadic ancestors of visible
-    /// `target_lod` tiles, or `delta = 3` when already GPU-satisfied or all populated `target_lod`
-    /// descendants are visible).
-    fn should_defer_overview_for_gpu_mip(
-        scene: &WorldSceneIndex,
-        okey: LayerTileKey,
-        req: &ScheduleViewRequest<'_>,
-        visible_set: &BTreeSet<TileKey>,
-        dyadic_1_2: &BTreeSet<TileKey>,
-    ) -> bool {
+    /// Return `true` when an `OverviewPin` or coarse prefetch ancestor within `delta = 1..=3`
+    /// should defer to `TRL-09-A` GPU mip synthesis instead of preemptively CPU-baking coarse
+    /// tiles (`EW-10`: defers `delta = 1..=3` ONLY when already `gpu_satisfied` or every populated
+    /// `target_lod` dyadic descendant on `okey.layer` is visible or `gpu_satisfied`).
+    fn should_defer_overview_for_gpu_mip(scene: &WorldSceneIndex, okey: LayerTileKey, req: &ScheduleViewRequest<'_>, visible_set: &BTreeSet<TileKey>) -> bool {
         const MAX_MIP_DEFER_DEPTH: u8 = 3;
         if req.gpu_satisfied.contains(&okey) {
             return true;
@@ -2316,13 +2292,13 @@ impl WorldTileManager {
         if visible_set.contains(&okey.tile) {
             return false;
         }
-        if dyadic_1_2.contains(&okey.tile) {
-            return true;
-        }
         if okey.tile.lod > req.target_lod
             && okey.tile.lod <= req.target_lod.saturating_add(MAX_MIP_DEFER_DEPTH)
             && let Some(desc) = Self::dyadic_descendants_at_lod(okey.tile, req.target_lod, MAX_MIP_DEFER_DEPTH)
-            && desc.iter().all(|&d| visible_set.contains(&d) || !scene.layer_tile_has_content(LayerTileKey::new(d, okey.layer)))
+            && desc.iter().all(|&d| {
+                let dkey = LayerTileKey::new(d, okey.layer);
+                visible_set.contains(&d) || req.gpu_satisfied.contains(&dkey) || !scene.layer_tile_has_content(dkey)
+            })
         {
             return true;
         }
@@ -2332,7 +2308,7 @@ impl WorldTileManager {
     fn collect_prefetch_tiles(
         req: &ScheduleViewRequest<'_>,
         overview_spatial: &BTreeSet<TileKey>,
-        dyadic_1_2: &BTreeSet<TileKey>,
+        visible_set: &BTreeSet<TileKey>,
     ) -> (Vec<TileKey>, Vec<TileKey>) {
         let mut pan_ring = Vec::new();
         let mut coarse_prefetch = Vec::new();
@@ -2342,16 +2318,13 @@ impl WorldTileManager {
         let Ok(rect) = viewport_world_rect(req.view) else {
             return (pan_ring, coarse_prefetch);
         };
-        let mut visible_plus_ring: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
         let (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(rect, req.target_lod);
         for ty in (ty0 - 1)..=(ty1 + 1) {
             for tx in (tx0 - 1)..=(tx1 + 1) {
                 if tx >= tx0 && tx <= tx1 && ty >= ty0 && ty <= ty1 {
                     continue;
                 }
-                let k = TileKey { lod: req.target_lod, tx, ty };
-                visible_plus_ring.insert(k);
-                pan_ring.push(k);
+                pan_ring.push(TileKey { lod: req.target_lod, tx, ty });
             }
         }
         let mut coarse_added = 0usize;
@@ -2371,10 +2344,11 @@ impl WorldTileManager {
                         break;
                     }
                     let k = TileKey { lod: c_lod, tx: cx, ty: cy };
-                    // TRL-09-A: skip CPU coarse parent prefetch for dyadic delta 1..=2 ancestors
-                    // of visible tiles (GPU 2x mip synthesizes them directly; cross-depth 1.5625x
-                    // boundaries have `dyadic_parent() == None` and keep coarse prefetch intact).
-                    if dyadic_1_2.contains(&k) || k.dyadic_children().is_some_and(|kids| kids.iter().all(|c| visible_plus_ring.contains(c))) {
+                    // TRL-09-A / EW-10: defer CPU coarse parent prefetch ONLY when all `target_lod`
+                    // dyadic descendants of `k` are already visible (offscreen siblings keep
+                    // intermediate `LOD 93..96` prefetch active; cross-depth 1.5625x boundaries
+                    // return `None` and keep coarse prefetch intact).
+                    if Self::dyadic_descendants_at_lod(k, req.target_lod, 2).is_some_and(|desc| desc.iter().all(|c| visible_set.contains(c))) {
                         continue;
                     }
                     if !overview_spatial.contains(&k) {
@@ -2527,7 +2501,24 @@ impl WorldTileManager {
             }
         }
         if req.allow_prefetch {
-            for &tile in plan.coarse_prefetch.iter().chain(plan.pan_ring.iter()) {
+            for &tile in plan.coarse_prefetch {
+                for &layer in plan.ordered_layers {
+                    let lkey = LayerTileKey::new(tile, layer);
+                    if !req.gpu_satisfied.contains(&lkey)
+                        && !Self::should_defer_overview_for_gpu_mip(scene, lkey, req, &self.current_visible_tiles)
+                        && self.cached_layer_tile_has_content(
+                            scene,
+                            content_cache,
+                            lkey,
+                            #[cfg(test)]
+                            query_count,
+                        )
+                    {
+                        active_set.insert(lkey);
+                    }
+                }
+            }
+            for &tile in plan.pan_ring {
                 for &layer in plan.ordered_layers {
                     let lkey = LayerTileKey::new(tile, layer);
                     if !req.gpu_satisfied.contains(&lkey)
@@ -2566,6 +2557,72 @@ impl WorldTileManager {
             cancel: Arc::new(AtomicBool::new(false)),
             kind: pool::JobKind::StaticLayer,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enqueue_overview_pin_jobs(
+        &mut self,
+        scene: &Arc<WorldSceneIndex>,
+        req: &ScheduleViewRequest<'_>,
+        plan: &ScheduledLayerPlan<'_>,
+        gens: (u64, u64),
+        exhausted_seqs: &BTreeMap<LayerTileKey, u64>,
+        missing_visible_count: usize,
+    ) -> Vec<pool::TileJob> {
+        let (sg, vg) = gens;
+        let cpu_slot_cap = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
+        // Prioritize OverviewPin coarsest-first & radially from view center, capped strictly to
+        // CPU cache headroom beyond visible tiles so overview pins never self-evict visible tiles.
+        let visible_cached = self.cpu_lru.iter().filter(|k| self.current_visible_tiles.contains(&k.tile) && !self.overview_tiles.contains(&k.tile)).count();
+        let overview_slot_budget = cpu_slot_cap.saturating_sub(visible_cached.saturating_add(missing_visible_count));
+        let center = self.overview_center_world;
+        let mut layer_rank = [LAYER_COUNT; LAYER_COUNT];
+        for (pos, &layer) in plan.ordered_layers.iter().enumerate() {
+            if let Some(slot) = layer_rank.get_mut(usize::from(layer)) {
+                *slot = pos;
+            }
+        }
+        let mut ordered_overview: Vec<LayerTileKey> = plan.overview_layer_keys.iter().copied().collect();
+        ordered_overview.sort_unstable_by_key(|k| {
+            let lr = layer_rank.get(usize::from(k.layer)).copied().unwrap_or(LAYER_COUNT);
+            (
+                std::cmp::Reverse(k.tile.lod),
+                tile_radial_dist2(k.tile, center),
+                k.tile.tx.unsigned_abs().saturating_add(k.tile.ty.unsigned_abs()),
+                k.tile.tx,
+                k.tile.ty,
+                lr,
+                k.layer,
+            )
+        });
+        let mut jobs = Vec::new();
+        let mut overview_slots_claimed = 0usize;
+        let mut ov_rank = 0u128;
+        for okey in ordered_overview {
+            if overview_slots_claimed >= overview_slot_budget {
+                break;
+            }
+            if req.gpu_satisfied.contains(&okey) {
+                if self.cpu_cache.get(&okey).is_some_and(|c| c.rgba8.is_some()) {
+                    overview_slots_claimed = overview_slots_claimed.saturating_add(1);
+                }
+                continue;
+            }
+            if let Some(cached) = self.get_valid_layer_tile(okey) {
+                if cached.rgba8.is_some() {
+                    overview_slots_claimed = overview_slots_claimed.saturating_add(1);
+                }
+                continue;
+            }
+            let cur_seq = self.layer_edit_seq(okey.layer);
+            if exhausted_seqs.get(&okey).is_some_and(|&eseq| eseq >= cur_seq) {
+                continue;
+            }
+            jobs.push(self.make_static_layer_job(scene, okey, pool::JobPriority::OverviewPin(ov_rank), sg, vg));
+            ov_rank += 1;
+            overview_slots_claimed = overview_slots_claimed.saturating_add(1);
+        }
+        jobs
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2627,19 +2684,14 @@ impl WorldTileManager {
             }
         }
 
-        if req.allow_prefetch {
-            for (rank, &okey) in plan.overview_layer_keys.iter().enumerate() {
-                if req.gpu_satisfied.contains(&okey) || self.get_valid_layer_tile(okey).is_some() || is_exhausted(okey, self.layer_edit_seq(okey.layer)) {
-                    continue;
-                }
-                batch.push(self.make_static_layer_job(scene, okey, pool::JobPriority::OverviewPin(rank as u128), sg, vg));
-            }
+        let cpu_slot_cap = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
+        if req.allow_prefetch && !plan.overview_layer_keys.is_empty() {
+            batch.extend(self.enqueue_overview_pin_jobs(scene, req, plan, gens, &exhausted_seqs, missing_visible_count));
         }
 
         if missing_visible_count == 0 && req.allow_prefetch {
             // Cap prefetch enqueues strictly to available `cpu_cache` headroom beyond protected
             // overview + visible pixel tiles so idle prefetch converges without self-evicting.
-            let cpu_slot_cap = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
             let mut protected_keys: BTreeSet<LayerTileKey> = BTreeSet::new();
             for &k in &self.cpu_lru {
                 if self.overview_tiles.contains(&k.tile) || self.current_visible_tiles.contains(&k.tile) {
@@ -2654,13 +2706,18 @@ impl WorldTileManager {
             let prefetch_slot_budget = cpu_slot_cap.saturating_sub(protected_keys.len());
             let mut prefetch_slots_claimed = 0usize;
             let mut pf_rank = 0u128;
-            'prefetch: for &tile in plan.coarse_prefetch.iter().chain(plan.pan_ring.iter()) {
+            let coarse_len = plan.coarse_prefetch.len();
+            'prefetch: for (idx, &tile) in plan.coarse_prefetch.iter().chain(plan.pan_ring.iter()).enumerate() {
+                let is_coarse_prefetch = idx < coarse_len;
                 for &layer in plan.ordered_layers {
                     if prefetch_slots_claimed >= prefetch_slot_budget {
                         break 'prefetch;
                     }
                     let pkey = LayerTileKey::new(tile, layer);
                     if protected_keys.contains(&pkey) || req.gpu_satisfied.contains(&pkey) {
+                        continue;
+                    }
+                    if is_coarse_prefetch && Self::should_defer_overview_for_gpu_mip(scene, pkey, req, &self.current_visible_tiles) {
                         continue;
                     }
                     if let Some(cached) = self.get_valid_layer_tile(pkey) {
@@ -2714,8 +2771,7 @@ impl WorldTileManager {
         let effective_mask = req.visible_layer_mask & !self.hidden_layers;
         let ordered_layers = self.ordered_populated_layers(&scene, effective_mask);
         let visible_set: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
-        let dyadic_1_2 = Self::dyadic_ancestors_of_visible(req.visible_tiles, req.target_lod, 2);
-        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &self.overview_tiles, &dyadic_1_2);
+        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &self.overview_tiles, &visible_set);
         let prev_lod = self.current_target_lod;
         self.current_target_lod = Some(req.target_lod);
         self.current_visible_tiles = visible_set.clone();
@@ -2740,7 +2796,7 @@ impl WorldTileManager {
         let overview_layer_keys: BTreeSet<LayerTileKey> = self
             .overview_tiles_for_layers_cached(effective_mask)
             .into_iter()
-            .filter(|&okey| !Self::should_defer_overview_for_gpu_mip(&scene, okey, req, &visible_set, &dyadic_1_2))
+            .filter(|&okey| !Self::should_defer_overview_for_gpu_mip(&scene, okey, req, &visible_set))
             .collect();
         let plan = ScheduledLayerPlan {
             ordered_layers: &ordered_layers,

@@ -557,10 +557,26 @@ fn live_brush_on_resident_gpu_slot_with_cold_cpu_base_never_uploads_pure_white()
     let settled = readback(&gpu)[128 * 256 + 128];
     assert!(settled[0] > 200 && settled[1] < 50 && settled[2] < 50, "expected settled red: {settled:?}");
 
-    // 2. Evict visible tiles from `mgr.cpu_cache` by rendering populated far-offscreen tiles while GPU VRAM stays hot.
+    // 2. Evict visible tiles from `mgr.cpu_cache` by panning `mgr`'s active view away and rendering
+    //    populated far-offscreen tiles while GPU VRAM stays hot (`EW-04` protects `current_visible_tiles`
+    //    in CPU cache until the view moves away).
     let lod94 = gpu.target_lod(&view94, 1.0).unwrap();
-    for tx in 20..24 {
-        let far = TileKey::new(lod94, tx, 20).unwrap();
+    let far_tiles: Vec<TileKey> = (20..24).map(|tx| TileKey::new(lod94, tx, 20).unwrap()).collect();
+    let far_pt = coordinates::point(&RegionKey::default(), [21.0 * 256.0, 20.0 * 256.0]).unwrap();
+    let far_view = Viewport { camera: coordinates::target(canvas, far_pt, 0, 1.0).unwrap(), width: 256, height: 256 };
+    let empty_set = std::collections::BTreeSet::new();
+    mgr.schedule_view_layers(&photocraft_engine::world_tiles::ScheduleViewRequest {
+        view: &far_view,
+        target_lod: lod94,
+        active_layer: 0,
+        visible_layer_mask: 0x01,
+        visible_tiles: &far_tiles,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    for &far in &far_tiles {
         mgr.render_static_layer_tile_blocking(LayerTileKey::new(far, 0), 0, &mut resolve).unwrap();
     }
     let vis94 = visible_tiles(&view94, lod94, gpu.budget().max_visible_tiles).unwrap();
@@ -588,7 +604,7 @@ fn live_brush_on_resident_gpu_slot_with_cold_cpu_base_never_uploads_pure_white()
 
 #[test]
 fn overview_pyramid_gpu_slots_survive_lru_pressure_desktop_and_conservative() {
-    assert_eq!(OVERVIEW_PIN_CAP_DESKTOP, 64);
+    assert_eq!(OVERVIEW_PIN_CAP_DESKTOP, 96);
     assert_eq!(OVERVIEW_PIN_CAP_CONSERVATIVE, 16);
 
     for (conservative, expected_cap) in [(false, OVERVIEW_PIN_CAP_DESKTOP), (true, OVERVIEW_PIN_CAP_CONSERVATIVE)] {
@@ -3750,5 +3766,258 @@ fn ew23_08_skips_live_tile_brush_prepare_tiles_on_empty_tiles_under_alpha_lock_o
     let local_preview = SharedStroke { stroke: live_clear, device, provenance: None, visible: true, created_revision: 3, changed_revision: 3 };
     gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[peer_preview, local_preview], Some(&mut ltb_peer), &mut resolve, false).unwrap();
     assert!(ltb_peer.get_prepared_tile(empty_tile).is_some(), "empty tile with active peer preview on same layer must still run LiveTileBrush::prepare_tiles");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn skip04_coarse_lod97_backdrop_triggers_cold_coarse_while_delta_le_2_covers() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9901)).unwrap();
+    let author = OwnerId::new(&hex(9902)).unwrap();
+    let device = DeviceId::new(&hex(9903)).unwrap();
+    let mut world = WorldState::new(cid, author, "SKIP04-ColdCoarseDelta".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9904, vec![[10.0, 10.0], [500.0, 500.0]], 40.0, [0.2, 0.7, 0.3, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9905, Edit::AddStroke { stroke });
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://skip04.invalid", author.as_str(), device.as_str(), cid, None), idx);
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, None);
+    let cur_seq = mgr.layer_edit_seq(0);
+
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let target92 = TileKey::new(92, 0, 0).unwrap();
+    let target95 = TileKey::new(95, 0, 0).unwrap();
+    let lod97 = TileKey::new(97, 0, 0).unwrap();
+    let lod95 = TileKey::new(95, 0, 0).unwrap();
+    let lod94 = TileKey::new(94, 0, 0).unwrap();
+
+    // 1. Only valid LOD 97 (delta = 5 above LOD 92): draws immediately (no whiteout) but
+    //    MUST report `fully_covered = false` so ColdCoarse (LOD 94) is scheduled!
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: lod97, dynamic: false },
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: cur_seq,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 64usize;
+    gpu.layer_quads[0].clear();
+    let fb97 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target92, view: &view, scope_gen: sg, frame: 5, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb97.drew_any, "LOD 97 overview backdrop must still draw to prevent whiteout");
+    assert!(!fb97.fully_covered, "SKIP-04: LOD 97 (delta=5 > 2) must NOT suppress ColdCoarse");
+
+    // 2. For target LOD 95, valid LOD 97 has delta = 2 <= 2 -> MUST report `fully_covered = true`!
+    gpu.layer_quads[0].clear();
+    let fb95_from_97 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target95, view: &view, scope_gen: sg, frame: 6, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb95_from_97.drew_any);
+    assert!(fb95_from_97.fully_covered, "LOD 97 at delta=2 above LOD 95 must count as fully_covered");
+
+    // 3. Valid LOD 95 (delta = 3 above LOD 92) still > 2 -> MUST report `fully_covered = false`!
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: lod95, dynamic: false },
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: cur_seq,
+            scope_gen: sg,
+            frame: 7,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    gpu.layer_quads[0].clear();
+    let fb95 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target92, view: &view, scope_gen: sg, frame: 8, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb95.drew_any);
+    assert!(!fb95.fully_covered, "SKIP-04: LOD 95 (delta=3 > 2) must NOT suppress ColdCoarse");
+
+    // 4. Valid LOD 94 (delta = 2 above LOD 92) <= 2 -> MUST report `fully_covered = true`!
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: lod94, dynamic: false },
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: cur_seq,
+            scope_gen: sg,
+            frame: 9,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    gpu.layer_quads[0].clear();
+    let fb94 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target92, view: &view, scope_gen: sg, frame: 10, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb94.drew_any);
+    assert!(fb94.fully_covered, "SKIP-04: LOD 94 (delta=2 <= 2) must satisfy fully_covered");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn skip02_eight_layer_10x_working_set_converges_cleanly_and_fairly_without_livelock() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9921)).unwrap();
+    let author = OwnerId::new(&hex(9922)).unwrap();
+    let device = DeviceId::new(&hex(9923)).unwrap();
+    let mut world = WorldState::new(cid, author, "SKIP02-8Layer-10x".into()).unwrap();
+
+    // Populate ALL 8 layers across the entire 1610x994 @ 10.04x viewport (LOD 90: ~160x99 depth-0 units,
+    // 77..96 spatial tiles x 8 layers = 616..768 visible static layer-tiles).
+    let mut sid = 99_300u128;
+    for l in 0..8u8 {
+        for row in 0..7u8 {
+            let y = 8.0 + f64::from(row) * 16.0;
+            let mut s =
+                make_brush_stroke(cid, author, sid, vec![[-10.0, y], [180.0, y]], 12.0, [0.15 + f32::from(l) * 0.1, 0.35 + f32::from(row) * 0.08, 0.75, 0.85]);
+            s.layer = l;
+            let _ = apply_op(&mut world, author, device, sid + 1000, Edit::AddStroke { stroke: s });
+            sid += 1;
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://skip02-10x.invalid", author.as_str(), device.as_str(), cid, None), idx);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let pt = coordinates::point(&RegionKey::default(), [82.0, 52.0]).unwrap();
+    let view_10x = Viewport { camera: coordinates::target(cid, pt, 0, 10.04).unwrap(), width: 1610, height: 994 };
+
+    // Converge the full 8-layer 10.04x working set and assert fair multi-layer upload progress
+    // across non-active layers (proving upper layers do NOT starve behind bottom layers!).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut verified_mid_convergence_fairness = false;
+    loop {
+        gpu.present_interactive(&mut mgr, &view_10x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !verified_mid_convergence_fairness && gpu.stats.is_refining {
+            let mut non_active_lod90 = [0usize; 7];
+            let mut non_active_total = 0usize;
+            for (_, meta) in gpu.atlas.iter_slots() {
+                if !meta.key.dynamic && meta.key.tile.lod == 90 && meta.key.layer_id >= 1 {
+                    non_active_lod90[usize::from(meta.key.layer_id - 1)] += 1;
+                    non_active_total += 1;
+                }
+            }
+            if non_active_total >= 28 {
+                let non_active_layers_with_uploads = non_active_lod90.iter().filter(|&&c| c > 0).count();
+                assert!(
+                    non_active_layers_with_uploads >= 5,
+                    "SKIP-02 tile-major fairness: first >=28 non-active LOD 90 uploads must span upper layers fairly: {non_active_lod90:?}"
+                );
+                verified_mid_convergence_fairness = true;
+            }
+        }
+        if !gpu.stats.is_refining && gpu.stats.anim_pending_tiles == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SKIP-02 8-layer 10.04x working set failed to converge (pending={}, pages={}, resident={})",
+            gpu.stats.pending_tiles,
+            gpu.stats.gpu_pages,
+            gpu.stats.resident_tiles
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    assert_eq!(gpu.stats.target_lod, 90, "1610x994 @ 10.04x must remain at sharp LOD 90 across 8 layers");
+    assert!(gpu.stats.visible_tiles >= 70, "expected >= 70 visible spatial tiles at 10.04x, got {}", gpu.stats.visible_tiles);
+    assert!(!gpu.stats.is_refining, "8-layer 10.04x working set must settle completely without AllocOutcome::Full spin");
+    assert!(gpu.stats.gpu_pages <= 16, "desktop atlas must stay within 16 pages (1024 slots), got {}", gpu.stats.gpu_pages);
+
+    // Drain any background overview/prefetch jobs, then verify 5 settled idle frames execute 0 uploads
+    // and 0 extra CPU bakes (proving zero evict/rebake livelock!).
+    let drain_dl = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mgr.stats().pending_jobs > 0 && std::time::Instant::now() < drain_dl {
+        let _ = mgr.poll_completed();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // One settle pass after overview drain so overview pins upload cleanly before idle check.
+    for _ in 0..8 {
+        gpu.present_interactive(&mut mgr, &view_10x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining && gpu.stats.uploads_this_frame == 0 {
+            break;
+        }
+    }
+    let settled_bakes = mgr.stats().static_tiles_baked_total;
+    for frame in 0..5 {
+        gpu.present_interactive(&mut mgr, &view_10x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        assert!(!gpu.stats.is_refining, "settled idle frame {frame} must stay settled");
+        assert_eq!(gpu.stats.uploads_this_frame, 0, "settled idle frame {frame} must perform 0 uploads (no evict/rebake thrash)");
+    }
+    assert_eq!(mgr.stats().static_tiles_baked_total, settled_bakes, "settled 8-layer 10.04x frames must trigger 0 extra CPU bakes");
+
+    // Deterministic single-frame GPU fairness check: purge ONLY GPU slots while all 8 layers of
+    // LOD 90 stay warm in CPU cache, present ONE frame (max_uploads_per_frame = 32), and verify
+    // EVERY SINGLE ONE of the 8 layers gets an exact fair quota of 4 uploads (`[4; 8]`).
+    gpu.purge_slots();
+    gpu.present_interactive(&mut mgr, &view_10x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert_eq!(gpu.stats.uploads_this_frame, 32, "desktop frame must utilize full max_uploads_per_frame=32");
+    let mut frame1_by_layer = [0usize; 8];
+    for (_, meta) in gpu.atlas.iter_slots() {
+        if !meta.key.dynamic && meta.key.tile.lod == 90 {
+            frame1_by_layer[usize::from(meta.key.layer_id)] += 1;
+        }
+    }
+    assert_eq!(frame1_by_layer, [4; 8], "SKIP-02 tile-major upload pass must distribute 32 uploads evenly across all 8 layers");
+
+    // Verify dynamic `effective_max_visible_tiles` guard: on an ultra-wide 8-layer viewport where
+    // raw LOD 90 would exceed usable static capacity (`140 * 8 = 1120 > 880`), WorldGpu smoothly
+    // steps LOD so it still converges cleanly without AllocOutcome::Full livelock!
+    let view_huge = Viewport { camera: coordinates::target(cid, pt, 0, 10.04).unwrap(), width: 2048, height: 1400 };
+    let huge_dl = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        gpu.present_interactive(&mut mgr, &view_huge, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        assert!(std::time::Instant::now() < huge_dl, "huge 8-layer viewport failed to converge");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(gpu.stats.visible_tiles * 8 <= 880, "effective_max_visible_tiles must keep 8-layer working set within usable static slots");
+    assert!(gpu.stats.gpu_pages <= 16);
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

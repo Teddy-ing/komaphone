@@ -661,8 +661,8 @@ fn run_15k_stroke_trl07_trl09a_acceptance() {
     }
     drain_background_jobs(&mut mgr_mip);
 
-    // Every hop stays strictly inside `[0..512, 0..512]` and needs `<= 32` GPU mips per frame
-    // (`MAX_MIP_SYNTH_PER_FRAME = 32`: 4 quadrants of 2×2 LOD 93 = 4×32, 2×2 LOD 94 = 32, 1×1 LOD 95 = 8; total 168 mips).
+    // Every hop stays strictly inside `[0..512, 0..512]` and fits comfortably within the desktop per-frame mip cap
+    // (`MAX_MIP_SYNTH_PER_FRAME_DESKTOP = 48`: 4 quadrants of 2×2 LOD 93 = 4×32, 2×2 LOD 94 = 32, 1×1 LOD 95 = 8; total 168 mips).
     let zoom_stops: [(Viewport, u8); 6] = [
         (view_at(cid_a, 456, 456, 0, [128.0, 128.0], 1.80), 93), // LOD 93 Q00 (4×8 = 32 CompleteMip 1)
         (view_at(cid_a, 456, 456, 0, [384.0, 128.0], 1.80), 93), // LOD 93 Q10 (4×8 = 32 CompleteMip 1)
@@ -782,7 +782,7 @@ fn run_15k_stroke_trl07_trl09a_acceptance() {
     let mut pan_720_ms = Vec::with_capacity(360);
     let mut pan_1080_ms = Vec::with_capacity(360);
     let mut max_vram_desktop = 0u64;
-    let desktop_cap_bytes = u64::from(gpu.atlas.layout().page_side) * u64::from(gpu.atlas.layout().page_side) * 4 * 12;
+    let desktop_cap_bytes = u64::from(gpu.atlas.layout().page_side) * u64::from(gpu.atlas.layout().page_side) * 4 * u64::from(super::atlas::DESKTOP_MAX_PAGES);
 
     settle_view(&mut gpu, &mut mgr, &view_720, 1.0, &stack_c, 1, &media);
     for trial in 0..3usize {

@@ -820,16 +820,18 @@ fn mip_pan_unvisited_vram_cap_lru_and_zero_leak_scope_switch() {
     }
 
     // --- Part B: VRAM cap & LRU eviction under 3x atlas capacity flood (conservative & desktop) ---
-    for (label, budget, max_pages_cap) in [("conservative", TileBudget::conservative(), 4u32), ("desktop", TileBudget::desktop(), 12u32)] {
+    for (label, budget, max_pages_cap) in
+        [("conservative", TileBudget::conservative(), 4u32), ("desktop", TileBudget::desktop(), super::atlas::DESKTOP_MAX_PAGES)]
+    {
         let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), budget).unwrap();
         let cid = canvas(80 + u128::from(max_pages_cap));
         let mut world = WorldState::new(cid, owner(1), format!("Flood {label}")).unwrap();
 
         // Spread strokes across all 8 layers over a wide 2D grid inside MAX_STROKE_LOCAL ([-3200..3200] × [-3200..3200])
-        // so panning across rows & columns demands > 3x slot capacity without violating stroke coordinate limits.
+        // so panning across rows & columns demands > atlas slot capacity without violating stroke coordinate limits.
         let mut sid = 800u128;
-        let grid_cols: i32 = if max_pages_cap == 4 { 7 } else { 11 };
-        let grid_rows: i32 = if max_pages_cap == 4 { 7 } else { 11 };
+        let grid_cols: i32 = if max_pages_cap == 4 { 7 } else { 12 };
+        let grid_rows: i32 = if max_pages_cap == 4 { 7 } else { 12 };
         for gy in 0..grid_rows {
             for gx in 0..grid_cols {
                 let x = f64::from(gx) * 260.0 + 40.0;
