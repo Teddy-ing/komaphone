@@ -354,6 +354,16 @@ impl CpuTilePresenter {
         self.initial_hold_started = None;
     }
 
+    /// Remaining wall-clock duration on an active review-hold window, if any (`EW24-04`).
+    pub(crate) fn review_hold_remaining(&self) -> Option<std::time::Duration> {
+        self.review_hold_started.map(|started| REVIEW_HOLD_MAX.saturating_sub(started.elapsed()).max(std::time::Duration::from_millis(16)))
+    }
+
+    /// Remaining wall-clock duration on an active Frame-0 Safe-GPU initial hold window, if any (`EW24-04`).
+    pub(crate) fn initial_hold_remaining(&self) -> Option<std::time::Duration> {
+        self.initial_hold_started.map(|started| CPU_INITIAL_HOLD_MAX.saturating_sub(started.elapsed()).max(std::time::Duration::from_millis(16)))
+    }
+
     pub fn reset(&mut self) {
         self.texture = None;
         self.upload_image = None;

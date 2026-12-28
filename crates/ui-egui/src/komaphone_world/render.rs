@@ -797,6 +797,61 @@ fn schedule_review_preparing_deadline(p: &Presentation, ctx: &egui::Context, key
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefiningRepaint {
+    None,
+    Immediate,
+    After(std::time::Duration),
+}
+
+fn min_opt_duration(a: Option<std::time::Duration>, b: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Decide the repaint action after a world presentation frame (`EW24-04`).
+///
+/// On native (`not(wasm32)`), `WorldTileManager::set_wakeup` wakes the UI directly whenever
+/// background workers complete tiles, so we only request an immediate repaint when per-frame GPU
+/// upload/mip budgets were saturated (or overview uploads remain queued), schedule a bounded timer
+/// for active hold/retry/animation deadlines, and otherwise sleep cleanly.
+/// On `wasm32`, tiles compose synchronously 2 per frame without worker threads, so refining keeps
+/// requesting immediate repaints.
+fn decide_refining_repaint(
+    is_refining: bool,
+    anim_pending_tiles: usize,
+    animated: bool,
+    gpu_budget_throttled: bool,
+    hold_or_retry_deadline: Option<std::time::Duration>,
+) -> RefiningRepaint {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (gpu_budget_throttled, hold_or_retry_deadline);
+        if is_refining || anim_pending_tiles > 0 {
+            RefiningRepaint::Immediate
+        } else if animated {
+            RefiningRepaint::After(std::time::Duration::from_millis(16))
+        } else {
+            RefiningRepaint::None
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if gpu_budget_throttled {
+            return RefiningRepaint::Immediate;
+        }
+        let anim_timer = animated.then_some(std::time::Duration::from_millis(16));
+        let deadline = if is_refining || anim_pending_tiles > 0 { min_opt_duration(hold_or_retry_deadline, anim_timer) } else { anim_timer };
+        match deadline {
+            Some(dur) => RefiningRepaint::After(dur),
+            None => RefiningRepaint::None,
+        }
+    }
+}
+
 fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport, p: &mut Presentation) -> Result<Option<egui::TextureId>, String> {
     let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas".to_owned())?;
     let active_canvas_id = active.info.canvas;
@@ -1028,7 +1083,12 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             }
             None => {
                 p.cpu_initial_hold_active = true;
+                #[cfg(target_arch = "wasm32")]
                 ui.ctx().request_repaint();
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(deadline) = min_opt_duration(p.cpu_presenter.initial_hold_remaining(), mgr.next_retry_backoff_remaining()) {
+                    ui.ctx().request_repaint_after(deadline);
+                }
                 return Ok(None);
             }
         }
@@ -1062,10 +1122,13 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     if p.ready.as_ref() == Some(&key) && !p.stats.is_refining && p.stats.anim_pending_tiles == 0 {
         crate::world_probe::rendered(app, ui, rect, view, &previews);
     }
-    if p.stats.is_refining || p.stats.anim_pending_tiles > 0 {
-        ui.ctx().request_repaint();
-    } else if animated {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    let gpu_budget_throttled = p.gpu.as_ref().is_some_and(|gpu| gpu.has_throttled_gpu_work());
+    let hold_deadline = min_opt_duration(p.gpu.as_ref().and_then(|gpu| gpu.review_hold_remaining()), p.cpu_presenter.review_hold_remaining());
+    let hold_or_retry_deadline = min_opt_duration(hold_deadline, mgr.next_retry_backoff_remaining());
+    match decide_refining_repaint(p.stats.is_refining, p.stats.anim_pending_tiles, animated, gpu_budget_throttled, hold_or_retry_deadline) {
+        RefiningRepaint::Immediate => ui.ctx().request_repaint(),
+        RefiningRepaint::After(dur) => ui.ctx().request_repaint_after(dur),
+        RefiningRepaint::None => {}
     }
     p.texture_scope = Some(key.scope);
     Ok(Some(texture))
@@ -2348,5 +2411,146 @@ mod b8_render_tests {
         )
         .unwrap();
         assert!(ltb2.get_prepared_tile(empty_tile).is_some(), "CPU fallback must still run live brush when peer preview occupies empty tile");
+    }
+
+    #[test]
+    fn ew24_04_refining_yields_to_worker_wakeup_unless_gpu_budget_throttled_or_hold_timer_active() {
+        let d16 = std::time::Duration::from_millis(16);
+        let d250 = std::time::Duration::from_millis(250);
+        let d600 = std::time::Duration::from_millis(600);
+
+        // 1. Native refining with pending tiles and unsaturated GPU upload/mip budgets requests ZERO immediate repaint.
+        assert_eq!(
+            decide_refining_repaint(true, 2, false, false, None),
+            RefiningRepaint::None,
+            "native refining without throttled GPU work or hold timer must sleep cleanly for WorkerPool wakeup"
+        );
+        assert_eq!(
+            decide_refining_repaint(false, 3, false, false, None),
+            RefiningRepaint::None,
+            "native anim_pending_tiles without throttled GPU work must sleep cleanly for WorkerPool wakeup"
+        );
+
+        // 2. Saturated GPU upload/mip budget or pending overview uploads requests immediate repaint.
+        assert_eq!(
+            decide_refining_repaint(true, 0, false, true, None),
+            RefiningRepaint::Immediate,
+            "saturated GPU upload/mip budget must request immediate repaint"
+        );
+        assert_eq!(decide_refining_repaint(false, 0, false, true, None), RefiningRepaint::Immediate, "pending overview uploads must request immediate repaint");
+
+        // 3. Active review/initial hold or retry-backoff timer schedules a finite deadline (never immediate spin).
+        assert_eq!(
+            decide_refining_repaint(true, 0, false, false, Some(d600)),
+            RefiningRepaint::After(d600),
+            "active hold timer must schedule bounded repaint_after"
+        );
+        assert_eq!(
+            decide_refining_repaint(true, 0, true, false, Some(d250)),
+            RefiningRepaint::After(d16),
+            "animated media combines with hold timer via minimum finite duration"
+        );
+        assert_eq!(decide_refining_repaint(false, 0, true, false, None), RefiningRepaint::After(d16));
+        assert_eq!(decide_refining_repaint(false, 0, false, false, None), RefiningRepaint::None);
+
+        // 4. End-to-end Safe-GPU Frame-0 initial hold schedules a bounded deadline (<= 600ms, NOT Duration::ZERO spin!).
+        let (canvas, profile, scope) = test_scope();
+        let mut world = WorldState::new(canvas, profile, "EW24-04-Hold".into()).unwrap();
+        let stroke = scene::Stroke {
+            id: scene::StrokeId::new(&"7".repeat(32)).unwrap(),
+            canvas,
+            owner: profile,
+            revision: 0,
+            layer: 0,
+            anchor: scene::RegionKey::default(),
+            width: 24.0,
+            color: Srgba { rgba: [0.9, 0.2, 0.2, 1.0] },
+            erase: false,
+            points: vec![[10.0, 10.0], [180.0, 180.0]],
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        world
+            .apply(&scene::shared::AcceptedOp {
+                revision: 1,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&"8".repeat(32)).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: scope.account.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: scene::shared::Edit::AddStroke { stroke },
+                },
+            })
+            .unwrap();
+        let world_arc = Arc::new(world);
+        let renderer = WorldRenderer::new(&world_arc).unwrap();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.activation = scope.activation;
+        app.session.worlds.account = Some(scope.account.clone());
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                name: "EW24-04-Hold".into(),
+                initial_name: "EW24-04-Hold".into(),
+                owner: profile,
+                revision: 1,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: Arc::clone(&world_arc),
+            display: Arc::clone(&world_arc),
+            viewer: photocraft_engine::worlds::Viewer { camera: coordinates::home(canvas), active_layer: 0, hidden_layers: 0, bookmarks: vec![], review: None },
+            pending: 0,
+            notice: None,
+        });
+        let ready_key = Key { scope: scope.clone(), revision: Revision::Live { canonical: 1, display: 1, pending: 0 } };
+        let wakeups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let wakeups_cb = Arc::clone(&wakeups);
+        mgr.set_wakeup(Arc::new(move || {
+            wakeups_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        mgr.set_scope(
+            ScopeKey::new(scope.activation, &scope.account.endpoint, scope.account.profile.as_str(), scope.account.device.as_str(), scope.canvas, None),
+            Arc::clone(renderer.index()),
+        );
+        app.world_render.activation = scope.activation;
+        app.world_render.tile_manager = Some(mgr);
+        app.world_render.install(renderer, ready_key.clone());
+        app.world_render.key = Some(ready_key);
+        let ctx = egui::Context::default();
+        // Warm up egui's initial layout pass so frame-0 warmup repaints do not mask paint()'s own repaint delay.
+        for _ in 0..2 {
+            let mut warm = ctx.run_ui(egui::RawInput::default(), |_| {});
+            warm.textures_delta.clear();
+        }
+        let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 256.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(&mut app, ui, rect, &view, false);
+        });
+        out.textures_delta.clear();
+        if app.world_render.cpu_initial_hold_active {
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |vo| vo.repaint_delay);
+            assert!(
+                delay >= std::time::Duration::from_millis(16) && delay <= std::time::Duration::from_millis(600),
+                "cpu_initial_hold_active must schedule finite bounded timer instead of 0ms spin, got {delay:?}"
+            );
+        } else if app.world_render.stats.is_refining {
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |vo| vo.repaint_delay);
+            assert!(delay > std::time::Duration::ZERO, "native CPU refining with unsaturated budget must not spin at 0ms, got {delay:?}");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while wakeups.load(std::sync::atomic::Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            wakeups.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "WorldTileManager::set_wakeup must notify UI directly when background workers complete tiles"
+        );
     }
 }

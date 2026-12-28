@@ -90,8 +90,8 @@ fn cpu_tile_insertion_enforces_validated_seq_monotonicity() {
     mgr.set_scope(ScopeKey::new(1, "https://a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
     let key = LayerTileKey::new(TileKey::new(77, 0, 0).unwrap(), 0);
 
-    let newer = CachedLayerTile { rgba8: Some(Arc::new(vec![11u8; TILE_RGBA_BYTES])), validated_seq: 5, pending_assets: 0, rendered_objects: 1 };
-    let older = CachedLayerTile { rgba8: Some(Arc::new(vec![22u8; TILE_RGBA_BYTES])), validated_seq: 3, pending_assets: 0, rendered_objects: 1 };
+    let newer = CachedLayerTile { rgba8: Some(Arc::new(vec![11u8; TILE_RGBA_BYTES])), validated_seq: 5, pending_assets: 0, rendered_objects: 1, lru_tick: 0 };
+    let older = CachedLayerTile { rgba8: Some(Arc::new(vec![22u8; TILE_RGBA_BYTES])), validated_seq: 3, pending_assets: 0, rendered_objects: 1, lru_tick: 0 };
     mgr.insert_layer_tile(key, newer);
     mgr.insert_layer_tile(key, older);
     let got = mgr.get_any_layer_tile(key).unwrap();
@@ -309,10 +309,14 @@ fn live_layer_fallback_walks_far_ancestors_descendants_transparent_and_marks_unc
     }
     assert!(!mgr.live_handoff.contains_key(&fine_l0), "provisional live tile must NOT be recorded into live_handoff");
 
-    // 2. Populate an ancestor 10 LODs up (`lod 80`) on Layer 0 -> synthesize_layer_fallback_rgba8 finds it ONLY on Layer 0!
+    // 2. EW24-03: an ancestor 10 LODs up (`lod 80`) is rejected (> +4 cap), while an ancestor
+    //    within +4 LODs (`lod 74`) on Layer 0 synthesizes fallback ONLY on Layer 0!
     let far_ancestor = fallback_quads(fine_tile, 80, 4)[0].0;
     mgr.render_static_layer_tile_blocking(LayerTileKey::new(far_ancestor, 0), 0, &mut |_| Ok(None)).unwrap();
-    assert!(mgr.synthesize_layer_fallback_rgba8(fine_l0).is_some(), "ancestor > +6 LODs away must synthesize fallback on Layer 0");
+    assert!(mgr.synthesize_layer_fallback_rgba8(fine_l0).is_none(), "ancestor > +4 LODs away must be rejected");
+    let near_ancestor = fallback_quads(fine_tile, 74, 4)[0].0;
+    mgr.render_static_layer_tile_blocking(LayerTileKey::new(near_ancestor, 0), 0, &mut |_| Ok(None)).unwrap();
+    assert!(mgr.synthesize_layer_fallback_rgba8(fine_l0).is_some(), "ancestor <= +4 LODs away must synthesize fallback on Layer 0");
     assert!(mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(fine_tile, 1)).is_none(), "Layer 0 ancestor must NEVER leak onto empty Layer 1");
 
     // 3. Descendant `lod - 2` children fallback.
@@ -542,11 +546,11 @@ fn partial_lod_minus_one_child_never_beats_complete_coarse_ancestor() {
     }
     mgr.insert_layer_tile(
         LayerTileKey::new(parent, 0),
-        CachedLayerTile { rgba8: Some(Arc::new(dark_parent)), validated_seq: 5, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(dark_parent)), validated_seq: 5, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
     mgr.insert_layer_tile(
         LayerTileKey::new(first_child, 0),
-        CachedLayerTile { rgba8: Some(Arc::new(child_buf)), validated_seq: 9, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(child_buf)), validated_seq: 9, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
 
     let synth = mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(target, 0)).expect("must synthesize from full coarse ancestor");
@@ -571,7 +575,7 @@ fn synthesize_layer_fallback_populates_apron_uses_bilinear_and_stays_transparent
     }
     mgr.insert_layer_tile(
         LayerTileKey::new(coarse, 1),
-        CachedLayerTile { rgba8: Some(Arc::new(coarse_buf)), validated_seq: 1, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(coarse_buf)), validated_seq: 1, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
 
     let synth = mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(fine, 1)).expect("synthesized fine fallback");
@@ -599,7 +603,7 @@ fn synthesize_layer_fallback_populates_apron_uses_bilinear_and_stays_transparent
     assert!(transitions >= 30);
 
     // Verified-empty coarse ancestor on Layer 2 must synthesize `None` (transparent), never white!
-    mgr.insert_layer_tile(LayerTileKey::new(coarse, 2), CachedLayerTile { rgba8: None, validated_seq: 1, pending_assets: 0, rendered_objects: 0 });
+    mgr.insert_layer_tile(LayerTileKey::new(coarse, 2), CachedLayerTile { rgba8: None, validated_seq: 1, pending_assets: 0, rendered_objects: 0, lru_tick: 0 });
     assert!(mgr.synthesize_layer_fallback_rgba8(LayerTileKey::new(fine, 2)).is_none());
 }
 
@@ -845,7 +849,8 @@ fn hidden_first_lru_evicts_hidden_then_non_active_then_active_preserving_overvie
     let k_non_active = LayerTileKey::new(TileKey::new(94, 3, 3).unwrap(), 0);
     let k_new = LayerTileKey::new(TileKey::new(94, 4, 4).unwrap(), 1);
 
-    let dummy = |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: 1, pending_assets: 0, rendered_objects: 1 };
+    let dummy =
+        |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: 1, pending_assets: 0, rendered_objects: 1, lru_tick: 0 };
     mgr.insert_layer_tile(k_overview, dummy(1));
     mgr.insert_layer_tile(k_active, dummy(2));
     mgr.insert_layer_tile(k_hidden, dummy(3));
@@ -864,7 +869,7 @@ fn hidden_first_lru_evicts_hidden_then_non_active_then_active_preserving_overvie
 
     // Verified-empty metadata entry costs 0 cpu_bytes and must NOT evict any pixel tile!
     let k_empty = LayerTileKey::new(TileKey::new(94, 9, 9).unwrap(), 3);
-    mgr.insert_layer_tile(k_empty, CachedLayerTile { rgba8: None, validated_seq: 1, pending_assets: 0, rendered_objects: 0 });
+    mgr.insert_layer_tile(k_empty, CachedLayerTile { rgba8: None, validated_seq: 1, pending_assets: 0, rendered_objects: 0, lru_tick: 0 });
     assert_eq!(mgr.stats().cpu_cache_tiles, 3);
     assert_eq!(mgr.stats().cpu_cache_empty_tiles, 1);
     assert_eq!(mgr.stats().cpu_cache_bytes, 3 * TILE_RGBA_BYTES);
@@ -887,13 +892,13 @@ fn insert_layer_tile_retains_live_handoff_until_tile_valid_at_current_seq() {
     let seq2 = mgr.layer_dirty_logs[0].push_rect(key.tile.logical_rect());
     mgr.insert_layer_tile(
         key,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
     assert!(mgr.live_handoff.contains_key(&key), "stale CPU completion seq1 < seq2 must NOT evict live_handoff");
 
     mgr.insert_layer_tile(
         key,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![20u8; TILE_RGBA_BYTES])), validated_seq: seq2, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![20u8; TILE_RGBA_BYTES])), validated_seq: seq2, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
     assert!(!mgr.live_handoff.contains_key(&key), "valid CPU completion at seq2 must retire live_handoff");
 }
@@ -944,7 +949,7 @@ fn apply_committed_fill_patch_handoff_stamps_layer_frame0_and_retires_on_static_
     let cur_seq = mgr.layer_edit_seq(1);
     mgr.insert_layer_tile(
         k1,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![1u8; TILE_RGBA_BYTES])), validated_seq: cur_seq, pending_assets: 0, rendered_objects: 2 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![1u8; TILE_RGBA_BYTES])), validated_seq: cur_seq, pending_assets: 0, rendered_objects: 2, lru_tick: 0 },
     );
     assert!(mgr.get_live_blend_layer_handoff(k1).is_none());
 
@@ -1034,11 +1039,11 @@ fn trl05_register_media_frame_bumps_patch_assets_gen_and_evicts_pending_tiles() 
     let k_complete = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
     mgr.insert_layer_tile(
         k_pending,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 1, rendered_objects: 0 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 1, rendered_objects: 0, lru_tick: 0 },
     );
     mgr.insert_layer_tile(
         k_complete,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 0, rendered_objects: 0 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![255u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 0, rendered_objects: 0, lru_tick: 0 },
     );
     mgr.insert_dynamic_layer_tile(
         k_pending,
@@ -1323,7 +1328,7 @@ fn insert_layer_tile_retains_fill_and_blend_handoff_while_pending_assets_or_stal
     // 1. Static tile completing with `pending_assets > 0` MUST NOT drop the Frame-0 handoff!
     mgr.insert_layer_tile(
         k0,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 1, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 1, rendered_objects: 1, lru_tick: 0 },
     );
     assert!(mgr.get_live_blend_layer_handoff(k0).is_some(), "pending_assets > 0 static tile must retain live_blend_handoff");
 
@@ -1331,14 +1336,14 @@ fn insert_layer_tile_retains_fill_and_blend_handoff_while_pending_assets_or_stal
     let seq2 = mgr.layer_dirty_logs[0].push_rect(tile.physical_rect());
     mgr.insert_layer_tile(
         k0,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![20u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![20u8; TILE_RGBA_BYTES])), validated_seq: seq1, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
     assert!(mgr.get_live_blend_layer_handoff(k0).is_some(), "stale static tile must retain live_blend_handoff");
 
     // 3. Complete valid static tile at current seq2 with pending_assets == 0 retires the handoff!
     mgr.insert_layer_tile(
         k0,
-        CachedLayerTile { rgba8: Some(Arc::new(vec![30u8; TILE_RGBA_BYTES])), validated_seq: seq2, pending_assets: 0, rendered_objects: 1 },
+        CachedLayerTile { rgba8: Some(Arc::new(vec![30u8; TILE_RGBA_BYTES])), validated_seq: seq2, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
     );
     assert!(mgr.get_live_blend_layer_handoff(k0).is_none(), "valid static tile with pending_assets == 0 must retire live_blend_handoff");
 }
@@ -1792,7 +1797,8 @@ fn ew04_visible_aware_lru_and_idle_prefetch_headroom_cap() {
     });
     mgr.overview_tiles.clear();
 
-    let dummy = |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: 1, pending_assets: 0, rendered_objects: 1 };
+    let dummy =
+        |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: 1, pending_assets: 0, rendered_objects: 1, lru_tick: 0 };
     let cur_l2 = LayerTileKey::new(vis_tile, 2);
     let cur_l3 = LayerTileKey::new(vis_tile, 3);
     let cur_l4_pan = LayerTileKey::new(pan_tile, 4);
@@ -2002,4 +2008,239 @@ fn ew23_03_overview_pin_cap_is_64_and_sorts_radially_from_center() {
     let pinned_right = mgr.overview_tiles_for_layers(0x0F);
     let pinned_tx_right: BTreeSet<i128> = pinned_right.iter().map(|k| k.tile.tx).collect();
     assert_eq!(pinned_tx_right, BTreeSet::from([0, 1, 2]), "right-centered view must prioritize right-side +tx tiles radially: {pinned_tx_right:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew24_03_prepare_live_layer_base_skips_disk_io_caps_fallback_lod_and_caches_provisional_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = WorldState::new(cid(), owner(0), "EW24-03".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[-10.0, -10.0], [120.0, 120.0]], [0.9, 0.1, 0.1, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let cold_tile = TileKey::new(70, 0, 0).unwrap();
+    let cold_l0 = LayerTileKey::new(cold_tile, 0);
+    let lod97_tile = fallback_quads(cold_tile, MAX_TILE_LOD, 4)[0].0;
+    let lod74_tile = fallback_quads(cold_tile, 74, 4)[0].0;
+
+    // 1. Seed the disk cache with BOTH the exact cold tile AND a LOD 74 ancestor via a warm-up manager.
+    {
+        let mut seeder = WorldTileManager::new(TileBudget::conservative(), Some(tmp.path().to_path_buf()));
+        seeder.set_scope(ScopeKey::new(1, "https://ew24-03.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+        seeder.render_static_layer_tile_blocking(cold_l0, 0, &mut |_| Ok(None)).unwrap();
+        seeder.render_static_layer_tile_blocking(LayerTileKey::new(lod74_tile, 0), 0, &mut |_| Ok(None)).unwrap();
+        assert!(seeder.stats().disk_writes >= 2, "seeder must write .ktile files to disk");
+    }
+
+    // 2. Fresh manager with the populated disk cache dir and ONLY LOD 97 (delta = +27 > 4) in CPU cache.
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), Some(tmp.path().to_path_buf()));
+    mgr.set_scope(ScopeKey::new(2, "https://ew24-03.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    mgr.render_static_layer_tile_blocking(LayerTileKey::new(lod97_tile, 0), 0, &mut |_| Ok(None)).unwrap();
+    assert_eq!(mgr.stats().disk_hits, 0);
+
+    let live1 = make_brush_stroke_on_layer(10, 0, 0, 3, vec![[2.0, 2.0], [6.0, 6.0]], [0.1, 0.2, 0.9, 1.0]);
+    let prev1 = SharedStroke { stroke: live1.clone(), device: dev(0), provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
+
+    // UI-thread live brush on cold tile:
+    // - MUST NOT read exact disk tile or scan disk fallbacks (disk_hits stays 0, cold_tile stays uncached in CPU)
+    // - MUST NOT synthesize from LOD 97 (> +4 octaves) -> provisional missing-base recorded & far corner transparent
+    let r1 = mgr.render_live_layer_tiles_nonblocking(0, &[(cold_tile, 0, false, None)], live1.id, 0, std::slice::from_ref(&prev1), &mut |_| Ok(None)).unwrap();
+    assert_eq!(mgr.stats().disk_hits, 0, "UI-thread prepare_live_layer_base must perform ZERO synchronous disk reads");
+    assert!(mgr.get_any_layer_tile(cold_l0).is_none(), "cold tile must not be loaded from disk on UI thread");
+    assert!(r1[0].1.used_stale_base, "cold tile without <= +4 CPU ancestor must stay provisional");
+    assert!(mgr.is_live_layer_tile_provisional(cold_l0), "LOD 97 (> +4 octaves) must not supply a fallback base");
+    let far_off = (240 * TILE_PHYSICAL as usize + 240) * 4;
+    if let Some(r1_rgba) = r1[0].1.rgba8.as_deref() {
+        assert_eq!(&r1_rgba[far_off..far_off + 4], &[0, 0, 0, 0], "far corner must stay transparent when only LOD 97 exists");
+    }
+    let synth_after_f1 = mgr.live_fallback_synth_calls;
+    assert_eq!(synth_after_f1, 1);
+
+    // Consecutive mouse-move frame of the same stroke hits cached provisional base (0 extra synth calls).
+    let _ = mgr.render_live_layer_tiles_nonblocking(0, &[(cold_tile, 0, false, None)], live1.id, 0, std::slice::from_ref(&prev1), &mut |_| Ok(None)).unwrap();
+    assert_eq!(mgr.live_fallback_synth_calls, synth_after_f1, "consecutive frame of same stroke must reuse cached provisional base");
+
+    // 3. Populate valid LOD 74 (+4 octaves) on CPU: cache invalidates for Layer 0, synthesizes ONCE,
+    //    then reuses the cached provisional RGBA8 across subsequent mouse-move frames!
+    let mut ancestor_buf = vec![0u8; TILE_RGBA_BYTES];
+    for px in ancestor_buf.as_chunks_mut::<4>().0 {
+        *px = [200, 40, 40, 255];
+    }
+    let cur_seq = mgr.layer_edit_seq(0);
+    for (anc_tile, _, _) in fallback_quads(cold_tile, 74, 4) {
+        mgr.insert_layer_tile(
+            LayerTileKey::new(anc_tile, 0),
+            CachedLayerTile { rgba8: Some(Arc::new(ancestor_buf.clone())), validated_seq: cur_seq, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
+        );
+    }
+
+    let r2 = mgr.render_live_layer_tiles_nonblocking(0, &[(cold_tile, 0, false, None)], live1.id, 0, std::slice::from_ref(&prev1), &mut |_| Ok(None)).unwrap();
+    assert!(r2[0].1.used_stale_base);
+    let r2_rgba = r2[0].1.rgba8.as_deref().expect("+4 octave CPU ancestor must synthesize non-empty provisional base");
+    assert_eq!(&r2_rgba[far_off..far_off + 4], &[200, 40, 40, 255], "+4 octave red CPU ancestor pixels must appear in synthesized provisional base");
+    assert_eq!(mgr.live_fallback_synth_calls, synth_after_f1 + 1, "first frame after +4 ancestor arrives must synthesize once");
+    assert_eq!(mgr.stats().disk_hits, 0);
+
+    for _ in 0..4 {
+        let _ =
+            mgr.render_live_layer_tiles_nonblocking(0, &[(cold_tile, 0, false, None)], live1.id, 0, std::slice::from_ref(&prev1), &mut |_| Ok(None)).unwrap();
+    }
+    assert_eq!(mgr.live_fallback_synth_calls, synth_after_f1 + 1, "subsequent frames of same stroke must hit cached provisional base (0 re-synthesis)");
+
+    // 4. Starting a new stroke clears the per-stroke provisional base cache cleanly.
+    let live2 = make_brush_stroke_on_layer(11, 0, 0, 3, vec![[8.0, 8.0], [18.0, 18.0]], [0.1, 0.9, 0.2, 1.0]);
+    let prev2 = SharedStroke { stroke: live2.clone(), device: dev(0), provenance: None, visible: true, created_revision: 100, changed_revision: 100 };
+    let _ = mgr.render_live_layer_tiles_nonblocking(0, &[(cold_tile, 0, false, None)], live2.id, 0, std::slice::from_ref(&prev2), &mut |_| Ok(None)).unwrap();
+    assert_eq!(mgr.live_fallback_synth_calls, synth_after_f1 + 2, "new stroke must reset provisional base cache");
+}
+
+#[test]
+fn ew24_05_overview_cache_survives_subtile_zoom_moves() {
+    let mut world = WorldState::new(cid(), owner(0), "EW24-05-OverviewCache".into()).unwrap();
+    let span94 = tile_span(94);
+    let unit0 = photocraft_scene::coordinates::local_unit(0).unwrap() as f64;
+    let tile_px = span94 as f64 / unit0;
+    let mut sid = 85_000u128;
+    let mut spatial = BTreeSet::new();
+    for tx in -3i128..=2 {
+        let t = TileKey::new(94, tx, 0).unwrap();
+        spatial.insert(t);
+        let cx = (tx as f64 + 0.5) * tile_px;
+        let cy = 0.5 * tile_px;
+        for l in 0..4u8 {
+            append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[cx - 20.0, cy], [cx + 20.0, cy]], [0.8, 0.2, 0.4, 1.0]));
+            sid += 1;
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    // 1. Desktop cap (96) >= 6 tiles * 4 layers (24): overview_center_cell is omitted -> ANY move hits cache in O(1)!
+    let mut desktop_mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    desktop_mgr.set_scope(ScopeKey::new(1, "https://ew24-05d.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    desktop_mgr.overview_tiles = spatial.clone();
+    desktop_mgr.overview_tiles_gen = 1;
+    let first = desktop_mgr.overview_tiles_for_layers_cached(0x0F);
+    assert_eq!(desktop_mgr.overview_layers_recomputes, 1);
+    for shift in [100i128, span94 / 8, span94, span94 * 3] {
+        desktop_mgr.overview_center_world = (shift, shift / 2);
+        let next = desktop_mgr.overview_tiles_for_layers_cached(0x0F);
+        assert_eq!(next, first);
+    }
+    assert_eq!(desktop_mgr.overview_layers_recomputes, 1, "uncapped overview set must never bust cache on center moves");
+
+    // 2. Conservative cap (12) < 6 tiles * 4 layers (24): sub-tile zoom moves (< span/4) hit cache,
+    //    while panning to a different coarse cell recomputes accurately!
+    let mut cons_mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    cons_mgr.set_scope(ScopeKey::new(2, "https://ew24-05c.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+    cons_mgr.overview_tiles = spatial;
+    cons_mgr.overview_tiles_gen = 1;
+    cons_mgr.overview_center_world = (span94 / 16, span94 / 16);
+    let c0 = cons_mgr.overview_tiles_for_layers_cached(0x0F);
+    assert_eq!(cons_mgr.overview_layers_recomputes, 1);
+    for delta in [1i128, span94 / 32, span94 / 16, span94 / 8] {
+        cons_mgr.overview_center_world = (span94 / 16 + delta, span94 / 16 + delta / 2);
+        let c = cons_mgr.overview_tiles_for_layers_cached(0x0F);
+        assert_eq!(c, c0);
+    }
+    assert_eq!(cons_mgr.overview_layers_recomputes, 1, "sub-tile scroll-zoom jitter must hit quantized overview cache");
+
+    // Pan across to right-side cell -> recomputes and matches exact radial selection.
+    cons_mgr.overview_center_world = (span94 + span94 / 2, span94 / 2);
+    let c_right = cons_mgr.overview_tiles_for_layers_cached(0x0F);
+    assert_eq!(cons_mgr.overview_layers_recomputes, 2);
+    assert_eq!(c_right, cons_mgr.overview_tiles_for_layers(0x0F));
+    let tx_right: BTreeSet<i128> = c_right.iter().map(|k| k.tile.tx).collect();
+    assert_eq!(tx_right, BTreeSet::from([0, 1, 2]));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew24_05_pool_exhausted_fastpath_and_indexed_enqueue_batch() {
+    let mut world = WorldState::new(cid(), owner(0), "EW24-05-Pool".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.9, 0.1, 0.1, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    // 1. Lock-free exhausted fast path: starts false, flips true after retries exhaust, clears on layer dirty sync.
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew24-05p.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    let fail_key = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    assert!(!mgr.is_layer_tile_exhausted(fail_key));
+    mgr.pool.inject_test_compose_failures(fail_key, usize::from(pool::MAX_STATIC_COMPOSE_RETRIES) + 1);
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let empty = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0x01,
+        visible_tiles: &[fail_key.tile],
+        gpu_satisfied: &empty,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty,
+        allow_prefetch: false,
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !mgr.is_layer_tile_exhausted(fail_key) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(mgr.is_layer_tile_exhausted(fail_key), "exhausted failure must flip lock-free fast path true");
+    mgr.update_scene(Arc::clone(&idx), &SceneDirtyDelta::from_rect(0, fail_key.tile.logical_rect()));
+    assert!(!mgr.is_layer_tile_exhausted(fail_key), "invalidating layer must clear exhausted fast path");
+
+    // 2. Indexed enqueue_batch: exact coalescing, priority upgrade, and dynamic replacement in O(log N).
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), view_gen, media, None, 0, compose_errors);
+    let k0 = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let k1 = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
+    let mut dl = DirtyLog::default();
+    let seq1 = dl.push_rect(k0.tile.logical_rect());
+    // Push seq2 on a disjoint tile so BOTH seq1 and seq2 remain valid on k0, exercising in-batch coalescing!
+    let seq2 = dl.push_rect(TileKey::new(94, 99, 99).unwrap().logical_rect());
+    pool.sync_layer_dirty_log(0, &dl, None);
+    pool.set_active_tiles(BTreeSet::from([k0, k1]), &BTreeSet::new());
+
+    let mk_static = |key: LayerTileKey, seq: u64, prio: pool::JobPriority| pool::TileJob {
+        priority: prio,
+        key,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer,
+    };
+    let added = pool.enqueue_batch(vec![
+        mk_static(k0, seq1, pool::JobPriority::Prefetch(5)),
+        mk_static(k1, seq2, pool::JobPriority::VisibleOtherLayer(2)),
+        mk_static(k0, seq2, pool::JobPriority::VisibleActiveLayer(1)), // supersedes seq1 on k0!
+        mk_static(k1, seq2, pool::JobPriority::ColdCoarse(0)),         // upgrades k1 priority in-place!
+    ]);
+    assert_eq!(added, 3, "seq1(k0), seq2(k1), seq2(k0) added; duplicate seq2(k1) upgraded in-place");
+    let pending_static = pool.pending_tiles_for_static();
+    assert_eq!(pending_static.len(), 2, "older seq1 on k0 must be coalesced out");
+    assert!(pending_static.contains(&(k0, seq2)));
+    assert!(pending_static.contains(&(k1, seq2)));
+
+    // 3. O(1) monotonic lru_tick preserves exact LRU ordering inside the same eviction tier.
+    let mut lru_budget = TileBudget::conservative();
+    lru_budget.cpu_cache_bytes = 2 * TILE_RGBA_BYTES;
+    let mut lru_mgr = WorldTileManager::new(lru_budget, None);
+    lru_mgr.set_scope(ScopeKey::new(3, "https://ew24-05lru.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+    let ka = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let kb = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
+    let kc = LayerTileKey::new(TileKey::new(94, 2, 0).unwrap(), 0);
+    let seq = lru_mgr.layer_edit_seq(0);
+    let tile_entry =
+        |v: u8| CachedLayerTile { rgba8: Some(Arc::new(vec![v; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 0, rendered_objects: 1, lru_tick: 0 };
+    lru_mgr.insert_layer_tile(ka, tile_entry(1));
+    lru_mgr.insert_layer_tile(kb, tile_entry(2));
+    // Touch `ka` so `kb` becomes the strictly oldest tile in tier 1!
+    assert!(lru_mgr.get_valid_layer_tile(ka).is_some());
+    lru_mgr.insert_layer_tile(kc, tile_entry(3));
+    assert!(lru_mgr.get_any_layer_tile(ka).is_some(), "recently touched ka must survive LRU eviction");
+    assert!(lru_mgr.get_any_layer_tile(kb).is_none(), "least recently used kb must evict first");
+    assert!(lru_mgr.get_any_layer_tile(kc).is_some());
 }

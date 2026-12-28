@@ -132,6 +132,7 @@ struct TileLayerPassCtx<'a> {
     elapsed_ms: u64,
     hidden_layers_mask: u8,
     patch_assets_gen: u64,
+    retain_stale_for_review: bool,
     dynamic_items: &'a DynamicItems,
 }
 
@@ -144,6 +145,7 @@ struct InteractiveFrameCtx<'a> {
     hidden_layers_mask: u8,
     patch_assets_gen: u64,
     active_layer: u8,
+    retain_stale_for_review: bool,
     live_stroke_id: Option<StrokeId>,
     local_brush_layer: Option<u8>,
     local_noop_on_empty: bool,
@@ -260,6 +262,19 @@ impl WorldGpu {
     #[inline]
     const fn max_mip_synth_per_frame(&self) -> usize {
         if self.conservative { MAX_MIP_SYNTH_PER_FRAME } else { MAX_MIP_SYNTH_PER_FRAME_DESKTOP }
+    }
+
+    /// Return `true` when per-frame GPU upload/mip budgets were saturated or overview uploads
+    /// remain pending for the next frame (`EW24-04`).
+    pub(crate) fn has_throttled_gpu_work(&self) -> bool {
+        self.stats.uploads_this_frame >= self.budget.max_uploads_per_frame
+            || self.stats.mip_syntheses_this_frame >= self.max_mip_synth_per_frame()
+            || self.pending_overview_uploads
+    }
+
+    /// Remaining wall-clock duration on an active review-hold window, if any (`EW24-04`).
+    pub(crate) fn review_hold_remaining(&self) -> Option<std::time::Duration> {
+        self.review_hold_started.map(|started| REVIEW_HOLD_MAX.saturating_sub(started.elapsed()).max(std::time::Duration::from_millis(16)))
     }
 
     #[inline]
@@ -620,6 +635,7 @@ impl WorldGpu {
             hidden_layers_mask,
             patch_assets_gen,
             active_layer: params.active_layer,
+            retain_stale_for_review,
             live_stroke_id,
             local_brush_layer,
             local_noop_on_empty,
@@ -1097,6 +1113,7 @@ impl WorldGpu {
                     elapsed_ms: fctx.elapsed_ms,
                     hidden_layers_mask: fctx.hidden_layers_mask,
                     patch_assets_gen: fctx.patch_assets_gen,
+                    retain_stale_for_review: fctx.retain_stale_for_review,
                     dynamic_items: fctx.dynamic_items,
                 };
                 if (smask & bit) != 0 && self.try_present_static_resident_no_alloc(mgr, &pass_ctx, layer_seq, tile, state)? {
@@ -1132,6 +1149,7 @@ impl WorldGpu {
                     elapsed_ms: fctx.elapsed_ms,
                     hidden_layers_mask: fctx.hidden_layers_mask,
                     patch_assets_gen: fctx.patch_assets_gen,
+                    retain_stale_for_review: fctx.retain_stale_for_review,
                     dynamic_items: fctx.dynamic_items,
                 };
                 if (smask & bit) != 0 {
@@ -1405,6 +1423,7 @@ impl WorldGpu {
                 frame: ctx.frame,
                 hidden_layers_mask: ctx.hidden_layers_mask,
             },
+            ctx.retain_stale_for_review,
             &mut state.uploads,
             &mut state.static_uploads_used,
             &mut state.fallback_child_quads_remaining,
@@ -2121,6 +2140,7 @@ impl WorldGpu {
                 frame: ctx.frame,
                 hidden_layers_mask: ctx.hidden_layers_mask,
             },
+            ctx.retain_stale_for_review,
             &mut state.uploads,
             &mut state.static_uploads_used,
             &mut state.fallback_child_quads_remaining,
@@ -2139,10 +2159,12 @@ impl WorldGpu {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present_cold_or_stale_layer_tile(
         &mut self,
         mgr: &mut WorldTileManager,
         ctx: &LayerFallbackCtx<'_>,
+        retain_stale_for_review: bool,
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
         fallback_child_quads_remaining: &mut usize,
@@ -2197,49 +2219,62 @@ impl WorldGpu {
             return Ok(FallbackResult { drew_any: true, fully_covered: !dmeta.provisional, had_overlap: false });
         }
 
-        if let Some((_, smeta)) = stat_peek
-            && (mgr.is_layer_tile_valid_at(lkey, smeta.validated_seq)
-                || !has_fresher_layer_fallback(mgr, &self.atlas, layer_id, tile, scope_gen, smeta.validated_seq))
-            && let Some((slot, _)) = self.atlas.get_slot(skey, frame)
-        {
-            let mut drew_backdrop = false;
-            let child_quads = if !mgr.is_layer_tile_valid_at(lkey, smeta.validated_seq) {
-                let (children, children_full, _) =
-                    self.collect_layer_b_children(mgr, ctx, false, false, smeta.validated_seq, uploads, static_uploads_used, fallback_child_quads_remaining)?;
-                if !children_full {
+        if let Some((_, smeta)) = stat_peek {
+            let is_valid = mgr.is_layer_tile_valid_at(lkey, smeta.validated_seq);
+            if !is_valid && !retain_stale_for_review && smeta.last_frame.saturating_add(1) < frame {
+                self.atlas.remove_slot(skey);
+                self.pinned_overview_tiles.remove(&lkey);
+            } else if (is_valid || !has_fresher_layer_fallback(mgr, &self.atlas, layer_id, tile, scope_gen, smeta.validated_seq))
+                && let Some((slot, _)) = self.atlas.get_slot(skey, frame)
+            {
+                let mut drew_backdrop = false;
+                let child_quads = if !is_valid {
+                    let (children, children_full, _) = self.collect_layer_b_children(
+                        mgr,
+                        ctx,
+                        false,
+                        false,
+                        smeta.validated_seq,
+                        uploads,
+                        static_uploads_used,
+                        fallback_child_quads_remaining,
+                    )?;
+                    if !children_full {
+                        if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
+                            batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
+                        }
+                        drew_backdrop = true;
+                    }
+                    children
+                } else {
                     if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                         batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
                     }
                     drew_backdrop = true;
-                }
-                children
-            } else {
+                    Vec::new()
+                };
+                let layout = self.atlas.layout();
                 if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
-                    batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
+                    for &(rect, local_uv, cslot) in &child_quads {
+                        batch.push_slot_rect(rect, local_uv, cslot, layout, ctx.view)?;
+                    }
                 }
-                drew_backdrop = true;
-                Vec::new()
-            };
-            let layout = self.atlas.layout();
-            if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
-                for &(rect, local_uv, cslot) in &child_quads {
-                    batch.push_slot_rect(rect, local_uv, cslot, layout, ctx.view)?;
-                }
+                return Ok(FallbackResult { drew_any: true, fully_covered: is_valid, had_overlap: drew_backdrop && !child_quads.is_empty() });
             }
-            return Ok(FallbackResult { drew_any: true, fully_covered: true, had_overlap: drew_backdrop && !child_quads.is_empty() });
         }
 
         let fb = self.try_draw_layer_fallback(mgr, ctx, uploads, static_uploads_used, fallback_child_quads_remaining)?;
         if fb.drew_any {
             return Ok(fb);
         }
-        if stat_peek.is_some()
+        if let Some((_, smeta)) = self.atlas.peek_slot(skey).filter(|(_, m)| m.scope_gen == scope_gen)
             && let Some((slot, _)) = self.atlas.get_slot(skey, frame)
         {
+            let is_valid = mgr.is_layer_tile_valid_at(lkey, smeta.validated_seq);
             if let Some(batch) = self.layer_quads.get_mut(usize::from(layer_id)) {
                 batch.push_slot_tile(tile, slot, self.atlas.layout(), ctx.view)?;
             }
-            return Ok(FallbackResult { drew_any: true, fully_covered: true, had_overlap: false });
+            return Ok(FallbackResult { drew_any: true, fully_covered: is_valid, had_overlap: false });
         }
         if dyn_peek.is_some()
             && let Some((slot, _)) = self.atlas.get_slot(dkey, frame)

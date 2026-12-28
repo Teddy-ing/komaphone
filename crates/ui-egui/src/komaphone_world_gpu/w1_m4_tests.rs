@@ -802,25 +802,32 @@ fn rapid_zoom_out_uses_coarse_overview_backdrop_instead_of_white_void() {
         );
     }
 
-    // 3. Enter deep zoom (`depth = 2, zoom = 12.0` -> `1.2e5x`, `lod <= 77`), then rapidly zoom out > 8 LODs
-    //    to `depth = 1, zoom = 16.0` (`lod = 83`, 12 LODs below `lod 95`)!
+    // 3. Enter deep zoom (`depth = 2, zoom = 12.0` -> `1.2e5x`, `lod <= 77`), then rapidly zoom out:
+    //    - At `mid_view` (`lod = 83`, `+12` octaves below `lod 95`), `EW24-01` refuses to stretch the
+    //      +12-octave overview tile across 4096x texels and schedules urgent ColdCoarse instead.
+    //    - At `near_overview_view` (`lod = 91`, `+4` octaves below `lod 95`, within `MAX_LAYER_A_FALLBACK_LOD_DELTA`),
+    //      Frame 1 MUST display the pinned `lod 95` red overview pixels instead of a white void!
     let deep_view = Viewport { camera: coordinates::target(canvas, anchor_pt, 2, 12.0).unwrap(), width: 256, height: 256 };
     let mid_view = Viewport { camera: coordinates::target(canvas, anchor_pt, 1, 16.0).unwrap(), width: 256, height: 256 };
+    let near_overview_view = Viewport { camera: coordinates::target(canvas, anchor_pt, 0, 8.0).unwrap(), width: 256, height: 256 };
     let mid_lod = gpu.target_lod(&mid_view, 1.0).unwrap();
+    let near_lod = gpu.target_lod(&near_overview_view, 1.0).unwrap();
     assert!(lod95.saturating_sub(mid_lod) > 8, "test requires > +8 LOD gap between mid_lod ({mid_lod}) and overview ({lod95})");
+    assert_eq!(lod95.saturating_sub(near_lod), 4, "near_overview_view must be exactly +4 octaves below lod95");
 
     gpu.present_interactive(&mut mgr, &deep_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
     gpu.present_interactive(&mut mgr, &mid_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.stats.is_refining, "mid_view (+12 octaves below lod95) must refine cleanly via ColdCoarse instead of stretching lod95");
 
-    // Frame 1 at `mid_view` MUST display the pinned `lod 95` red overview pixels instead of a white void!
+    gpu.present_interactive(&mut mgr, &near_overview_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
     let frame1 = readback(&gpu);
     for (qx, qy) in [(32, 32), (128, 128), (224, 224)] {
         let px = frame1[qy * 256 + qx];
-        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "rapid multi-octave zoom-out exposed white/blank void at ({qx},{qy}): {px:?}");
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "rapid zoom-out within +4 octaves exposed white/blank void at ({qx},{qy}): {px:?}");
     }
     assert!(gpu.stats.fallback_tiles > 0);
 
-    // 4. Drive `mid_view` to settled convergence cleanly.
+    // 4. Drive `mid_view` to settled convergence cleanly and verify crisp red pixels after refinement.
     for _ in 0..80 {
         gpu.present_interactive(&mut mgr, &mid_view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
         if !gpu.stats.is_refining {
@@ -829,6 +836,11 @@ fn rapid_zoom_out_uses_coarse_overview_backdrop_instead_of_white_void() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(!gpu.stats.is_refining);
+    let settled_mid = readback(&gpu);
+    for (qx, qy) in [(32, 32), (128, 128), (224, 224)] {
+        let px = settled_mid[qy * 256 + qx];
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "settled mid_view must render crisp red at ({qx},{qy}): {px:?}");
+    }
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
 
@@ -1336,6 +1348,7 @@ fn ew04_non_erase_provisional_dyn_preferred_over_strictly_older_stat() {
         .present_cold_or_stale_layer_tile(
             &mut mgr,
             &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 10, hidden_layers_mask: 0 },
+            false,
             &mut uploads,
             &mut used,
             &mut budget,
@@ -1345,13 +1358,16 @@ fn ew04_non_erase_provisional_dyn_preferred_over_strictly_older_stat() {
     assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 10, "non-erase provisional dyn must beat strictly older stat");
     assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 1);
 
-    // Flip `erase_provisional = true`: must fall back to older stat instead of the cold-erase provisional slot.
+    // Flip `erase_provisional = true` with a continuously-held static slot (`last_frame = 19` on `frame = 20`):
+    // must fall back to older stat instead of the cold-erase provisional slot.
+    let _ = gpu.atlas.get_slot(skey, 19);
     gpu.atlas.set_erase_provisional(dyn_slot, true);
     gpu.layer_quads[0].clear();
     let _ = gpu
         .present_cold_or_stale_layer_tile(
             &mut mgr,
             &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 20, hidden_layers_mask: 0 },
+            false,
             &mut uploads,
             &mut used,
             &mut budget,
@@ -1488,20 +1504,21 @@ fn trl02_stale_parent_draws_as_backdrop_with_partial_fresher_children_overlaid()
     let fb = gpu
         .present_cold_or_stale_layer_tile(
             &mut mgr,
-            &LayerFallbackCtx { layer_id: 0, target: parent, view: &view, scope_gen: sg, frame: 15, hidden_layers_mask: 0 },
+            &LayerFallbackCtx { layer_id: 0, target: parent, view: &view, scope_gen: sg, frame: 2, hidden_layers_mask: 0 },
+            false,
             &mut uploads,
             &mut used,
             &mut budget,
         )
         .unwrap();
     assert!(fb.drew_any);
-    assert!(fb.fully_covered);
+    assert!(!fb.fully_covered, "EW24-02: stale parent hold must NOT report fully_covered=true");
     assert!(fb.had_overlap, "overlapping Layer-A backdrop + Layer-B children must flag had_overlap so layer_scratch overwrites cleanly");
     // 1 parent backdrop quad + 3 fresh child quads = 4 quads = 16 vertices.
     assert_eq!(gpu.layer_quads[0].vertex_count(), 16, "must draw stale parent backdrop plus all 3 fresh child overlays");
-    assert_eq!(gpu.atlas.peek_slot(pkey).unwrap().1.last_frame, 15, "stale parent backdrop must be touched");
+    assert_eq!(gpu.atlas.peek_slot(pkey).unwrap().1.last_frame, 2, "stale parent backdrop must be touched");
     for &(sk, _) in &child_slots {
-        assert_eq!(gpu.atlas.peek_slot(sk).unwrap().1.last_frame, 15, "fresh child {sk:?} must be overlaid on top");
+        assert_eq!(gpu.atlas.peek_slot(sk).unwrap().1.last_frame, 2, "fresh child {sk:?} must be overlaid on top");
     }
     // Verify draw order in vertex buffer via paged atlas U0 coordinate: quad 0 matches parent_slot, quads 1..4 match child_slots.
     let layout = gpu.atlas.layout();
@@ -1578,6 +1595,7 @@ fn trl04_provisional_dyn_at_equal_stale_seq_stays_preferred_and_clears_on_undo()
         .present_cold_or_stale_layer_tile(
             &mut mgr,
             &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 10, hidden_layers_mask: 0 },
+            false,
             &mut uploads,
             &mut used,
             &mut budget,
@@ -1594,18 +1612,24 @@ fn trl04_provisional_dyn_at_equal_stale_seq_stays_preferred_and_clears_on_undo()
     // Clearing provisional dynamic slots (as triggered on is_live_undo_or_hide) evicts dyn so undo never resurrects it.
     gpu.clear_provisional_dynamic_slots();
     assert!(gpu.atlas.peek_slot(dkey).is_none(), "clear_provisional_dynamic_slots must evict provisional dyn slot");
+    let _ = gpu.atlas.get_slot(skey, 19);
     gpu.layer_quads[0].clear();
     let fb2 = gpu
         .present_cold_or_stale_layer_tile(
             &mut mgr,
             &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 20, hidden_layers_mask: 0 },
+            false,
             &mut uploads,
             &mut used,
             &mut budget,
         )
         .unwrap();
     assert!(fb2.drew_any);
-    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 20, "after undo clear, stale stat must draw instead of evicted provisional dyn");
+    assert_eq!(
+        gpu.atlas.peek_slot(skey).unwrap().1.last_frame,
+        20,
+        "after undo clear, continuously held stale stat must draw instead of evicted provisional dyn"
+    );
 }
 
 #[test]
@@ -3490,6 +3514,7 @@ fn ew23_01_evicts_undead_non_provisional_dynamic_slots_on_mark_empty_undo_and_em
         .present_cold_or_stale_layer_tile(
             &mut mgr,
             &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 3, hidden_layers_mask: 0 },
+            false,
             &mut uploads,
             &mut used,
             &mut budget,
@@ -3632,9 +3657,9 @@ fn ew23_04_allows_non_erase_provisional_dynamic_fallback_within_1_to_3_octaves()
     mgr.update_scene(Arc::new(idx), &delta2);
     let seq2 = mgr.layer_edit_seq(0);
 
-    let target = TileKey::new(91, 0, 0).unwrap();
-    let draw_lod_tile = TileKey::new(92, 0, 0).unwrap(); // 1 octave coarser (within 1..=3)
-    let overview_tile = TileKey::new(97, 0, 0).unwrap(); // 6 octaves coarser
+    let target = TileKey::new(93, 0, 0).unwrap();
+    let draw_lod_tile = TileKey::new(94, 0, 0).unwrap(); // 1 octave coarser (within 1..=3)
+    let overview_tile = TileKey::new(97, 0, 0).unwrap(); // 4 octaves coarser (within <= 4 EW24-01 cap)
     let dkey_draw = LayerTileSlotKey { layer_id: 0, tile: draw_lod_tile, dynamic: true };
     let skey_overview = LayerTileSlotKey { layer_id: 0, tile: overview_tile, dynamic: false };
 
@@ -3822,13 +3847,14 @@ fn skip04_coarse_lod97_backdrop_triggers_cold_coarse_while_delta_le_2_covers() {
 
     let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
     let target92 = TileKey::new(92, 0, 0).unwrap();
+    let target93 = TileKey::new(93, 0, 0).unwrap();
     let target95 = TileKey::new(95, 0, 0).unwrap();
     let lod97 = TileKey::new(97, 0, 0).unwrap();
     let lod95 = TileKey::new(95, 0, 0).unwrap();
     let lod94 = TileKey::new(94, 0, 0).unwrap();
 
-    // 1. Only valid LOD 97 (delta = 5 above LOD 92): draws immediately (no whiteout) but
-    //    MUST report `fully_covered = false` so ColdCoarse (LOD 94) is scheduled!
+    // 1a. Only valid LOD 97 (delta = 5 > 4 above LOD 92): EW24-01 rejects delta > 4 so it does NOT draw
+    //     a stair-stepped/blocky backdrop AND reports `fully_covered = false` so ColdCoarse (LOD 94) is scheduled!
     let _ = gpu.atlas.allocate(
         SlotAllocRequest {
             key: LayerTileSlotKey { layer_id: 0, tile: lod97, dynamic: false },
@@ -3854,8 +3880,23 @@ fn skip04_coarse_lod97_backdrop_triggers_cold_coarse_while_delta_le_2_covers() {
             &mut child_budget,
         )
         .unwrap();
-    assert!(fb97.drew_any, "LOD 97 overview backdrop must still draw to prevent whiteout");
+    assert!(!fb97.drew_any, "EW24-01: delta=5 LOD 97 backdrop above LOD 92 must be rejected");
     assert!(!fb97.fully_covered, "SKIP-04: LOD 97 (delta=5 > 2) must NOT suppress ColdCoarse");
+
+    // 1b. For target LOD 93, valid LOD 97 has delta = 4 <= 4: draws immediately but MUST report
+    //     `fully_covered = false` so ColdCoarse (LOD 95) is still scheduled!
+    gpu.layer_quads[0].clear();
+    let fb93_from_97 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target93, view: &view, scope_gen: sg, frame: 5, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb93_from_97.drew_any, "LOD 97 at delta=4 above LOD 93 must draw cleanly");
+    assert!(!fb93_from_97.fully_covered, "SKIP-04: delta=4 > 2 must NOT suppress ColdCoarse");
 
     // 2. For target LOD 95, valid LOD 97 has delta = 2 <= 2 -> MUST report `fully_covered = true`!
     gpu.layer_quads[0].clear();
@@ -4050,5 +4091,249 @@ fn skip02_eight_layer_10x_working_set_converges_cleanly_and_fairly_without_livel
     }
     assert!(gpu.stats.visible_tiles * 8 <= 880, "effective_max_visible_tiles must keep 8-layer working set within usable static slots");
     assert!(gpu.stats.gpu_pages <= 16);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew24_01_layer_a_fallback_caps_lod_delta_and_rejects_lod97_and_plus5_over_deep_tile() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9921)).unwrap();
+    let author = OwnerId::new(&hex(9922)).unwrap();
+    let device = DeviceId::new(&hex(9923)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW24-01-CapDelta".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9924, vec![[0.0, 0.0], [500.0, 500.0]], 40.0, [0.9, 0.1, 0.2, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9925, Edit::AddStroke { stroke });
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew24-01.invalid", author.as_str(), device.as_str(), cid, None), idx);
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+    let cur_seq = mgr.layer_edit_seq(0);
+
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let target47 = TileKey::new(47, 0, 0).unwrap();
+    let target77 = TileKey::new(77, 0, 0).unwrap();
+    let lod97 = TileKey::new(97, 0, 0).unwrap();
+    let lod82 = TileKey::new(82, 0, 0).unwrap(); // delta = +5 over target77
+    let lod81 = TileKey::new(81, 0, 0).unwrap(); // delta = +4 over target77
+    let lod79 = TileKey::new(79, 0, 0).unwrap(); // delta = +2 over target77
+
+    // Seed resident pinned LOD 97 (delta +50 over LOD 47, +20 over LOD 77) and LOD 82 (delta +5 over LOD 77).
+    for anc in [lod97, lod82] {
+        let _ = gpu.atlas.allocate(
+            SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: 0, tile: anc, dynamic: false },
+                kind: LayerSlotKind::CoarseFallback,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: cur_seq,
+                scope_gen: sg,
+                frame: 1,
+                hidden_layers_mask: 0,
+            },
+            true,
+        );
+    }
+
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 64usize;
+
+    // 1. Cold deep LOD 47 tile MUST reject LOD 97 (delta = +50) and LOD 82 (delta = +35), leaving
+    //    `drew_any == false` and `fully_covered == false` so it enters `missing_no_fallback` for ColdCoarse.
+    gpu.layer_quads[0].clear();
+    let fb47 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target47, view: &view, scope_gen: sg, frame: 5, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(!fb47.drew_any, "deep LOD 47 tile must NEVER draw pinned LOD 97 / +35 ancestor backdrop");
+    assert!(!fb47.fully_covered, "uncovered deep LOD 47 tile must enter missing_no_fallback for ColdCoarse");
+    assert_eq!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: lod97, dynamic: false }).unwrap().1.last_frame, 1);
+
+    // 2. Cold LOD 77 tile MUST reject BOTH LOD 97 (+20) and LOD 82 (+5 stair-stepping).
+    gpu.layer_quads[0].clear();
+    let fb77_plus5 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target77, view: &view, scope_gen: sg, frame: 6, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(!fb77_plus5.drew_any, "LOD 77 tile must reject +5-octave LOD 82 backdrop");
+    assert!(!fb77_plus5.fully_covered, "uncovered LOD 77 tile must enter missing_no_fallback for ColdCoarse");
+    assert_eq!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: lod82, dynamic: false }).unwrap().1.last_frame, 1);
+
+    // 3. Valid LOD 81 (delta = +4 <= 4) draws cleanly while still leaving `fully_covered == false` (> +2).
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: lod81, dynamic: false },
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: cur_seq,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    gpu.layer_quads[0].clear();
+    let fb77_plus4 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target77, view: &view, scope_gen: sg, frame: 7, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb77_plus4.drew_any, "delta=+4 ancestor LOD 81 must draw cleanly");
+    assert!(!fb77_plus4.fully_covered, "delta=+4 still schedules ColdCoarse (delta > 2)");
+    assert_eq!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: lod81, dynamic: false }).unwrap().1.last_frame, 7);
+
+    // 4. Valid LOD 79 (delta = +2 <= 2) draws cleanly and satisfies `fully_covered == true`.
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: lod79, dynamic: false },
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: cur_seq,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    gpu.layer_quads[0].clear();
+    let fb77_plus2 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target77, view: &view, scope_gen: sg, frame: 8, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb77_plus2.drew_any);
+    assert!(fb77_plus2.fully_covered, "delta=+2 ancestor LOD 79 must satisfy fully_covered");
+    assert_eq!(gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: lod79, dynamic: false }).unwrap().1.last_frame, 8);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ew24_02_ancient_stale_static_slot_is_not_resurrected_and_never_marks_fully_covered() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9931)).unwrap();
+    let author = OwnerId::new(&hex(9932)).unwrap();
+    let device = DeviceId::new(&hex(9933)).unwrap();
+    let mut world = WorldState::new(cid, author, "EW24-02-StaleCutout".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9934, vec![[10.0, 10.0], [180.0, 180.0]], 28.0, [0.1, 0.2, 0.9, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9935, Edit::AddStroke { stroke });
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ew24-02.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(&idx));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let tile = TileKey::new(90, 0, 0).unwrap();
+    let skey = LayerTileSlotKey { layer_id: 0, tile, dynamic: false };
+
+    let seq_old = mgr.layer_edit_seq(0);
+    mgr.update_scene(Arc::clone(&idx), &SceneDirtyDelta::from_rect(0, tile.logical_rect()));
+    let seq_new = mgr.layer_edit_seq(0);
+    assert!(seq_new > seq_old);
+
+    // (a) Ancient pre-edit static slot (`last_frame = 1`, now `frame = 20`, so `last_frame + 1 < frame`)
+    //     on live browsing (`retain_stale_for_review = false`) MUST be evicted rather than resurrected,
+    //     fall through to try_draw_layer_fallback, and report `fully_covered == false` for urgent ColdCoarse!
+    let _ = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq_old,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 64usize;
+    gpu.layer_quads[0].clear();
+    let fb_ancient = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 20, hidden_layers_mask: 0 },
+            false,
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(gpu.atlas.peek_slot(skey).is_none(), "ancient stale static slot from earlier zoom pass MUST be evicted");
+    assert!(!fb_ancient.drew_any, "evicted ancient stale static slot without valid fallback must not draw pre-edit cutout");
+    assert!(!fb_ancient.fully_covered, "evicted ancient stale tile must enter missing_no_fallback for urgent ColdCoarse");
+
+    // (b) Continuously-held stationary static slot (`last_frame = 29`, now `frame = 30`, so `last_frame + 1 >= frame`):
+    //     MUST hold without white flicker (`drew_any == true`, slot retained) AND report `fully_covered == false`!
+    let _ = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq_old,
+            scope_gen: sg,
+            frame: 29,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.layer_quads[0].clear();
+    let fb_stationary = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 30, hidden_layers_mask: 0 },
+            false,
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_stationary.drew_any, "continuously held stationary static slot must draw without white flicker");
+    assert!(!fb_stationary.fully_covered, "stale stationary static hold must NEVER hardcode fully_covered=true");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 30, "continuously held static slot must stay resident and advance last_frame");
+
+    // (c) During Review mode (`retain_stale_for_review == true`), stale slot is retained even if `last_frame + 1 < frame`,
+    //     and still reports `fully_covered == false`.
+    gpu.layer_quads[0].clear();
+    let fb_review = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 50, hidden_layers_mask: 0 },
+            true,
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_review.drew_any, "review mode must retain stale static slot");
+    assert!(!fb_review.fully_covered, "stale review hold must report fully_covered=false");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 50);
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

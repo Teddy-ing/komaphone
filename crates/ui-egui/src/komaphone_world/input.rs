@@ -594,6 +594,59 @@ fn line_stroke_brush(draft: &LineDraft, preview: bool) -> Result<Option<Box<scen
     Ok(Some(Box::new(converted)))
 }
 
+/// Suppress strictly client-side no-op `(preserve_alpha || erase)` commits BEFORE op submission
+/// (`EW24-07`) ONLY when the prepared index matches `active.display` (`canvas`, `revision`,
+/// `layers_revision`), no remote peer preview or `retained_visual_drafts` entry targets `(canvas, layer)`,
+/// and either `layer_object_count(layer) == 0` or no visible object on `layer` intersects `edit_rect`.
+fn should_suppress_noop_alpha_or_erase_commit(
+    app: &PhotocraftApp,
+    canvas: scene::CanvasId,
+    layer: u8,
+    preserve_alpha: bool,
+    erase: bool,
+    edit_rect: impl FnOnce() -> Option<scene::spatial::WorldRect>,
+) -> bool {
+    if !preserve_alpha && !erase {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, canvas, layer, edit_rect);
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(active) = app.session.worlds.active.as_ref().filter(|a| a.info.canvas == canvas) else {
+            return false;
+        };
+        let Some(index) = app.world_render.current_index_for(&active.display) else {
+            return false;
+        };
+        let own_device = app.session.worlds.account.as_ref().map(|a| a.device);
+        let has_peer_preview_on_layer = app.session.worlds.peers.iter().any(|peer| {
+            peer.camera.canvas == canvas
+                && own_device.is_none_or(|d| d != peer.device)
+                && !peer.preview.is_empty()
+                && peer.stroke.as_ref().is_some_and(|s| s.layer == layer)
+        }) || app.session.worlds.retained_peer_previews.iter().any(|((c, dev, _), retained)| {
+            *c == canvas && own_device.is_none_or(|d| d != *dev) && retained.stroke.visible && retained.stroke.stroke.layer == layer
+        });
+        if has_peer_preview_on_layer {
+            return false;
+        }
+        if app.ui.world.retained_visual_drafts.iter().any(|entry| entry.draft.stroke.viewport.camera.canvas == canvas && entry.draft.layer == layer) {
+            return false;
+        }
+        if index.layer_object_count(layer) == 0 {
+            return true;
+        }
+        let Some(rect) = edit_rect() else {
+            return false;
+        };
+        !index.layer_rect_has_any_object(layer, rect)
+    }
+}
+
 fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point: f32) {
     let same_scope =
         app.session.worlds.account.as_ref() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
@@ -690,6 +743,10 @@ fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point
             return;
         }
     };
+    if should_suppress_noop_alpha_or_erase_commit(app, draft.canvas, draft.layer, patch.preserve_alpha, false, || scene::spatial::patch_world_rect(&patch).ok())
+    {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     for (hash, bytes) in &blobs {
         app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
@@ -768,7 +825,7 @@ fn begin_shape_draft(
     })
 }
 
-fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_point: f32) {
+pub(super) fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_point: f32) {
     let same_scope =
         app.session.worlds.account.as_ref() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
     if !same_scope || super::reviewing(app) || draft.effective_rect_screen().is_none() {
@@ -803,6 +860,10 @@ fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_poi
             return;
         }
     };
+    if should_suppress_noop_alpha_or_erase_commit(app, draft.canvas, draft.layer, patch.preserve_alpha, false, || scene::spatial::patch_world_rect(&patch).ok())
+    {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     for (hash, bytes) in &blobs {
         app.world_render.register_patch_asset_png(*hash, patch.pixel_w, patch.pixel_h, scene::shared::PatchAssetRole::Gray8, bytes);
@@ -1325,6 +1386,29 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
     {
         app.ui.world.message = Some("Return to the original account and canvas to save this unfinished stroke.".into());
         app.ui.world.draft = Some(draft);
+        return;
+    }
+    let canvas = draft.stroke.viewport.camera.canvas;
+    if should_suppress_noop_alpha_or_erase_commit(app, canvas, draft.layer, draft.preserve_alpha, draft.stroke.erase, || {
+        let probe_stroke = scene::Stroke {
+            id: draft.id,
+            canvas,
+            owner: draft.account.profile,
+            revision: 0,
+            layer: draft.layer,
+            anchor: draft.stroke.anchor,
+            points: draft.stroke.points.clone(),
+            width: draft.stroke.width,
+            color: draft.stroke.color,
+            erase: draft.stroke.erase,
+            brush: draft.brush.clone(),
+            samples: None,
+            preserve_alpha: draft.preserve_alpha,
+        };
+        scene::spatial::stroke_world_rect(&probe_stroke).ok()
+    }) {
+        // Drop suppressed no-op draft cleanly without re-inserting `submitted = false` into
+        // `app.ui.world.draft` (preventing stranded-draft lockout) and remain silent (`EW24-07`).
         return;
     }
     let stroke = &draft.stroke;

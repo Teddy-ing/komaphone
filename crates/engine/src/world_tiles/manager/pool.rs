@@ -80,6 +80,9 @@ type ActiveJobKey = (LayerTileKey, u64, u8, u64);
 
 struct SharedState {
     pending: Vec<TileJob>,
+    /// O(log N) indices mapping each queued `LayerTileKey` to its exact slot in `pending` (`EW24-05`).
+    pending_static_idx: BTreeMap<LayerTileKey, usize>,
+    pending_dynamic_idx: BTreeMap<LayerTileKey, usize>,
     completed: VecDeque<CompletedLayerTile>,
     active_tiles: BTreeSet<LayerTileKey>,
     active_dynamic_tiles: BTreeSet<LayerTileKey>,
@@ -102,6 +105,71 @@ struct SharedState {
     closed: bool,
 }
 
+fn pending_push(guard: &mut SharedState, job: TileJob) {
+    let idx = guard.pending.len();
+    match job.kind {
+        JobKind::StaticLayer => {
+            guard.pending_static_idx.insert(job.key, idx);
+        }
+        JobKind::DynamicLayer { .. } => {
+            guard.pending_dynamic_idx.insert(job.key, idx);
+        }
+    }
+    guard.pending.push(job);
+}
+
+fn pending_swap_remove(guard: &mut SharedState, idx: usize) -> Option<TileJob> {
+    if idx >= guard.pending.len() {
+        return None;
+    }
+    let removed = guard.pending.swap_remove(idx);
+    match removed.kind {
+        JobKind::StaticLayer => {
+            guard.pending_static_idx.remove(&removed.key);
+        }
+        JobKind::DynamicLayer { .. } => {
+            guard.pending_dynamic_idx.remove(&removed.key);
+        }
+    }
+    if let Some(swapped) = guard.pending.get(idx) {
+        match swapped.kind {
+            JobKind::StaticLayer => {
+                guard.pending_static_idx.insert(swapped.key, idx);
+            }
+            JobKind::DynamicLayer { .. } => {
+                guard.pending_dynamic_idx.insert(swapped.key, idx);
+            }
+        }
+    }
+    Some(removed)
+}
+
+fn rebuild_pending_indices(guard: &mut SharedState) {
+    guard.pending_static_idx.clear();
+    guard.pending_dynamic_idx.clear();
+    for (idx, job) in guard.pending.iter().enumerate() {
+        match job.kind {
+            JobKind::StaticLayer => {
+                guard.pending_static_idx.insert(job.key, idx);
+            }
+            JobKind::DynamicLayer { .. } => {
+                guard.pending_dynamic_idx.insert(job.key, idx);
+            }
+        }
+    }
+}
+
+#[inline]
+fn sync_exhausted_flag(guard: &SharedState, flag: &AtomicBool) {
+    let any = guard.compose_failures.values().any(|f| f.exhausted);
+    flag.store(any, Ordering::Release);
+}
+
+#[inline]
+fn sync_retry_timers_flag(guard: &SharedState, flag: &AtomicBool) {
+    flag.store(!guard.retry_ready_at.is_empty(), Ordering::Release);
+}
+
 fn job_key(j: &TileJob) -> ActiveJobKey {
     let (kind_tag, sig_key) = match &j.kind {
         JobKind::StaticLayer => (KIND_STATIC_LAYER, 0),
@@ -119,7 +187,11 @@ impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.inflight_cancels.remove(&self.key);
-        let still_pending = guard.pending.iter().any(|j| job_key(j) == self.key);
+        let idx_opt = match self.key.2 {
+            KIND_STATIC_LAYER => guard.pending_static_idx.get(&self.key.0).copied(),
+            _ => guard.pending_dynamic_idx.get(&self.key.0).copied(),
+        };
+        let still_pending = idx_opt.and_then(|i| guard.pending.get(i)).is_some_and(|j| job_key(j) == self.key);
         if !still_pending {
             guard.active_jobs.remove(&self.key);
         }
@@ -137,6 +209,8 @@ struct WorkerCtx {
     prune_state: Arc<Mutex<DiskPruneState>>,
     compose_errors: Arc<AtomicU64>,
     static_baked_by_layer: Arc<[AtomicU64; LAYER_COUNT]>,
+    has_exhausted_failures: Arc<AtomicBool>,
+    has_retry_timers: Arc<AtomicBool>,
     last_error_warn: Arc<Mutex<Option<std::time::Instant>>>,
     wakeup: photocraft_room_client::WakeupNotifier,
 }
@@ -160,6 +234,8 @@ pub(super) struct WorkerPool {
     disk_dir: Option<PathBuf>,
     disk_max_bytes: u64,
     prune_state: Arc<Mutex<DiskPruneState>>,
+    has_exhausted_failures: Arc<AtomicBool>,
+    has_retry_timers: Arc<AtomicBool>,
     handles: Vec<std::thread::JoinHandle<()>>,
     wakeup: photocraft_room_client::WakeupNotifier,
 }
@@ -182,9 +258,13 @@ impl WorkerPool {
             prune_runs: init_prune_runs,
         }));
         let last_error_warn = Arc::new(Mutex::new(None));
+        let has_exhausted_failures = Arc::new(AtomicBool::new(false));
+        let has_retry_timers = Arc::new(AtomicBool::new(false));
         let state = Arc::new((
             Mutex::new(SharedState {
                 pending: Vec::new(),
+                pending_static_idx: BTreeMap::new(),
+                pending_dynamic_idx: BTreeMap::new(),
                 completed: VecDeque::new(),
                 active_tiles: BTreeSet::new(),
                 active_dynamic_tiles: BTreeSet::new(),
@@ -222,6 +302,8 @@ impl WorkerPool {
                 prune_state: Arc::clone(&prune_state),
                 compose_errors: Arc::clone(&compose_errors),
                 static_baked_by_layer: Arc::clone(&static_baked_by_layer),
+                has_exhausted_failures: Arc::clone(&has_exhausted_failures),
+                has_retry_timers: Arc::clone(&has_retry_timers),
                 last_error_warn: Arc::clone(&last_error_warn),
                 wakeup: wakeup.clone(),
             };
@@ -229,7 +311,7 @@ impl WorkerPool {
                 handles.push(handle);
             }
         }
-        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, handles, wakeup }
+        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, has_exhausted_failures, has_retry_timers, handles, wakeup }
     }
 
     pub(super) fn set_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
@@ -267,6 +349,8 @@ impl WorkerPool {
                 true
             }
         });
+        rebuild_pending_indices(&mut guard);
+        sync_retry_timers_flag(&guard, &self.has_retry_timers);
     }
 
     pub(super) fn set_active_tiles(&self, active: BTreeSet<LayerTileKey>, gpu_satisfied: &BTreeSet<LayerTileKey>) {
@@ -290,6 +374,8 @@ impl WorkerPool {
                 cancel.store(true, Ordering::Relaxed);
             }
         }
+        rebuild_pending_indices(&mut guard);
+        sync_retry_timers_flag(&guard, &self.has_retry_timers);
     }
 
     #[cfg(test)]
@@ -315,6 +401,7 @@ impl WorkerPool {
                 keep
             }
         });
+        rebuild_pending_indices(&mut guard);
     }
 
     pub(super) fn cancel_all(&self) {
@@ -322,6 +409,8 @@ impl WorkerPool {
         for job in guard.pending.drain(..) {
             job.cancel.store(true, Ordering::Relaxed);
         }
+        guard.pending_static_idx.clear();
+        guard.pending_dynamic_idx.clear();
         for cancel in guard.inflight_cancels.values() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -339,6 +428,8 @@ impl WorkerPool {
         for dl in &mut guard.layer_dirty_logs {
             dl.reset();
         }
+        self.has_exhausted_failures.store(false, Ordering::Release);
+        self.has_retry_timers.store(false, Ordering::Release);
     }
 
     pub(super) fn sync_all_dirty_logs(&self, logs: &[DirtyLog; LAYER_COUNT]) {
@@ -406,6 +497,9 @@ impl WorkerPool {
                 cancel.store(true, Ordering::Relaxed);
             }
         }
+        rebuild_pending_indices(&mut guard);
+        sync_exhausted_flag(&guard, &self.has_exhausted_failures);
+        sync_retry_timers_flag(&guard, &self.has_retry_timers);
     }
 
     pub(super) fn set_cpu_validated_seq(&self, key: LayerTileKey, seq: u64) {
@@ -445,58 +539,56 @@ impl WorkerPool {
                 }
                 let key = (job.key, job.validated_seq, KIND_STATIC_LAYER, 0);
                 if guard.active_jobs.contains(&key) {
-                    if let Some(existing) =
-                        guard.pending.iter_mut().find(|j| matches!(j.kind, JobKind::StaticLayer) && j.key == job.key && j.validated_seq == job.validated_seq)
+                    if let Some(&idx) = guard.pending_static_idx.get(&job.key)
+                        && let Some(existing) = guard.pending.get_mut(idx)
+                        && existing.validated_seq == job.validated_seq
                     {
                         existing.priority = existing.priority.min(job.priority);
                     }
                     return false;
                 }
-                // Coalesce/replace any queued older `StaticLayer` for the exact same `(tile, layer)`.
+                // Coalesce/replace any queued older `StaticLayer` for the exact same `(tile, layer)` in O(log N).
                 let lkey = job.key;
                 let new_seq = job.validated_seq;
-                let SharedState { pending, active_jobs, latest_static_seq, retry_ready_at, inflight_cancels, layer_dirty_logs, .. } = &mut *guard;
-                let before_len = pending.len();
-                pending.retain(|j| {
-                    if matches!(j.kind, JobKind::StaticLayer) && j.key == lkey && j.validated_seq < new_seq {
-                        j.cancel.store(true, Ordering::Relaxed);
-                        active_jobs.remove(&(j.key, j.validated_seq, KIND_STATIC_LAYER, 0));
-                        retry_ready_at.remove(&(j.key, j.validated_seq));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                *static_queued = static_queued.saturating_sub(before_len.saturating_sub(pending.len()));
+                if let Some(&old_idx) = guard.pending_static_idx.get(&lkey)
+                    && guard.pending.get(old_idx).is_some_and(|j| j.validated_seq < new_seq)
+                    && let Some(old) = pending_swap_remove(guard, old_idx)
+                {
+                    old.cancel.store(true, Ordering::Relaxed);
+                    guard.active_jobs.remove(&(old.key, old.validated_seq, KIND_STATIC_LAYER, 0));
+                    guard.retry_ready_at.remove(&(old.key, old.validated_seq));
+                    *static_queued = static_queued.saturating_sub(1);
+                }
                 if *static_queued >= MAX_QUEUED_JOBS
                     && matches!(job.priority, JobPriority::ColdCoarse(_) | JobPriority::VisibleActiveLayer(_) | JobPriority::VisibleOtherLayer(_))
                 {
-                    for (&(in_key, in_seq, in_kind, _), cancel) in inflight_cancels.iter() {
+                    for (&(in_key, in_seq, in_kind, _), cancel) in guard.inflight_cancels.iter() {
                         if in_kind == KIND_STATIC_LAYER
-                            && layer_dirty_logs.get(usize::from(in_key.layer)).is_some_and(|dl| !dl.is_tile_valid(in_key.tile, in_seq))
+                            && guard.layer_dirty_logs.get(usize::from(in_key.layer)).is_some_and(|dl| !dl.is_tile_valid(in_key.tile, in_seq))
                         {
                             cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    if let Some((evict_idx, _)) = pending
+                    if let Some((evict_idx, _)) = guard
+                        .pending
                         .iter()
                         .enumerate()
                         .filter(|(_, j)| matches!(j.kind, JobKind::StaticLayer) && matches!(j.priority, JobPriority::Prefetch(_) | JobPriority::OverviewPin(_)))
                         .max_by_key(|(_, j)| job_pop_key(j))
+                        && let Some(evicted) = pending_swap_remove(guard, evict_idx)
                     {
-                        let evicted = pending.swap_remove(evict_idx);
                         evicted.cancel.store(true, Ordering::Relaxed);
-                        active_jobs.remove(&(evicted.key, evicted.validated_seq, KIND_STATIC_LAYER, 0));
-                        retry_ready_at.remove(&(evicted.key, evicted.validated_seq));
+                        guard.active_jobs.remove(&(evicted.key, evicted.validated_seq, KIND_STATIC_LAYER, 0));
+                        guard.retry_ready_at.remove(&(evicted.key, evicted.validated_seq));
                         *static_queued = static_queued.saturating_sub(1);
                     }
                 }
                 if *static_queued >= MAX_QUEUED_JOBS {
                     return false;
                 }
-                latest_static_seq.insert(lkey, new_seq);
-                active_jobs.insert(key);
-                pending.push(job);
+                guard.latest_static_seq.insert(lkey, new_seq);
+                guard.active_jobs.insert(key);
+                pending_push(guard, job);
                 *static_queued = static_queued.saturating_add(1);
                 true
             }
@@ -508,23 +600,20 @@ impl WorkerPool {
                 if guard.active_jobs.contains(&key) {
                     return false;
                 }
-                let SharedState { pending, active_jobs, latest_dynamic_gen, .. } = &mut *guard;
-                let before_len = pending.len();
-                pending.retain(|j| match j.kind {
-                    JobKind::DynamicLayer { dynamic_sig: old_sig, .. } if j.key == lkey => {
-                        j.cancel.store(true, Ordering::Relaxed);
-                        active_jobs.remove(&(j.key, j.validated_seq, KIND_DYNAMIC_LAYER, old_sig));
-                        false
-                    }
-                    _ => true,
-                });
-                *dyn_queued = dyn_queued.saturating_sub(before_len.saturating_sub(pending.len()));
+                if let Some(&old_idx) = guard.pending_dynamic_idx.get(&lkey)
+                    && let Some(old) = pending_swap_remove(guard, old_idx)
+                {
+                    old.cancel.store(true, Ordering::Relaxed);
+                    let old_jk = job_key(&old);
+                    guard.active_jobs.remove(&old_jk);
+                    *dyn_queued = dyn_queued.saturating_sub(1);
+                }
                 if *dyn_queued >= MAX_QUEUED_DYNAMIC_JOBS {
                     return false;
                 }
-                latest_dynamic_gen.insert(lkey, rgen);
-                active_jobs.insert(key);
-                pending.push(job);
+                guard.latest_dynamic_gen.insert(lkey, rgen);
+                guard.active_jobs.insert(key);
+                pending_push(guard, job);
                 *dyn_queued = dyn_queued.saturating_add(1);
                 true
             }
@@ -536,9 +625,11 @@ impl WorkerPool {
             return;
         }
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut static_queued = guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer)).count();
-        let mut dyn_queued = guard.pending.len().saturating_sub(static_queued);
-        if Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
+        let mut static_queued = guard.pending_static_idx.len();
+        let mut dyn_queued = guard.pending_dynamic_idx.len();
+        let added = Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued);
+        sync_retry_timers_flag(&guard, &self.has_retry_timers);
+        if added {
             self.state.1.notify_one();
         }
     }
@@ -548,14 +639,15 @@ impl WorkerPool {
             return 0;
         }
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut static_queued = guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer)).count();
-        let mut dyn_queued = guard.pending.len().saturating_sub(static_queued);
+        let mut static_queued = guard.pending_static_idx.len();
+        let mut dyn_queued = guard.pending_dynamic_idx.len();
         let mut added = 0usize;
         for job in jobs {
             if Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
                 added = added.saturating_add(1);
             }
         }
+        sync_retry_timers_flag(&guard, &self.has_retry_timers);
         if added == 1 {
             self.state.1.notify_one();
         } else if added > 1 {
@@ -623,16 +715,31 @@ impl WorkerPool {
     }
 
     pub(super) fn is_tile_compose_exhausted(&self, key: LayerTileKey, validated_seq: u64) -> bool {
+        if !self.has_exhausted_failures.load(Ordering::Acquire) {
+            return false;
+        }
         let guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.compose_failures.get(&key).is_some_and(|f| f.exhausted && f.validated_seq >= validated_seq)
     }
 
     pub(super) fn exhausted_compose_seqs(&self) -> BTreeMap<LayerTileKey, u64> {
+        if !self.has_exhausted_failures.load(Ordering::Acquire) {
+            return BTreeMap::new();
+        }
         let guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.compose_failures.is_empty() {
             return BTreeMap::new();
         }
         guard.compose_failures.iter().filter(|(_, f)| f.exhausted).map(|(&k, f)| (k, f.validated_seq)).collect()
+    }
+
+    pub(super) fn next_retry_backoff_remaining(&self) -> Option<std::time::Duration> {
+        if !self.has_retry_timers.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let earliest = guard.retry_ready_at.values().copied().min()?;
+        Some(earliest.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(16)))
     }
 
     pub(super) fn media_store(&self) -> &Arc<Mutex<DecodedMediaStore>> {
@@ -669,6 +776,8 @@ impl WorkerPool {
         let state = Arc::new((
             Mutex::new(SharedState {
                 pending: Vec::new(),
+                pending_static_idx: BTreeMap::new(),
+                pending_dynamic_idx: BTreeMap::new(),
                 completed: VecDeque::new(),
                 active_tiles: BTreeSet::new(),
                 active_dynamic_tiles: BTreeSet::new(),
@@ -691,7 +800,18 @@ impl WorkerPool {
         ));
         let _ = (scope_gen, view_gen, compose_errors);
         let patches = Arc::new(Mutex::new(DecodedPatchStore::new(1024 * 1024)));
-        Self { state, media, patches, disk_dir, disk_max_bytes, prune_state, wakeup: photocraft_room_client::WakeupNotifier::default(), handles: Vec::new() }
+        Self {
+            state,
+            media,
+            patches,
+            disk_dir,
+            disk_max_bytes,
+            prune_state,
+            has_exhausted_failures: Arc::new(AtomicBool::new(false)),
+            has_retry_timers: Arc::new(AtomicBool::new(false)),
+            wakeup: photocraft_room_client::WakeupNotifier::default(),
+            handles: Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -752,6 +872,8 @@ impl Drop for WorkerPool {
             for job in guard.pending.drain(..) {
                 job.cancel.store(true, Ordering::Relaxed);
             }
+            guard.pending_static_idx.clear();
+            guard.pending_dynamic_idx.clear();
             for cancel in guard.inflight_cancels.values() {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -854,10 +976,13 @@ fn worker_loop(ctx: WorkerCtx) {
                 let (g, _) = ctx.state.1.wait_timeout(guard, wait_dur).unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = g;
             };
-            let job = guard.pending.swap_remove(idx);
+            let Some(job) = pending_swap_remove(&mut guard, idx) else {
+                continue;
+            };
             let key = job_key(&job);
             if matches!(job.kind, JobKind::StaticLayer) {
                 guard.retry_ready_at.remove(&(job.key, job.validated_seq));
+                sync_retry_timers_flag(&guard, &ctx.has_retry_timers);
             }
             guard.inflight_cancels.insert(key, Arc::clone(&job.cancel));
             (job, key)
@@ -876,6 +1001,72 @@ fn worker_loop(ctx: WorkerCtx) {
     }
 }
 
+fn handle_static_layer_compose_error(ctx: &WorkerCtx, job: &TileJob, e: &crate::EngineError) {
+    record_compose_error(&ctx.compose_errors, &ctx.last_error_warn, "static", job.key, job.validated_seq, e);
+    let mut published_failure = false;
+    {
+        let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen || is_static_job_stale(&guard, job.key, job.validated_seq) {
+            return;
+        }
+        let err_str = e.to_string();
+        let prev_retries = match guard.compose_failures.get(&job.key) {
+            Some(rec) if rec.validated_seq >= job.validated_seq => rec.retries_used,
+            _ => 0,
+        };
+        let next_retry = prev_retries.saturating_add(1);
+        if next_retry <= MAX_STATIC_COMPOSE_RETRIES {
+            let backoff = std::time::Duration::from_millis(10u64 << u32::from(next_retry - 1));
+            let ready_at = std::time::Instant::now() + backoff;
+            let prev =
+                guard.compose_failures.insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: next_retry, exhausted: false });
+            if prev.is_some_and(|f| f.exhausted) {
+                sync_exhausted_flag(&guard, &ctx.has_exhausted_failures);
+            }
+            let valid = guard.layer_dirty_logs.get(usize::from(job.key.layer)).is_some_and(|dl| dl.is_tile_valid(job.key.tile, job.validated_seq));
+            let superseded = guard.latest_static_seq.get(&job.key).is_some_and(|&s| s > job.validated_seq) || !valid;
+            let static_queued = guard.pending_static_idx.len();
+            if !superseded && static_queued < MAX_QUEUED_JOBS && !guard.pending_static_idx.contains_key(&job.key) {
+                let key = (job.key, job.validated_seq, KIND_STATIC_LAYER, 0);
+                guard.active_jobs.insert(key);
+                guard.retry_ready_at.insert((job.key, job.validated_seq), ready_at);
+                sync_retry_timers_flag(&guard, &ctx.has_retry_timers);
+                pending_push(
+                    &mut guard,
+                    TileJob {
+                        priority: job.priority,
+                        key: job.key,
+                        scope_gen: job.scope_gen,
+                        view_gen: job.view_gen,
+                        validated_seq: job.validated_seq,
+                        scene: Arc::clone(&job.scene),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        kind: JobKind::StaticLayer,
+                    },
+                );
+                ctx.state.1.notify_one();
+            }
+        } else {
+            guard.compose_failures.insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: prev_retries, exhausted: true });
+            ctx.has_exhausted_failures.store(true, Ordering::Release);
+            if guard.persistent_compose_errors.len() >= MAX_PERSISTENT_ERRORS
+                && let Some(first_key) = guard.persistent_compose_errors.keys().next().copied()
+            {
+                guard.persistent_compose_errors.remove(&first_key);
+            }
+            guard.persistent_compose_errors.insert(job.key, (job.validated_seq, err_str.clone()));
+            if guard.failed_tiles.len() >= MAX_PERSISTENT_ERRORS {
+                guard.failed_tiles.pop_front();
+            }
+            guard.failed_tiles.push_back((job.key, job.validated_seq, err_str));
+            published_failure = true;
+        }
+    }
+    if published_failure {
+        ctx.wakeup.wake();
+    }
+}
+
 fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
     if job.cancel.load(Ordering::Relaxed) {
         return;
@@ -885,7 +1076,7 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
         if is_static_job_stale(&guard, job.key, job.validated_seq) {
             return;
         }
-        if guard.pending.iter().any(|p| matches!(p.kind, JobKind::StaticLayer) && p.key == job.key && p.validated_seq > job.validated_seq) {
+        if guard.pending_static_idx.get(&job.key).and_then(|&i| guard.pending.get(i)).is_some_and(|p| p.validated_seq > job.validated_seq) {
             return;
         }
         if ctx.view_gen.load(Ordering::Acquire) != job.view_gen && !guard.active_tiles.contains(&job.key) {
@@ -915,7 +1106,9 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
             let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.closed && !job.cancel.load(Ordering::Relaxed) && !is_static_job_stale(&guard, job.key, job.validated_seq) {
                 let near_current = is_static_job_near_current(&guard, job.key, job.validated_seq);
-                guard.compose_failures.remove(&job.key);
+                if guard.compose_failures.remove(&job.key).is_some_and(|f| f.exhausted) {
+                    sync_exhausted_flag(&guard, &ctx.has_exhausted_failures);
+                }
                 guard.persistent_compose_errors.remove(&job.key);
                 guard.completed.push_back(CompletedLayerTile {
                     key: job.key,
@@ -952,7 +1145,9 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
             let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.closed && !job.cancel.load(Ordering::Relaxed) && !is_static_job_stale(&guard, job.key, job.validated_seq) {
                 let near_current = is_static_job_near_current(&guard, job.key, job.validated_seq);
-                guard.compose_failures.remove(&job.key);
+                if guard.compose_failures.remove(&job.key).is_some_and(|f| f.exhausted) {
+                    sync_exhausted_flag(&guard, &ctx.has_exhausted_failures);
+                }
                 guard.persistent_compose_errors.remove(&job.key);
                 guard.completed.push_back(CompletedLayerTile {
                     key: job.key,
@@ -1003,64 +1198,7 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
     let composed = match compose_res {
         Ok(c) => c,
         Err(e) => {
-            record_compose_error(&ctx.compose_errors, &ctx.last_error_warn, "static", job.key, job.validated_seq, &e);
-            let mut published_failure = false;
-            {
-                let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.closed || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen || is_static_job_stale(&guard, job.key, job.validated_seq) {
-                    return;
-                }
-                let err_str = e.to_string();
-                let prev_retries = match guard.compose_failures.get(&job.key) {
-                    Some(rec) if rec.validated_seq >= job.validated_seq => rec.retries_used,
-                    _ => 0,
-                };
-                let next_retry = prev_retries.saturating_add(1);
-                if next_retry <= MAX_STATIC_COMPOSE_RETRIES {
-                    let backoff = std::time::Duration::from_millis(10u64 << u32::from(next_retry - 1));
-                    let ready_at = std::time::Instant::now() + backoff;
-                    guard
-                        .compose_failures
-                        .insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: next_retry, exhausted: false });
-                    let valid = guard.layer_dirty_logs.get(usize::from(job.key.layer)).is_some_and(|dl| dl.is_tile_valid(job.key.tile, job.validated_seq));
-                    let superseded = guard.latest_static_seq.get(&job.key).is_some_and(|&s| s > job.validated_seq) || !valid;
-                    let static_queued = guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer)).count();
-                    if !superseded && static_queued < MAX_QUEUED_JOBS {
-                        let key = (job.key, job.validated_seq, KIND_STATIC_LAYER, 0);
-                        guard.active_jobs.insert(key);
-                        guard.retry_ready_at.insert((job.key, job.validated_seq), ready_at);
-                        guard.pending.push(TileJob {
-                            priority: job.priority,
-                            key: job.key,
-                            scope_gen: job.scope_gen,
-                            view_gen: job.view_gen,
-                            validated_seq: job.validated_seq,
-                            scene: Arc::clone(&job.scene),
-                            cancel: Arc::new(AtomicBool::new(false)),
-                            kind: JobKind::StaticLayer,
-                        });
-                        ctx.state.1.notify_one();
-                    }
-                } else {
-                    guard
-                        .compose_failures
-                        .insert(job.key, ComposeFailureEntry { validated_seq: job.validated_seq, retries_used: prev_retries, exhausted: true });
-                    if guard.persistent_compose_errors.len() >= MAX_PERSISTENT_ERRORS
-                        && let Some(first_key) = guard.persistent_compose_errors.keys().next().copied()
-                    {
-                        guard.persistent_compose_errors.remove(&first_key);
-                    }
-                    guard.persistent_compose_errors.insert(job.key, (job.validated_seq, err_str.clone()));
-                    if guard.failed_tiles.len() >= MAX_PERSISTENT_ERRORS {
-                        guard.failed_tiles.pop_front();
-                    }
-                    guard.failed_tiles.push_back((job.key, job.validated_seq, err_str));
-                    published_failure = true;
-                }
-            }
-            if published_failure {
-                ctx.wakeup.wake();
-            }
+            handle_static_layer_compose_error(ctx, job, &e);
             return;
         }
     };
@@ -1103,7 +1241,9 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob) {
             && !is_static_job_stale(&guard, job.key, job.validated_seq)
         {
             let near_current = is_static_job_near_current(&guard, job.key, job.validated_seq);
-            guard.compose_failures.remove(&job.key);
+            if guard.compose_failures.remove(&job.key).is_some_and(|f| f.exhausted) {
+                sync_exhausted_flag(&guard, &ctx.has_exhausted_failures);
+            }
             guard.persistent_compose_errors.remove(&job.key);
             guard.completed.push_back(CompletedLayerTile {
                 key: job.key,

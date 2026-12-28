@@ -28,6 +28,8 @@ pub const MAX_INTERLEAVED_EXPAND: usize = 256;
 pub const MAX_DIVERGED_EVENT_WALK: u64 = 1024;
 /// Number of tracked extent octaves (`0..=119`).
 const EXTENT_BIT_COUNT: usize = 120;
+/// Number of summary levels (`0..=MAX_SUMMARY_LEVEL`).
+const SUMMARY_LEVEL_COUNT: usize = MAX_SUMMARY_LEVEL as usize + 1;
 
 pub(crate) struct ReconcilePlan {
     remove_objects: Vec<SceneObject>,
@@ -371,6 +373,9 @@ pub struct WorldSceneIndex {
     direct_grid: [BTreeMap<(u8, i128, i128), DirectBucket>; LAYER_COUNT],
     /// Exact union world bounds of all currently visible objects on each layer (`0..LAYER_COUNT`).
     layer_visible_bounds: [Option<WorldRect>; LAYER_COUNT],
+    /// Exact union world bounds of currently visible objects per `(layer, leaf_level)` (`0..=MAX_SUMMARY_LEVEL`)
+    /// so empty tiles outside localized deep-zoom clusters skip `summary_nodes` BFS in O(1) (`EW24-05`).
+    layer_leaf_level_bounds: Box<[[Option<WorldRect>; SUMMARY_LEVEL_COUNT]; LAYER_COUNT]>,
     /// Sparse map of currently visible media items for O(#media) viewport discovery.
     visible_media: BTreeMap<MediaId, WorldRect>,
     /// Sparse map of currently visible raster patches for O(#patches) viewport discovery.
@@ -398,6 +403,7 @@ impl WorldSceneIndex {
             entries: BTreeMap::new(),
             direct_grid: std::array::from_fn(|_| BTreeMap::new()),
             layer_visible_bounds: [None; LAYER_COUNT],
+            layer_leaf_level_bounds: Box::new([[None; SUMMARY_LEVEL_COUNT]; LAYER_COUNT]),
             visible_media: BTreeMap::new(),
             visible_patches: BTreeMap::new(),
             layer_object_counts: [0; LAYER_COUNT],
@@ -920,6 +926,13 @@ impl WorldSceneIndex {
                 None => entry.rect,
             });
         }
+        let lvl = usize::from(entry.leaf_level.min(MAX_SUMMARY_LEVEL));
+        if let Some(lvl_slot) = self.layer_leaf_level_bounds.get_mut(l).and_then(|arr| arr.get_mut(lvl)) {
+            *lvl_slot = Some(match *lvl_slot {
+                Some(existing) => existing.union(&entry.rect),
+                None => entry.rect,
+            });
+        }
         match entry.object {
             SceneObject::Media(id) => {
                 self.visible_media.insert(id, entry.rect);
@@ -999,6 +1012,27 @@ impl WorldSceneIndex {
                 if self.layer_populated_bits.iter().all(|m| (m & (1_u128 << b)) == 0) {
                     self.populated_bits &= !(1_u128 << b);
                 }
+            }
+        }
+        let lvl = usize::from(entry.leaf_level.min(MAX_SUMMARY_LEVEL));
+        let b0 = (lvl.saturating_mul(3)).min(EXTENT_BIT_COUNT.saturating_sub(1));
+        let b1 =
+            if lvl == MAX_SUMMARY_LEVEL as usize { EXTENT_BIT_COUNT.saturating_sub(1) } else { b0.saturating_add(2).min(EXTENT_BIT_COUNT.saturating_sub(1)) };
+        let lvl_has_any = self.layer_bit_counts.get(l).is_some_and(|arr| (b0..=b1).any(|bit| arr.get(bit).copied().unwrap_or(0) > 0));
+        if let Some(lvl_slot) = self.layer_leaf_level_bounds.get_mut(l).and_then(|arr| arr.get_mut(lvl)) {
+            if !lvl_has_any {
+                *lvl_slot = None;
+            } else if lvl_slot.is_some_and(|lb| rect_touches_boundary(&entry.rect, &lb)) {
+                *lvl_slot = self.direct_grid.get(l).and_then(|g| {
+                    let mut acc: Option<WorldRect> = None;
+                    for (_, bucket) in g.range((b0 as u8, i128::MIN, i128::MIN)..=(b1 as u8, i128::MAX, i128::MAX)) {
+                        acc = Some(match acc {
+                            Some(cur) => cur.union(&bucket.bounds),
+                            None => bucket.bounds,
+                        });
+                    }
+                    acc
+                });
             }
         }
         let leaf_key = summary_cell_for_rect(entry.rect, entry.leaf_level);
@@ -1398,9 +1432,47 @@ impl WorldSceneIndex {
         false
     }
 
+    /// Return `true` iff ANY visible indexed object (stroke, media, or raster patch) on `layer`
+    /// intersects `rect` regardless of object scale/extent (including sub-pixel deep-zoom objects).
+    /// Read-only query across all populated scale buckets (`EW24-07`).
+    pub fn layer_rect_has_any_object(&self, layer: u8, rect: WorldRect) -> bool {
+        let l = usize::from(layer);
+        if l >= LAYER_COUNT || self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
+            return false;
+        }
+        self.for_each_layer_direct_bucket(l, rect, 0, |bucket| bucket.rects.iter().any(|r| r.intersects(&rect)))
+    }
+
+    fn layer_has_subpixel_bounds_intersecting(&self, layer: usize, cut_level: u8, rect: WorldRect) -> bool {
+        let direct_min_bit = cut_level.saturating_mul(3);
+        let layer_bits = self.layer_populated_bits.get(layer).copied().unwrap_or(0);
+        let subpixel_mask = if direct_min_bit >= 128 { u128::MAX } else { (1_u128 << direct_min_bit) - 1 };
+        let mut rem = layer_bits & subpixel_mask;
+        if rem == 0 {
+            return false;
+        }
+        let Some(level_bounds) = self.layer_leaf_level_bounds.get(layer) else {
+            return false;
+        };
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as u8;
+            let lvl = (bit / 3).min(MAX_SUMMARY_LEVEL);
+            let lvl_shift = u32::from(lvl) * 3;
+            let lvl_mask = if lvl_shift < 128 { 0b111_u128.checked_shl(lvl_shift).unwrap_or(0) } else { 0 };
+            rem &= !lvl_mask;
+            if level_bounds.get(usize::from(lvl)).copied().flatten().is_some_and(|b| b.intersects(&rect)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn layer_rect_has_content(&self, rect: WorldRect, lod: u8, layer: u8) -> bool {
         let l = usize::from(layer);
         if l >= LAYER_COUNT || self.layer_object_counts.get(l).copied().unwrap_or(0) == 0 {
+            return false;
+        }
+        if !self.layer_visible_bounds.get(l).copied().flatten().is_some_and(|lb| lb.intersects(&rect)) {
             return false;
         }
         let tile_bit = floor_log2_u128(pixel_ticks(lod).max(1) as u128);
@@ -1411,12 +1483,7 @@ impl WorldSceneIndex {
             return true;
         }
 
-        if cut_level == 0 || self.summary_nodes.is_empty() {
-            return false;
-        }
-        let layer_bits = self.layer_populated_bits.get(l).copied().unwrap_or(0);
-        let subpixel_mask = if direct_min_bit >= 128 { u128::MAX } else { (1_u128 << direct_min_bit) - 1 };
-        if (layer_bits & subpixel_mask) == 0 {
+        if cut_level == 0 || self.summary_nodes.is_empty() || !self.layer_has_subpixel_bounds_intersecting(l, cut_level, rect) {
             return false;
         }
         let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
@@ -1473,6 +1540,9 @@ impl WorldSceneIndex {
             return LayerTileQuery { layer, direct: Vec::new(), summaries: Vec::new(), summary_nodes_visited: 0 };
         }
         let rect = tile.physical_rect();
+        if !self.layer_visible_bounds.get(l).copied().flatten().is_some_and(|lb| lb.intersects(&rect)) {
+            return LayerTileQuery { layer, direct: Vec::new(), summaries: Vec::new(), summary_nodes_visited: 0 };
+        }
         let tile_bit = floor_log2_u128(pixel_ticks(tile.lod).max(1) as u128);
         let cut_level = (tile_bit / 3).min(MAX_SUMMARY_LEVEL);
         let direct_min_bit = cut_level.saturating_mul(3);
@@ -1490,9 +1560,7 @@ impl WorldSceneIndex {
 
         let mut summaries = Vec::new();
         let mut summary_nodes_visited = 0usize;
-        let layer_bits = self.layer_populated_bits.get(l).copied().unwrap_or(0);
-        let subpixel_mask = if direct_min_bit >= 128 { u128::MAX } else { (1_u128 << direct_min_bit) - 1 };
-        if cut_level > 0 && !self.summary_nodes.is_empty() && (layer_bits & subpixel_mask) != 0 {
+        if cut_level > 0 && !self.summary_nodes.is_empty() && self.layer_has_subpixel_bounds_intersecting(l, cut_level, rect) {
             let start_level = cut_level.saturating_add(2).min(MAX_SUMMARY_LEVEL);
             let span = SummaryKey::cell_span(start_level);
             let cx0 = rect.min_x.div_euclid(span);
@@ -2322,9 +2390,148 @@ mod tests {
         let fresh = WorldSceneIndex::new(&target).unwrap();
         assert_eq!(idx.indexed_references(), fresh.indexed_references());
         assert_eq!(idx.layer_visible_bounds, fresh.layer_visible_bounds);
+        assert_eq!(idx.layer_leaf_level_bounds, fresh.layer_leaf_level_bounds);
         assert_eq!(idx.visible_media, fresh.visible_media);
         assert_eq!(idx.visible_patches, fresh.visible_patches);
         assert!(!idx.layer_tile_has_content(LayerTileKey::new(t33, 5)));
         assert!(idx.layer_tile_has_content(LayerTileKey::new(TileKey::new(94, 0, 1).unwrap(), 6)));
+    }
+
+    #[test]
+    fn ew24_05_layer_rect_has_content_short_circuits_outside_summary_bounds() {
+        let mut world = WorldState::new(cid(), owner(0), "EW24-05-SummaryBounds".into()).unwrap();
+        // Large depth-0 stroke spanning [-5000, +5000] on Layer 0 (so layer_visible_bounds[0] is huge).
+        let wide_stroke = Stroke {
+            id: StrokeId::new(&hex(50_001)).unwrap(),
+            canvas: cid(),
+            owner: owner(1),
+            revision: 0,
+            layer: 0,
+            anchor: RegionKey::default(),
+            points: vec![[-5000.0, 0.0], [5000.0, 0.0]],
+            width: 12.0,
+            color: Srgba { rgba: [0.2, 0.2, 0.8, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        append_stroke(&mut world, 1, wide_stroke);
+
+        // Deep-zoom sub-pixel spiral stroke localized near origin at depth 6 on Layer 0.
+        let deep_stroke_id = StrokeId::new(&hex(50_002)).unwrap();
+        let deep_stroke = Stroke {
+            id: deep_stroke_id,
+            canvas: cid(),
+            owner: owner(1),
+            revision: 0,
+            layer: 0,
+            anchor: RegionKey { depth: 6, x: photocraft_scene::Wide(0), y: photocraft_scene::Wide(0) },
+            points: vec![[0.0, 0.0], [20.0, 20.0]],
+            width: 4.0,
+            color: Srgba { rgba: [0.9, 0.1, 0.1, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        append_stroke(&mut world, 1, deep_stroke);
+
+        let mut idx = WorldSceneIndex::new(&world).unwrap();
+
+        // Tile (0, 0) at LOD 94 contains the deep spiral -> MUST still visit summary_nodes and report content!
+        let spiral_tile = TileKey::new(94, 0, 0).unwrap();
+        let spiral_query = idx.query_tile_layer(spiral_tile, 0);
+        assert!(spiral_query.summary_nodes_visited > 0, "tile containing deep spiral must still walk summary_nodes");
+        assert!(!spiral_query.summaries.is_empty(), "tile containing deep spiral must emit sub-pixel summaries");
+
+        // Empty tile INSIDE layer_visible_bounds[0] X-span (tx = 5, ty = 5, far off y=0 line) but OUTSIDE the deep spiral:
+        // must skip summary_nodes BFS in O(1) (`summary_nodes_visited == 0`)!
+        let empty_inside_layer_bounds = TileKey::new(94, 5, 5).unwrap();
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(empty_inside_layer_bounds, 0)));
+        let empty_query = idx.query_tile_layer(empty_inside_layer_bounds, 0);
+        assert!(empty_query.is_empty());
+        assert_eq!(empty_query.summary_nodes_visited, 0, "empty tile outside deep spiral must skip summary_nodes BFS");
+
+        // Tile completely outside layer_visible_bounds[0] must also short-circuit with 0 summary_nodes visited.
+        let far_outside = TileKey::new(94, 500, 500).unwrap();
+        assert!(!idx.layer_tile_has_content(LayerTileKey::new(far_outside, 0)));
+        let far_query = idx.query_tile_layer(far_outside, 0);
+        assert!(far_query.is_empty());
+        assert_eq!(far_query.summary_nodes_visited, 0);
+
+        // Undoing the deep spiral must clear its leaf-level bounds and keep incremental index equal to fresh build.
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(dev(1)).unwrap();
+        let undo_ev = AcceptedOp {
+            revision: rev,
+            op: WorldOp {
+                id: OpId::new(&hex(50_099)).unwrap(),
+                canvas: world.canvas,
+                author: owner(1),
+                device: dev(1),
+                sequence: seq,
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: deep_stroke_id, visible: false },
+            },
+        };
+        world.apply(&undo_ev).unwrap();
+        let _ = idx.apply_accepted(&undo_ev).unwrap();
+        let fresh = WorldSceneIndex::new(&world).unwrap();
+        assert_eq!(idx.layer_leaf_level_bounds, fresh.layer_leaf_level_bounds);
+        let after_undo_query = idx.query_tile_layer(spiral_tile, 0);
+        assert_eq!(after_undo_query.summary_nodes_visited, 0, "after undoing sole deep spiral, summary BFS must be skipped");
+    }
+
+    #[test]
+    fn ew24_07_layer_rect_has_any_object_detects_subpixel_objects_and_skips_empty_regions() {
+        let mut world = WorldState::new(cid(), owner(0), "EW24-07-AnyObj".into()).unwrap();
+        // Put a tiny depth-6 sub-pixel stroke at origin on Layer 1.
+        let deep_stroke_id = StrokeId::new(&hex(50_011)).unwrap();
+        let deep_stroke = Stroke {
+            id: deep_stroke_id,
+            canvas: cid(),
+            owner: owner(1),
+            revision: 0,
+            layer: 1,
+            anchor: RegionKey { depth: 6, x: photocraft_scene::Wide(0), y: photocraft_scene::Wide(0) },
+            points: vec![[0.0, 0.0], [10.0, 10.0]],
+            width: 4.0,
+            color: Srgba { rgba: [0.1, 0.8, 0.2, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            preserve_alpha: false,
+        };
+        append_stroke(&mut world, 1, deep_stroke);
+
+        let mut idx = WorldSceneIndex::new(&world).unwrap();
+        let origin_tile_rect = TileKey::new(94, 0, 0).unwrap().logical_rect();
+        let empty_region_rect = TileKey::new(94, 10, 10).unwrap().logical_rect();
+
+        // Layer 1 has the tiny depth-6 sub-pixel stroke inside origin_tile_rect (even though it's sub-pixel at LOD 94!).
+        assert!(idx.layer_rect_has_any_object(1, origin_tile_rect), "must detect sub-pixel depth-6 stroke inside coarse rect");
+        assert!(!idx.layer_rect_has_any_object(1, empty_region_rect), "must skip empty region on populated layer");
+        assert!(!idx.layer_rect_has_any_object(0, origin_tile_rect), "must remain strictly layer-isolated");
+        assert!(!idx.layer_rect_has_any_object(99, origin_tile_rect), "out-of-bounds layer must return false without panic");
+
+        // Hiding/undoing the stroke clears detection cleanly.
+        let rev = world.revision + 1;
+        let seq = world.next_sequence(dev(1)).unwrap();
+        let undo_ev = AcceptedOp {
+            revision: rev,
+            op: WorldOp {
+                id: OpId::new(&hex(50_100)).unwrap(),
+                canvas: world.canvas,
+                author: owner(1),
+                device: dev(1),
+                sequence: seq,
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: deep_stroke_id, visible: false },
+            },
+        };
+        world.apply(&undo_ev).unwrap();
+        let _ = idx.apply_accepted(&undo_ev).unwrap();
+        assert!(!idx.layer_rect_has_any_object(1, origin_tile_rect), "hidden/undone stroke must no longer be detected");
     }
 }

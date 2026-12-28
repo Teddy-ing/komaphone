@@ -1220,12 +1220,18 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
         s.visuals.indent_has_left_vline = false;
         s.interaction.tooltip_delay = TOOLTIP_DELAY;
         // Thin overlay scrollbars that appear on hover (Photoshop/macOS style).
-        // Thin bars stay visible, including while the pointer is on them. The stock thin
-        // style fades the handle to the same opacity as the track, so the thumb disappears (#4611).
+        // Use foreground_color so the thumb draws from `fg_stroke` (`t.text`) against the
+        // `extreme_bg_color` (`t.field`) track rather than `inactive.bg_fill == t.field` (1:1 invisible, EW24-06),
+        // and keep the thumb stronger than the track in dormant, active, and interact states (#4611).
         let mut scroll = if t.bevel { egui::style::ScrollStyle::solid() } else { egui::style::ScrollStyle::thin() };
+        scroll.foreground_color = true;
         if scroll.floating {
+            scroll.dormant_background_opacity = 0.25;
+            scroll.dormant_handle_opacity = 0.65;
+            scroll.active_background_opacity = 0.35;
+            scroll.active_handle_opacity = 0.82;
+            scroll.interact_background_opacity = 0.45;
             scroll.interact_handle_opacity = 1.0;
-            scroll.interact_background_opacity = 0.4;
             scroll.floating_width = 4.0;
         }
         s.spacing.scroll = scroll;

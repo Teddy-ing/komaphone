@@ -39,23 +39,70 @@ fn ui_font_sizes_scale_shaping_and_row_height_without_accumulating() {
     assert_eq!(ctx.zoom_factor(), 1.0);
 }
 
-// Regression test for #4630: the stock thin scroll bar fades its handle to the same opacity
-// as its track while the pointer is on it, so the thumb disappeared when it was grabbed.
+// Regression test for #4630 & EW24-06: the thumb must stay clearly distinguishable from its
+// track in dormant, active, and interact states across all 14 themes (both Dark & Light style branches).
 #[test]
 fn scrollbar_thumb_stays_more_visible_than_its_track_in_every_theme() {
+    fn over(fg: Color32, bg: Color32) -> Color32 {
+        let sa = f32::from(fg.a()) / 255.0;
+        let inv = 1.0 - sa;
+        let ch = |f: u8, b: u8| (f32::from(f) + f32::from(b) * inv).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(ch(fg.r(), bg.r()), ch(fg.g(), bg.g()), ch(fg.b(), bg.b()))
+    }
+
     for kind in ThemeKind::ALL {
+        let t = Tokens::for_kind(kind);
         let ctx = egui::Context::default();
         apply(&ctx, kind);
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            let scroll = ctx.style_of(theme).spacing.scroll;
+            let style = ctx.style_of(theme);
+            let scroll = style.spacing.scroll;
+            let visuals = &style.visuals;
+            let handle_base = |w: &egui::style::WidgetVisuals| if scroll.foreground_color { w.fg_stroke.color } else { w.bg_fill };
+
+            let states = [
+                (
+                    "dormant",
+                    handle_base(&visuals.widgets.inactive),
+                    if scroll.floating { scroll.dormant_background_opacity } else { 1.0 },
+                    if scroll.floating { scroll.dormant_handle_opacity } else { 1.0 },
+                ),
+                (
+                    "active",
+                    handle_base(&visuals.widgets.inactive),
+                    if scroll.floating { scroll.active_background_opacity } else { 1.0 },
+                    if scroll.floating { scroll.active_handle_opacity } else { 1.0 },
+                ),
+                (
+                    "interact_hover",
+                    handle_base(&visuals.widgets.hovered),
+                    if scroll.floating { scroll.interact_background_opacity } else { 1.0 },
+                    if scroll.floating { scroll.interact_handle_opacity } else { 1.0 },
+                ),
+                (
+                    "interact_drag",
+                    handle_base(&visuals.widgets.active),
+                    if scroll.floating { scroll.interact_background_opacity } else { 1.0 },
+                    if scroll.floating { scroll.interact_handle_opacity } else { 1.0 },
+                ),
+            ];
+            for (state, h_col, bg_op, h_op) in states {
+                let track = over(visuals.extreme_bg_color.gamma_multiply(bg_op), t.card);
+                let thumb = over(h_col.gamma_multiply(h_op), track);
+                let ratio = contrast(thumb, track);
+                assert!(
+                    ratio >= 2.5,
+                    "{kind:?}/{theme:?}/{state}: composited thumb {thumb:?} vs track {track:?} contrast {ratio:.2}:1 < 2.5:1 (bg_op={bg_op}, h_op={h_op})"
+                );
+            }
             if !scroll.floating {
                 continue;
             }
             assert!(
-                scroll.interact_handle_opacity > scroll.interact_background_opacity,
-                "{kind:?}/{theme:?}: handle {} vs track {} under the pointer",
-                scroll.interact_handle_opacity,
-                scroll.interact_background_opacity
+                scroll.dormant_handle_opacity > scroll.dormant_background_opacity
+                    && scroll.active_handle_opacity > scroll.active_background_opacity
+                    && scroll.interact_handle_opacity > scroll.interact_background_opacity,
+                "{kind:?}/{theme:?}: handle opacity must exceed track opacity in dormant/active/interact states"
             );
             assert_eq!(scroll.interact_handle_opacity, 1.0, "{kind:?}/{theme:?}: the thumb is opaque under the pointer");
         }

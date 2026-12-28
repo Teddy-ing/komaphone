@@ -19,6 +19,10 @@ use super::{PendingUpload, RAPID_ZOOM_PARENT_PREFETCH_CAP, Result, WorldGpu};
 /// Maximum octave delta above `target.lod` for a valid Layer-A coarse ancestor backdrop to mark
 /// `fully_covered = true` without triggering `ColdCoarse` (`target.lod + 2`) previews (`SKIP-04`).
 const MAX_BACKDROP_FULLY_COVERED_LOD_DELTA: u8 = 2;
+/// Maximum octave delta above `target.lod` permitted for Layer-A coarse ancestor fallback (`EW24-01`).
+/// Matches `has_fresher_layer_fallback`'s `1..=4` window and caps texel stretch to `<= 16x`,
+/// eliminating both LOD 95..97 solid/gradient blocks (`C23-01A`) and `+5`-octave stair-stepping (`C23-06`).
+const MAX_LAYER_A_FALLBACK_LOD_DELTA: u8 = 4;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct FallbackResult {
@@ -103,7 +107,8 @@ impl WorldGpu {
         uploads: &mut Vec<PendingUpload>,
         static_uploads_used: &mut usize,
     ) -> Result<LayerABackdrop> {
-        let has_any_ancestor_lod = (ctx.target.lod.saturating_add(1)..=MAX_TILE_LOD)
+        let max_f_lod = ctx.target.lod.saturating_add(MAX_LAYER_A_FALLBACK_LOD_DELTA).min(MAX_TILE_LOD);
+        let has_any_ancestor_lod = (ctx.target.lod.saturating_add(1)..=max_f_lod)
             .any(|f_lod| self.atlas.has_resident_layer_lod(ctx.scope_gen, ctx.layer_id, f_lod) || mgr.has_cpu_cached_layer_lod(ctx.layer_id, f_lod));
         if !has_any_ancestor_lod {
             return Ok(LayerABackdrop::default());
@@ -159,7 +164,8 @@ impl WorldGpu {
         };
         let mut best_backdrop: Option<BackdropCandidate> = None;
 
-        for f_lod in target.lod.saturating_add(1)..=MAX_TILE_LOD {
+        let max_f_lod = target.lod.saturating_add(MAX_LAYER_A_FALLBACK_LOD_DELTA).min(MAX_TILE_LOD);
+        for f_lod in target.lod.saturating_add(1)..=max_f_lod {
             if !self.atlas.has_resident_layer_lod(scope_gen, layer_id, f_lod) && !mgr.has_cpu_cached_layer_lod(layer_id, f_lod) {
                 continue;
             }

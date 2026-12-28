@@ -1127,3 +1127,196 @@ fn udb10_account_pill_shows_full_name_at_1920px_and_elides_cleanly_at_800px() {
     assert!(share_narrow.right() <= pill_narrow.left() + 0.5, "Share must not overlap account pill at 800 px: {share_narrow:?} vs {pill_narrow:?}");
     assert!(peers_narrow.right() <= share_narrow.left() + 0.5, "Peer avatars must not overlap Share at 800 px: {peers_narrow:?} vs {share_narrow:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ew24_07_alpha_lock_and_erase_on_empty_layer_or_region_skip_commit_without_stranding_draft() {
+    let (mut app, ctx, _tmp) = make_sqlite_app("EW24-07-NoOp");
+    let cid = app.session.worlds.active.as_ref().unwrap().info.canvas;
+    let account = app.session.worlds.account.clone().unwrap();
+
+    // Pump initial frames until `Presentation` has a prepared `WorldSceneIndex` matching `active.display`.
+    let settle_index = |app: &mut PhotocraftApp, t_base: f64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut t = t_base;
+        while std::time::Instant::now() < deadline {
+            run_frame(app, &ctx, t, vec![]);
+            if let Some(active) = app.session.worlds.active.as_ref()
+                && app.world_render.current_index_for(&active.display).is_some()
+            {
+                return;
+            }
+            t += 0.02;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Presentation index did not catch up to active.display within 5s");
+    };
+    settle_index(&mut app, 0.0);
+
+    let draw = crate::komaphone_workspace::control_rect(&ctx, "world.drawing").unwrap();
+    let view = Viewport { camera: app.session.worlds.active.as_ref().unwrap().viewer.camera.clone(), width: draw.width() as u32, height: draw.height() as u32 };
+    let rev_of = |app: &PhotocraftApp| app.session.worlds.active.as_ref().unwrap().display.revision;
+    let pending_of = |app: &PhotocraftApp| app.session.worlds.active.as_ref().unwrap().pending;
+    let make_draft = |seed: u128, layer: u8, pts: Vec<[f64; 2]>, preserve_alpha: bool, erase: bool| {
+        Box::new(Draft {
+            account: account.clone(),
+            id: StrokeId::new(&format!("{:032x}", seed)).unwrap(),
+            layer,
+            preserve_alpha,
+            stroke: DraftStroke {
+                viewport: view.clone(),
+                anchor: scene::RegionKey::default(),
+                points: pts,
+                width: 12.0,
+                color: scene::Srgba { rgba: [0.9, 0.1, 0.2, 1.0] },
+                erase,
+                warning: None,
+            },
+            brush: None,
+            preview_brush: None,
+            samples: Vec::new(),
+            start_time: 0.0,
+            last_screen: [100.0, 100.0],
+            last_tick_time: 0.0,
+            drawing: false,
+            submitted: false,
+        })
+    };
+
+    // 1. Alpha-Lock stroke AND Erase stroke on completely empty Layer 0:
+    //    MUST suppress commit (0 revision bumps, 0 pending), drop draft cleanly (`draft.is_none()`), and stay silent!
+    assert_eq!(rev_of(&app), 0);
+    app.ui.world.message = None;
+    app.ui.world.draft = Some(make_draft(0xE247_0001, 0, vec![[0.0, 0.0], [40.0, 40.0]], true, false));
+    input::finish(&mut app);
+    assert!(app.ui.world.draft.is_none(), "suppressed Alpha-Lock draft must be dropped cleanly without stranding");
+    assert_eq!(rev_of(&app), 0, "Alpha-Lock on empty layer must not bump revision");
+    assert_eq!(pending_of(&app), 0);
+    assert!(app.ui.world.message.is_none(), "suppressed no-op commit must remain silent");
+
+    app.ui.world.draft = Some(make_draft(0xE247_0002, 0, vec![[0.0, 0.0], [40.0, 40.0]], false, true));
+    input::finish(&mut app);
+    assert!(app.ui.world.draft.is_none(), "suppressed Erase draft must be dropped cleanly without stranding");
+    assert_eq!(rev_of(&app), 0, "Erase on empty layer must not bump revision");
+    assert_eq!(pending_of(&app), 0);
+
+    // 2. Alpha-Lock shape patch (`finish_shape_draft`) on empty Layer 0: MUST suppress with 0 revision bumps!
+    app.ui.world.shape = WorldShapeOptions { mode: WorldShapeMode::Fill, ..Default::default() };
+    let empty_shape = super::shape::ShapeDraft {
+        account: account.clone(),
+        canvas: cid,
+        layer: 0,
+        preserve_alpha: true,
+        kind: WorldShapeKind::Rectangle,
+        viewport: view.clone(),
+        start_screen: [20.0, 20.0],
+        end_screen: [120.0, 120.0],
+        last_pointer_screen: [120.0, 120.0],
+        modifiers: Modifiers::NONE,
+        reposition: false,
+        screen_width: 4.0,
+        radius_scale: 1.0,
+        color: scene::Srgba { rgba: [0.2, 0.8, 0.3, 1.0] },
+        options: app.ui.world.shape,
+    };
+    input::finish_shape_draft(&mut app, empty_shape, 1.0);
+    assert_eq!(rev_of(&app), 0, "Alpha-Lock shape on empty layer must not bump revision");
+    assert_eq!(pending_of(&app), 0);
+
+    // 3. Commit a tiny depth-6 sub-pixel stroke at origin on Layer 0, then refresh the prepared index.
+    let deep_stroke_id = StrokeId::new(&format!("{:032x}", 0xE247_0003u128)).unwrap();
+    let deep_stroke = scene::Stroke {
+        id: deep_stroke_id,
+        canvas: cid,
+        owner: account.profile,
+        revision: 0,
+        layer: 0,
+        anchor: scene::RegionKey { depth: 6, x: scene::Wide(0), y: scene::Wide(0) },
+        points: vec![[0.0, 0.0], [10.0, 10.0]],
+        width: 4.0,
+        color: scene::Srgba { rgba: [0.1, 0.2, 0.9, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+        preserve_alpha: false,
+    };
+    {
+        let active = app.session.worlds.active.as_mut().unwrap();
+        let mut next = (*active.display).clone();
+        next.apply(&scene::shared::AcceptedOp {
+            revision: 1,
+            op: scene::shared::WorldOp {
+                id: scene::shared::OpId::new(&format!("{:032x}", 0xE247_1003u128)).unwrap(),
+                canvas: cid,
+                author: account.profile,
+                device: account.device,
+                sequence: 1,
+                authority_epoch: 1,
+                action: scene::shared::Edit::AddStroke { stroke: deep_stroke },
+            },
+        })
+        .unwrap();
+        let arc = Arc::new(next);
+        active.canonical = Arc::clone(&arc);
+        active.display = arc;
+    }
+    settle_index(&mut app, 0.5);
+    assert_eq!(rev_of(&app), 1);
+
+    // 3a. Alpha-Lock stroke in an empty region far from origin (x = 5000): MUST suppress (0 revision bumps).
+    app.ui.world.draft = Some(make_draft(0xE247_0004, 0, vec![[5000.0, 5000.0], [5050.0, 5050.0]], true, false));
+    input::finish(&mut app);
+    assert!(app.ui.world.draft.is_none(), "suppressed off-region Alpha-Lock draft must not strand");
+    assert_eq!(rev_of(&app), 1, "Alpha-Lock on empty region of populated layer must not bump revision");
+
+    // 3b. Alpha-Lock stroke intersecting the tiny depth-6 sub-pixel stroke at origin: MUST NOT suppress!
+    app.ui.world.draft = Some(make_draft(0xE247_0005, 0, vec![[-5.0, -5.0], [5.0, 5.0]], true, false));
+    input::finish(&mut app);
+    assert!(
+        app.ui.world.draft.as_ref().is_some_and(|d| d.submitted),
+        "Alpha-Lock intersecting sub-pixel depth-6 stroke must submit cleanly (zero false suppression)"
+    );
+    app.ui.world.draft = None;
+
+    // 4. Remote peer preview on empty Layer 1: Alpha-Lock on Layer 1 MUST NOT suppress!
+    let peer_owner = id_owner(77);
+    let peer_dev = id_device(77);
+    let peer_sid = StrokeId::new(&format!("{:032x}", 0xE247_0077u128)).unwrap();
+    app.session.worlds.peers.push(Peer {
+        profile: peer_owner,
+        device: peer_dev,
+        camera: view.camera.clone(),
+        preview: vec![[0.0, 0.0], [20.0, 20.0]],
+        cursor: None,
+        stroke: Some(PreviewStyle {
+            id: peer_sid,
+            anchor: scene::RegionKey::default(),
+            width: 8.0,
+            color: scene::Srgba { rgba: [0.0, 0.8, 0.4, 1.0] },
+            erase: false,
+            brush: None,
+            samples: None,
+            layer: 1,
+            preserve_alpha: false,
+        }),
+        expires_at_ms: u64::MAX,
+        active_layer: 1,
+    });
+    app.ui.world.draft = Some(make_draft(0xE247_0006, 1, vec![[0.0, 0.0], [20.0, 20.0]], true, false));
+    input::finish(&mut app);
+    assert!(app.ui.world.draft.as_ref().is_some_and(|d| d.submitted), "Alpha-Lock on empty layer with active remote peer preview must NOT suppress");
+    app.ui.world.draft = None;
+    app.session.worlds.peers.clear();
+
+    // 5. `retained_visual_drafts` targeting empty Layer 2: Alpha-Lock on Layer 2 MUST NOT suppress!
+    app.ui.world.retained_visual_drafts.push(RetainedVisualDraft {
+        scope_gen: 0,
+        draft: make_draft(0xE247_0007, 2, vec![[0.0, 0.0], [20.0, 20.0]], false, false),
+        retained_at: web_time::Instant::now(),
+    });
+    app.ui.world.draft = Some(make_draft(0xE247_0008, 2, vec![[0.0, 0.0], [20.0, 20.0]], true, false));
+    input::finish(&mut app);
+    assert!(app.ui.world.draft.as_ref().is_some_and(|d| d.submitted), "Alpha-Lock on empty layer with retained_visual_drafts entry must NOT suppress");
+    app.ui.world.draft = None;
+    app.ui.world.retained_visual_drafts.clear();
+}
