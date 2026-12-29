@@ -166,6 +166,7 @@ struct DropdownSpec<'a> {
 
 #[derive(Clone, Copy)]
 struct TopBarLeft<'a> {
+    is_local: bool,
     active_name: Option<&'a str>,
     active_revision: Option<u64>,
     sync: &'a SyncInfo,
@@ -175,16 +176,17 @@ struct TopBarLeft<'a> {
 
 // ------------------------------------------------------------------ 1. Top Spatial Header
 
-/// Single slim `44 px` custom-titlebar-integrated header for Shared Canvases.
+/// Single slim `44 px` custom-titlebar-integrated header for Local & Shared Canvases.
 pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
     let (caption_left, caption_right) = crate::titlebar::reserved(app, ui.ctx());
+    let is_local = app.session.worlds.is_local();
+    let ready = app.session.worlds.ready();
     let sync = compute_sync_info(app, &tokens);
-    let connected = app.session.worlds.connected();
-    let active_name = if connected { app.session.worlds.active.as_ref().map(|a| a.info.name.clone()) } else { None };
-    let active_revision = if connected { app.session.worlds.active.as_ref().map(|a| a.canonical.revision) } else { None };
-    let unseen = unseen_change_count(app);
-    let peers = if connected { collect_remote_peers(app) } else { Vec::new() };
+    let active_name = if ready { app.session.worlds.active.as_ref().map(|a| a.info.name.clone()) } else { None };
+    let active_revision = if ready { app.session.worlds.active.as_ref().map(|a| a.canonical.revision) } else { None };
+    let unseen = if is_local { 0 } else { unseen_change_count(app) };
+    let peers = if !is_local && ready { collect_remote_peers(app) } else { Vec::new() };
     let margin = Margin::symmetric(8, 0);
 
     egui::Panel::top("world-heading")
@@ -212,7 +214,12 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                     if caption_left > 0.0 {
                         ui.add_space(caption_left);
                     }
-                    top_bar_left(app, ui, TopBarLeft { active_name: active_name.as_deref(), active_revision, sync: &sync, unseen, name_max_w }, &tokens);
+                    top_bar_left(
+                        app,
+                        ui,
+                        TopBarLeft { is_local, active_name: active_name.as_deref(), active_revision, sync: &sync, unseen, name_max_w },
+                        &tokens,
+                    );
                     ui.cursor().left()
                 })
                 .inner;
@@ -221,7 +228,7 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
             let right_rect = Rect::from_min_max(pos2(left_end.min(right_edge), full.top()), pos2(right_edge, full.bottom()));
             let mut right_ui = ui.new_child(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)));
             right_ui.spacing_mut().item_spacing.x = spacing;
-            top_bar_right(app, &mut right_ui, &peers, compact, connected && active_name.is_some(), &tokens);
+            top_bar_right(app, &mut right_ui, &peers, compact, is_local, !is_local && ready && active_name.is_some(), &tokens);
             let right_start = right_ui.cursor().right();
 
             top_bar_drag_spacer(app, ui, full, left_end, right_start);
@@ -233,7 +240,7 @@ pub(super) fn top_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
 }
 
 fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, tokens: &Tokens) {
-    let TopBarLeft { active_name, active_revision, sync, unseen, name_max_w } = info;
+    let TopBarLeft { is_local, active_name, active_revision, sync, unseen, name_max_w } = info;
     let visual_enabled = !app.ui.world.has_stranded_draft() && ui.is_enabled();
     let home_resp = home_back_button(ui, visual_enabled).on_hover_text("Return to Komaphone Home without closing open drawings");
     remember(ui, "world.home", &home_resp);
@@ -241,7 +248,8 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
         open_home(app);
     }
 
-    let menu_label = active_name.unwrap_or("Shared Canvases");
+    let default_menu_label = if is_local { "Local Canvases" } else { "Shared Canvases" };
+    let menu_label = active_name.unwrap_or(default_menu_label);
     let menu_resp = paint_dropdown_pill(
         ui,
         DropdownSpec {
@@ -257,8 +265,7 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
     let active_folder_name = app
         .session
         .worlds
-        .account
-        .as_ref()
+        .active_account()
         .zip(app.session.worlds.active.as_ref())
         .and_then(|(acct, active)| app.ui.world.folders.folder_for_canvas(acct.profile, active.info.canvas))
         .map(|f| f.name.clone());
@@ -268,6 +275,8 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
         } else {
             format!("{name} - open Canvas Gallery to switch, create, or manage canvases")
         }
+    } else if is_local {
+        "Open Canvas Gallery to switch, create, or manage Local and Shared Canvases".to_owned()
     } else {
         "Open Canvas Gallery or sign in to choose a Shared Canvas".to_owned()
     };
@@ -280,16 +289,21 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
         forget_rect(ui.ctx(), "world.activeName");
     }
     if visual_enabled && menu_resp.clicked() && !app.ui.world.unfinished() {
-        if app.session.worlds.connected() {
+        if app.session.worlds.ready() || is_local || app.session.worlds.local_available() {
             app.ui.world.canvas_gallery_open = true;
         } else {
             open_sign_in_gate(app, Some(PostSignInTarget::SharedCanvases), None);
         }
     }
 
-    sync_pill_with_popover(app, ui, sync, tokens);
+    if is_local {
+        local_mode_status_chip(app, ui, tokens);
+    } else {
+        forget_rect(ui.ctx(), "world.localStatus");
+        sync_pill_with_popover(app, ui, sync, tokens);
+    }
 
-    if unseen > 0 {
+    if !is_local && unseen > 0 {
         let label = if unseen > 999 { "999+ new".to_owned() } else { format!("{unseen} new") };
         let resp = paint_accent_badge(ui, &label, visual_enabled, tokens);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_enabled, &label));
@@ -317,6 +331,34 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
         remember(ui, "world.revision", &resp);
     } else {
         forget_rect(ui.ctx(), "world.revision");
+    }
+}
+
+fn local_mode_status_chip(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
+    // Cleanly suppress the Shared sync recovery popover in Local mode.
+    Popup::close_id(ui.ctx(), Id::unique(SYNC_POPUP_ID));
+    forget_rects(ui.ctx(), ["world.sync.retry", "world.sync.copyRetained", "world.notice.dismiss"]);
+
+    let (label, dot_color, tip) = if app.ui.world.has_stranded_draft() {
+        ("Local · Unfinished", tokens.warning, "An unfinished stroke has not been saved to PC yet — click to retry")
+    } else if app.session.worlds.worker_stopped() {
+        ("Local · Storage stopped", tokens.danger, "Local canvas storage stopped; restart Komaphone")
+    } else if !app.session.worlds.ready() {
+        ("Local · Unavailable", tokens.text_dim, "Local canvas storage is unavailable")
+    } else if app.ui.world.is_drawing_draft() || app.ui.world.blender_active || app.ui.world.is_submitted_draft() || app.session.worlds.has_pending_edits() {
+        ("Local · Saving on PC…", tokens.accent, "Saving changes locally on this PC")
+    } else {
+        ("Local · Saved on PC", semantic_emerald(tokens), "Saved locally on this PC — works offline anytime with unlimited storage")
+    };
+
+    let clickable_retry = app.ui.world.has_stranded_draft() && can_retry_unfinished(app);
+    let resp = paint_static_status_chip(ui, label, dot_color, clickable_retry, tokens);
+    resp.widget_info(|| egui::WidgetInfo::labeled(if clickable_retry { egui::Role::Button } else { egui::Role::Label }, true, label));
+    let resp = if clickable_retry { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }.on_hover_text(tip);
+    remember(ui, "world.localStatus", &resp);
+    remember(ui, "world.syncPill", &resp);
+    if clickable_retry && resp.clicked() {
+        retry_unfinished(app);
     }
 }
 
@@ -449,8 +491,14 @@ fn sync_popover_actions(app: &mut PhotocraftApp, ui: &mut Ui, sync: &SyncInfo) {
     }
 }
 
-fn top_bar_right(app: &mut PhotocraftApp, ui: &mut Ui, peers: &[PeerEntry], compact: bool, can_share: bool, tokens: &Tokens) {
+fn top_bar_right(app: &mut PhotocraftApp, ui: &mut Ui, peers: &[PeerEntry], compact: bool, is_local: bool, can_share: bool, tokens: &Tokens) {
     crate::komaphone_account::pill(app, ui);
+
+    if is_local {
+        forget_rects(ui.ctx(), ["world.share", "world.peers", "world.peerLabels"]);
+        Popup::close_id(ui.ctx(), Id::unique(PEERS_POPUP_ID));
+        return;
+    }
 
     let share_enabled = can_share && !app.ui.world.has_stranded_draft() && ui.is_enabled();
     let share_resp = paint_primary_pill(ui, "Share", share_enabled, tokens);
@@ -587,7 +635,7 @@ fn top_bar_drag_spacer(app: &PhotocraftApp, ui: &mut Ui, full: Rect, left_end: f
 
 /// Slim `44 px` docked left icon rail with the Shared Canvas tools, FG/BG/Swap, and Undo/Redo mine.
 pub(super) fn left_tool_rail(app: &mut PhotocraftApp, ui: &mut Ui) {
-    if !app.session.worlds.connected() || app.session.worlds.active.is_none() {
+    if !app.session.worlds.ready() || app.session.worlds.active.is_none() {
         forget_rects(ui.ctx(), ALL_TOOL_IDS.iter().copied());
         forget_rects(ui.ctx(), ["world.color", "world.color.bg", "world.color.swap", "komaphone.world.undo", "komaphone.world.redo"]);
         return;
@@ -2168,10 +2216,21 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
 
 // ------------------------------------------------------------------ 4. Disconnected / Empty State
 
-/// Centered Krita-matte sign-in card (when disconnected) or empty-canvas chooser (when connected with no active canvas).
+/// Centered Krita-matte sign-in card (when disconnected in Shared mode) or empty-canvas chooser.
 pub(super) fn disconnected_or_empty_state(app: &mut PhotocraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
-    if !app.session.worlds.connected() {
+    if app.session.worlds.is_local() {
+        forget_rect(ui.ctx(), "world.disconnected.signIn");
+        if app.session.worlds.ready() {
+            empty_canvas_card(app, ui, true, &tokens);
+        } else {
+            forget_rect(ui.ctx(), "world.empty.gallery");
+            if !app.ui.world.canvas_gallery_open {
+                forget_rects(ui.ctx(), ["world.name", "komaphone.world.create"]);
+            }
+            local_unavailable_card(ui, &tokens);
+        }
+    } else if !app.session.worlds.connected() {
         forget_rect(ui.ctx(), "world.empty.gallery");
         if !app.ui.world.canvas_gallery_open {
             forget_rects(ui.ctx(), ["world.name", "komaphone.world.create"]);
@@ -2179,8 +2238,17 @@ pub(super) fn disconnected_or_empty_state(app: &mut PhotocraftApp, ui: &mut Ui) 
         disconnected_card(app, ui, &tokens);
     } else {
         forget_rect(ui.ctx(), "world.disconnected.signIn");
-        empty_canvas_card(app, ui, &tokens);
+        empty_canvas_card(app, ui, false, &tokens);
     }
+}
+
+fn local_unavailable_card(ui: &mut Ui, tokens: &Tokens) {
+    centered_card(ui, 420.0, 150.0, tokens, |ui, _| {
+        ui.add(egui::Label::new(RichText::new("Local Canvases unavailable").size(17.0).strong().color(tokens.text)).wrap().selectable(false));
+        ui.add(
+            egui::Label::new(RichText::new("Local deep-zoom canvas storage requires the native desktop app.").color(tokens.text_dim)).wrap().selectable(false),
+        );
+    });
 }
 
 fn disconnected_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
@@ -2214,16 +2282,18 @@ fn disconnected_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
     });
 }
 
-fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, tokens: &Tokens) {
+fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, is_local: bool, tokens: &Tokens) {
     let primary_stroke = if tokens.bevel { tokens.field_border } else { tokens.primary_bg };
     let visual_enabled = !app.ui.world.has_stranded_draft();
+    let heading = if is_local { "Choose or create a Local Canvas" } else { "Choose or create a Shared Canvas" };
+    let subtitle = if is_local {
+        "Unlimited deep-zoom canvases saved directly on your PC — works offline anytime."
+    } else {
+        "Open an existing canvas, start a new one with friends, or accept an invitation."
+    };
     centered_card(ui, 440.0, 210.0, tokens, |ui, inner_w| {
-        ui.add(egui::Label::new(RichText::new("Choose or create a Shared Canvas").size(17.0).strong().color(tokens.text)).wrap().selectable(false));
-        ui.add(
-            egui::Label::new(RichText::new("Open an existing canvas, start a new one with friends, or accept an invitation.").color(tokens.text_dim))
-                .wrap()
-                .selectable(false),
-        );
+        ui.add(egui::Label::new(RichText::new(heading).size(17.0).strong().color(tokens.text)).wrap().selectable(false));
+        ui.add(egui::Label::new(RichText::new(subtitle).color(tokens.text_dim)).wrap().selectable(false));
         ui.add_space(4.0);
         let (gallery_text, gallery_fill, gallery_border) = if visual_enabled {
             (RichText::new("Open Canvas Gallery").color(tokens.primary_text).strong(), tokens.primary_bg, primary_stroke)
@@ -2331,6 +2401,7 @@ pub(super) fn forget_hud_controls(ctx: &Context) {
             "world.canvasMenu",
             "world.activeName",
             "world.syncPill",
+            "world.localStatus",
             "world.unseenBadge",
             "world.revision",
             "world.peers",
@@ -2411,7 +2482,7 @@ fn forget_shape_controls(ctx: &Context) {
 // ------------------------------------------------------------------ 6. State Snapshot Helpers
 
 fn snapshot_active_hud(app: &PhotocraftApp) -> Option<HudSnapshot> {
-    if !app.session.worlds.connected() {
+    if !app.session.worlds.ready() {
         return None;
     }
     let active = app.session.worlds.active.as_ref()?;
@@ -2437,7 +2508,7 @@ fn snapshot_active_hud(app: &PhotocraftApp) -> Option<HudSnapshot> {
 }
 
 fn unseen_change_count(app: &PhotocraftApp) -> u64 {
-    if !app.session.worlds.connected() {
+    if app.session.worlds.is_local() || !app.session.worlds.connected() {
         return 0;
     }
     let Some(active) = app.session.worlds.active.as_ref() else { return 0 };
@@ -2757,6 +2828,31 @@ fn popup_frame(ui: &Ui, margin: Margin, tokens: &Tokens) -> Frame {
         .stroke(Stroke::new(1.0, tokens.card_border))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
         .inner_margin(margin)
+}
+
+fn paint_static_status_chip(ui: &mut Ui, label: &str, dot_color: Color32, clickable: bool, tokens: &Tokens) -> Response {
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.text);
+    let pad_x = 8.0_f32;
+    let dot_w = 7.0_f32;
+    let gap = 5.0_f32;
+    let width = pad_x * 2.0 + dot_w + gap + galley.size().x;
+    let sense = if clickable && ui.is_enabled() { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), sense);
+    if ui.is_rect_visible(rect) {
+        let fill = if clickable && resp.is_pointer_button_down_on() {
+            tokens.pressed
+        } else if clickable && resp.hovered() {
+            tokens.hover
+        } else {
+            tokens.field
+        };
+        let border = if clickable && resp.hovered() { tokens.accent_border } else { tokens.card_border };
+        ui.painter().rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        ui.painter().circle_filled(pos2(rect.left() + pad_x + 3.0, rect.center().y), 3.0, dot_color);
+        ui.painter().galley(pos2(rect.left() + pad_x + dot_w + gap, rect.center().y - galley.size().y * 0.5), galley, tokens.text);
+    }
+    resp
 }
 
 fn paint_status_chip(ui: &mut Ui, label: &str, dot_color: Color32, open: bool, tokens: &Tokens) -> Response {

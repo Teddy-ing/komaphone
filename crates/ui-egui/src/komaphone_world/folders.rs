@@ -4,7 +4,7 @@
 //! `OwnerId` so folders survive restarts without touching the remote sync service, wire protocol,
 //! or SQLite schema, and without leaking folder names across accounts on the same machine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use photocraft_engine::scene::{CanvasId, OwnerId};
@@ -14,9 +14,9 @@ use serde_json::{Map, Value};
 /// Maximum number of distinct accounts persisted in `worldFolders`.
 pub const MAX_ACCOUNTS: usize = 32;
 /// Maximum number of folders per account.
-pub const MAX_FOLDERS_PER_ACCOUNT: usize = 64;
+pub const MAX_FOLDERS_PER_ACCOUNT: usize = 256;
 /// Maximum number of canvas-to-folder assignments persisted per account.
-pub const MAX_ASSIGNMENTS_PER_ACCOUNT: usize = 2048;
+pub const MAX_ASSIGNMENTS_PER_ACCOUNT: usize = 65_536;
 /// Maximum Unicode scalar length of a folder display name.
 pub const MAX_FOLDER_NAME_CHARS: usize = 48;
 /// Maximum ASCII byte length of an opaque local folder identifier.
@@ -45,6 +45,21 @@ pub struct WorldFoldersStore {
     accounts: BTreeMap<String, AccountWorldFolders>,
 }
 
+/// Precomputed single-pass `O(canvases)` folder membership snapshot for one Canvas Gallery frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderMembershipSummary {
+    /// Per-folder canvas count, aligned by index with `WorldFoldersStore::folders_for(profile)`.
+    pub counts: Vec<usize>,
+    /// Up to 4 preview canvas IDs per folder (for 2×2 folder-card mosaics), aligned with `folders_for`.
+    pub previews: Vec<Vec<CanvasId>>,
+    /// Whether each folder contains the active canvas, aligned with `folders_for`.
+    pub has_active: Vec<bool>,
+    /// Item indices of canvases not assigned to any existing folder.
+    pub unfiled_indices: Vec<usize>,
+    /// Item indices belonging to the requested scoped folder, if any.
+    pub scoped_indices: Vec<usize>,
+}
+
 /// Active browsing mode inside the Shared Canvases modal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FolderView {
@@ -66,6 +81,9 @@ pub struct WorldFolderUi {
     pub create_focus_requested: bool,
     /// When creating a folder from a canvas card's move menu, auto-file this canvas on creation.
     pub create_and_assign: Option<CanvasId>,
+    /// When creating a Local Folder from a Shared canvas card's `Copy to Local` menu, create under
+    /// `local_account.profile` and immediately start copying `(source_canvas, source_name)` into it.
+    pub create_local_for_copy: Option<(CanvasId, String)>,
     /// Inline folder rename draft `(folder_id, draft_name)`.
     pub renaming: Option<(String, String)>,
     pub rename_focus_requested: bool,
@@ -89,6 +107,7 @@ impl WorldFolderUi {
         self.create_input.clear();
         self.create_focus_requested = false;
         self.create_and_assign = None;
+        self.create_local_for_copy = None;
         self.renaming = None;
         self.rename_focus_requested = false;
         self.pending_delete = None;
@@ -109,6 +128,20 @@ impl WorldFolderUi {
         self.create_input.clear();
         self.create_focus_requested = true;
         self.create_and_assign = assign_canvas;
+        self.create_local_for_copy = None;
+        self.error = None;
+    }
+
+    /// Opens the inline create-folder bar targeting a new Local Folder for a Shared-to-Local copy.
+    pub fn begin_create_local_for_copy(&mut self, source_canvas: CanvasId, source_name: String) {
+        self.renaming = None;
+        self.rename_focus_requested = false;
+        self.pending_delete = None;
+        self.creating = true;
+        self.create_input.clear();
+        self.create_focus_requested = true;
+        self.create_and_assign = None;
+        self.create_local_for_copy = Some((source_canvas, source_name));
         self.error = None;
     }
 
@@ -118,6 +151,7 @@ impl WorldFolderUi {
         self.create_input.clear();
         self.create_focus_requested = false;
         self.create_and_assign = None;
+        self.create_local_for_copy = None;
         self.pending_delete = None;
         self.renaming = Some((folder_id, current_name));
         self.rename_focus_requested = true;
@@ -130,6 +164,7 @@ impl WorldFolderUi {
         self.create_input.clear();
         self.create_focus_requested = false;
         self.create_and_assign = None;
+        self.create_local_for_copy = None;
         self.renaming = None;
         self.rename_focus_requested = false;
         self.pending_delete = Some((folder_id, folder_name));
@@ -199,6 +234,83 @@ impl WorldFoldersStore {
     pub fn folder_for_canvas(&self, profile: OwnerId, canvas: CanvasId) -> Option<&WorldFolder> {
         let fid = self.folder_id_for_canvas(profile, canvas)?;
         self.folder_by_id(profile, fid)
+    }
+
+    /// Computes folder counts, up-to-4 2×2 preview IDs per folder, active-canvas folder flags,
+    /// unfiled canvas indices, and optional scoped-folder indices in a single `O(canvases)` pass.
+    pub fn summarize_membership(
+        &self,
+        profile: OwnerId,
+        canvases: impl Iterator<Item = CanvasId>,
+        active_canvas: Option<CanvasId>,
+        scoped_folder_id: Option<&str>,
+    ) -> FolderMembershipSummary {
+        let Some(acct) = self.accounts.get(profile.as_str()).filter(|a| !a.folders.is_empty()) else {
+            return FolderMembershipSummary { unfiled_indices: (0..canvases.count()).collect(), ..Default::default() };
+        };
+        let folder_count = acct.folders.len();
+        let mut id_to_slot: HashMap<&str, usize> = HashMap::with_capacity(folder_count);
+        let mut scoped_slot = None;
+        for (slot, folder) in acct.folders.iter().enumerate() {
+            id_to_slot.insert(folder.id.as_str(), slot);
+            if scoped_folder_id == Some(folder.id.as_str()) {
+                scoped_slot = Some(slot);
+            }
+        }
+        let mut counts = vec![0usize; folder_count];
+        let mut previews: Vec<Vec<CanvasId>> = (0..folder_count).map(|_| Vec::new()).collect();
+        let mut has_active = vec![false; folder_count];
+        let mut unfiled_indices = Vec::new();
+        let mut scoped_indices = Vec::new();
+
+        for (idx, canvas) in canvases.enumerate() {
+            let slot =
+                if acct.assignments.is_empty() { None } else { acct.assignments.get(canvas.as_str()).and_then(|fid| id_to_slot.get(fid.as_str()).copied()) };
+            if let Some(s) = slot {
+                if let Some(c) = counts.get_mut(s) {
+                    *c = c.saturating_add(1);
+                }
+                if let Some(p) = previews.get_mut(s)
+                    && p.len() < 4
+                {
+                    p.push(canvas);
+                }
+                if active_canvas == Some(canvas)
+                    && let Some(a) = has_active.get_mut(s)
+                {
+                    *a = true;
+                }
+                if scoped_slot == Some(s) {
+                    scoped_indices.push(idx);
+                }
+            } else {
+                unfiled_indices.push(idx);
+            }
+        }
+
+        FolderMembershipSummary { counts, previews, has_active, unfiled_indices, scoped_indices }
+    }
+
+    /// Returns item indices for canvases that are not currently assigned to `folder_id` in one pass.
+    pub fn indices_not_in_folder(&self, profile: OwnerId, folder_id: &str, canvases: impl Iterator<Item = CanvasId>) -> Vec<usize> {
+        let Some(acct) = self.accounts.get(profile.as_str()) else {
+            return (0..canvases.count()).collect();
+        };
+        if !acct.folders.iter().any(|f| f.id == folder_id) || acct.assignments.is_empty() {
+            return (0..canvases.count()).collect();
+        }
+        canvases.enumerate().filter_map(|(idx, cid)| (acct.assignments.get(cid.as_str()).map(String::as_str) != Some(folder_id)).then_some(idx)).collect()
+    }
+
+    /// Short-circuiting check for whether any canvas is outside `folder_id`.
+    pub fn has_canvas_outside_folder(&self, profile: OwnerId, folder_id: &str, mut canvases: impl Iterator<Item = CanvasId>) -> bool {
+        let Some(acct) = self.accounts.get(profile.as_str()) else {
+            return canvases.next().is_some();
+        };
+        if !acct.folders.iter().any(|f| f.id == folder_id) || acct.assignments.is_empty() {
+            return canvases.next().is_some();
+        }
+        canvases.any(|cid| acct.assignments.get(cid.as_str()).map(String::as_str) != Some(folder_id))
     }
 
     /// Creates a new named folder for `profile`.
@@ -276,8 +388,12 @@ impl WorldFoldersStore {
             return Err("Folder not found.".into());
         }
         if !acct.assignments.contains_key(&canvas_key) && acct.assignments.len() >= MAX_ASSIGNMENTS_PER_ACCOUNT {
-            let live_set: BTreeSet<&str> = live_canvases.iter().map(CanvasId::as_str).collect();
-            let orphan = acct.assignments.keys().find(|k| !live_set.contains(k.as_str())).cloned();
+            let orphan = if live_canvases.is_empty() {
+                None
+            } else {
+                let live_set: BTreeSet<&str> = live_canvases.iter().map(CanvasId::as_str).collect();
+                acct.assignments.keys().find(|k| !live_set.contains(k.as_str())).cloned()
+            };
             if let Some(stale) = orphan {
                 acct.assignments.remove(&stale);
             } else {
@@ -522,5 +638,47 @@ mod tests {
         for garbage in [Value::Null, json!(123), json!("oops"), json!({"worldFolders": []}), json!({"worldFolders": 99})] {
             assert!(WorldFoldersStore::restore_from_view_prefs(&garbage).is_empty());
         }
+    }
+
+    #[test]
+    fn high_scale_bounds_and_single_pass_membership_summary() {
+        assert_eq!(MAX_FOLDERS_PER_ACCOUNT, 256);
+        assert_eq!(MAX_ASSIGNMENTS_PER_ACCOUNT, 65_536);
+
+        let alice = owner(0x42);
+        let mut store = WorldFoldersStore::default();
+        let mut folder_ids = Vec::with_capacity(MAX_FOLDERS_PER_ACCOUNT);
+        for i in 0..MAX_FOLDERS_PER_ACCOUNT {
+            let folder = store.create_folder(alice, &format!("Folder {i:03}")).expect("create up to 256 folders");
+            folder_ids.push(folder.id);
+        }
+        assert!(store.create_folder(alice, "Folder 256 overflow").is_err(), "257th folder must be rejected");
+        assert_eq!(store.folders_for(alice).len(), MAX_FOLDERS_PER_ACCOUNT);
+
+        // Assign 2,500 canvases across folders, leaving 500 unfiled.
+        let total = 3_000usize;
+        let all_canvases: Vec<CanvasId> = (1..=total).map(|n| canvas(n as u128)).collect();
+        for (i, &cid) in all_canvases.iter().enumerate().take(2_500) {
+            let fid = &folder_ids[i % 10];
+            store.assign_canvas(alice, cid, Some(fid), &all_canvases).expect("assign canvas");
+        }
+
+        let active = all_canvases[13]; // assigned to folder_ids[3]
+        let scoped = folder_ids[0].as_str();
+        let summary = store.summarize_membership(alice, all_canvases.iter().copied(), Some(active), Some(scoped));
+
+        assert_eq!(summary.counts.len(), MAX_FOLDERS_PER_ACCOUNT);
+        assert_eq!(summary.unfiled_indices.len(), 500);
+        assert_eq!(summary.unfiled_indices.first(), Some(&2_500));
+        assert_eq!(summary.scoped_indices.len(), 250);
+        for (slot, fid) in folder_ids.iter().enumerate().take(10) {
+            let idx = store.folders_for(alice).iter().position(|f| f.id == *fid).expect("folder slot");
+            assert_eq!(summary.counts[idx], 250);
+            assert_eq!(summary.previews[idx].len(), 4, "2x2 mosaic preview capped at 4");
+            assert_eq!(summary.has_active[idx], slot == 3);
+        }
+        let not_in_scoped = store.indices_not_in_folder(alice, scoped, all_canvases.iter().copied());
+        assert_eq!(not_in_scoped.len(), total - 250);
+        assert!(store.has_canvas_outside_folder(alice, scoped, all_canvases.iter().copied()));
     }
 }

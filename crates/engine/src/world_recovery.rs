@@ -3,6 +3,9 @@ use crate::{CommandSpec, EngineError, Session};
 use serde::Deserialize;
 use serde_json::json;
 fn available(session: &Session) -> std::result::Result<(), String> {
+    if session.worlds.is_local() {
+        return Err("Sync recovery is only available for Shared Canvases".into());
+    }
     if session.worlds.connected() { Ok(()) } else { Err("Connect the original account to inspect its saved edits".into()) }
 }
 #[derive(Deserialize)]

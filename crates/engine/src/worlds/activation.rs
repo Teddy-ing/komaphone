@@ -54,7 +54,9 @@ impl Session {
     }
     fn begin_world_activation(&mut self, sequence: u64, access: Option<WorldAccess>) {
         self.canvas_link_access(access.as_ref());
-        self.worlds.clear_private();
+        if !self.worlds.is_local() {
+            self.worlds.clear_private();
+        }
         self.worlds.account = None;
         self.thumbnail_access(access.as_ref());
         self.worlds.access_request = Some(Request { sequence, access, awaiting: true, failed: false });
@@ -76,7 +78,10 @@ impl Session {
                 request.failed = false;
                 self.worlds.account = scope.as_ref().map(|scope| Account { endpoint: scope.endpoint.clone(), profile: scope.profile, device: scope.device });
                 if self.worlds.account.is_some() {
-                    self.worlds.error = None;
+                    self.worlds.remote_error = None;
+                    if !self.worlds.is_local() {
+                        self.worlds.error = None;
+                    }
                 }
             }
             return false;
@@ -88,7 +93,7 @@ impl Session {
                 && *sequence == request.sequence
             {
                 request.failed = true;
-                self.worlds.error = Some(message.clone());
+                self.worlds.set_remote_error(message.clone());
             }
             return false;
         }

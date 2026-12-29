@@ -20,6 +20,10 @@ pub(super) const RETAINED_PREVIEW_TTL: std::time::Duration = std::time::Duration
 #[cfg(not(target_arch = "wasm32"))]
 mod activation;
 #[cfg(not(target_arch = "wasm32"))]
+mod local;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod local_copy;
+#[cfg(not(target_arch = "wasm32"))]
 mod relocation;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod request_tests;
@@ -31,9 +35,51 @@ mod patch_cache;
 mod prefs;
 mod previews;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use local::LocalImportReply;
 pub use patch_cache::{new_op_id, new_patch_id, new_stroke_id};
 use prefs::{CanvasPrefsSync, PendingRemotePrefs};
 pub use previews::{InvitePreview, RetainedPreview};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldMode {
+    #[default]
+    Shared,
+    Local,
+}
+impl WorldMode {
+    pub const fn is_local(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyToLocalDone {
+    pub source_canvas: CanvasId,
+    pub local_canvas: CanvasId,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyToLocalStatus {
+    pub source_canvas: CanvasId,
+    pub target_name: String,
+    pub busy: bool,
+    pub completed: u32,
+    pub total: u32,
+    pub message: String,
+    pub done: Option<CopyToLocalDone>,
+    pub error: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCopyToLocal {
+    pub(crate) source_canvas: CanvasId,
+    pub(crate) local_canvas: CanvasId,
+    pub(crate) target_name: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Account {
@@ -78,7 +124,10 @@ struct PreparedWorldIndex {
 
 #[derive(Default)]
 pub struct Worlds {
+    pub mode: WorldMode,
     pub account: Option<Account>,
+    pub local_account: Option<Account>,
+    pub copy_to_local: Option<CopyToLocalStatus>,
     pub items: Vec<wire::CanvasSummary>,
     pub trash: Vec<wire::TrashedCanvas>,
     pub people: Vec<wire::Person>,
@@ -104,6 +153,7 @@ pub struct Worlds {
     pub recovery_next: Option<photocraft_scene::shared::OpId>,
     recovery_sequence: Option<u64>,
     pub(crate) configured: bool,
+    pub(crate) local_configured: bool,
     pending: BTreeSet<u64>,
     saved_view: Option<(CanvasId, Viewer)>,
     view_pending: BTreeMap<u64, (CanvasId, Viewer)>,
@@ -115,6 +165,10 @@ pub struct Worlds {
     pub peers_received: Option<web_time::Instant>,
     fresh_catalog: bool,
     worker_stopped: bool,
+    local_worker_stopped: bool,
+    remote_error: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_copy: Option<PendingCopyToLocal>,
     local_mru_ms: BTreeMap<CanvasId, u64>,
     prefs_sync: BTreeMap<CanvasId, CanvasPrefsSync>,
     optimistic_edits: VecDeque<(u64, CanvasId, photocraft_scene::shared::OpId, photocraft_scene::shared::Edit)>,
@@ -129,6 +183,14 @@ pub struct Worlds {
     #[cfg(not(target_arch = "wasm32"))]
     worker_config: Option<(std::path::PathBuf, Option<Vec<u8>>)>,
     #[cfg(not(target_arch = "wasm32"))]
+    local_worker: Option<photocraft_room_client::local_world::LocalWorldWorker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_root: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    copy_commit: Option<local::CopyCommit>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) local_import_reply: Option<(u64, local::LocalImportReply)>,
+    #[cfg(not(target_arch = "wasm32"))]
     access_request: Option<activation::Request>,
     #[cfg(not(target_arch = "wasm32"))]
     relocation_pending: Option<(u64, photocraft_party::RequestId)>,
@@ -140,11 +202,31 @@ impl Worlds {
     pub fn available(&self) -> bool {
         self.configured
     }
+    pub fn local_available(&self) -> bool {
+        self.local_configured
+    }
+    pub fn is_local(&self) -> bool {
+        self.mode.is_local()
+    }
     pub fn connected(&self) -> bool {
         self.account.is_some()
     }
+    pub fn active_account(&self) -> Option<&Account> {
+        match self.mode {
+            WorldMode::Shared => self.account.as_ref(),
+            WorldMode::Local => self.local_account.as_ref(),
+        }
+    }
+    pub fn ready(&self) -> bool {
+        self.active_account().is_some()
+    }
+    pub fn clear_copy_to_local(&mut self) {
+        if self.copy_to_local.as_ref().is_some_and(|status| !status.busy) {
+            self.copy_to_local = None;
+        }
+    }
     pub fn worker_stopped(&self) -> bool {
-        self.worker_stopped
+        if self.is_local() { self.local_worker_stopped } else { self.worker_stopped }
     }
     pub fn world_history_loading(&self, canvas: CanvasId) -> bool {
         self.history_backfill.is_some_and(|(c, _)| c == canvas)
@@ -169,10 +251,17 @@ impl Worlds {
         earliest
     }
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn local_root(&self) -> Option<&std::path::Path> {
+        self.local_root.as_deref()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
         self.wakeup.set(Some(wakeup.clone()));
         if let Some(worker) = &self.worker {
             worker.set_wakeup(wakeup.clone());
+        }
+        if let Some(local_worker) = &self.local_worker {
+            local_worker.set_wakeup(wakeup.clone());
         }
         self.assets.set_wakeup(wakeup.clone());
         self.thumbnails.set_wakeup(wakeup);
@@ -204,6 +293,19 @@ impl Worlds {
             .saturating_add(self.requests.values().filter(|action| matches!(action, wire::Action::Presence { .. } | wire::Action::Peers { .. })).count())
     }
     pub fn status(&self) -> String {
+        if self.is_local() {
+            if self.local_worker_stopped {
+                return "Local canvas storage stopped; restart Komaphone".into();
+            }
+            if self.has_pending_edits() {
+                return "Saving on PC…".into();
+            }
+            return match &self.active {
+                Some(canvas) => format!("Saved on PC · Revision {}", canvas.info.revision),
+                None if self.local_account.is_some() => "Local canvases ready on this PC".into(),
+                None => "Local canvas storage is unavailable".into(),
+            };
+        }
         if self.has_pending_edits() {
             return "Saving locally…".into();
         }
@@ -302,7 +404,22 @@ impl Worlds {
         self.selected = None;
         self.auto_open.clear();
         self.history_backfill = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_copy = None;
+        }
+        if self.copy_to_local.as_ref().is_some_and(|status| status.busy) {
+            self.copy_to_local = None;
+        }
         self.activation = self.activation.saturating_add(1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_remote_error(&mut self, message: String) {
+        self.remote_error = Some(message.clone());
+        if !self.is_local() {
+            self.error = Some(message);
+        }
     }
 }
 pub(super) fn error(value: impl std::fmt::Display) -> EngineError {
@@ -363,6 +480,9 @@ fn apply_optimistic_edit(
 /// Allocate a transient stroke identity before sending its ephemeral preview.
 impl Session {
     pub fn world_recovery_page(&mut self, after: Option<photocraft_scene::shared::OpId>) -> Result<()> {
+        if self.worlds.is_local() {
+            return Err(error("Sync recovery is only available for Shared Canvases"));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
@@ -377,6 +497,9 @@ impl Session {
         }
     }
     pub fn world_resume_recovery(&mut self, canvas: CanvasId) -> Result<()> {
+        if self.worlds.is_local() {
+            return Err(error("Sync recovery is only available for Shared Canvases"));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
@@ -391,14 +514,163 @@ impl Session {
             Err(error("Shared recovery requires the native app"))
         }
     }
+    /// Switch between Shared Canvases and unlimited on-PC Local Canvases.
+    /// Flushes active viewer state cleanly, isolates presentation state, and refreshes the target catalog.
+    pub fn set_world_mode(&mut self, mode: WorldMode) -> Result<bool> {
+        if mode == WorldMode::Local && (!self.worlds.local_available() || self.worlds.local_account.is_none()) {
+            return Err(error("Local canvases require native storage"));
+        }
+        if self.worlds.mode == mode {
+            if self.worlds.ready() {
+                let _ = self.world_request(wire::Action::List { after: None, limit: wire::MAX_PAGE });
+                let _ = self.world_request(wire::Action::Trash { after: None, limit: wire::MAX_PAGE });
+            }
+            return Ok(false);
+        }
+        if self.worlds.view_needs_save() {
+            let _ = self.world_save_view();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let keep_copy_banner = self.worlds.copy_to_local.clone().filter(|status| !status.busy || self.worlds.copy_commit.is_some());
+        #[cfg(target_arch = "wasm32")]
+        let keep_copy_banner = self.worlds.copy_to_local.clone().filter(|status| !status.busy);
+        self.worlds.clear_private();
+        self.worlds.copy_to_local = keep_copy_banner;
+        self.worlds.mode = mode;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_thumbnail_mode();
+        match mode {
+            WorldMode::Local => {
+                let _ = self.world_request(wire::Action::List { after: None, limit: wire::MAX_PAGE });
+                let _ = self.world_request(wire::Action::Trash { after: None, limit: wire::MAX_PAGE });
+            }
+            WorldMode::Shared => {
+                if let Some(remote_err) = self.worlds.remote_error.clone() {
+                    self.worlds.error = Some(remote_err);
+                }
+                if self.worlds.connected() && self.worlds.available() && !self.worlds.worker_stopped {
+                    let _ = self.world_request(wire::Action::List { after: None, limit: wire::MAX_PAGE });
+                    let _ = self.world_request(wire::Action::Trash { after: None, limit: wire::MAX_PAGE });
+                    let _ = self.world_request(wire::Action::People { after: None, limit: wire::MAX_PAGE });
+                }
+            }
+        }
+        Ok(true)
+    }
+    pub fn world_purge_local(&mut self, canvas: CanvasId) -> Result<u64> {
+        if !self.worlds.is_local() {
+            return Err(error("Permanent delete is only available for trashed Local canvases"));
+        }
+        if !self.worlds.local_available() || self.worlds.local_account.is_none() {
+            return Err(error("Local canvas storage is unavailable"));
+        }
+        if self.worlds.active.as_ref().is_some_and(|active| active.info.canvas == canvas) || self.worlds.items.iter().any(|item| item.canvas == canvas) {
+            return Err(error("Move this canvas to Trash before deleting it permanently"));
+        }
+        if !self.worlds.trash.iter().any(|item| item.canvas == canvas) {
+            return Err(error("Refresh Trash and select a trashed Local canvas to delete permanently"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.local_purge_trashed(canvas)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = canvas;
+            Err(error("Local canvas storage requires the native app"))
+        }
+    }
+    pub fn world_copy_to_local(&mut self, canvas: CanvasId, name: Option<String>) -> Result<(CanvasId, String)> {
+        if self.worlds.is_local() {
+            return Err(error("Switch to Shared canvases to copy a shared canvas to Local"));
+        }
+        if !self.worlds.available() || !self.worlds.connected() {
+            return Err(error("Connect your profile to the private service first"));
+        }
+        if !self.worlds.local_available() || self.worlds.local_account.is_none() {
+            return Err(error("Local canvas storage is unavailable"));
+        }
+        let active = self.worlds.active.as_ref().ok_or_else(|| error("Open a shared canvas first"))?;
+        if self.worlds.selected.is_some_and(|sel| sel != canvas) || active.info.canvas != canvas {
+            return Err(error("Open the matching shared canvas before copying to Local"));
+        }
+        if active.pending > 0 || self.worlds.has_pending_edits() {
+            return Err(error("Wait for saved edits to sync before copying this canvas to Local"));
+        }
+        if self.worlds.copy_to_local.as_ref().is_some_and(|st| st.busy) || self.worlds.assets.export.as_ref().is_some_and(|st| st.busy) {
+            return Err(error("Wait for the current export or local copy to finish"));
+        }
+        let target_name = match name {
+            Some(custom) => {
+                photocraft_scene::validate_name(&custom).map_err(error)?;
+                custom
+            }
+            None => active.info.name.clone(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).map_err(error)?;
+            if bytes.iter().all(|b| *b == 0) {
+                return Err(error("Could not allocate a nonzero local canvas identity"));
+            }
+            let local_canvas = CanvasId::new(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).map_err(error)?;
+            self.worlds.copy_to_local = Some(CopyToLocalStatus {
+                source_canvas: canvas,
+                target_name: target_name.clone(),
+                busy: true,
+                completed: 0,
+                total: 0,
+                message: "Preparing local copy…".into(),
+                done: None,
+                error: None,
+            });
+            self.worlds.pending_copy = Some(PendingCopyToLocal { source_canvas: canvas, local_canvas, target_name: target_name.clone() });
+            self.try_dispatch_pending_copy_to_local();
+            Ok((local_canvas, target_name))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = target_name;
+            Err(error("Copying canvases to PC requires the native app"))
+        }
+    }
+    pub fn world_cancel_copy_to_local(&mut self) -> Result<()> {
+        if self.worlds.copy_to_local.as_ref().is_none_or(|status| !status.busy) {
+            return Err(error("No local copy is running"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.worlds.copy_commit.is_some() {
+            return Err(error("Local copy is finalizing on PC; wait a moment for it to finish"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.worlds.pending_copy.take().is_some() {
+            if let Some(status) = &mut self.worlds.copy_to_local {
+                status.busy = false;
+                status.message = "Local copy cancelled; original shared canvas is unchanged".into();
+                status.error = None;
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.world_assets_cancel_copy_to_local()?;
+        if let Some(status) = &mut self.worlds.copy_to_local {
+            status.message = "Cancelling local copy…".into();
+        }
+        Ok(())
+    }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn enable_worlds(&mut self, path: std::path::PathBuf, options: photocraft_room_client::ClientOptions) -> Result<()> {
         if self.worlds.configured {
             return Err(error("Shared canvas storage is already configured"));
         }
         self.configure_canvas_linking(options.trusted_certificate_pem.clone());
-        self.enable_world_assets(path.with_extension("media"))?;
-        self.enable_world_thumbnails(path.with_extension("thumbnails"), options.trusted_certificate_pem.clone())?;
+        if !self.worlds.assets.is_started() {
+            self.enable_world_assets(path.with_extension("media"))?;
+        }
+        if !self.worlds.thumbnails.is_started() {
+            self.enable_world_thumbnails(path.with_extension("thumbnails"), options.trusted_certificate_pem.clone())?;
+        }
         let worker = photocraft_room_client::world_worker::WorldWorker::start(path.clone(), options.trusted_certificate_pem.clone()).map_err(error)?;
         if let Some(wakeup) = self.worlds.wakeup.get() {
             worker.set_wakeup(wakeup);
@@ -411,6 +683,9 @@ impl Session {
         Ok(())
     }
     pub fn set_presence(&mut self, action: wire::Action) -> Result<u64> {
+        if self.worlds.is_local() {
+            return Err(error("This action is only available for Shared Canvases"));
+        }
         let canvas = match &action {
             wire::Action::Presence { canvas, .. } | wire::Action::Peers { canvas } => *canvas,
             _ => return Err(error("Presence fast path only accepts Presence or Peers actions")),
@@ -434,6 +709,17 @@ impl Session {
         }
     }
     pub fn world_request(&mut self, action: wire::Action) -> Result<u64> {
+        if self.worlds.is_local() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return self.local_world_request(action);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = action;
+                return Err(error("Local canvases require the native app"));
+            }
+        }
         if matches!(action, wire::Action::Presence { .. }) {
             return self.set_presence(action);
         }
@@ -485,6 +771,9 @@ impl Session {
     pub fn world_open(&mut self, canvas: CanvasId) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.is_local() {
+                return self.local_open(canvas);
+            }
             if self.worlds.view_needs_save() {
                 self.world_save_view()?;
             }
@@ -500,6 +789,15 @@ impl Session {
             self.worlds.invitation = None;
             self.worlds.invite_preview = None;
             self.worlds.optimistic_edits.retain(|(_, c, _, _)| *c != canvas);
+            self.worlds.pending_copy = None;
+            if self.worlds.copy_commit.is_none()
+                && let Some(status) = &mut self.worlds.copy_to_local
+                && status.busy
+            {
+                status.busy = false;
+                status.message = "Local copy cancelled because another canvas was opened".into();
+                status.error = None;
+            }
             self.worlds.assets.reset();
             for (evicted_seq, _) in self.worlds.presence_requests.drain(..) {
                 self.worlds.evicted_presence_seq = self.worlds.evicted_presence_seq.max(evicted_seq);
@@ -538,6 +836,9 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.is_local() {
+                return self.local_ensure_full_history(canvas);
+            }
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
             let sequence = worker.load_full_history(canvas).map_err(error)?;
             self.worlds.history_backfill = Some((canvas, sequence));
@@ -558,6 +859,9 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.is_local() {
+                return self.local_edit(canvas, action);
+            }
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
             let optimistic = matches!(
                 action,
@@ -573,7 +877,7 @@ impl Session {
                 let sequence = worker.edit_with_id(canvas, op_id, action.clone()).map_err(error)?;
                 self.worlds.pending.insert(sequence);
                 self.worlds.optimistic_edits.push_back((sequence, canvas, op_id, action.clone()));
-                if let (Some(account), Some(active)) = (self.worlds.account.as_ref(), self.worlds.active.as_mut())
+                if let (Some(account), Some(active)) = (self.worlds.active_account().cloned(), self.worlds.active.as_mut())
                     && active.info.canvas == canvas
                 {
                     apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, op_id, &action);
@@ -604,7 +908,7 @@ impl Session {
         if self.worlds.selected != Some(canvas) || active.info.canvas != canvas {
             return Err(error("Open the matching shared canvas before drawing"));
         }
-        let profile = self.worlds.account.as_ref().ok_or_else(|| error("Connect your profile to the private service first"))?.profile;
+        let profile = self.worlds.active_account().ok_or_else(|| error("Connect your profile to the private service first"))?.profile;
         if patch.owner != profile {
             return Err(error("Patch owner does not match the active profile"));
         }
@@ -644,13 +948,16 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.is_local() {
+                return self.local_add_patch(canvas, patch, blobs);
+            }
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
             let op_id = new_op_id()?;
             let sequence = worker.add_patch_with_id(canvas, op_id, patch.clone(), blobs).map_err(error)?;
             self.worlds.pending.insert(sequence);
             let action = photocraft_scene::shared::Edit::AddPatch { patch: Box::new(patch) };
             self.worlds.optimistic_edits.push_back((sequence, canvas, op_id, action.clone()));
-            if let (Some(account), Some(active)) = (self.worlds.account.as_ref(), self.worlds.active.as_mut())
+            if let (Some(account), Some(active)) = (self.worlds.active_account().cloned(), self.worlds.active.as_mut())
                 && active.info.canvas == canvas
             {
                 apply_optimistic_edit(&mut active.display, account.profile, account.device, active.info.epoch, op_id, &action);
@@ -701,6 +1008,8 @@ impl Session {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        self.poll_local_worlds();
+        #[cfg(not(target_arch = "wasm32"))]
         self.poll_world_assets();
         self.poll_world_thumbnails();
         // Matches server `PEER_TTL_MS = 6_000` (Batch 7 #3 / SK-A10) paired with EW-23 idle heartbeat.
@@ -720,6 +1029,18 @@ impl Session {
             return;
         }
         if !self.world_event_current(&event) {
+            return;
+        }
+        if self.worlds.is_local() {
+            if let Event::Stopped { message } = event {
+                self.worlds.worker_stopped = true;
+                let formatted = if message.trim().is_empty() {
+                    "Background sync stopped; reopen or reconnect your profile".to_owned()
+                } else {
+                    format!("Background sync stopped: {message}; reopen or reconnect your profile")
+                };
+                self.worlds.remote_error = Some(formatted);
+            }
             return;
         }
         match event {
@@ -880,6 +1201,18 @@ impl Session {
         self.worlds.auto_open.remove(&sequence);
         if self.worlds.history_backfill.is_some_and(|(_, seq)| seq == sequence) {
             self.worlds.history_backfill = None;
+            if let Some(pending) = self.worlds.pending_copy.take() {
+                self.worlds.copy_to_local = Some(CopyToLocalStatus {
+                    source_canvas: pending.source_canvas,
+                    target_name: pending.target_name,
+                    busy: false,
+                    completed: 0,
+                    total: 0,
+                    message: message.clone(),
+                    done: None,
+                    error: Some(message.clone()),
+                });
+            }
         }
         self.worlds.error =
             Some(if message.eq_ignore_ascii_case("layer is locked") || message.contains("LayerLocked") { "Layer is locked".to_owned() } else { message });
@@ -904,7 +1237,7 @@ impl Session {
         if self.worlds.selected != Some(info.canvas) {
             return;
         }
-        if !self.worlds.worker_stopped {
+        if !self.worlds.worker_stopped() {
             self.worlds.error = None;
         }
         let canvas_id = info.canvas;
@@ -928,13 +1261,13 @@ impl Session {
                 active_layer: view.active_layer.min((photocraft_scene::shared::LAYER_COUNT - 1) as u8),
             }
         } else {
-            let review = self.worlds.account.as_ref().and_then(|a| ReviewState::first_visit(canvas_id, a.profile, canonical.revision).ok());
+            let review = self.worlds.active_account().and_then(|a| ReviewState::first_visit(canvas_id, a.profile, canonical.revision).ok());
             Viewer { camera: photocraft_scene::coordinates::home(canvas_id), bookmarks: vec![], review, hidden_layers: 0, active_layer: 0 }
         };
         if loaded_view {
             self.worlds.saved_view = Some((canvas_id, viewer.clone()));
         }
-        if let Some(account) = self.worlds.account.as_ref() {
+        if let Some(account) = self.worlds.active_account() {
             let epoch = info.epoch;
             for (_, opt_canvas, op_id, action) in &self.worlds.optimistic_edits {
                 if *opt_canvas == canvas_id {
@@ -948,9 +1281,12 @@ impl Session {
         if save_baseline && let Err(error) = self.world_save_view() {
             self.worlds.error = Some(error.to_string());
         }
-        self.apply_pending_remote_prefs(canvas_id);
-        if !self.worlds.prefs_sync.get(&canvas_id).is_some_and(|s| s.loaded) {
-            let _ = self.world_request(wire::Action::GetPrefs { canvas: canvas_id });
+        if !self.worlds.is_local() {
+            self.apply_pending_remote_prefs(canvas_id);
+            if !self.worlds.prefs_sync.get(&canvas_id).is_some_and(|s| s.loaded) {
+                let _ = self.world_request(wire::Action::GetPrefs { canvas: canvas_id });
+            }
+            self.try_dispatch_pending_copy_to_local();
         }
     }
 }

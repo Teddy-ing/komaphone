@@ -18,7 +18,7 @@ impl Approval {
     fn capture(app: &PhotocraftApp) -> Self {
         Self {
             drawing: app.ui.world.drawing_snapshot(),
-            account: app.session.worlds.account.clone(),
+            account: app.session.worlds.active_account().cloned(),
             canvas: app.session.worlds.active.as_ref().map(|a| a.info.canvas),
             revision: app.session.worlds.active.as_ref().map(|a| a.display.revision),
             viewer: app.session.worlds.active.as_ref().and_then(|a| serde_json::to_value(&a.viewer).ok()),

@@ -30,6 +30,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 provenance.author.clone()
             } else if let Some(credit) = active.canonical.imported_credit(source.stroke.owner) {
                 credit
+            } else if s.worlds.is_local() && s.worlds.local_account.as_ref().is_some_and(|a| a.profile == source.stroke.owner) {
+                Credit { profile: source.stroke.owner, label: "Local".into() }
             } else {
                 let person = s
                     .worlds

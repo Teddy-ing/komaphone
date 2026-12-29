@@ -1,6 +1,6 @@
 use super::{
-    CanvasId, CommandSpec, Deserialize, Edit, MediaId, RegionKey, Result, Session, Value, active, available, check_layer_writable, edit, empty, error, fresh,
-    identity, json, opened, parse, pending, spec, wire,
+    CanvasId, CommandSpec, Deserialize, Edit, MediaId, RegionKey, Result, Session, Value, active, always, available, check_layer_writable, edit, empty, error,
+    fresh, identity, json, opened, parse, pending, require_shared, shared_opened, spec, wire,
 };
 use crate::world_assets::WorldExport;
 use photocraft_scene::shared::media::{MediaSource, Provenance};
@@ -52,6 +52,19 @@ struct Copy {
 struct Restore {
     path: String,
     canvas: Option<CanvasId>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyToLocal {
+    canvas: CanvasId,
+    name: Option<String>,
+}
+fn can_copy_to_local(s: &Session) -> std::result::Result<(), String> {
+    shared_opened(s)?;
+    if !s.worlds.local_available() || s.worlds.local_account.is_none() {
+        return Err("Local canvas storage is unavailable".into());
+    }
+    Ok(())
 }
 /// Restore accepts only a local archive path and an optional stable destination.
 /// The worker and service validate portable contents independently. Historical
@@ -172,11 +185,29 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             Ok(json!({"cancel_requested":true}))
         }),
         spec(
+            "komaphone.world.copyToLocal",
+            "Copy the open shared canvas into a new Local canvas on PC",
+            r#"{"canvas":id,"name":string?}"#,
+            can_copy_to_local,
+            |s, p| {
+                require_shared(s)?;
+                let p: CopyToLocal = parse(p)?;
+                let (local_canvas, name) = s.world_copy_to_local(p.canvas, p.name)?;
+                Ok(json!({"pending": true, "source_canvas": p.canvas, "local_canvas": local_canvas, "name": name}))
+            },
+        ),
+        spec("komaphone.world.copyToLocal.cancel", "Cancel copying shared canvas to Local", "{}", always, |s, p| {
+            empty(p)?;
+            s.world_cancel_copy_to_local()?;
+            Ok(json!({"cancel_requested": true}))
+        }),
+        spec(
             "komaphone.world.remix.prepare",
             "Prepare authorized game media",
             r#"{"room":room_id,"game":game_id,"chain":integer,"frame":integer?,"fps":integer=6,"looping":bool=true}"#,
-            opened,
+            shared_opened,
             |s, p| {
+                require_shared(s)?;
                 let p: Prepare = parse(p)?;
                 let fps = p.fps.unwrap_or(6);
                 if !(1..=24).contains(&fps) || p.chain >= 3 || p.frame.is_some_and(|n| n >= 12) {

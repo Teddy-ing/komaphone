@@ -2416,7 +2416,12 @@ fn place_in_world_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &To
     if !is_open && !egui::Popup::is_id_open(ui.ctx(), egui::Id::unique(spec.other_popup_salt)) {
         forget_rect(ui.ctx(), "gallery.world.signIn");
     }
-    if action.is_none() && !was_open && is_open && app.session.worlds.connected() && app.session.worlds.items.is_empty() && !app.session.worlds.busy() {
+    if action.is_none()
+        && !was_open
+        && is_open
+        && app.session.worlds.connected()
+        && (app.session.worlds.is_local() || (app.session.worlds.items.is_empty() && !app.session.worlds.busy()))
+    {
         action = Some(WorldPickerAction::Refresh);
     }
 
@@ -2428,7 +2433,19 @@ fn place_in_world_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &To
             crate::komaphone_world::source_from_gallery_into(app, spec.still, target);
         }
         Some(WorldPickerAction::Refresh) => {
-            run(app, "komaphone.world.list", json!({}));
+            if app.session.worlds.is_local() {
+                if !app.ui.world.unfinished() {
+                    if let Err(err) = app.run("komaphone.world.mode", json!({ "mode": "shared" })) {
+                        app.ui.status = err;
+                        app.ui.status_error = true;
+                    } else {
+                        crate::komaphone_world::sync_account_transition(app);
+                        run(app, "komaphone.world.list", json!({}));
+                    }
+                }
+            } else {
+                run(app, "komaphone.world.list", json!({}));
+            }
         }
         None => {}
     }
@@ -2450,7 +2467,8 @@ fn world_picker_body(app: &PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, sp
     ui.horizontal(|ui| {
         ui.label(RichText::new("Choose target canvas").strong().size(12.0).color(tokens.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let refresh = ui.add_enabled(app.session.is_enabled("komaphone.world.list"), matte_secondary_button(tokens, "Refresh"));
+            let can_refresh = !app.ui.world.unfinished() && (app.session.worlds.is_local() || app.session.is_enabled("komaphone.world.list"));
+            let refresh = ui.add_enabled(can_refresh, matte_secondary_button(tokens, "Refresh"));
             remember(ui, "komaphone.world.list", &refresh);
             if refresh.clicked() {
                 refresh_clicked = true;
@@ -2459,6 +2477,18 @@ fn world_picker_body(app: &PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, sp
     });
     if refresh_clicked {
         return Some(WorldPickerAction::Refresh);
+    }
+
+    if app.session.worlds.is_local() {
+        if app.ui.world.unfinished() {
+            ui.label(RichText::new("Finish your current stroke before switching to Shared Canvases.").size(11.0).color(tokens.text_dim));
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Loading shared canvases…").size(11.0).color(tokens.text_dim));
+            });
+        }
+        return None;
     }
 
     if app.session.worlds.items.is_empty() {

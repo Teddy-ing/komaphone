@@ -30,11 +30,14 @@ mod thumbnails;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use render::Presentation;
 pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
-    if app.ui.world.account != app.session.worlds.account {
+    let active_account = app.session.worlds.active_account().cloned();
+    let mode_changed = app.ui.world.last_mode != app.session.worlds.mode;
+    if app.ui.world.account != active_account || mode_changed {
         let had_account = app.ui.world.account.is_some();
-        let preserve_pending_deep_link = !had_account && app.session.worlds.account.is_some();
+        let preserve_pending_deep_link = !mode_changed && !app.session.worlds.is_local() && !had_account && app.session.worlds.account.is_some();
         app.ui.world.cancel_gesture_for_switch();
-        app.ui.world.account = app.session.worlds.account.clone();
+        app.ui.world.account = active_account;
+        app.ui.world.last_mode = app.session.worlds.mode;
         app.ui.world.selected = None;
         app.ui.world.name = WorldUi::default().name;
         app.ui.world.rename.clear();
@@ -58,9 +61,15 @@ pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
         app.ui.world.retained_visual_drafts.clear();
         app.ui.world.cursor_toast = None;
         app.ui.world.blender_active = false;
-        app.ui.world.canvas_gallery_open = false;
+        if !mode_changed {
+            app.ui.world.canvas_gallery_open = false;
+        }
         app.ui.world.share_modal_open = false;
         app.ui.world.pending_trash = None;
+        app.ui.world.pending_purge = None;
+        app.ui.world.pending_copy_to_local = None;
+        app.ui.world.dock_new_local_folder = None;
+        app.ui.world.dock_new_local_folder_error = None;
         app.ui.world.last_active_name = None;
         app.ui.world.last_deleted_name = None;
         app.ui.world.notice_seen = None;
@@ -292,6 +301,8 @@ pub struct WorldUi {
     #[serde(skip)]
     account: Option<photocraft_engine::worlds::Account>,
     #[serde(skip)]
+    pub(crate) last_mode: photocraft_engine::worlds::WorldMode,
+    #[serde(skip)]
     pub(crate) pending_create_canvas: Option<CanvasId>,
     #[serde(skip)]
     pub(crate) pending_deep_link: Option<crate::file_open::DeepLinkJoin>,
@@ -321,6 +332,18 @@ pub struct WorldUi {
     pub(crate) history_backfill_key: Option<(u64, CanvasId, u64)>,
     #[serde(skip)]
     pub(crate) pending_trash: Option<PendingTrashCanvas>,
+    #[serde(skip)]
+    pub(crate) pending_purge: Option<PendingPurgeCanvas>,
+    #[serde(skip)]
+    pub(crate) pending_copy_to_local: Option<PendingCopyToLocal>,
+    #[serde(skip)]
+    pub(crate) copy_completed_notice: Option<CopyCompletedNotice>,
+    #[serde(skip)]
+    pub(crate) copy_local_folder_target: Option<String>,
+    #[serde(skip)]
+    pub(crate) dock_new_local_folder: Option<String>,
+    #[serde(skip)]
+    pub(crate) dock_new_local_folder_error: Option<String>,
     #[serde(skip)]
     pub(crate) last_active_name: Option<String>,
     #[serde(skip)]
@@ -381,12 +404,38 @@ impl WorldUi {
     }
 }
 
-/// Pending confirmation payload before moving a shared canvas to Trash (`SK-D17`).
+/// Pending confirmation payload before moving a canvas to Trash (`SK-D17`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingTrashCanvas {
     pub canvas: CanvasId,
     pub name: String,
     pub expected_epoch: u64,
+}
+
+/// Pending confirmation payload before permanently deleting a trashed Local canvas from PC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPurgeCanvas {
+    pub canvas: CanvasId,
+    pub name: String,
+}
+
+/// Tracks an in-flight `Copy to Local` request started from a Shared Canvas card or dock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCopyToLocal {
+    pub source_canvas: CanvasId,
+    pub source_name: String,
+    pub target_folder_id: Option<String>,
+    pub dispatched: bool,
+}
+
+/// Confirmation banner metadata shown once `Copy to Local` completes with an `Open in Local` action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopyCompletedNotice {
+    pub source_canvas: CanvasId,
+    pub local_canvas: CanvasId,
+    pub name: String,
+    pub folder_id: Option<String>,
+    pub folder_name: Option<String>,
 }
 
 impl std::fmt::Debug for WorldUi {
@@ -457,6 +506,7 @@ impl Default for WorldUi {
             review_pending_ms: 0,
             review_clock_pos: None,
             account: None,
+            last_mode: photocraft_engine::worlds::WorldMode::Shared,
             pending_create_canvas: None,
             pending_deep_link: None,
             pending_invite_endpoint: None,
@@ -472,6 +522,12 @@ impl Default for WorldUi {
             cursor_toast: None,
             history_backfill_key: None,
             pending_trash: None,
+            pending_purge: None,
+            pending_copy_to_local: None,
+            copy_completed_notice: None,
+            copy_local_folder_target: None,
+            dock_new_local_folder: None,
+            dock_new_local_folder_error: None,
             last_active_name: None,
             last_deleted_name: None,
             notice_seen: None,
@@ -566,6 +622,7 @@ impl WorldUi {
         self.retained_visual_drafts.clear();
         self.cursor_toast = None;
         self.pending_trash = None;
+        self.pending_purge = None;
         self.pending_layer_opacity = None;
         self.pending_layer_order = None;
         self.last_stroke_end = None;
@@ -672,7 +729,7 @@ pub(crate) fn restore_view_prefs(app: &mut PhotocraftApp) {
 pub(crate) fn can_retry_unfinished(app: &PhotocraftApp) -> bool {
     app.ui.world.draft.as_ref().is_some_and(|draft| {
         !draft.submitted
-            && app.session.worlds.account.as_ref() == Some(&draft.account)
+            && app.session.worlds.active_account() == Some(&draft.account)
             && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.stroke.viewport.camera.canvas)
     })
 }
@@ -761,7 +818,7 @@ pub(super) fn button(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, id
 }
 pub fn open(app: &mut PhotocraftApp) {
     if app.ui.canvas.has_uncommitted_drawing() {
-        app.ui.canvas.message = Some("Save the unfinished local stroke before opening shared canvases.".into());
+        app.ui.canvas.message = Some("Save the unfinished local stroke before opening canvases.".into());
         return;
     }
     app.ui.world.open = true;
@@ -778,11 +835,104 @@ pub fn open(app: &mut PhotocraftApp) {
         }
         crate::komaphone_workspace::sanitize_komaphone_brush(app);
     }
-    if app.session.worlds.connected() {
+    if app.session.worlds.is_local() {
+        if app.session.worlds.ready() {
+            run(app, "komaphone.world.list", json!({}));
+            run(app, "komaphone.world.trash", json!({}));
+        }
+    } else if app.session.worlds.connected() {
         run(app, "komaphone.world.list", json!({}));
         run(app, "komaphone.world.people", json!({}));
     }
 }
+
+/// Open the Canvases workspace directly in `WorldMode::Local` (works 100% offline/signed out).
+pub fn open_local(app: &mut PhotocraftApp) {
+    if app.ui.canvas.has_uncommitted_drawing() {
+        app.ui.canvas.message = Some("Save the unfinished local stroke before opening Local Canvases.".into());
+        return;
+    }
+    if app.ui.world.unfinished() {
+        app.ui.world.message = Some("Finish the current stroke before switching to Local Canvases.".into());
+        return;
+    }
+    if !app.session.worlds.is_local()
+        && let Err(error) = app.run("komaphone.world.mode", json!({"mode": "local"}))
+    {
+        app.ui.status = error;
+        app.ui.status_error = true;
+        return;
+    }
+    open(app);
+}
+
+/// Open the Canvases workspace directly in `WorldMode::Shared`.
+pub fn open_shared(app: &mut PhotocraftApp) {
+    if app.ui.canvas.has_uncommitted_drawing() {
+        app.ui.canvas.message = Some("Save the unfinished local stroke before opening Shared Canvases.".into());
+        return;
+    }
+    if app.ui.world.unfinished() {
+        app.ui.world.message = Some("Finish the current stroke before switching to Shared Canvases.".into());
+        return;
+    }
+    if app.session.worlds.is_local()
+        && let Err(error) = app.run("komaphone.world.mode", json!({"mode": "shared"}))
+    {
+        app.ui.status = error;
+        app.ui.status_error = true;
+        return;
+    }
+    open(app);
+}
+
+/// Start copying a Shared Canvas to Local PC storage, automatically opening the canvas first if needed
+/// and auto-filing the completed local copy into `target_folder_id` under `local_account.profile`.
+pub(super) fn begin_copy_to_local(app: &mut PhotocraftApp, canvas: CanvasId, name: String, target_folder_id: Option<String>) {
+    if app.session.worlds.is_local() || app.ui.world.unfinished() {
+        return;
+    }
+    if !app.session.worlds.local_available() || app.session.worlds.local_account.is_none() {
+        app.ui.world.message = Some("Local canvas storage is unavailable.".into());
+        return;
+    }
+    if app.session.worlds.copy_to_local.as_ref().is_some_and(|s| s.busy) {
+        app.ui.world.message = Some("A copy to Local is already in progress.".into());
+        return;
+    }
+    app.ui.world.copy_completed_notice = None;
+    app.session.worlds.clear_copy_to_local();
+    let already_open = app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == canvas);
+    if already_open {
+        if run(app, "komaphone.world.copyToLocal", json!({ "canvas": canvas })) {
+            app.ui.world.pending_copy_to_local = Some(PendingCopyToLocal { source_canvas: canvas, source_name: name, target_folder_id, dispatched: true });
+        }
+    } else if run(app, "komaphone.world.open", json!({ "canvas": canvas })) {
+        app.ui.world.pending_copy_to_local = Some(PendingCopyToLocal { source_canvas: canvas, source_name: name, target_folder_id, dispatched: false });
+    }
+}
+
+/// Switch cleanly into `WorldMode::Local` and open a freshly copied Local Canvas immediately.
+pub(super) fn open_copied_local_canvas(app: &mut PhotocraftApp, local_canvas: CanvasId, folder_id: Option<String>) {
+    if app.ui.world.unfinished() {
+        app.ui.world.message = Some("Finish the current stroke before opening the Local copy.".into());
+        return;
+    }
+    app.ui.world.copy_completed_notice = None;
+    app.session.worlds.clear_copy_to_local();
+    let switched = if app.session.worlds.is_local() { true } else { run(app, "komaphone.world.mode", json!({ "mode": "local" })) };
+    if switched {
+        sync_account_transition(app);
+        if let Some(fid) = folder_id {
+            app.ui.world.folder_ui.view = FolderView::Folder(fid);
+        }
+        run(app, "komaphone.world.list", json!({}));
+        run(app, "komaphone.world.trash", json!({}));
+        run(app, "komaphone.world.open", json!({ "canvas": local_canvas }));
+        app.ui.world.canvas_gallery_open = false;
+    }
+}
+
 pub(crate) fn source_from_gallery_into(app: &mut PhotocraftApp, still: bool, target: Option<CanvasId>) {
     use photocraft_engine::party::{gallery::GalleryContent, room::RevealedEntry};
     let Some(manifest) = app.session.gallery.active.clone() else { return };
@@ -793,7 +943,7 @@ pub(crate) fn source_from_gallery_into(app: &mut PhotocraftApp, still: bool, tar
         return;
     };
     let (Ok(room), Ok(game)) = (scene::shared::SourceId::new(room.id.as_str()), scene::shared::SourceId::new(game.as_str())) else { return };
-    open(app);
+    open_shared(app);
     if app.ui.world.open {
         app.ui.world.source = Some(scene::world_protocol::GameMediaSource {
             room,
@@ -929,6 +1079,10 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.world.canvas_gallery_open = false;
     app.ui.world.share_modal_open = false;
     app.ui.world.pending_trash = None;
+    app.ui.world.pending_purge = None;
+    app.ui.world.pending_copy_to_local = None;
+    app.ui.world.dock_new_local_folder = None;
+    app.ui.world.dock_new_local_folder_error = None;
     app.ui.world.line_draft = None;
     app.ui.world.shape_draft = None;
     app.ui.world.last_stroke_end = None;
@@ -948,7 +1102,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     app.ui.world.popup_open_at_frame_start = egui::Popup::is_any_open(ui.ctx());
     let tokens = Tokens::get(ui.ctx());
     hud::top_bar(app, ui);
-    let has_canvas = app.session.worlds.connected() && app.session.worlds.active.is_some();
+    let has_canvas = app.session.worlds.ready() && app.session.worlds.active.is_some();
     if has_canvas {
         hud::left_tool_rail(app, ui);
         panels::right_dock(app, ui);
@@ -959,7 +1113,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
     let mut canvas_rect: Option<Rect> = None;
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tokens.canvas)).show(ui, |ui| {
-        if app.session.worlds.connected() && app.session.worlds.active.is_some() {
+        if has_canvas {
             canvas_rect = Some(drawing_area(app, ui));
         } else {
             hud::disconnected_or_empty_state(app, ui);
@@ -1054,7 +1208,7 @@ fn sync_pending_state(app: &mut PhotocraftApp) {
         if confirmed {
             if let Some((profile, pending_canvas, folder_id)) = app.ui.world.folder_ui.pending_create_canvas_folder.take()
                 && pending_canvas == created_canvas
-                && app.session.worlds.account.as_ref().is_some_and(|a| a.profile == profile)
+                && app.session.worlds.active_account().is_some_and(|a| a.profile == profile)
             {
                 let live: Vec<CanvasId> = app.session.worlds.items.iter().map(|i| i.canvas).collect();
                 let _ = app.ui.world.folders.assign_canvas(profile, created_canvas, Some(&folder_id), &live);
@@ -1066,12 +1220,79 @@ fn sync_pending_state(app: &mut PhotocraftApp) {
             app.ui.world.folder_ui.pending_create_canvas_folder = None;
         }
     }
-    if app.session.worlds.connected()
+    sync_copy_to_local_state(app);
+    if !app.session.worlds.is_local()
+        && app.session.worlds.connected()
         && let Some(join) = app.ui.world.pending_deep_link.take()
     {
         app.ui.world.accept_code = join.code_or_token.clone();
         app.ui.world.pending_invite_endpoint = join.endpoint.clone();
         run(app, "komaphone.world.previewInvite", json!({"code_or_token": join.code_or_token}));
+    }
+}
+
+fn sync_copy_to_local_state(app: &mut PhotocraftApp) {
+    if let Some(pending) = app.ui.world.pending_copy_to_local.clone() {
+        if app.session.worlds.is_local() || !app.session.worlds.connected() {
+            app.ui.world.pending_copy_to_local = None;
+        } else if !pending.dispatched {
+            let active_ready = app
+                .session
+                .worlds
+                .active
+                .as_ref()
+                .is_some_and(|a| a.info.canvas == pending.source_canvas && a.pending == 0 && !app.session.worlds.has_pending_edits());
+            if active_ready {
+                if run(app, "komaphone.world.copyToLocal", json!({ "canvas": pending.source_canvas })) {
+                    if let Some(entry) = app.ui.world.pending_copy_to_local.as_mut() {
+                        entry.dispatched = true;
+                    }
+                } else {
+                    app.ui.world.pending_copy_to_local = None;
+                }
+            } else if app.session.worlds.error.is_some() && !app.session.worlds.busy() && app.session.worlds.requests_pending() == 0 {
+                app.ui.world.pending_copy_to_local = None;
+            }
+        } else if let Some(status) = app.session.worlds.copy_to_local.clone() {
+            if let Some(done) = status.done
+                && done.source_canvas == pending.source_canvas
+            {
+                let mut folder_name = None;
+                if let (Some(fid), Some(local_acct)) = (pending.target_folder_id.as_deref(), app.session.worlds.local_account.as_ref())
+                    && app.ui.world.folders.assign_canvas(local_acct.profile, done.local_canvas, Some(fid), &[]).is_ok()
+                {
+                    folder_name = app.ui.world.folders.folder_by_id(local_acct.profile, fid).map(|f| f.name.clone());
+                }
+                app.ui.world.copy_completed_notice = Some(CopyCompletedNotice {
+                    source_canvas: done.source_canvas,
+                    local_canvas: done.local_canvas,
+                    name: done.name,
+                    folder_id: pending.target_folder_id,
+                    folder_name,
+                });
+                app.ui.world.pending_copy_to_local = None;
+            } else if !status.busy {
+                app.ui.world.pending_copy_to_local = None;
+            }
+        } else {
+            app.ui.world.pending_copy_to_local = None;
+        }
+    }
+
+    match app.session.worlds.copy_to_local.as_ref().and_then(|s| s.done.as_ref()) {
+        Some(done) if app.ui.world.copy_completed_notice.as_ref().is_none_or(|n| n.local_canvas != done.local_canvas) => {
+            app.ui.world.copy_completed_notice = Some(CopyCompletedNotice {
+                source_canvas: done.source_canvas,
+                local_canvas: done.local_canvas,
+                name: done.name.clone(),
+                folder_id: None,
+                folder_name: None,
+            });
+        }
+        None if app.session.worlds.copy_to_local.is_none() => {
+            app.ui.world.copy_completed_notice = None;
+        }
+        _ => {}
     }
 }
 
@@ -1153,12 +1374,14 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
         if selected.is_some() {
             app.ui.world.last_deleted_name = None;
             clear_world_notice(app);
-            run(app, "komaphone.world.members", json!({}));
-            run(app, "komaphone.world.people", json!({}));
+            if !app.session.worlds.is_local() {
+                run(app, "komaphone.world.members", json!({}));
+                run(app, "komaphone.world.people", json!({}));
+            }
         }
     }
     if let Some(draft) = &app.ui.world.draft
-        && app.session.worlds.account.as_ref() == Some(&draft.account)
+        && app.session.worlds.active_account() == Some(&draft.account)
     {
         let canvas = draft.stroke.viewport.camera.canvas;
         let in_display = app
@@ -1197,7 +1420,7 @@ fn sync(app: &mut PhotocraftApp, ui: &egui::Ui) {
     }
     app.ui.world.retained_visual_drafts.retain(|entry| {
         let canvas = entry.draft.stroke.viewport.camera.canvas;
-        let same_account = app.session.worlds.account.as_ref() == Some(&entry.draft.account);
+        let same_account = app.session.worlds.active_account() == Some(&entry.draft.account);
         let same_canvas = app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == canvas);
         let same_scope = entry.scope_gen == 0 || entry.scope_gen == cur_scope_gen;
         let within_ttl = entry.retained_at.elapsed() < std::time::Duration::from_secs(5);

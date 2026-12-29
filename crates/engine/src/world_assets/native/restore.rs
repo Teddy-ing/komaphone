@@ -26,21 +26,26 @@ pub(super) struct Job {
 
 pub(super) fn start(session: &mut Session, action: WorldExport, files: Option<Arc<dyn WorldFileAccess>>) -> Result<()> {
     let WorldExport::Restore { canvas, .. } = &action else { return Err(error("Expected archive restore")) };
-    if !session.worlds.connected() {
-        return Err(error("Sign in to restore an archive as a private canvas"));
+    if !session.worlds.ready() {
+        return Err(error(if session.worlds.is_local() { "Local canvas storage is unavailable" } else { "Sign in to restore an archive as a private canvas" }));
     }
-    if session.worlds.assets.export.as_ref().is_some_and(|status| status.busy) {
-        return Err(error("A world export or restore is already running"));
+    if session.worlds.assets.export.as_ref().is_some_and(|status| status.busy) || session.worlds.copy_to_local.as_ref().is_some_and(|status| status.busy) {
+        return Err(error("A world export, restore, or local copy is already running"));
     }
-    let account = session.worlds.account.clone().ok_or_else(|| error("Sign in before restoring an archive"))?;
+    let account = session.worlds.active_account().cloned().ok_or_else(|| error("Sign in before restoring an archive"))?;
+    let local_root = if session.worlds.is_local() {
+        Some(session.worlds.local_root().ok_or_else(|| error("Local canvas storage is unavailable"))?.to_path_buf())
+    } else {
+        None
+    };
     // A restored destination has no live canvas yet. When a canvas is open,
     // retain its cache scope so ordinary repaint requests cannot cancel import.
     let scope_canvas = session.worlds.active.as_ref().map_or(*canvas, |active| active.info.canvas);
     let assets = &mut session.worlds.assets;
-    if assets.inner.scope.as_ref().is_some_and(|scope| scope.account != account || scope.canvas != scope_canvas) {
+    if assets.inner.scope.as_ref().is_some_and(|scope| scope.account != account || scope.canvas != scope_canvas || scope.local_root != local_root) {
         assets.reset();
     }
-    let scope = Scope { account, canvas: scope_canvas, generation: assets.inner.generation };
+    let scope = Scope { account, canvas: scope_canvas, generation: assets.inner.generation, local_root };
     assets.inner.scope = Some(scope.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     assets.inner.send(Command::Import(Job { scope, action, files, cancel: Arc::clone(&cancel), commit_started: AtomicBool::new(false) }))?;
@@ -184,6 +189,7 @@ pub(super) fn run(job: Job, events: &SyncSender<Event>, generation: &AtomicU64) 
 pub(super) fn run_with_wakeup(job: Job, events: &SyncSender<Event>, generation: &AtomicU64, wakeup: &photocraft_room_client::WakeupNotifier) -> Result<()> {
     let result = run_inner(&job, events, generation, wakeup);
     if result.is_err()
+        && job.scope.local_root.is_none()
         && current(&job.scope, generation)
         && !job.commit_started.load(Ordering::Acquire)
         && let WorldExport::Restore { canvas, .. } = &job.action
@@ -218,6 +224,9 @@ fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64, wake
     let WorldExport::Restore { path, canvas } = action else { return Err(error("Expected archive restore")) };
     let upload = world_media::inspect_archive_for_upload(&path, &mut || job.alive(generation))?;
     let expected = upload.world.import_to(canvas, job.scope.account.profile).map_err(error)?;
+    if job.scope.local_root.is_some() {
+        return run_local_restore(job, LocalRestorePayload { path: &path, canvas, upload, expected, prepared }, events, generation, wakeup);
+    }
     let id = OpId::new(canvas.as_str()).map_err(error)?;
     job.check(generation)?;
     let begin = job.request(
@@ -269,6 +278,99 @@ fn run_inner(job: &Job, events: &SyncSender<Event>, generation: &AtomicU64, wake
         upload.total_bytes,
         upload.total_bytes,
         format!("Restored private canvas {}; original archive is unchanged", canvas.as_str()),
+        false,
+    )
+}
+
+struct LocalRestorePayload<'a> {
+    path: &'a Path,
+    canvas: photocraft_scene::CanvasId,
+    upload: world_media::ArchiveUpload,
+    expected: WorldState,
+    prepared: Option<Box<dyn super::PreparedWorldFiles>>,
+}
+
+fn run_local_restore(
+    job: &Job,
+    mut payload: LocalRestorePayload<'_>,
+    events: &SyncSender<Event>,
+    generation: &AtomicU64,
+    wakeup: &photocraft_room_client::WakeupNotifier,
+) -> Result<()> {
+    let LocalRestorePayload { path, canvas, upload, expected, prepared } = &mut payload;
+    let mut blobs = Vec::with_capacity(upload.assets.len());
+    let mut blob_map = std::collections::BTreeMap::new();
+    let inventory = upload.world.archive_asset_inventory().map_err(error)?;
+    let mut read_total = upload.manifest_bytes;
+    for frame in &upload.assets {
+        job.check(generation)?;
+        let role = inventory.get(&frame.hash).map(|(_, _, _, role)| *role).ok_or_else(|| error("Missing archive asset role"))?;
+        let mut file = world_media::archive_regular_file(&path.join(format!("{}.png", frame.hash.as_str())))?;
+        if file.metadata().map_err(error)?.len() != frame.byte_len {
+            return Err(error("Archive object changed before local import"));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(frame.byte_len).map_err(error)?);
+        file.read_to_end(&mut bytes).map_err(error)?;
+        world_media::decode_asset_png(frame, &bytes, role)?;
+        read_total = read_total.saturating_add(frame.byte_len);
+        blob_map.insert(frame.hash, bytes.clone());
+        blobs.push((frame.hash, bytes));
+        job.progress(events, wakeup, read_total, upload.total_bytes, "Importing verified archive objects on PC…".into(), true)?;
+    }
+    let local_scope = photocraft_room_client::world_queue::WorldScope {
+        endpoint: job.scope.account.endpoint.clone(),
+        profile: job.scope.account.profile,
+        device: job.scope.account.device,
+    };
+    let summary = wire::CanvasSummary {
+        canvas: expected.canvas,
+        owner: expected.owner,
+        name: expected.name.clone(),
+        import_origin: expected.import_origin.clone(),
+        initial_name: expected.initial_name().to_owned(),
+        revision: expected.revision,
+        epoch: 1,
+        updated_ms: 0,
+    };
+    let thumb = crate::world_thumbnails::encode_local_thumbnail_bytes(&local_scope, &summary, expected, &blob_map).ok();
+    job.check(generation)?;
+    job.commit_started.store(true, Ordering::Release);
+    let (reply, receive) = mpsc::sync_channel(1);
+    events
+        .send(Event::LocalImport {
+            scope: job.scope.clone(),
+            world: Box::new(expected.clone()),
+            view: None,
+            blobs,
+            thumb,
+            reply,
+            cancel: Arc::clone(&job.cancel),
+        })
+        .map_err(error)?;
+    wakeup.wake();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        job.check(generation)?;
+        match receive.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(info)) => {
+                completed(&info, expected)?;
+                break;
+            }
+            Ok(Err(message)) => return Err(error(message)),
+            Err(RecvTimeoutError::Disconnected) => return Err(error("Local restore ended before completion; original archive is unchanged")),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => return Err(error("Local archive restore timed out")),
+        }
+    }
+    if let Some(files) = prepared.as_mut() {
+        files.finish()?;
+    }
+    job.progress(
+        events,
+        wakeup,
+        upload.total_bytes,
+        upload.total_bytes,
+        format!("Restored local canvas {}; original archive is unchanged", canvas.as_str()),
         false,
     )
 }

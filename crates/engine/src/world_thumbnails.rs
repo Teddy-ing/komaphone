@@ -78,9 +78,22 @@ impl Thumbnails {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_started(&self) -> bool {
+        self.inner.is_started()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
         self.inner.set_wakeup(wakeup);
     }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_local_thumbnail_bytes(
+    scope: &photocraft_room_client::world_queue::WorldScope,
+    info: &CanvasSummary,
+    world: &WorldState,
+    blobs: &std::collections::BTreeMap<photocraft_scene::shared::media::AssetHash, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    native::encode_local_thumbnail_bytes(scope, info, world, blobs)
 }
 impl Session {
     #[cfg(not(target_arch = "wasm32"))]
@@ -90,6 +103,14 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn thumbnail_access(&mut self, access: Option<&photocraft_room_client::world_worker::WorldAccess>) {
         self.worlds.thumbnails.inner.access(access);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn thumbnail_set_local(&mut self, root: std::path::PathBuf, scope: photocraft_room_client::world_queue::WorldScope) {
+        self.worlds.thumbnails.inner.set_local(root, scope);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn thumbnail_set_shared(&mut self) {
+        self.worlds.thumbnails.inner.set_shared();
     }
     pub fn thumbnail_catalog_changed(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]

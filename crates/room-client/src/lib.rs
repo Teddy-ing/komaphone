@@ -121,6 +121,8 @@ pub struct RevealPosition {
 }
 
 pub mod local_auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_world;
 pub mod media;
 pub mod world_replica;
 #[cfg(not(target_arch = "wasm32"))]

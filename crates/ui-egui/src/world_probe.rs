@@ -45,7 +45,7 @@ impl Subject {
             return None;
         }
         Some(Self {
-            account: app.session.worlds.account.clone()?,
+            account: app.session.worlds.active_account().cloned()?,
             canvas: active.info.canvas,
             epoch: active.info.epoch,
             activation: app.session.worlds.activation,

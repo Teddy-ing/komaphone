@@ -1,11 +1,13 @@
-//! Dedicated Canvas Gallery and Share & Members modals for Shared Canvases.
+//! Dedicated Canvas Gallery (Local & Shared) and Share & Members modals.
 //!
 //! All durable mutations route through the existing `komaphone.world.*` engine command seam.
 //! Invite codes and tokens are masked on entry and never logged (`HIC-09`).
-use super::{PhotocraftApp, Tokens, Value, button, folder_ui, folders::FolderView, json, panels, remember, run, scene};
+use super::{PhotocraftApp, Tokens, Value, button, folder_ui, folders::FolderMembershipSummary, folders::FolderView, json, panels, remember, run, scene};
+use crate::komaphone_account::semantic_emerald;
 use crate::komaphone_workspace::{forget_rect, forget_rects};
 use egui::{Align, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
 use panels::{CHIP_RADIUS, CONTROL_RADIUS, matte_danger_button, matte_primary_button, matte_primary_button_enabled, matte_secondary_button};
+use photocraft_engine::worlds::WorldMode;
 
 const MIN_CARD_WIDTH: f32 = 164.0;
 const GRID_GAP: f32 = 10.0;
@@ -13,8 +15,15 @@ const CARD_HEIGHT: f32 = 150.0;
 const GRID_VIRTUALIZE_ROW_THRESHOLD: usize = 6;
 const MAX_INVITE_INPUT_CHARS: usize = 3072;
 
-const GALLERY_UNIQUE_IDS: [&str; 7] = [
+const ACCEPT_INVITE_IDS: [&str; 5] =
+    ["world.section.accept", "world.invitation", "world.invitation.reveal", "world.invitation.preview", "world.invitation.accept"];
+
+const COPY_BANNER_IDS: [&str; 3] = ["world.copyToLocal.cancel", "world.copyToLocal.openLocal", "world.copyToLocal.dismiss"];
+
+const GALLERY_UNIQUE_IDS: [&str; 9] = [
     "world.canvasGallery.close",
+    "world.gallery.mode.local",
+    "world.gallery.mode.shared",
     "world.section.trash",
     "world.section.accept",
     "world.invitation",
@@ -33,9 +42,37 @@ const SHARE_UNIQUE_IDS: [&str; 6] = [
 ];
 
 const TRASH_CONFIRM_IDS: [&str; 2] = ["world.trashConfirm.confirm", "world.trashConfirm.cancel"];
+const PURGE_CONFIRM_IDS: [&str; 2] = ["world.purgeConfirm.confirm", "world.purgeConfirm.cancel"];
 
 fn accept_reveal_id() -> egui::Id {
     egui::Id::unique("world-accept-code-reveal")
+}
+
+fn rendered_cards_id() -> egui::Id {
+    egui::Id::unique("world-gallery-rendered-cards")
+}
+
+fn forget_tracked_canvas_rects(ctx: &egui::Context, keep: &[scene::CanvasId], local_folders: &[super::WorldFolder]) {
+    let previous = ctx.data(|d| d.get_temp::<Vec<scene::CanvasId>>(rendered_cards_id())).unwrap_or_default();
+    if previous.is_empty() && keep.is_empty() {
+        return;
+    }
+    for cid in &previous {
+        if !keep.contains(cid) {
+            let s = cid.as_str();
+            forget_rect(ctx, &format!("world.open.{s}"));
+            forget_rect(ctx, &format!("world.thumbnail.{s}"));
+            forget_rect(ctx, &format!("world.card.folder.{s}"));
+            folder_ui::forget_card_copy_rects(ctx, *cid, local_folders);
+        }
+    }
+    ctx.data_mut(|d| {
+        if keep.is_empty() {
+            d.remove::<Vec<scene::CanvasId>>(rendered_cards_id());
+        } else {
+            d.insert_temp(rendered_cards_id(), keep.to_vec());
+        }
+    });
 }
 
 fn modal_frame(tokens: &Tokens) -> egui::Frame {
@@ -54,12 +91,14 @@ fn grid_columns(width: f32) -> usize {
     (((width + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP)).floor() as usize).clamp(1, 4)
 }
 
-/// Clears tracked hit-rects for Canvas Gallery and Share & Members modals when leaving Shared Canvases.
+/// Clears tracked hit-rects for Canvas Gallery and Share & Members modals when leaving Canvases.
 pub(super) fn forget_modal_rects(ctx: &egui::Context) {
     forget_rects(ctx, GALLERY_UNIQUE_IDS);
+    forget_rects(ctx, COPY_BANNER_IDS);
     folder_ui::forget_folder_rects(ctx);
     forget_rects(ctx, SHARE_UNIQUE_IDS);
     forget_rects(ctx, TRASH_CONFIRM_IDS);
+    forget_rects(ctx, PURGE_CONFIRM_IDS);
     forget_rects(
         ctx,
         [
@@ -73,14 +112,22 @@ pub(super) fn forget_modal_rects(ctx: &egui::Context) {
         ],
     );
     ctx.data_mut(|d| d.remove::<bool>(accept_reveal_id()));
+    forget_tracked_canvas_rects(ctx, &[], &[]);
 }
 
-/// Renders the Canvas Gallery modal or Share & Members modal when toggled open.
+/// Renders the Canvas Gallery modal, Share & Members modal, and Trash/Purge confirmations when open.
 pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if app.session.worlds.is_local() && app.ui.world.share_modal_open {
+        app.ui.world.share_modal_open = false;
+    }
     if !app.ui.world.canvas_gallery_open {
         forget_rects(ctx, GALLERY_UNIQUE_IDS);
         folder_ui::forget_folder_rects(ctx);
-        if let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile) {
+        let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
+        forget_tracked_canvas_rects(ctx, &[], local_folders);
+        for profile in
+            [app.session.worlds.account.as_ref().map(|a| a.profile), app.session.worlds.local_account.as_ref().map(|a| a.profile)].into_iter().flatten()
+        {
             let folders = app.ui.world.folders.folders_for(profile);
             folder_ui::forget_folder_card_rects(ctx, folders);
             folder_ui::forget_folder_tab_rects(ctx, folders);
@@ -93,28 +140,39 @@ pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.ui.world.pending_trash.is_none() {
         forget_rects(ctx, TRASH_CONFIRM_IDS);
     }
+    if app.ui.world.pending_purge.is_none() {
+        forget_rects(ctx, PURGE_CONFIRM_IDS);
+    }
     if app.ui.world.canvas_gallery_open {
         canvas_gallery_modal(app, ctx);
-    } else if app.ui.world.share_modal_open {
+    } else if app.ui.world.share_modal_open && !app.session.worlds.is_local() {
         share_modal(app, ctx);
     }
     if let Some(pending) = app.ui.world.pending_trash.clone() {
         trash_confirm_modal(app, ctx, pending);
     }
+    if let Some(pending) = app.ui.world.pending_purge.clone() {
+        purge_confirm_modal(app, ctx, pending);
+    }
 }
 
 fn trash_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, pending: super::PendingTrashCanvas) {
     let tokens = Tokens::get(ctx);
+    let is_local = app.session.worlds.is_local();
     let mut confirm = false;
     let mut cancel = false;
     let modal_resp = egui::Modal::new(egui::Id::unique("world-trash-confirm")).frame(modal_frame(&tokens)).backdrop_color(tokens.scrim).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 64.0).clamp(260.0, 400.0));
         ui.spacing_mut().item_spacing.y = 10.0;
         ui.add(egui::Label::new(RichText::new("Move canvas to Trash?").font(crate::theme::semibold(15.0)).color(tokens.text)).selectable(false));
-        let body = format!(
-            "Move \"{}\" to Trash? Collaborators will lose access immediately. As owner, you can restore its artwork and previous member list from Trash later.",
-            pending.name
-        );
+        let body = if is_local {
+            format!("Move \"{}\" to Trash? You can restore it from Local Trash later or delete it permanently from this PC.", pending.name)
+        } else {
+            format!(
+                "Move \"{}\" to Trash? Collaborators will lose access immediately. As owner, you can restore its artwork and previous member list from Trash later.",
+                pending.name
+            )
+        };
         ui.add(egui::Label::new(RichText::new(body).color(tokens.text_dim)).wrap().selectable(false));
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -147,10 +205,50 @@ fn trash_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, pending: su
     }
 }
 
+fn purge_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, pending: super::PendingPurgeCanvas) {
+    let tokens = Tokens::get(ctx);
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal_resp = egui::Modal::new(egui::Id::unique("world-purge-confirm")).frame(modal_frame(&tokens)).backdrop_color(tokens.scrim).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 64.0).clamp(260.0, 400.0));
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.add(egui::Label::new(RichText::new("Delete canvas permanently?").font(crate::theme::semibold(15.0)).color(tokens.text)).selectable(false));
+        let body = format!("Permanently delete \"{}\" from this PC? Its local artwork, layers, and history cannot be recovered after deletion.", pending.name);
+        ui.add(egui::Label::new(RichText::new(body).color(tokens.text_dim)).wrap().selectable(false));
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let can_purge = !app.ui.world.has_stranded_draft() && app.session.worlds.is_local() && app.session.is_enabled("komaphone.world.purge");
+                let confirm_btn = ui.add_enabled(can_purge, matte_danger_button(&tokens, "Delete permanently", can_purge).min_size(vec2(0.0, 26.0)));
+                remember(ui, "world.purgeConfirm.confirm", &confirm_btn);
+                if confirm_btn.clicked() {
+                    confirm = true;
+                }
+                let cancel_btn = ui.add(matte_secondary_button(&tokens, "Cancel").min_size(vec2(0.0, 26.0)));
+                remember(ui, "world.purgeConfirm.cancel", &cancel_btn);
+                if cancel_btn.clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    });
+    if modal_resp.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cancel = true;
+    }
+    if confirm && !app.ui.world.unfinished() {
+        app.ui.world.pending_purge = None;
+        run(app, "komaphone.world.purge", json!({ "canvas": pending.canvas }));
+    } else if cancel {
+        app.ui.world.pending_purge = None;
+    }
+}
+
 #[derive(Default)]
 struct GalleryHeaderActions {
     close: bool,
     open_solo: bool,
+    switch_mode: Option<WorldMode>,
 }
 
 fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -159,11 +257,12 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let modal_w = (content.width() - 48.0).clamp(280.0, 760.0);
     let max_body_h = (content.height() - 190.0).clamp(160.0, 540.0);
     let idle = !app.ui.world.has_stranded_draft();
+    let is_local = app.session.worlds.is_local();
     let popup_open_before = app.ui.world.popup_open_at_frame_start || egui::Popup::is_any_open(ctx);
     let mut actions = GalleryHeaderActions::default();
 
-    // Ensure the active folder view still refers to an existing folder for the signed-in profile.
-    if let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile)
+    // Ensure the active folder view still refers to an existing folder for the active mode's profile.
+    if let Some(profile) = app.session.worlds.active_account().map(|a| a.profile)
         && let FolderView::Folder(ref fid) = app.ui.world.folder_ui.view
         && app.ui.world.folders.folder_by_id(profile, fid).is_none()
     {
@@ -176,18 +275,39 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ui.set_width((modal_w - 32.0).max(240.0));
         ui.spacing_mut().item_spacing.y = 8.0;
 
-        gallery_header(ui, idle, &tokens, &mut actions);
+        gallery_header(app, ui, idle, &tokens, &mut actions);
         crate::widgets::hairline(ui);
+        copy_to_local_banner(app, ui, &tokens);
 
-        let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile) else {
+        let Some(profile) = app.session.worlds.active_account().map(|a| a.profile) else {
             folder_ui::forget_folder_rects(ui.ctx());
-            disconnected_gallery_body(app, ui, &tokens, &mut actions.close);
+            let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
+            forget_tracked_canvas_rects(ui.ctx(), &[], local_folders);
+            forget_rects(ui.ctx(), ACCEPT_INVITE_IDS);
+            if is_local {
+                forget_rect(ui.ctx(), "world.disconnected.signIn");
+                local_unavailable_gallery_body(ui, &tokens);
+            } else {
+                disconnected_gallery_body(app, ui, &tokens, &mut actions.close);
+            }
             return;
         };
+        forget_rect(ui.ctx(), "world.disconnected.signIn");
 
-        create_canvas_row(app, ui, profile, idle, &tokens);
+        let scoped_folder = match &app.ui.world.folder_ui.view {
+            FolderView::Folder(fid) => Some(fid.as_str()),
+            FolderView::Browse | FolderView::All => None,
+        };
+        let active_canvas = app.session.worlds.active.as_ref().map(|a| a.info.canvas);
+        let folder_summary = if app.ui.world.folders.folders_for(profile).is_empty() {
+            FolderMembershipSummary::default()
+        } else {
+            app.ui.world.folders.summarize_membership(profile, app.session.worlds.items.iter().map(|item| item.canvas), active_canvas, scoped_folder)
+        };
+
+        create_canvas_row(app, ui, profile, is_local, idle, &tokens);
         folder_ui::inline_create_bar(app, ui, profile, &tokens);
-        folder_ui::folder_nav_strip(app, ui, profile, &tokens);
+        folder_ui::folder_nav_strip(app, ui, profile, &folder_summary, &tokens);
 
         // `egui::Modal` centers its area, so `available_rect_before_wrap().height()` starts at half the viewport;
         // set `min_scrolled_height = max_body_h` while `auto_shrink([false, true])` still shrinks for short lists.
@@ -198,20 +318,27 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                gallery_folder_body(app, ui, profile, idle, &tokens, &mut actions.close);
+                gallery_folder_body(app, ui, profile, &folder_summary, idle, &tokens, &mut actions.close);
                 ui.add_space(4.0);
                 crate::widgets::hairline(ui);
-                trash_section(app, ui, idle);
+                trash_section(app, ui, is_local, idle);
                 let restore = egui::CollapsingHeader::new("Restore an archive")
                     .id_salt("world-gallery-restore")
                     .default_open(false)
                     .show(ui, |ui| panels::restore_archive(app, ui, idle));
                 remember(ui, "world.section.restore", &restore.header_response);
-                accept_invitation_section(app, ui, idle, &tokens);
+                if is_local {
+                    forget_rects(ui.ctx(), ACCEPT_INVITE_IDS);
+                } else {
+                    accept_invitation_section(app, ui, idle, &tokens);
+                }
             });
     });
 
-    let blocked = app.ui.world.close_prompt || app.session.worlds.invite_preview.is_some() || app.ui.world.pending_trash.is_some();
+    let blocked = app.ui.world.close_prompt
+        || app.session.worlds.invite_preview.is_some()
+        || app.ui.world.pending_trash.is_some()
+        || app.ui.world.pending_purge.is_some();
     let popup_open_now = popup_open_before || egui::Popup::is_any_open(ctx);
     if !blocked && app.ui.world.folder_ui.has_active_inline_editor() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         app.ui.world.folder_ui.clear_inline_editors();
@@ -219,7 +346,9 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
         actions.close = true;
     }
 
-    if actions.open_solo && idle && !app.ui.world.unfinished() {
+    if let Some(target_mode) = actions.switch_mode {
+        switch_gallery_mode(app, target_mode, idle);
+    } else if actions.open_solo && idle && !app.ui.world.unfinished() {
         app.ui.world.canvas_gallery_open = false;
         app.ui.world.folder_ui.clear_inline_editors();
         crate::komaphone_workspace::open_workroom(app);
@@ -229,10 +358,70 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-fn gallery_header(ui: &mut egui::Ui, idle: bool, tokens: &Tokens, actions: &mut GalleryHeaderActions) {
+fn switch_gallery_mode(app: &mut PhotocraftApp, target_mode: WorldMode, idle: bool) {
+    if target_mode == app.session.worlds.mode || !idle || app.ui.world.unfinished() {
+        return;
+    }
+    let mode_str = match target_mode {
+        WorldMode::Local => "local",
+        WorldMode::Shared => "shared",
+    };
+    if run(app, "komaphone.world.mode", json!({ "mode": mode_str })) {
+        super::sync_account_transition(app);
+        if app.session.worlds.ready() {
+            run(app, "komaphone.world.list", json!({}));
+            if app.session.worlds.is_local() {
+                run(app, "komaphone.world.trash", json!({}));
+            } else {
+                run(app, "komaphone.world.people", json!({}));
+            }
+        }
+    }
+}
+
+fn gallery_header(app: &PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens, actions: &mut GalleryHeaderActions) {
+    let can_switch_mode = idle && !app.ui.world.unfinished();
+    let current_mode = app.session.worlds.mode;
+    let local_available = app.session.worlds.local_available();
+
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add(egui::Label::new(RichText::new("Shared Canvases").font(crate::theme::semibold(15.5)).color(tokens.text)).selectable(false));
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.add(egui::Label::new(RichText::new("Canvases").font(crate::theme::semibold(15.5)).color(tokens.text)).selectable(false));
+
+        let (outer, outer_resp) = ui.allocate_exact_size(vec2(138.0, 24.0), Sense::hover());
+        if ui.is_rect_visible(outer) {
+            ui.painter().rect(outer, CornerRadius::same(CONTROL_RADIUS), tokens.field, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+        }
+        let inner = outer.shrink(2.0);
+        let gap = 1.0;
+        let seg_w = ((inner.width() - gap) / 2.0).max(1.0);
+        for (idx, (mode, label, control_id)) in
+            [(WorldMode::Local, "Local", "world.gallery.mode.local"), (WorldMode::Shared, "Shared", "world.gallery.mode.shared")].into_iter().enumerate()
+        {
+            let left = inner.left() + (idx as f32) * (seg_w + gap);
+            let right = if idx == 1 { inner.right() } else { left + seg_w };
+            let seg_rect = Rect::from_min_max(pos2(left, inner.top()), pos2(right, inner.bottom()));
+            let selected = current_mode == mode;
+            let enabled = selected || (can_switch_mode && (mode != WorldMode::Local || local_available));
+            let seg_resp = ui.interact(seg_rect, outer_resp.id.with(control_id), if enabled { Sense::click() } else { Sense::hover() });
+            if ui.is_rect_visible(seg_rect) {
+                panels::paint_segment(ui, seg_rect, &seg_resp, label, selected, enabled, tokens);
+            }
+            seg_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
+            let tip = if !can_switch_mode && !selected {
+                "Finish the current stroke before switching between Local and Shared canvases."
+            } else if mode == WorldMode::Local {
+                if local_available { "Local Canvases saved on this PC (works offline)" } else { "Local Canvases are unavailable in this environment" }
+            } else {
+                "Shared Canvases synced with collaborators"
+            };
+            let seg_resp = seg_resp.on_hover_text(tip);
+            let seg_resp = if enabled { seg_resp.on_hover_cursor(CursorIcon::PointingHand) } else { seg_resp };
+            remember(ui, control_id, &seg_resp);
+            if enabled && !selected && seg_resp.clicked() {
+                actions.switch_mode = Some(mode);
+            }
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -242,8 +431,8 @@ fn gallery_header(ui: &mut egui::Ui, idle: bool, tokens: &Tokens, actions: &mut 
                 actions.close = true;
             }
             let solo_resp = ui
-                .add_enabled(idle, matte_secondary_button(tokens, "Solo Drawing").min_size(vec2(0.0, 24.0)))
-                .on_hover_text("Return to Solo Drawing with open drawings");
+                .add_enabled(idle, matte_secondary_button(tokens, "Fixed Studio").min_size(vec2(0.0, 24.0)))
+                .on_hover_text("Open Fixed Studio for fixed-size raster drawings");
             remember(ui, "world.return", &solo_resp);
             remember(ui, "workspace.workroom", &solo_resp);
             if solo_resp.clicked() {
@@ -251,6 +440,144 @@ fn gallery_header(ui: &mut egui::Ui, idle: bool, tokens: &Tokens, actions: &mut 
             }
         });
     });
+}
+
+fn copy_to_local_banner(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
+    let busy = app.ui.world.pending_copy_to_local.is_some() || app.session.worlds.copy_to_local.as_ref().is_some_and(|s| s.busy);
+    if busy {
+        paint_copy_busy_banner(app, ui, tokens);
+    } else if let Some(notice) = app.ui.world.copy_completed_notice.clone() {
+        paint_copy_completed_banner(app, ui, notice, tokens);
+    } else if let Some(err) = app.session.worlds.copy_to_local.as_ref().and_then(|s| s.error.clone()) {
+        paint_copy_error_banner(app, ui, &err, tokens);
+    } else {
+        forget_rects(ui.ctx(), COPY_BANNER_IDS);
+    }
+}
+
+fn paint_copy_busy_banner(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
+    forget_rects(ui.ctx(), ["world.copyToLocal.openLocal", "world.copyToLocal.dismiss"]);
+    let (msg, progress) = if let Some(status) = app.session.worlds.copy_to_local.as_ref() {
+        let text = if status.message.trim().is_empty() { format!("Copying \"{}\" to Local…", status.target_name) } else { status.message.clone() };
+        let frac = (status.total > 0).then(|| (status.completed as f32 / status.total as f32).clamp(0.0, 1.0));
+        (text, frac)
+    } else if let Some(pending) = app.ui.world.pending_copy_to_local.as_ref() {
+        let text = if pending.dispatched {
+            format!("Copying \"{}\" to Local…", pending.source_name)
+        } else {
+            format!("Opening \"{}\" to copy to Local…", pending.source_name)
+        };
+        (text, None)
+    } else {
+        return;
+    };
+    let mut cancel_clicked = false;
+    egui::Frame::NONE
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.accent_border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add(egui::Label::new(RichText::new(&msg).size(11.5).color(tokens.text)).wrap().selectable(false));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let cancel = ui.add(matte_secondary_button(tokens, "Cancel").min_size(vec2(0.0, 22.0)));
+                    remember(ui, "world.copyToLocal.cancel", &cancel);
+                    if cancel.clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+            if let Some(frac) = progress {
+                ui.add_space(4.0);
+                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+            }
+        });
+    if cancel_clicked {
+        app.ui.world.pending_copy_to_local = None;
+        if app.session.worlds.copy_to_local.as_ref().is_some_and(|s| s.busy) {
+            run(app, "komaphone.world.copyToLocal.cancel", json!({}));
+        }
+    }
+}
+
+fn paint_copy_completed_banner(app: &mut PhotocraftApp, ui: &mut egui::Ui, notice: super::CopyCompletedNotice, tokens: &Tokens) {
+    forget_rect(ui.ctx(), "world.copyToLocal.cancel");
+    let summary = match notice.folder_name.as_deref() {
+        Some(fname) => format!("Copied \"{}\" to Local folder \"{fname}\".", notice.name),
+        None => format!("Copied \"{}\" to Local Canvases.", notice.name),
+    };
+    let mut open_local = false;
+    let mut dismiss = false;
+    egui::Frame::NONE
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.accent_border))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0));
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let dismiss_btn = ui.add(matte_secondary_button(tokens, "Dismiss").min_size(vec2(0.0, 22.0)));
+                    remember(ui, "world.copyToLocal.dismiss", &dismiss_btn);
+                    if dismiss_btn.clicked() {
+                        dismiss = true;
+                    }
+                    let open_btn = ui.add(matte_primary_button(tokens, "Open in Local").min_size(vec2(0.0, 22.0)));
+                    remember(ui, "world.copyToLocal.openLocal", &open_btn);
+                    if open_btn.clicked() {
+                        open_local = true;
+                    }
+                    let remaining = ui.available_width().max(60.0);
+                    ui.allocate_ui_with_layout(vec2(remaining, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, semantic_emerald(tokens));
+                        ui.add(egui::Label::new(RichText::new(&summary).size(11.5).color(tokens.text)).truncate().selectable(false)).on_hover_text(&summary);
+                    });
+                });
+            });
+        });
+    if open_local {
+        super::open_copied_local_canvas(app, notice.local_canvas, notice.folder_id);
+    } else if dismiss {
+        app.ui.world.copy_completed_notice = None;
+        app.session.worlds.clear_copy_to_local();
+    }
+}
+
+fn paint_copy_error_banner(app: &mut PhotocraftApp, ui: &mut egui::Ui, err: &str, tokens: &Tokens) {
+    forget_rects(ui.ctx(), ["world.copyToLocal.cancel", "world.copyToLocal.openLocal"]);
+    let mut dismiss = false;
+    egui::Frame::NONE
+        .fill(tokens.field)
+        .stroke(Stroke::new(1.0, tokens.danger))
+        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(1.0));
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(tokens.danger)).wrap().selectable(false));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let dismiss_btn = ui.add(matte_secondary_button(tokens, "Dismiss").min_size(vec2(0.0, 22.0)));
+                    remember(ui, "world.copyToLocal.dismiss", &dismiss_btn);
+                    if dismiss_btn.clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+    if dismiss {
+        app.session.worlds.clear_copy_to_local();
+    }
+}
+
+fn local_unavailable_gallery_body(ui: &mut egui::Ui, tokens: &Tokens) {
+    ui.add_space(6.0);
+    ui.add(egui::Label::new(RichText::new("Local Canvases are unavailable in this environment.").color(tokens.text_dim)).wrap().selectable(false));
 }
 
 fn disconnected_gallery_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, close_modal: &mut bool) {
@@ -265,7 +592,7 @@ fn disconnected_gallery_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens:
     }
 }
 
-fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::OwnerId, idle: bool, tokens: &Tokens) {
+fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::OwnerId, is_local: bool, idle: bool, tokens: &Tokens) {
     let target_folder = match &app.ui.world.folder_ui.view {
         FolderView::Folder(fid) => app.ui.world.folders.folder_by_id(profile, fid).map(|f| (f.id.clone(), f.name.clone())),
         FolderView::Browse | FolderView::All => None,
@@ -274,6 +601,7 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene:
         Some((_, fname)) => format!("New canvas in {fname}"),
         None => "New canvas name".to_owned(),
     };
+    let kind_word = if is_local { "local" } else { "shared" };
     let mut trigger_create = false;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -288,8 +616,8 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene:
             folder_ui::new_folder_button(app, ui, idle, tokens);
 
             let create_tip = match target_folder.as_ref() {
-                Some((_, fname)) => format!("Create a new shared canvas inside \"{fname}\""),
-                None => "Create a new shared canvas".to_owned(),
+                Some((_, fname)) => format!("Create a new {kind_word} canvas inside \"{fname}\""),
+                None => format!("Create a new {kind_word} canvas"),
             };
             let create = ui.add_enabled(idle, matte_primary_button_enabled(tokens, "Create canvas", idle).min_size(vec2(0.0, 24.0))).on_hover_text(create_tip);
             remember(ui, "komaphone.world.create", &create);
@@ -321,7 +649,15 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene:
     }
 }
 
-fn gallery_folder_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::OwnerId, idle: bool, tokens: &Tokens, close_modal: &mut bool) {
+fn gallery_folder_body(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    profile: scene::OwnerId,
+    summary: &FolderMembershipSummary,
+    idle: bool,
+    tokens: &Tokens,
+    close_modal: &mut bool,
+) {
     let folders = app.ui.world.folders.folders_for(profile).to_vec();
     if folders.is_empty() {
         folder_ui::forget_folder_header_rects(ui.ctx());
@@ -342,19 +678,9 @@ fn gallery_folder_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scen
         FolderView::Browse => {
             folder_ui::forget_folder_header_rects(ui.ctx());
             ui.add(egui::Label::new(RichText::new("Folders").font(crate::theme::semibold(11.5)).color(tokens.text_dim)).selectable(false));
-            folder_ui::folder_card_grid(app, ui, profile, idle, tokens);
+            folder_ui::folder_card_grid(app, ui, profile, summary, idle, tokens);
 
-            let unfiled_indices: Vec<usize> = app
-                .session
-                .worlds
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| app.ui.world.folders.folder_id_for_canvas(profile, item.canvas).is_none().then_some(idx))
-                .collect();
-
-            forget_hidden_canvas_rects(ui.ctx(), app, &unfiled_indices);
-
+            let unfiled_indices = &summary.unfiled_indices;
             if !unfiled_indices.is_empty() {
                 ui.add_space(4.0);
                 ui.add(
@@ -367,21 +693,30 @@ fn gallery_folder_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scen
                     app,
                     ui,
                     profile,
-                    &unfiled_indices,
+                    unfiled_indices,
                     CardGridOptions { show_folder_badge: false, idle, show_global_empty: false },
                     tokens,
                     close_modal,
                 );
-            } else if !app.session.worlds.items.is_empty() {
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new("All shared canvases are organized in folders.").size(11.5).color(tokens.text_dim)).selectable(false));
             } else {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(RichText::new("Create a canvas above or open a folder to create one inside it.").size(11.5).color(tokens.text_dim))
-                        .wrap()
-                        .selectable(false),
-                );
+                let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
+                forget_tracked_canvas_rects(ui.ctx(), &[], local_folders);
+                if !app.session.worlds.items.is_empty() {
+                    ui.add_space(2.0);
+                    let organized_text = if app.session.worlds.is_local() {
+                        "All local canvases are organized in folders."
+                    } else {
+                        "All shared canvases are organized in folders."
+                    };
+                    ui.add(egui::Label::new(RichText::new(organized_text).size(11.5).color(tokens.text_dim)).selectable(false));
+                } else {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new("Create a canvas above or open a folder to create one inside it.").size(11.5).color(tokens.text_dim))
+                            .wrap()
+                            .selectable(false),
+                    );
+                }
             }
         }
         FolderView::All => {
@@ -404,16 +739,7 @@ fn gallery_folder_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scen
                 app.ui.world.folder_ui.view = FolderView::Browse;
                 return;
             };
-            let folder_indices: Vec<usize> = app
-                .session
-                .worlds
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| (app.ui.world.folders.folder_id_for_canvas(profile, item.canvas) == Some(fid.as_str())).then_some(idx))
-                .collect();
-
-            forget_hidden_canvas_rects(ui.ctx(), app, &folder_indices);
+            let folder_indices = &summary.scoped_indices;
             folder_ui::active_folder_header(
                 app,
                 ui,
@@ -423,6 +749,8 @@ fn gallery_folder_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scen
                 tokens,
             );
             if folder_indices.is_empty() {
+                let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
+                forget_tracked_canvas_rects(ui.ctx(), &[], local_folders);
                 folder_ui::empty_folder_card(app, ui, profile, &folder.id, &folder.name, idle, tokens);
             } else {
                 forget_rect(ui.ctx(), "world.folder.emptyAdd");
@@ -430,23 +758,12 @@ fn gallery_folder_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scen
                     app,
                     ui,
                     profile,
-                    &folder_indices,
+                    folder_indices,
                     CardGridOptions { show_folder_badge: false, idle, show_global_empty: false },
                     tokens,
                     close_modal,
                 );
             }
-        }
-    }
-}
-
-fn forget_hidden_canvas_rects(ctx: &egui::Context, app: &PhotocraftApp, visible_indices: &[usize]) {
-    for (idx, item) in app.session.worlds.items.iter().enumerate() {
-        if !visible_indices.contains(&idx) {
-            let cid = item.canvas.as_str();
-            forget_rect(ctx, &format!("world.open.{cid}"));
-            forget_rect(ctx, &format!("world.thumbnail.{cid}"));
-            forget_rect(ctx, &format!("world.card.folder.{cid}"));
         }
     }
 }
@@ -491,6 +808,8 @@ fn canvas_card_grid_for_indices(
     let CardGridOptions { show_folder_badge, idle, show_global_empty } = opts;
     let total = indices.len();
     if total == 0 {
+        let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
+        forget_tracked_canvas_rects(ui.ctx(), &[], local_folders);
         if show_global_empty {
             egui::Frame::NONE
                 .fill(tokens.field)
@@ -499,11 +818,12 @@ fn canvas_card_grid_for_indices(
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(1.0));
-                    ui.add(
-                        egui::Label::new(RichText::new("No shared canvases yet. Create one above or join by invite code below.").color(tokens.text_dim))
-                            .wrap()
-                            .selectable(false),
-                    );
+                    let empty_text = if app.session.worlds.is_local() {
+                        "No local canvases yet. Create one above or restore an archive below."
+                    } else {
+                        "No shared canvases yet. Create one above or join by invite code below."
+                    };
+                    ui.add(egui::Label::new(RichText::new(empty_text).color(tokens.text_dim)).wrap().selectable(false));
                 });
         }
         return;
@@ -539,6 +859,9 @@ fn canvas_card_grid_for_indices(
         let end_idx = last_row.saturating_mul(cols).min(total);
         let visible_slice = indices.get(start_idx..end_idx).unwrap_or(&[]);
         let snapshots = snapshot_cards_by_indices(app, profile, visible_slice);
+        let rendered_ids: Vec<scene::CanvasId> = snapshots.iter().map(|s| s.canvas).collect();
+        let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
+        forget_tracked_canvas_rects(ui.ctx(), &rendered_ids, local_folders);
 
         for row in first_row..last_row {
             let (row_rect, _) = ui.allocate_exact_size(vec2(grid_w, CARD_HEIGHT), Sense::hover());
@@ -562,15 +885,21 @@ fn canvas_card_grid_for_indices(
 
 fn snapshot_cards_by_indices(app: &PhotocraftApp, profile: scene::OwnerId, indices: &[usize]) -> Vec<CardSnapshot> {
     let mut out = Vec::with_capacity(indices.len());
-    let my_profile = app.session.worlds.account.as_ref().map(|a| a.profile);
+    let is_local = app.session.worlds.is_local();
+    let my_profile = app.session.worlds.active_account().map(|a| a.profile);
     let active_info = app.session.worlds.active.as_ref().map(|a| (a.info.canvas, a.info.revision, a.pending));
     for &idx in indices {
         let Some(item) = app.session.worlds.items.get(idx) else {
             continue;
         };
-        let owner_label = if my_profile == Some(item.owner) { "Owner: You".to_owned() } else { format!("Owner: {}", panels::display_name(app, item.owner)) };
         let active_match = active_info.filter(|(c, _, _)| *c == item.canvas);
-        let (left_meta, status_token, sub_status) = format_card_metadata(&owner_label, item.revision, active_match.map(|(_, rev, pending)| (rev, pending)));
+        let (left_meta, status_token, sub_status) = if is_local {
+            ("Saved on PC".to_owned(), format!("rev {}", item.revision), format!("Saved on PC · rev {}", item.revision))
+        } else {
+            let owner_label =
+                if my_profile == Some(item.owner) { "Owner: You".to_owned() } else { format!("Owner: {}", panels::display_name(app, item.owner)) };
+            format_card_metadata(&owner_label, item.revision, active_match.map(|(_, rev, pending)| (rev, pending)))
+        };
         let currently_open = active_match.is_some();
         let is_active = currently_open || app.ui.world.selected == Some(item.canvas);
         let folder = app.ui.world.folders.folder_for_canvas(profile, item.canvas);
@@ -641,6 +970,7 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::
         folder_ui::CardFolderOverlay {
             thumb_band,
             canvas: snap.canvas,
+            canvas_name: &snap.name,
             current_folder_id: snap.folder_id.as_deref(),
             current_folder_name: snap.folder_name.as_deref(),
             show_badge: show_folder_badge,
@@ -684,7 +1014,7 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::
 
     if idle {
         card_resp.context_menu(|ui| {
-            folder_ui::card_folder_context_menu(app, ui, profile, snap.canvas, snap.folder_id.as_deref(), tokens);
+            folder_ui::card_folder_context_menu(app, ui, profile, snap.canvas, &snap.name, snap.folder_id.as_deref(), tokens);
         });
     }
 
@@ -696,12 +1026,12 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::
     }
 }
 
-fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
+fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, is_local: bool, idle: bool) {
     let trash_count = app.session.worlds.trash.len();
     let heading = if trash_count > 0 { format!("Trash ({trash_count})") } else { "Trash".to_owned() };
     let tokens = Tokens::get(ui.ctx());
     let active_owned = app.session.worlds.active.as_ref().and_then(|active| {
-        let is_owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
+        let is_owner = app.session.worlds.active_account().is_some_and(|a| a.profile == active.info.owner);
         is_owner.then_some((active.info.canvas, active.info.name.clone(), active.info.epoch))
     });
     let section = egui::CollapsingHeader::new(heading).id_salt("world-gallery-trash").default_open(false).show(ui, |ui| {
@@ -716,7 +1046,12 @@ fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                 }
             }
         });
-        ui.small("Only owners can restore deleted canvases. Restoration brings back their artwork and previous members.");
+        let trash_help = if is_local {
+            "Trashed local canvases remain on this PC until you restore them or delete them permanently."
+        } else {
+            "Only owners can restore deleted canvases. Restoration brings back their artwork and previous members."
+        };
+        ui.small(trash_help);
         if app.session.worlds.trash.is_empty() {
             ui.small("Trash is empty.");
             return;
@@ -734,10 +1069,19 @@ fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                 if let Some(tooltip) = &deleted.tooltip {
                     time_resp.on_hover_text(tooltip);
                 }
-                let response = ui.add_enabled(idle, egui::Button::new("Restore canvas and members"));
+                let restore_label = if is_local { "Restore" } else { "Restore canvas and members" };
+                let response = ui.add_enabled(idle, egui::Button::new(restore_label));
                 remember(ui, &format!("world.undelete.{}", canvas.as_str()), &response);
                 if response.clicked() && !app.ui.world.unfinished() {
                     run(app, "komaphone.world.undelete", json!({ "canvas": canvas, "expected_epoch": epoch }));
+                }
+                if is_local {
+                    let can_purge = idle && app.session.is_enabled("komaphone.world.purge");
+                    let purge_btn = ui.add_enabled(can_purge, matte_danger_button(&tokens, "Delete permanently", can_purge));
+                    remember(ui, &format!("world.purge.{}", canvas.as_str()), &purge_btn);
+                    if purge_btn.clicked() && !app.ui.world.unfinished() {
+                        app.ui.world.pending_purge = Some(super::PendingPurgeCanvas { canvas, name: name.clone() });
+                    }
                 }
             });
         });

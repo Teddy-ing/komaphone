@@ -15,7 +15,7 @@ impl AuthFence {
         self.state.load(Ordering::Acquire)
     }
     pub(crate) fn pause(&self) -> u64 {
-        let previous = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| Some(value.saturating_add(2) | 1)).unwrap_or(u64::MAX);
+        let previous = self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |value| Some(value.saturating_add(2) | 1)).unwrap_or(u64::MAX);
         previous.saturating_add(2) | 1
     }
     pub(crate) fn current(&self, ticket: u64) -> bool {
@@ -43,7 +43,7 @@ impl AuthFence {
             return false;
         }
         self.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| (current != u64::MAX && current >> 1 == ticket >> 1).then_some(current & !1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| (current != u64::MAX && current >> 1 == ticket >> 1).then_some(current & !1))
             .is_ok()
     }
     pub(crate) fn check(&self, ticket: u64) -> Result<()> {

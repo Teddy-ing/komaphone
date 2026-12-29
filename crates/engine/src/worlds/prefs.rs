@@ -42,7 +42,7 @@ impl Worlds {
         let now = now_utc_ms().max(1);
         let next = self.local_mru_ms.get(&canvas).copied().unwrap_or(0).max(now);
         if !self.local_mru_ms.contains_key(&canvas)
-            && self.local_mru_ms.len() >= 16_384
+            && self.local_mru_ms.len() >= 65_536
             && let Some(oldest) = self.local_mru_ms.iter().min_by_key(|(k, v)| (*v, *k)).map(|(k, _)| *k)
         {
             self.local_mru_ms.remove(&oldest);
@@ -70,9 +70,14 @@ impl Session {
                 hidden_layers: active.viewer.hidden_layers,
                 active_layer: active.viewer.active_layer.min((photocraft_scene::shared::LAYER_COUNT - 1) as u8),
             };
+            let canvas = active.info.canvas;
+            let viewer = active.viewer.clone();
+            if self.worlds.is_local() {
+                return self.local_save_view(canvas, state, viewer);
+            }
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
-            let sequence = worker.send(photocraft_room_client::world_worker::Command::SaveView { canvas: active.info.canvas, state }).map_err(error)?;
-            self.worlds.view_pending.insert(sequence, (active.info.canvas, active.viewer.clone()));
+            let sequence = worker.send(photocraft_room_client::world_worker::Command::SaveView { canvas, state }).map_err(error)?;
+            self.worlds.view_pending.insert(sequence, (canvas, viewer));
             self.worlds.pending.insert(sequence);
             Ok(())
         }
@@ -91,6 +96,9 @@ impl Session {
         }
     }
     pub(crate) fn push_world_prefs(&mut self, canvas: CanvasId, include_bookmarks: bool) {
+        if self.worlds.is_local() {
+            return;
+        }
         let Some(active) = self.worlds.active.as_ref().filter(|a| a.info.canvas == canvas) else { return };
         let reviewed_revision = active.viewer.review.as_ref().map_or(0, |r| r.reviewed_revision);
         let sync = self.worlds.prefs_sync.get(&canvas).cloned().unwrap_or_default();
@@ -98,6 +106,9 @@ impl Session {
         let _ = self.world_request(wire::Action::PutPrefs { canvas, reviewed_revision, bookmarks, bookmarks_updated_ms });
     }
     pub(crate) fn apply_pending_remote_prefs(&mut self, canvas: CanvasId) {
+        if self.worlds.is_local() {
+            return;
+        }
         let Some(remote) = self.worlds.prefs_sync.get(&canvas).and_then(|s| s.pending_remote.clone()) else {
             return;
         };

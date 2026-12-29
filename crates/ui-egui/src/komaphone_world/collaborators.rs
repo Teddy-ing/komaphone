@@ -88,11 +88,15 @@ pub(super) fn dart_triangles(center: Pos2, dir: Vec2) -> ([Pos2; 3], [Pos2; 3]) 
 
 /// Update bounded per-peer away tracking from live `worlds.peers` presence (`#14A`).
 pub(super) fn sync_peer_away(app: &mut PhotocraftApp, active_canvas: Option<CanvasId>, now: f64) {
+    if app.session.worlds.is_local() {
+        app.ui.world.peer_away.clear();
+        return;
+    }
     let Some(canvas) = active_canvas else {
         app.ui.world.peer_away.clear();
         return;
     };
-    let my_device = app.session.worlds.account.as_ref().map(|a| a.device);
+    let my_device = app.session.worlds.active_account().map(|a| a.device);
     let live_peers = &app.session.worlds.peers;
     app.ui.world.peer_away.retain(|entry| {
         entry.canvas == canvas && my_device != Some(entry.device) && live_peers.iter().any(|p| p.device == entry.device && p.camera.canvas == canvas)
@@ -205,10 +209,13 @@ fn indicator_priority(ind: &LayerPeerIndicator) -> u8 {
 ///   `drawing` and clearing `away` if any device is active.
 /// - Ordered `[drawing, idle-active, idle-away]` and capped at 4 dots per row.
 pub(super) fn layer_peer_indicators(app: &PhotocraftApp, now: f64, layer_id: u8) -> Vec<LayerPeerIndicator> {
+    if app.session.worlds.is_local() {
+        return Vec::new();
+    }
     let Some(canvas) = app.session.worlds.active.as_ref().map(|a| a.info.canvas) else {
         return Vec::new();
     };
-    let my_device = app.session.worlds.account.as_ref().map(|a| a.device);
+    let my_device = app.session.worlds.active_account().map(|a| a.device);
     let mut entries: Vec<(OwnerId, LayerPeerIndicator)> = Vec::new();
     for peer in &app.session.worlds.peers {
         if peer.camera.canvas != canvas || my_device == Some(peer.device) {
@@ -305,7 +312,7 @@ fn peer_away_phase(app: &PhotocraftApp, device: DeviceId, now: f64) -> Option<Pe
 }
 
 pub(super) fn offscreen_peer_indicators(app: &PhotocraftApp, ctx: &egui::Context, rect: Rect, view: &Viewport) -> Vec<OffscreenPeerIndicator> {
-    if reviewing(app) || rect.width() < 48.0 || rect.height() < 48.0 {
+    if app.session.worlds.is_local() || reviewing(app) || rect.width() < 48.0 || rect.height() < 48.0 {
         return Vec::new();
     }
     let tokens = Tokens::get(ctx);
@@ -385,6 +392,9 @@ pub(super) fn offscreen_peer_indicators(app: &PhotocraftApp, ctx: &egui::Context
 /// concave-dart edge pills.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn paint_peer_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, view: &Viewport) {
+    if app.session.worlds.is_local() {
+        return;
+    }
     let tokens = Tokens::get(ui.ctx());
     let inner = inner_onscreen_rect(rect);
     let now = app.ui.world.last_time.unwrap_or_else(|| ui.input(|i| i.time));

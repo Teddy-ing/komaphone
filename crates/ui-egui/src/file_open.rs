@@ -517,7 +517,7 @@ impl PhotocraftApp {
         }
         let join = parse_komaphone_join_uri(uri)?;
         if self.session.worlds.connected() {
-            crate::komaphone_world::open(self);
+            crate::komaphone_world::open_shared(self);
             if !self.ui.world.open {
                 return Err(self.ui.canvas.message.clone().unwrap_or_else(|| "Unable to open shared canvases right now.".into()));
             }

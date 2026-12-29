@@ -14,7 +14,7 @@ pub(super) const MAX_PATCH_DOWNLOAD_QUEUE: usize = 256;
 const MAX_WAITERS_PER_BLOB: usize = 16;
 
 #[derive(Default)]
-pub(super) struct PatchBlobCache {
+pub(crate) struct PatchBlobCache {
     pub(super) auth_ticket: Option<u64>,
     entries: HashMap<(CanvasId, AssetHash), Arc<Vec<u8>>>,
     order: VecDeque<(CanvasId, AssetHash)>,
@@ -33,7 +33,7 @@ impl PatchBlobCache {
         self.auth_ticket = auth_ticket;
     }
 
-    pub(super) fn remove_canvas(&mut self, canvas: CanvasId) {
+    pub(crate) fn remove_canvas(&mut self, canvas: CanvasId) {
         self.order.retain(|(c, _)| *c != canvas);
         self.entries.retain(|(c, _), bytes| {
             if *c == canvas {
@@ -45,15 +45,15 @@ impl PatchBlobCache {
         });
     }
 
-    pub(super) fn get(&self, canvas: CanvasId, hash: AssetHash) -> Option<Arc<Vec<u8>>> {
+    pub(crate) fn get(&self, canvas: CanvasId, hash: AssetHash) -> Option<Arc<Vec<u8>>> {
         self.entries.get(&(canvas, hash)).cloned()
     }
 
-    pub(super) fn contains(&self, canvas: CanvasId, hash: AssetHash) -> bool {
+    pub(crate) fn contains(&self, canvas: CanvasId, hash: AssetHash) -> bool {
         self.entries.contains_key(&(canvas, hash))
     }
 
-    pub(super) fn insert(&mut self, canvas: CanvasId, hash: AssetHash, bytes: Arc<Vec<u8>>) {
+    pub(crate) fn insert(&mut self, canvas: CanvasId, hash: AssetHash, bytes: Arc<Vec<u8>>) {
         if bytes.is_empty() || bytes.len() as u64 > MAX_PATCH_RGBA_BYTES {
             return;
         }
@@ -171,7 +171,7 @@ impl PatchTransferLane {
 pub(super) use photocraft_scene::sha256_hex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LayerLockViolation {
+pub(crate) enum LayerLockViolation {
     Locked(u8),
     AlphaLocked(u8),
 }
@@ -179,7 +179,7 @@ pub(super) enum LayerLockViolation {
 /// Returns `Some(LayerLockViolation)` if `action` violates full layer lock (`locked`) or
 /// transparent-pixel lock (`lock_alpha`) after applying `pending` operations on top of `world`,
 /// without cloning `WorldState`.
-pub(super) fn target_layer_lock_violation_with_pending(
+pub(crate) fn target_layer_lock_violation_with_pending(
     world: &WorldState,
     pending: &[photocraft_scene::shared::WorldOp],
     action: &Edit,

@@ -856,7 +856,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     let active = app.session.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas".to_owned())?;
     let active_canvas_id = active.info.canvas;
     let active_hidden_layers = active.viewer.hidden_layers;
-    let account = app.session.worlds.account.clone().ok_or_else(|| "Connect to this canvas's account".to_owned())?;
+    let account = app.session.worlds.active_account().cloned().ok_or_else(|| "Connect to this canvas's account".to_owned())?;
     let interval = active.viewer.review.as_ref().and_then(|r| r.interval.as_ref());
     let cursor = interval.map(|interval| interval.position);
     let review_end = interval.map(|interval| interval.end_inclusive);
@@ -987,7 +987,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     let retain_stale_for_review = review_end.is_some();
     let live_blend_input = if cursor.is_none()
         && let Some(blender) = p.live_blender.as_deref()
-        && app.session.worlds.account.as_ref() == Some(&blender.account)
+        && app.session.worlds.active_account() == Some(&blender.account)
         && blender.canvas == view.camera.canvas
     {
         blender.live_blend_input()
@@ -1167,11 +1167,11 @@ pub(super) fn collect_previews(
         .world
         .draft
         .as_ref()
-        .filter(|d| app.session.worlds.account.as_ref() == Some(&d.account) && d.stroke.viewport.camera.canvas == view.camera.canvas)
+        .filter(|d| app.session.worlds.active_account() == Some(&d.account) && d.stroke.viewport.camera.canvas == view.camera.canvas)
         .map(|d| d.id);
     let mut seen_ids = std::collections::BTreeSet::new();
     for peer in &app.session.worlds.peers {
-        if peer.camera.canvas != view.camera.canvas || app.session.worlds.account.as_ref().is_some_and(|a| a.device == peer.device) {
+        if peer.camera.canvas != view.camera.canvas || app.session.worlds.active_account().is_some_and(|a| a.device == peer.device) {
             continue;
         }
         if let Some(style) = &peer.stroke
@@ -1207,7 +1207,7 @@ pub(super) fn collect_previews(
     let now = web_time::Instant::now();
     for ((canvas, device, stroke_id), retained) in &app.session.worlds.retained_peer_previews {
         if *canvas != view.camera.canvas
-            || app.session.worlds.account.as_ref().is_some_and(|a| a.device == *device)
+            || app.session.worlds.active_account().is_some_and(|a| a.device == *device)
             || now.saturating_duration_since(retained.last_seen) >= std::time::Duration::from_secs(5)
             || local_draft_id == Some(*stroke_id)
             || is_rendered(stroke_id)
@@ -1218,7 +1218,7 @@ pub(super) fn collect_previews(
         previews.push(retained.stroke.clone());
     }
     if let Some(draft) = &app.ui.world.draft
-        && app.session.worlds.account.as_ref() == Some(&draft.account)
+        && app.session.worlds.active_account() == Some(&draft.account)
         && draft.stroke.viewport.camera.canvas == view.camera.canvas
     {
         let s = &draft.stroke;
@@ -1253,7 +1253,7 @@ pub(super) fn collect_previews(
     }
     for entry in &app.ui.world.retained_visual_drafts {
         let draft = &entry.draft;
-        if app.session.worlds.account.as_ref() != Some(&draft.account) || draft.stroke.viewport.camera.canvas != view.camera.canvas || is_rendered(&draft.id) {
+        if app.session.worlds.active_account() != Some(&draft.account) || draft.stroke.viewport.camera.canvas != view.camera.canvas || is_rendered(&draft.id) {
             continue;
         }
         let s = &draft.stroke;
@@ -1372,12 +1372,12 @@ fn build_layer_stack_and_overlay(
     };
     let active_overlay = if cursor.is_none() {
         if let Some(draft) = app.ui.world.line_draft.as_deref()
-            && app.session.worlds.account.as_ref() == Some(&draft.account)
+            && app.session.worlds.active_account() == Some(&draft.account)
             && draft.canvas == active_canvas_id
         {
             super::line::raster_overlay_for_gpu(draft, ui.ctx(), view, overlay_surface)
         } else if let Some(draft) = app.ui.world.shape_draft.as_deref()
-            && app.session.worlds.account.as_ref() == Some(&draft.account)
+            && app.session.worlds.active_account() == Some(&draft.account)
             && draft.canvas == active_canvas_id
         {
             super::shape::raster_overlay_for_gpu(draft, ui.ctx(), view, overlay_surface)

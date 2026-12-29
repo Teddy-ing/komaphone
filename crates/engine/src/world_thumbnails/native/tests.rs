@@ -75,7 +75,7 @@ fn accepted_art_preview_uses_cpu_renderer_and_finds_off_home_detail() {
         let image = render_scene(&scene, &mut |_| panic!("No media in stroke fixture"), &mut || true).unwrap();
         assert_eq!((image.width, image.height, image.rgba.len(), image.revision), (WIDTH, HEIGHT, (WIDTH * HEIGHT * 4) as usize, 1));
         assert!(
-            image.rgba.chunks_exact(4).any(|pixel| pixel[0] > 200 && pixel[1] < 100 && pixel[2] < 100),
+            image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 100 && pixel[2] < 100),
             "Missing red artwork at depth {depth}, lateral {lateral}"
         );
         assert_eq!(scene.canonical_hash().unwrap(), before);
@@ -139,7 +139,7 @@ fn thumbnail_includes_verified_remix_pixels_without_altering_source_history() {
     )
     .unwrap();
     assert_eq!(resolved, 1);
-    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[0] < 10 && pixel[1] < 10 && pixel[2] > 240));
+    assert!(image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] < 10 && pixel[1] < 10 && pixel[2] > 240));
     assert_eq!(scene.canonical_hash().unwrap(), before);
     assert!(render_scene(&scene, &mut |_| Ok(vec![0; png.len()]), &mut || true).is_err());
 }
@@ -258,9 +258,9 @@ fn older_blank_derived_cache_regenerates_visible_deep_art_without_changing_origi
     let shared = Shared::default();
     lock(&shared).allowed.insert(key.info.canvas, key.clone());
     let original = Arc::new(scene);
-    let job = Job { key: key.clone(), generation: 0, access, source: Some(Arc::clone(&original)) };
+    let job = Job { key: key.clone(), generation: 0, job_source: JobSource::Shared(access), source: Some(Arc::clone(&original)) };
     let (regenerated, _) = prepare(root.path(), &shared, &job, None, None).unwrap();
-    assert!(regenerated.rgba.chunks_exact(4).any(|pixel| pixel[0] > 200 && pixel[1] < 100 && pixel[2] < 100));
+    assert!(regenerated.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 100 && pixel[2] < 100));
     assert_eq!(read_cache(&path, &key).unwrap().unwrap().rgba, regenerated.rgba);
     assert_eq!(original.canonical_hash().unwrap(), before);
     let saved: Cache = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -289,7 +289,7 @@ fn completed_mailbox_backpressure_preserves_the_next_preview_and_reset_keeps_onl
     }
     state.reconcile();
     write_cache(root.path(), &root.path().join(format!("{}.thumb", last.id().unwrap())), &last, &image()).unwrap();
-    lock(&shared).requests.push_back(Job { key: last.clone(), generation, access: access.copy_for_worker(), source: None });
+    lock(&shared).requests.push_back(Job { key: last.clone(), generation, job_source: JobSource::Shared(access.copy_for_worker()), source: None });
     let background = Arc::clone(&shared);
     let directory = root.path().to_path_buf();
     let join = std::thread::spawn(move || work(background, directory, None));

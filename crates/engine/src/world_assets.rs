@@ -102,6 +102,10 @@ impl Assets {
         self.inner.reset();
     }
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_started(&self) -> bool {
+        self.inner.is_started()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
         self.inner.set_wakeup(wakeup);
     }
@@ -161,6 +165,9 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.local_import_reply.is_some() {
+                return Err(error("Local restore is finalizing on PC; wait a moment for it to finish"));
+            }
             self.worlds.assets.inner.ensure_cancellable()?;
             self.worlds.assets.inner.cancel_export();
         }
@@ -188,5 +195,19 @@ impl Session {
     pub fn poll_world_assets(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         native::poll(self);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn world_start_copy_to_local_job(
+        &mut self,
+        source_canvas: photocraft_scene::CanvasId,
+        local_canvas: photocraft_scene::CanvasId,
+        target_name: String,
+    ) -> Result<()> {
+        native::start_copy_to_local(self, source_canvas, local_canvas, target_name)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn world_assets_cancel_copy_to_local(&mut self) -> Result<()> {
+        self.worlds.assets.inner.cancel_copy();
+        Ok(())
     }
 }

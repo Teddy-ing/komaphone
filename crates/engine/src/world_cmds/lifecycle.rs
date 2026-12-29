@@ -1,4 +1,7 @@
-use super::{CanvasId, CommandSpec, Deserialize, active, available, empty, error, opened, owner, parse, pending, same, spec, wire};
+use super::{
+    CanvasId, CommandSpec, Deserialize, active, always, available, empty, error, json, local_available_cmd, opened, owner, parse, pending, same, spec, wire,
+};
+use crate::worlds::WorldMode;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -7,8 +10,25 @@ struct CanvasEpoch {
     expected_epoch: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeParam {
+    mode: WorldMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PurgeParam {
+    canvas: CanvasId,
+}
+
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
+        spec("komaphone.world.mode", "Switch between Local and Shared canvases", r#"{"mode":"local|shared"}"#, always, |s, p| {
+            let p: ModeParam = parse(p)?;
+            let changed = s.set_world_mode(p.mode)?;
+            Ok(json!({"mode": p.mode, "changed": changed}))
+        }),
         spec("komaphone.world.trash", "Refresh deleted canvases", "{}", available, |s, p| {
             empty(p)?;
             pending(s, wire::Action::Trash { after: None, limit: wire::MAX_PAGE })
@@ -20,7 +40,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             if p.expected_epoch != active(s)?.info.epoch || p.expected_epoch == 0 {
                 return Err(error("Canvas access changed; refresh before moving it to Trash"));
             }
-            if s.worlds.busy() || active(s)?.pending > 0 {
+            if s.worlds.has_pending_edits() || active(s)?.pending > 0 {
                 return Err(error("Wait for saved edits to sync before moving this canvas to Trash"));
             }
             pending(s, wire::Action::Delete { canvas: p.canvas, expected_epoch: p.expected_epoch })
@@ -31,6 +51,11 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 return Err(error("Refresh Trash and select a deleted canvas owned by this account"));
             }
             pending(s, wire::Action::RestoreOriginal { canvas: p.canvas, expected_epoch: p.expected_epoch })
+        }),
+        spec("komaphone.world.purge", "Permanently delete a trashed Local canvas", r#"{"canvas":id}"#, local_available_cmd, |s, p| {
+            let p: PurgeParam = parse(p)?;
+            let sequence = s.world_purge_local(p.canvas)?;
+            Ok(json!({"pending": true, "canvas": p.canvas, "request": sequence}))
         }),
     ]
 }

@@ -5,7 +5,7 @@ use photocraft_scene::{Bookmark, Camera, coordinates, shared::ReviewState};
 use photocraft_scene::{CanvasId, OwnerId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-pub(super) const MAX_VIEWER_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_VIEWER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +23,7 @@ pub struct ViewerState {
     pub active_layer: u8,
 }
 impl ViewerState {
-    pub(super) fn validate(&self, canvas: CanvasId, viewer: OwnerId, available: u64) -> Result<()> {
+    pub(crate) fn validate(&self, canvas: CanvasId, viewer: OwnerId, available: u64) -> Result<()> {
         if self.camera.canvas != canvas
             || self.bookmarks.len() > photocraft_scene::MAX_BOOKMARKS
             || self.bookmarks_updated_ms > i64::MAX as u64

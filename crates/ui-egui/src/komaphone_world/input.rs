@@ -278,7 +278,7 @@ fn move_blender(app: &mut PhotocraftApp, screen: [f64; 2], now: f64, pen: crate:
     {
         let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
             !b.finish_requested
-                && app.session.worlds.account.as_ref() == Some(&b.account)
+                && app.session.worlds.active_account() == Some(&b.account)
                 && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
         });
         if !same_scope {
@@ -324,7 +324,7 @@ fn commit_finished_blend(app: &mut PhotocraftApp, result: photocraft_engine::Res
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn poll_pending_blender(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
-        app.session.worlds.account.as_ref() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
+        app.session.worlds.active_account() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
     });
     if app.world_render.live_blender.is_some() && !same_scope {
         app.world_render.clear_live_blender();
@@ -359,7 +359,7 @@ fn flush_finishing_blender_blocking(app: &mut PhotocraftApp) {
         return;
     };
     let same_scope =
-        app.session.worlds.account.as_ref() == Some(&blender.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == blender.canvas);
+        app.session.worlds.active_account() == Some(&blender.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == blender.canvas);
     if !same_scope {
         blender.worker.cancel();
         return;
@@ -384,7 +384,7 @@ pub(super) fn finish_blender(app: &mut PhotocraftApp) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let same_scope = app.world_render.live_blender.as_deref().is_some_and(|b| {
-            app.session.worlds.account.as_ref() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
+            app.session.worlds.active_account() == Some(&b.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == b.canvas)
         });
         if !same_scope {
             app.world_render.clear_live_blender();
@@ -622,7 +622,7 @@ fn should_suppress_noop_alpha_or_erase_commit(
         let Some(index) = app.world_render.current_index_for(&active.display) else {
             return false;
         };
-        let own_device = app.session.worlds.account.as_ref().map(|a| a.device);
+        let own_device = app.session.worlds.active_account().map(|a| a.device);
         let has_peer_preview_on_layer = app.session.worlds.peers.iter().any(|peer| {
             peer.camera.canvas == canvas
                 && own_device.is_none_or(|d| d != peer.device)
@@ -649,7 +649,7 @@ fn should_suppress_noop_alpha_or_erase_commit(
 
 fn finish_line_draft(app: &mut PhotocraftApp, draft: LineDraft, pixels_per_point: f32) {
     let same_scope =
-        app.session.worlds.account.as_ref() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
+        app.session.worlds.active_account() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
     if !same_scope || super::reviewing(app) || !draft.is_long_enough() {
         return;
     }
@@ -827,7 +827,7 @@ fn begin_shape_draft(
 
 pub(super) fn finish_shape_draft(app: &mut PhotocraftApp, draft: ShapeDraft, pixels_per_point: f32) {
     let same_scope =
-        app.session.worlds.account.as_ref() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
+        app.session.worlds.active_account() == Some(&draft.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.canvas);
     if !same_scope || super::reviewing(app) || draft.effective_rect_screen().is_none() {
         return;
     }
@@ -921,7 +921,7 @@ fn handle_canvas_press(
     } else if !reviewing && app.ui.world.tool == WorldTool::Fill {
         apply_paint_bucket(app, &current, screen, pos);
     } else if !reviewing && app.ui.world.tool == WorldTool::Line {
-        if let Some(account) = app.session.worlds.account.clone() {
+        if let Some(account) = app.session.worlds.active_account().cloned() {
             match begin_line_draft(app, account, &current, screen, modifiers) {
                 Ok(draft) => {
                     app.ui.world.line_draft = Some(Box::new(draft));
@@ -932,7 +932,7 @@ fn handle_canvas_press(
             }
         }
     } else if !reviewing && let Some(kind) = app.ui.world.tool.shape_kind() {
-        if let Some(account) = app.session.worlds.account.clone() {
+        if let Some(account) = app.session.worlds.active_account().cloned() {
             match begin_shape_draft(app, account, &current, kind, screen, modifiers) {
                 Ok(draft) => {
                     app.ui.world.shape_draft = Some(Box::new(draft));
@@ -943,14 +943,14 @@ fn handle_canvas_press(
             }
         }
     } else if !reviewing && app.ui.world.tool == WorldTool::Blender {
-        if let Some(account) = app.session.worlds.account.clone() {
+        if let Some(account) = app.session.worlds.active_account().cloned() {
             if let Err(error) = begin_world_blender(app, account, &current, screen, now, pen, ui.ctx().pixels_per_point()) {
                 app.ui.world.message = Some(error);
             } else {
                 ui.ctx().request_repaint();
             }
         }
-    } else if !reviewing && let Some(account) = app.session.worlds.account.clone() {
+    } else if !reviewing && let Some(account) = app.session.worlds.active_account().cloned() {
         let shift_chain = modifiers.shift && button == egui::PointerButton::Primary;
         match begin_world_draft(app, account, &current, screen, now, pen, shift_chain) {
             Ok(draft) => {
@@ -1133,7 +1133,7 @@ fn set_vector_draft_modifiers(app: &mut PhotocraftApp, ctx: &egui::Context, modi
 fn move_vector_drafts(app: &mut PhotocraftApp, ctx: &egui::Context, screen: [f64; 2]) {
     if app.ui.world.line_draft.is_some() {
         let same_scope = app.ui.world.line_draft.as_deref().is_some_and(|ld| {
-            app.session.worlds.account.as_ref() == Some(&ld.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == ld.canvas)
+            app.session.worlds.active_account() == Some(&ld.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == ld.canvas)
         });
         if same_scope && let Some(ld) = app.ui.world.line_draft.as_deref_mut() {
             ld.move_pointer(screen);
@@ -1144,7 +1144,7 @@ fn move_vector_drafts(app: &mut PhotocraftApp, ctx: &egui::Context, screen: [f64
     }
     if app.ui.world.shape_draft.is_some() {
         let same_scope = app.ui.world.shape_draft.as_deref().is_some_and(|sd| {
-            app.session.worlds.account.as_ref() == Some(&sd.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == sd.canvas)
+            app.session.worlds.active_account() == Some(&sd.account) && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == sd.canvas)
         });
         if same_scope && let Some(sd) = app.ui.world.shape_draft.as_deref_mut() {
             sd.move_pointer(screen);
@@ -1321,7 +1321,7 @@ pub(super) fn pointer(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: Rect, re
         && let Some(draft) = app.ui.world.draft.as_mut()
         && draft.drawing
         && draft.brush.as_deref().is_some_and(brush_wants_time)
-        && app.session.worlds.account.as_ref() == Some(&draft.account)
+        && app.session.worlds.active_account() == Some(&draft.account)
         && app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == draft.stroke.viewport.camera.canvas)
     {
         if ((now - draft.last_tick_time) * 1000.0) >= 16.0
@@ -1345,7 +1345,7 @@ fn move_to(app: &mut PhotocraftApp, point: [f64; 2], now: f64, pen: crate::stylu
     if let Some(draft) = app.ui.world.draft.as_mut()
         && draft.drawing
     {
-        if app.session.worlds.account.as_ref() != Some(&draft.account)
+        if app.session.worlds.active_account() != Some(&draft.account)
             || app.session.worlds.active.as_ref().is_none_or(|a| a.info.canvas != draft.stroke.viewport.camera.canvas)
         {
             draft.drawing = false;
@@ -1381,7 +1381,7 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
         app.ui.world.draft = Some(draft);
         return;
     }
-    if app.session.worlds.account.as_ref() != Some(&draft.account)
+    if app.session.worlds.active_account() != Some(&draft.account)
         || app.session.worlds.active.as_ref().is_none_or(|a| a.info.canvas != draft.stroke.viewport.camera.canvas)
     {
         app.ui.world.message = Some("Return to the original account and canvas to save this unfinished stroke.".into());
@@ -1445,7 +1445,7 @@ pub(super) fn finish(app: &mut PhotocraftApp) {
     app.ui.world.draft = Some(draft);
 }
 fn presence(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewport) {
-    if !app.session.worlds.available() || !app.session.worlds.connected() || app.session.worlds.active.is_none() {
+    if app.session.worlds.is_local() || !app.session.worlds.available() || !app.session.worlds.connected() || app.session.worlds.active.is_none() {
         app.ui.world.last_presence = None;
         return;
     }

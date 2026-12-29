@@ -680,8 +680,7 @@ fn header(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     remember(ui, "workspace.worlds", &response);
                     if response.clicked() {
                         if app.session.worlds.connected() {
-                            app.ui.komaphone.home_open = false;
-                            crate::komaphone_world::open(app);
+                            crate::komaphone_world::open_shared(app);
                         } else {
                             crate::komaphone_account::open_sign_in_gate(app, Some(crate::komaphone_account::PostSignInTarget::SharedCanvases), None);
                         }

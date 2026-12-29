@@ -26,6 +26,7 @@ mod relocation;
 mod storage;
 pub use storage::PreparedLocalCheckpoint;
 mod viewer;
+pub(crate) use viewer::MAX_VIEWER_BYTES;
 pub use viewer::ViewerState;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

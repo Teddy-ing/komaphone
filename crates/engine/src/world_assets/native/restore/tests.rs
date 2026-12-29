@@ -57,6 +57,7 @@ fn fixture(root: &Path) -> (Job, WorldState, Vec<u8>) {
                 account: crate::worlds::Account { endpoint: "https://example.invalid".into(), profile: importer, device },
                 canvas: target,
                 generation: 0,
+                local_root: None,
             },
             action: WorldExport::Restore { path, canvas: target },
             files: None,

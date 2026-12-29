@@ -21,10 +21,11 @@ fn cache_id() -> egui::Id {
 }
 
 pub(super) fn prune(app: &PhotocraftApp, ctx: &egui::Context) {
+    let active_account = app.session.worlds.active_account().cloned();
     ctx.data_mut(|data| {
         let cache = data.get_temp_mut_or_default::<Cache>(cache_id());
-        if !app.ui.world.open || cache.account != app.session.worlds.account {
-            *cache = Cache { account: app.session.worlds.account.clone(), ..Default::default() };
+        if !app.ui.world.open || cache.account != active_account {
+            *cache = Cache { account: active_account, ..Default::default() };
         } else {
             cache.images.retain(|canvas, _| app.session.worlds.thumbnails.contains(*canvas));
             cache.recent.retain(|canvas| cache.images.contains_key(canvas));

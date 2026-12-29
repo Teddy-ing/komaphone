@@ -15,7 +15,7 @@ fn target(app: &PhotocraftApp) -> Option<Target> {
         return None;
     }
     Some(Target {
-        account: app.session.worlds.account.clone()?,
+        account: app.session.worlds.active_account().cloned()?,
         canvas: app.session.worlds.active.as_ref()?.info.canvas,
         epoch: app.session.worlds.active.as_ref()?.info.epoch,
         activation: app.session.worlds.activation,

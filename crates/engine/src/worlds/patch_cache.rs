@@ -94,6 +94,9 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.is_local() {
+                return self.worlds.local_worker.as_ref().and_then(|worker| worker.cached_patch_blob(canvas, hash));
+            }
             self.worlds.worker.as_ref().and_then(|worker| worker.cached_patch_blob(canvas, hash))
         }
         #[cfg(target_arch = "wasm32")]
@@ -113,6 +116,9 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.worlds.is_local() {
+                return self.local_request_patch_blob(canvas, hash);
+            }
             let worker = self.worlds.worker.as_ref().ok_or_else(|| error("Shared canvas worker unavailable"))?;
             let sequence = worker.read_patch_blob(canvas, hash).map_err(error)?;
             self.worlds.pending_patch_blobs.insert(key);

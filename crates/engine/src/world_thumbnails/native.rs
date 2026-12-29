@@ -36,10 +36,14 @@ impl Key {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self).map_err(error)?)))
     }
 }
+enum JobSource {
+    Shared(WorldAccess),
+    Local { root: PathBuf },
+}
 struct Job {
     key: Key,
     generation: u64,
-    access: WorldAccess,
+    job_source: JobSource,
     source: Option<Arc<WorldState>>,
 }
 struct Completed {
@@ -168,11 +172,21 @@ impl Drop for Worker {
         self.shared.wake.notify_one();
     }
 }
+#[derive(Clone, Default)]
+enum SourceMode {
+    #[default]
+    Shared,
+    Local {
+        root: PathBuf,
+        scope: WorldScope,
+    },
+}
 #[derive(Default)]
 pub(super) struct State {
     worker: Option<Worker>,
     cache_root: Option<PathBuf>,
     access: Option<WorldAccess>,
+    source_mode: SourceMode,
     catalog: BTreeMap<CanvasId, Key>,
     memory: BTreeMap<CanvasId, (Key, Arc<Thumbnail>)>,
     lru: VecDeque<CanvasId>,
@@ -193,11 +207,17 @@ fn same_grant(stored: &Key, current: &Key) -> bool {
         && stored.info.import_origin == current.info.import_origin
         && stored.info.revision <= current.info.revision
 }
+fn same_local_revision(stored: &Key, current: &Key) -> bool {
+    same_grant(stored, current) && stored.info.revision == current.info.revision
+}
 fn is_blank_thumbnail(thumb: &Thumbnail) -> bool {
     thumb.rgba.as_chunks::<4>().0.iter().all(|&px| px == [255, 255, 255, 255])
 }
 
 impl State {
+    pub fn is_started(&self) -> bool {
+        self.worker.is_some()
+    }
     pub fn start(&mut self, path: PathBuf, certificate: Option<Vec<u8>>) -> Result<()> {
         if self.worker.is_some() {
             return Err(error("Canvas thumbnails already configured"));
@@ -245,10 +265,29 @@ impl State {
         }
     }
     pub fn access(&mut self, access: Option<&WorldAccess>) {
-        if self.access.as_ref().map(WorldAccess::scope) != access.map(WorldAccess::scope) {
+        if matches!(self.source_mode, SourceMode::Shared) && self.access.as_ref().map(WorldAccess::scope) != access.map(WorldAccess::scope) {
             self.reset();
         }
         self.access = access.map(WorldAccess::copy_for_worker);
+    }
+    pub fn set_local(&mut self, root: PathBuf, scope: WorldScope) {
+        let same = matches!(&self.source_mode, SourceMode::Local { root: r, scope: s } if *r == root && *s == scope);
+        if !same {
+            self.source_mode = SourceMode::Local { root, scope };
+            self.reset();
+        }
+    }
+    pub fn set_shared(&mut self) {
+        if !matches!(self.source_mode, SourceMode::Shared) {
+            self.source_mode = SourceMode::Shared;
+            self.reset();
+        }
+    }
+    fn job_source(&self) -> Option<JobSource> {
+        match &self.source_mode {
+            SourceMode::Shared => self.access.as_ref().map(|a| JobSource::Shared(a.copy_for_worker())),
+            SourceMode::Local { root, .. } => Some(JobSource::Local { root: root.clone() }),
+        }
     }
     fn reconcile(&mut self) {
         self.memory.retain(|canvas, (key, _)| self.catalog.get(canvas).is_some_and(|cur| same_grant(key, cur)));
@@ -267,12 +306,17 @@ impl State {
         }
     }
     pub fn catalog(&mut self, items: &[CanvasSummary]) {
-        let Some(access) = &self.access else {
-            self.reset();
-            return;
-        };
         let previous = self.catalog.clone();
-        self.catalog = items.iter().take(16_384).map(|info| (info.canvas, Key { scope: access.scope().clone(), info: info.clone() })).collect();
+        self.catalog = match &self.source_mode {
+            SourceMode::Shared => {
+                let Some(access) = &self.access else {
+                    self.reset();
+                    return;
+                };
+                items.iter().take(16_384).map(|info| (info.canvas, Key { scope: access.scope().clone(), info: info.clone() })).collect()
+            }
+            SourceMode::Local { scope, .. } => items.iter().map(|info| (info.canvas, Key { scope: scope.clone(), info: info.clone() })).collect(),
+        };
         for (canvas, key) in &self.catalog {
             if previous.get(canvas).is_some_and(|old| old.info.revision < key.info.revision) {
                 self.failures.remove(canvas);
@@ -314,10 +358,16 @@ impl State {
             }
         }
     }
+    fn key_matches_memory(&self, stored: &Key, key: &Key) -> bool {
+        match self.source_mode {
+            SourceMode::Shared => stored == key,
+            SourceMode::Local { .. } => same_local_revision(stored, key),
+        }
+    }
     pub fn flush(&mut self, canvas: CanvasId) {
         let retained = self.debounced.remove(&canvas).flatten();
         let Some(key) = self.catalog.get(&canvas).cloned() else { return };
-        if self.memory.get(&canvas).is_some_and(|(stored, _)| *stored == key) {
+        if self.memory.get(&canvas).is_some_and(|(stored, _)| self.key_matches_memory(stored, &key)) {
             return;
         }
         let valid_source = retained.filter(|w| w.canvas == canvas && w.revision >= key.info.revision && w.owner == key.info.owner);
@@ -339,19 +389,19 @@ impl State {
     }
     fn enqueue_job(&mut self, key: Key, source: Option<Arc<WorldState>>) {
         let canvas = key.info.canvas;
-        let (Some(worker), Some(access)) = (&self.worker, &self.access) else { return };
+        let (Some(worker), Some(job_source)) = (&self.worker, self.job_source()) else { return };
         let mut state = lock(&worker.shared);
         if state.requests.len() >= JOBS || state.completed.len() >= JOBS {
             return;
         }
         let generation = state.generation;
-        Self::insert_job_prioritized(&mut state.requests, Job { key: key.clone(), generation, access: access.copy_for_worker(), source });
+        Self::insert_job_prioritized(&mut state.requests, Job { key: key.clone(), generation, job_source, source });
         self.pending.insert(canvas, key);
         worker.shared.wake.notify_one();
     }
     fn upgrade_pending_job(&mut self, key: Key, world: Arc<WorldState>) {
         let canvas = key.info.canvas;
-        let (Some(worker), Some(access)) = (&self.worker, &self.access) else { return };
+        let (Some(worker), Some(job_source)) = (&self.worker, self.job_source()) else { return };
         let mut state = lock(&worker.shared);
         if let Some(idx) = state.requests.iter().position(|job| job.key.info.canvas == canvas) {
             if let Some(mut job) = state.requests.remove(idx) {
@@ -370,7 +420,7 @@ impl State {
             // An equally fresh or newer job for this canvas is already executing; do not enqueue a duplicate.
         } else if state.requests.len() < JOBS && state.completed.len() < JOBS {
             let generation = state.generation;
-            let job = Job { key: key.clone(), generation, access: access.copy_for_worker(), source: Some(world) };
+            let job = Job { key: key.clone(), generation, job_source, source: Some(world) };
             Self::insert_job_prioritized(&mut state.requests, job);
             self.pending.insert(canvas, key);
             worker.shared.wake.notify_one();
@@ -393,6 +443,32 @@ impl State {
     fn try_load_disk_cache(&mut self, key: &Key) -> Result<Option<Arc<Thumbnail>>> {
         let canvas = key.info.canvas;
         if self.disk_miss.contains(&(canvas, key.info.revision)) {
+            return Ok(None);
+        }
+        if let SourceMode::Local { root, .. } = &self.source_mode {
+            let thumb_path = photocraft_room_client::local_world::thumb_path(root, canvas);
+            match read_local_cache(&thumb_path, key) {
+                Ok(LocalCacheHit::Exact(image)) => {
+                    let arc = Arc::new(image);
+                    self.insert_memory(key.clone(), Arc::clone(&arc));
+                    return Ok(Some(arc));
+                }
+                Ok(LocalCacheHit::Stale(stale_key, stale_image)) => {
+                    let keep_memory =
+                        self.memory.get(&canvas).is_some_and(|(stored, _)| same_grant(stored, key) && stored.info.revision >= stale_key.info.revision);
+                    if !keep_memory {
+                        self.insert_memory(*stale_key, Arc::new(stale_image));
+                    }
+                }
+                Ok(LocalCacheHit::Miss) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_file(&thumb_path);
+                }
+            }
+            if self.disk_miss.len() >= 4096 {
+                self.disk_miss.clear();
+            }
+            self.disk_miss.insert((canvas, key.info.revision));
             return Ok(None);
         }
         let (Some(root), Some(worker)) = (&self.cache_root, &self.worker) else {
@@ -518,7 +594,7 @@ impl State {
             let canvas = key.info.canvas;
             let retained =
                 self.debounced.remove(&canvas).flatten().filter(|w| w.canvas == canvas && w.revision >= key.info.revision && w.owner == key.info.owner);
-            if !self.memory.get(&canvas).is_some_and(|(stored, _)| *stored == key) {
+            if !self.memory.get(&canvas).is_some_and(|(stored, _)| self.key_matches_memory(stored, &key)) {
                 self.enqueue_job(key, retained);
             }
         }
@@ -535,7 +611,7 @@ impl State {
         }
         let valid_source = source.filter(|world| world.canvas == canvas && world.revision >= key.info.revision && world.owner == key.info.owner);
         if let Some((stored, image)) = self.memory.get(&canvas)
-            && *stored == key
+            && self.key_matches_memory(stored, &key)
         {
             self.failures.remove(&canvas);
             self.debounced.remove(&canvas);
@@ -612,7 +688,7 @@ fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
             lock(&shared).in_flight = None;
             continue;
         }
-        if shared_transport.is_none() {
+        if matches!(job.job_source, JobSource::Shared(_)) && shared_transport.is_none() {
             shared_transport = Transport::new(certificate.as_deref()).ok();
         }
         let outcome = prepare(&root, &shared, &job, certificate.as_deref(), shared_transport.as_ref()).map_err(|e| e.to_string());
@@ -649,6 +725,75 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>, 
     if !alive() {
         return Err(error("Thumbnail cancelled"));
     }
+    match &job.job_source {
+        JobSource::Local { root: local_root } => prepare_local(local_root, shared, job, &mut alive),
+        JobSource::Shared(access) => prepare_shared(root, shared, job, access, certificate, transport, &mut alive),
+    }
+}
+fn prepare_local(local_root: &Path, shared: &Shared, job: &Job, alive: &mut dyn FnMut() -> bool) -> Result<(Thumbnail, bool)> {
+    let thumb_path = photocraft_room_client::local_world::thumb_path(local_root, job.key.info.canvas);
+    match read_local_cache(&thumb_path, &job.key) {
+        Ok(LocalCacheHit::Exact(image)) => {
+            let has_ink = !is_blank_thumbnail(&image);
+            return Ok((image, has_ink));
+        }
+        Ok(LocalCacheHit::Stale(_, _) | LocalCacheHit::Miss) => {}
+        Err(_) => {
+            let _ = std::fs::remove_file(&thumb_path);
+        }
+    }
+    let loaded;
+    let source = match job
+        .source
+        .as_ref()
+        .filter(|world| world.canvas == job.key.info.canvas && world.revision >= job.key.info.revision && world.owner == job.key.info.owner)
+    {
+        Some(world) => world.as_ref(),
+        None => {
+            loaded = photocraft_room_client::local_world::load_canvas_state(local_root, job.key.info.canvas).map_err(error)?;
+            &loaded
+        }
+    };
+    if job.key.info.revision > 0 && source.revision < job.key.info.revision {
+        return Err(error("Thumbnail source history is incomplete"));
+    }
+    if source.initial_name() != job.key.info.initial_name {
+        return Err(error("Thumbnail source identity differs from its catalog"));
+    }
+    let has_visible_ink = !collect_visible_bounds(source)?.is_empty();
+    let mut bytes = 0u64;
+    let thumbnail = render_scene(
+        source,
+        &mut |frame| {
+            bytes = bytes.saturating_add(frame.byte_len);
+            if bytes > MEDIA_BYTES {
+                return Err(error("Thumbnail media exceeds its 32 MiB preview budget; open the canvas"));
+            }
+            if !current(shared, &job.key, job.generation) {
+                return Err(error("Thumbnail cancelled"));
+            }
+            photocraft_room_client::local_world::read_blob(local_root, source.canvas, frame.hash)
+                .map_err(error)?
+                .ok_or_else(|| error("Local thumbnail media blob is missing on disk"))
+        },
+        alive,
+    )?;
+    let encoded = encode_cache_bytes(&job.key, &thumbnail)?;
+    photocraft_room_client::local_world::write_file_atomic(&thumb_path, &encoded).map_err(error)?;
+    if !alive() {
+        return Err(error("Thumbnail scope changed before publication"));
+    }
+    Ok((thumbnail, has_visible_ink))
+}
+fn prepare_shared(
+    root: &Path,
+    shared: &Shared,
+    job: &Job,
+    access: &WorldAccess,
+    certificate: Option<&[u8]>,
+    transport: Option<&Transport>,
+    alive: &mut dyn FnMut() -> bool,
+) -> Result<(Thumbnail, bool)> {
     let root = canonicalize_cache_root(root)?;
     let path = root.join(format!("{}.thumb", job.key.id()?));
     match read_cache(&path, &job.key) {
@@ -664,8 +809,8 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>, 
         }
     }
     let reader = match transport {
-        Some(t) => job.access.thumbnail_reader_with_transport(t),
-        None => job.access.thumbnail_reader(certificate).map_err(error)?,
+        Some(t) => access.thumbnail_reader_with_transport(t),
+        None => access.thumbnail_reader(certificate).map_err(error)?,
     };
     let loaded;
     let source = match job
@@ -675,7 +820,7 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>, 
     {
         Some(world) => world.as_ref(),
         None => {
-            loaded = reader.scene(&job.key.info, &mut alive).map_err(error)?;
+            loaded = reader.scene(&job.key.info, alive).map_err(error)?;
             &loaded
         }
     };
@@ -696,7 +841,7 @@ fn prepare(root: &Path, shared: &Shared, job: &Job, certificate: Option<&[u8]>, 
             }
             reader.frame(source.canvas, frame, &mut || current(shared, &job.key, job.generation)).map_err(error)
         },
-        &mut alive,
+        alive,
     )?;
     write_cache_indexed(&root, &path, &job.key, &thumbnail, Some(&shared.disk_index))?;
     if !alive() {
@@ -907,6 +1052,73 @@ fn read_cache_meta(path: &Path) -> Result<Option<Key>> {
     }
     Ok(Some(saved.key))
 }
+enum LocalCacheHit {
+    Exact(Thumbnail),
+    Stale(Box<Key>, Thumbnail),
+    Miss,
+}
+fn decode_cached_png(png: &[u8], revision: u64) -> Result<Thumbnail> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(WIDTH);
+    limits.max_image_height = Some(HEIGHT);
+    limits.max_alloc = Some(1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(error)?.into_rgba8();
+    if image.width() != WIDTH || image.height() != HEIGHT {
+        return Err(error("Thumbnail cache dimensions"));
+    }
+    Ok(Thumbnail { width: WIDTH, height: HEIGHT, rgba: image.into_raw(), revision })
+}
+fn read_local_cache(path: &Path, key: &Key) -> Result<LocalCacheHit> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LocalCacheHit::Miss),
+        Err(e) => return Err(error(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_FILE + 1).read_to_end(&mut bytes).map_err(error)?;
+    if bytes.len() as u64 > MAX_CACHE_FILE {
+        return Err(error("Thumbnail cache exceeds its file limit"));
+    }
+    let saved: Cache = serde_json::from_slice(&bytes).map_err(error)?;
+    if saved.schema != CACHE_SCHEMA || saved.png.len() > 128 * 1024 || saved.hash != format!("{:x}", Sha256::digest(&saved.png)) {
+        return Err(error("Thumbnail cache identity/checksum mismatch"));
+    }
+    if same_local_revision(&saved.key, key) {
+        Ok(LocalCacheHit::Exact(decode_cached_png(&saved.png, key.info.revision)?))
+    } else if same_grant(&saved.key, key) {
+        let rev = saved.key.info.revision;
+        Ok(LocalCacheHit::Stale(Box::new(saved.key), decode_cached_png(&saved.png, rev)?))
+    } else {
+        Ok(LocalCacheHit::Miss)
+    }
+}
+fn encode_cache_bytes(key: &Key, image: &Thumbnail) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&image.rgba, WIDTH, HEIGHT, image::ExtendedColorType::Rgba8).map_err(error)?;
+    let hash = format!("{:x}", Sha256::digest(&png));
+    let bytes = serde_json::to_vec(&Cache { schema: CACHE_SCHEMA, key: key.clone(), hash, png }).map_err(error)?;
+    if bytes.len() as u64 > MAX_CACHE_FILE {
+        return Err(error("Thumbnail encoded cache limit"));
+    }
+    Ok(bytes)
+}
+pub(super) fn encode_local_thumbnail_bytes(
+    scope: &WorldScope,
+    info: &CanvasSummary,
+    world: &WorldState,
+    blobs: &BTreeMap<photocraft_scene::shared::media::AssetHash, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let key = Key { scope: scope.clone(), info: info.clone() };
+    let thumb = if world.revision == 0 {
+        Thumbnail { width: WIDTH, height: HEIGHT, rgba: vec![255u8; (WIDTH * HEIGHT * 4) as usize], revision: 0 }
+    } else {
+        render_scene(world, &mut |frame| blobs.get(&frame.hash).cloned().ok_or_else(|| error("Missing verified blob for thumbnail rendering")), &mut || true)?
+    };
+    encode_cache_bytes(&key, &thumb)
+}
 fn read_cache(path: &Path, key: &Key) -> Result<Option<Thumbnail>> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -922,31 +1134,14 @@ fn read_cache(path: &Path, key: &Key) -> Result<Option<Thumbnail>> {
     if saved.schema != CACHE_SCHEMA || saved.key != *key || saved.png.len() > 128 * 1024 || saved.hash != format!("{:x}", Sha256::digest(&saved.png)) {
         return Err(error("Thumbnail cache identity/checksum mismatch"));
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&saved.png), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(WIDTH);
-    limits.max_image_height = Some(HEIGHT);
-    limits.max_alloc = Some(1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().map_err(error)?.into_rgba8();
-    if image.width() != WIDTH || image.height() != HEIGHT {
-        return Err(error("Thumbnail cache dimensions"));
-    }
-    Ok(Some(Thumbnail { width: WIDTH, height: HEIGHT, rgba: image.into_raw(), revision: key.info.revision }))
+    Ok(Some(decode_cached_png(&saved.png, key.info.revision)?))
 }
 #[cfg(test)]
 fn write_cache(root: &Path, path: &Path, key: &Key, image: &Thumbnail) -> Result<()> {
     write_cache_indexed(root, path, key, image, None)
 }
 fn write_cache_indexed(root: &Path, path: &Path, key: &Key, image: &Thumbnail, index: Option<&Mutex<DiskIndex>>) -> Result<()> {
-    use image::ImageEncoder;
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png).write_image(&image.rgba, WIDTH, HEIGHT, image::ExtendedColorType::Rgba8).map_err(error)?;
-    let hash = format!("{:x}", Sha256::digest(&png));
-    let bytes = serde_json::to_vec(&Cache { schema: CACHE_SCHEMA, key: key.clone(), hash, png }).map_err(error)?;
-    if bytes.len() as u64 > MAX_CACHE_FILE {
-        return Err(error("Thumbnail encoded cache limit"));
-    }
+    let bytes = encode_cache_bytes(key, image)?;
     make_room_indexed(root, bytes.len() as u64, index)?;
     let mut temporary = tempfile::NamedTempFile::new_in(root).map_err(error)?;
     temporary.write_all(&bytes).map_err(error)?;
@@ -1551,7 +1746,12 @@ mod wave1_tests {
             })
             .unwrap();
         let scene2_arc = Arc::new(scene2);
-        let job_gte = Job { key: k1.clone(), generation: lock(&shared).generation, access: access.copy_for_worker(), source: Some(Arc::clone(&scene2_arc)) };
+        let job_gte = Job {
+            key: k1.clone(),
+            generation: lock(&shared).generation,
+            job_source: JobSource::Shared(access.copy_for_worker()),
+            source: Some(Arc::clone(&scene2_arc)),
+        };
         let transport = Transport::new(None).unwrap();
         let (thumb_gte, _) = prepare(root.path(), &shared, &job_gte, None, Some(&transport)).unwrap();
         assert_eq!(thumb_gte.revision, 2);
@@ -1569,9 +1769,9 @@ mod wave1_tests {
         // 5. Fair scheduling serves a waiting `source: None` job after `MAX_LOCAL_STREAK` local jobs.
         let mut q = VecDeque::new();
         for _ in 0..3 {
-            q.push_back(Job { key: k1.clone(), generation: 0, access: access.copy_for_worker(), source: Some(Arc::clone(&scene1_arc)) });
+            q.push_back(Job { key: k1.clone(), generation: 0, job_source: JobSource::Shared(access.copy_for_worker()), source: Some(Arc::clone(&scene1_arc)) });
         }
-        q.push_back(Job { key: k2.clone(), generation: 0, access: access.copy_for_worker(), source: None });
+        q.push_back(Job { key: k2.clone(), generation: 0, job_source: JobSource::Shared(access.copy_for_worker()), source: None });
         let mut streak = 0u8;
         assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_some());
         assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_some());

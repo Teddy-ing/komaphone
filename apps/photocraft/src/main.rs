@@ -591,6 +591,9 @@ fn main() -> eframe::Result {
                 {
                     app.session.worlds.error = Some(error.to_string());
                 }
+                if let Err(error) = app.session.enable_local_worlds(root.join("local-canvases")) {
+                    app.session.worlds.error = Some(error.to_string());
+                }
             } else {
                 app.session.local_projects.error = Some(format!("Set {} to a local folder to enable permanent drafts", komaphone_env::DATA_DIR));
             }

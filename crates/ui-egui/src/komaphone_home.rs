@@ -53,6 +53,7 @@ const HOME_CONTROL_IDS: &[&str] = &[
     "home.party.open",
     "home.party.leave",
     "home.worlds",
+    "home.localWorlds",
     "home.new",
     "home.resume",
     "home.recent.openGallery",
@@ -441,8 +442,7 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
                 remember(ui, "home.worlds", &open_btn);
                 if open_btn.clicked() {
                     if worlds_connected {
-                        app.ui.komaphone.home_open = false;
-                        crate::komaphone_world::open(app);
+                        crate::komaphone_world::open_shared(app);
                     } else {
                         open_sign_in_gate(app, Some(PostSignInTarget::SharedCanvases), None);
                     }
@@ -455,13 +455,18 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
             let (preview_rect, _) = ui.allocate_exact_size(vec2(inner_w, preview_h), Sense::hover());
             paint_solo_preview(ui.painter(), preview_rect, tokens);
             ui.add_space(9.0);
-            card_heading(ui, "Solo Drawing", "Offline Ready", None, tokens);
+            card_heading(ui, "Solo Drawing", "Local · Infinite Zoom", None, tokens);
             ui.add_space(4.0);
-            card_subtitle(ui, inner_w, "Instant local studio, works offline anytime.", tokens);
+            card_subtitle(ui, inner_w, "Endless deep-zoom local canvases or fixed studio, offline anytime.", tokens);
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let new_btn = primary_button(ui, "New Drawing", tokens);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let local_btn = primary_button(ui, "Open Canvases", tokens).on_hover_text("Open unlimited deep-zoom Local Canvases saved on this PC (offline)");
+                remember(ui, "home.localWorlds", &local_btn);
+                if local_btn.clicked() {
+                    crate::komaphone_world::open_local(app);
+                }
+                let new_btn = compact_secondary_button(ui, "Fixed Studio", tokens).on_hover_text("Start a fixed-size raster drawing");
                 remember(ui, "home.new", &new_btn);
                 if new_btn.clicked() {
                     match app.run("komaphone.project.new", json!({})) {
@@ -475,7 +480,7 @@ fn hero_cards(app: &mut PhotocraftApp, ui: &mut Ui, content_w: f32, tall: bool, 
                     }
                 }
                 if has_open_docs {
-                    let resume_btn = secondary_button(ui, "Resume Drawing", tokens);
+                    let resume_btn = compact_secondary_button(ui, "Resume Studio", tokens).on_hover_text("Return to your open fixed-size drawing");
                     remember(ui, "home.resume", &resume_btn);
                     if resume_btn.clicked() {
                         open_workroom(app);
@@ -970,6 +975,20 @@ fn secondary_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
     )
 }
 
+fn compact_secondary_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(7.0, 4.0);
+        ui.add(
+            egui::Button::new(RichText::new(label).size(11.5).color(tokens.text))
+                .fill(tokens.field)
+                .stroke(Stroke::new(1.0, tokens.field_border))
+                .corner_radius(CornerRadius::same(CARD_RADIUS))
+                .min_size(vec2(0.0, 28.0)),
+        )
+    })
+    .inner
+}
+
 fn quiet_link_button(ui: &mut Ui, label: &str, tokens: &Tokens) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).size(12.0).color(tokens.text_dim))
@@ -1322,6 +1341,7 @@ mod tests {
                 "home.room",
                 "home.party.start",
                 "home.worlds",
+                "home.localWorlds",
                 "home.new",
                 "home.recent.openGallery",
                 "home.recent.0",

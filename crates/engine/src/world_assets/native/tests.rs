@@ -13,6 +13,7 @@ fn scope(n: u128) -> Scope {
         },
         canvas: CanvasId::new(&format!("{:032x}", 201)).unwrap(),
         generation: 0,
+        local_root: None,
     }
 }
 fn png() -> (MediaFrame, Vec<u8>) {

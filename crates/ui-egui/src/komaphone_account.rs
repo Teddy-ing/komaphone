@@ -168,7 +168,7 @@ pub fn sync_post_sign_in(app: &mut PhotocraftApp) {
                 app.ui.account.gate_notice = None;
                 app.ui.account.action_error = None;
                 app.ui.komaphone.home_open = false;
-                crate::komaphone_world::open(app);
+                crate::komaphone_world::open_shared(app);
             }
         }
         Some(PostSignInTarget::PartyGame { .. }) => {

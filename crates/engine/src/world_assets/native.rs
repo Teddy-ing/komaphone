@@ -27,6 +27,7 @@ const MAX_DOWNLOADS: usize = 8;
 const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 4096;
 
+mod copy_local;
 mod restore;
 type ImportReply = SyncSender<std::result::Result<wire::Response, String>>;
 
@@ -35,6 +36,7 @@ struct Scope {
     account: crate::worlds::Account,
     canvas: CanvasId,
     generation: u64,
+    local_root: Option<PathBuf>,
 }
 impl Scope {
     fn key(&self) -> Result<String> {
@@ -63,10 +65,14 @@ pub(super) struct Assets {
     waiting: BTreeSet<AssetHash>,
     requests: BTreeMap<u64, Ticket>,
     export_cancel: Option<Arc<AtomicBool>>,
+    copy_cancel: Option<Arc<AtomicBool>>,
     restore_request: Option<u64>,
     import_reply: Option<(u64, ImportReply)>,
 }
 impl Assets {
+    pub(super) fn is_started(&self) -> bool {
+        self.worker.is_some()
+    }
     pub(super) fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
         self.wakeup.set(Some(wakeup));
     }
@@ -81,6 +87,7 @@ impl Assets {
     }
     pub(super) fn reset(&mut self) {
         self.cancel_export();
+        self.cancel_copy();
         self.generation = self.generation.saturating_add(1);
         if let Some(worker) = &self.worker {
             worker.generation.store(self.generation, Ordering::Release);
@@ -96,7 +103,15 @@ impl Assets {
     pub(super) fn cancel_export(&mut self) {
         if let Some(cancel) = self.export_cancel.take() {
             cancel.store(true, Ordering::Release);
+            self.requests.retain(|_, ticket| self.waiting.contains(&ticket.frame.hash));
             // Wake a job waiting on a network chunk; a full queue already wakes it.
+            let _ = self.send(Command::Cancel);
+        }
+    }
+    pub(super) fn cancel_copy(&mut self) {
+        if let Some(cancel) = self.copy_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.requests.retain(|_, ticket| self.waiting.contains(&ticket.frame.hash));
             let _ = self.send(Command::Cancel);
         }
     }
@@ -142,16 +157,32 @@ fn same_frame(a: &MediaFrame, b: &MediaFrame) -> bool {
     a.hash == b.hash && a.byte_len == b.byte_len && a.width == b.width && a.height == b.height
 }
 fn scope(session: &mut Session) -> Result<Scope> {
-    let account = session.worlds.account.as_ref().ok_or_else(|| error("Connect to the account that owns this cached canvas"))?.clone();
-    let canvas = session.worlds.active.as_ref().ok_or_else(|| error("Open a shared canvas first"))?.info.canvas;
+    let account = session
+        .worlds
+        .active_account()
+        .ok_or_else(|| {
+            error(if session.worlds.is_local() { "Local canvas identity is unavailable" } else { "Connect to the account that owns this cached canvas" })
+        })?
+        .clone();
+    let canvas = session
+        .worlds
+        .active
+        .as_ref()
+        .ok_or_else(|| error(if session.worlds.is_local() { "Open a local canvas first" } else { "Open a shared canvas first" }))?
+        .info
+        .canvas;
+    let local_root = if session.worlds.is_local() { session.worlds.local_root().map(Path::to_path_buf) } else { None };
     let assets = &mut session.worlds.assets;
-    if assets.inner.scope.as_ref().is_some_and(|old| old.account != account || old.canvas != canvas) {
+    if assets.inner.scope.as_ref().is_some_and(|old| old.account != account || old.canvas != canvas || old.local_root != local_root) {
         assets.reset();
     }
     if assets.inner.scope.is_none() {
-        assets.inner.scope = Some(Scope { account, canvas, generation: assets.inner.generation });
+        assets.inner.scope = Some(Scope { account, canvas, generation: assets.inner.generation, local_root });
     }
     assets.inner.scope.clone().ok_or_else(|| error("Missing media scope"))
+}
+pub(super) fn start_copy_to_local(session: &mut Session, source_canvas: CanvasId, local_canvas: CanvasId, target_name: String) -> Result<()> {
+    copy_local::start(session, source_canvas, local_canvas, target_name)
 }
 pub(super) fn request_frame(session: &mut Session, frame: &MediaFrame) -> Result<Option<Arc<Vec<u8>>>> {
     frame.validate().map_err(error)?;
@@ -180,11 +211,16 @@ pub(super) fn export(session: &mut Session, action: WorldExport, files: Option<A
         return restore::start(session, action, files);
     }
     let scope = scope(session)?;
-    if session.worlds.assets.export.as_ref().is_some_and(|status| status.busy) {
-        return Err(error("A world export is already running"));
+    if session.worlds.assets.export.as_ref().is_some_and(|status| status.busy) || session.worlds.copy_to_local.as_ref().is_some_and(|status| status.busy) {
+        return Err(error("A world export or local copy is already running"));
     }
-    let active = session.worlds.active.as_ref().ok_or_else(|| error("Open a shared canvas first"))?;
-    if active.pending != 0 || session.worlds.busy() {
+    let active = session
+        .worlds
+        .active
+        .as_ref()
+        .ok_or_else(|| error(if session.worlds.is_local() { "Open a local canvas first" } else { "Open a shared canvas first" }))?;
+    let edits_pending = if session.worlds.is_local() { session.worlds.has_pending_edits() } else { session.worlds.busy() };
+    if active.pending != 0 || edits_pending {
         return Err(error("Wait for all canvas edits to sync before exporting the accepted revision"));
     }
     let view_revision = if matches!(action, WorldExport::View { .. }) {
@@ -306,7 +342,27 @@ pub(super) fn poll(session: &mut Session) {
                     }
                 }
             }
+            Event::LocalImport { world, view, blobs, thumb, reply, cancel, .. } => {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = reply.send(Err("Restore cancelled before local import".into()));
+                    continue;
+                }
+                if let Err(err) = session.local_submit_restore_import(world, view, blobs, thumb, reply) {
+                    session.worlds.assets.error = Some(err.to_string());
+                }
+            }
             Event::Need(ticket) => {
+                if ticket.offset == 0
+                    && let Some(bytes) = session.world_cached_patch_blob(ticket.scope.canvas, ticket.frame.hash)
+                    && bytes.len() as u64 == ticket.frame.byte_len
+                {
+                    if let Err(err) = session.worlds.assets.inner.send(Command::Preloaded { ticket: ticket.clone(), bytes }) {
+                        let message = err.to_string();
+                        let _ = session.worlds.assets.inner.send(Command::Failure { ticket, message: message.clone() });
+                        session.worlds.assets.error = Some(message);
+                    }
+                    continue;
+                }
                 match session.world_request(wire::Action::FetchMedia { canvas: ticket.scope.canvas, hash: ticket.frame.hash, offset: ticket.offset }) {
                     Ok(sequence) => {
                         session.worlds.assets.inner.requests.insert(sequence, ticket);
@@ -333,6 +389,52 @@ pub(super) fn poll(session: &mut Session) {
             }
             Event::Progress { status, .. } => {
                 session.worlds.assets.export = Some(status);
+            }
+            Event::CopyProgress { source_canvas, target_name, completed, total, message, .. } => {
+                session.worlds.copy_to_local =
+                    Some(crate::worlds::CopyToLocalStatus { source_canvas, target_name, busy: true, completed, total, message, done: None, error: None });
+            }
+            Event::CopyCancelled { source_canvas, target_name, .. } => {
+                session.worlds.assets.inner.copy_cancel = None;
+                session.worlds.copy_to_local = Some(crate::worlds::CopyToLocalStatus {
+                    source_canvas,
+                    target_name,
+                    busy: false,
+                    completed: 0,
+                    total: 0,
+                    message: "Local copy cancelled; original shared canvas is unchanged".into(),
+                    done: None,
+                    error: None,
+                });
+            }
+            Event::CopyFailed { source_canvas, target_name, message, .. } => {
+                session.worlds.assets.inner.copy_cancel = None;
+                session.worlds.copy_to_local = Some(crate::worlds::CopyToLocalStatus {
+                    source_canvas,
+                    target_name,
+                    busy: false,
+                    completed: 0,
+                    total: 0,
+                    message: message.clone(),
+                    done: None,
+                    error: Some(message),
+                });
+            }
+            Event::CopyReady { source_canvas, target_name, world, view, blobs, thumb, .. } => {
+                session.worlds.assets.inner.copy_cancel = None;
+                if let Err(err) = session.local_submit_copy_commit(source_canvas, target_name.clone(), world, view, blobs, thumb) {
+                    let message = err.to_string();
+                    session.worlds.copy_to_local = Some(crate::worlds::CopyToLocalStatus {
+                        source_canvas,
+                        target_name,
+                        busy: false,
+                        completed: 0,
+                        total: 0,
+                        message: message.clone(),
+                        done: None,
+                        error: Some(message),
+                    });
+                }
             }
         }
     }
@@ -373,23 +475,86 @@ struct Job {
 enum Command {
     Load(Ticket),
     Chunk { ticket: Ticket, bytes: Vec<u8>, total: u64 },
+    Preloaded { ticket: Ticket, bytes: Arc<Vec<u8>> },
     Export(Job),
+    CopyToLocal(Box<copy_local::CopyJob>),
     Import(restore::Job),
     Failure { ticket: Ticket, message: String },
     Cancel,
 }
 enum Event {
-    Import { scope: Scope, action: Box<wire::Action>, reply: ImportReply, cancel: Arc<AtomicBool> },
+    Import {
+        scope: Scope,
+        action: Box<wire::Action>,
+        reply: ImportReply,
+        cancel: Arc<AtomicBool>,
+    },
+    LocalImport {
+        scope: Scope,
+        world: Box<WorldState>,
+        view: Option<photocraft_room_client::world_queue::ViewerState>,
+        blobs: Vec<(AssetHash, Vec<u8>)>,
+        thumb: Option<Vec<u8>>,
+        reply: crate::worlds::LocalImportReply,
+        cancel: Arc<AtomicBool>,
+    },
     Need(Ticket),
-    Ready { scope: Scope, frame: MediaFrame, bytes: Arc<Vec<u8>> },
-    Failed { scope: Scope, hash: Option<AssetHash>, message: String },
-    Progress { scope: Scope, status: ExportStatus },
+    Ready {
+        scope: Scope,
+        frame: MediaFrame,
+        bytes: Arc<Vec<u8>>,
+    },
+    Failed {
+        scope: Scope,
+        hash: Option<AssetHash>,
+        message: String,
+    },
+    Progress {
+        scope: Scope,
+        status: ExportStatus,
+    },
+    CopyProgress {
+        scope: Scope,
+        source_canvas: CanvasId,
+        target_name: String,
+        completed: u32,
+        total: u32,
+        message: String,
+    },
+    CopyReady {
+        scope: Scope,
+        source_canvas: CanvasId,
+        target_name: String,
+        world: Box<WorldState>,
+        view: photocraft_room_client::world_queue::ViewerState,
+        blobs: Vec<(AssetHash, Vec<u8>)>,
+        thumb: Option<Vec<u8>>,
+    },
+    CopyFailed {
+        scope: Scope,
+        source_canvas: CanvasId,
+        target_name: String,
+        message: String,
+    },
+    CopyCancelled {
+        scope: Scope,
+        source_canvas: CanvasId,
+        target_name: String,
+    },
 }
 impl Event {
     fn scope(&self) -> &Scope {
         match self {
             Self::Need(ticket) => &ticket.scope,
-            Self::Ready { scope, .. } | Self::Failed { scope, .. } | Self::Progress { scope, .. } | Self::Import { scope, .. } => scope,
+            Self::Ready { scope, .. }
+            | Self::Failed { scope, .. }
+            | Self::Progress { scope, .. }
+            | Self::Import { scope, .. }
+            | Self::LocalImport { scope, .. }
+            | Self::CopyProgress { scope, .. }
+            | Self::CopyReady { scope, .. }
+            | Self::CopyFailed { scope, .. }
+            | Self::CopyCancelled { scope, .. } => scope,
         }
     }
 }
@@ -411,25 +576,107 @@ fn emit_event(events: &SyncSender<Event>, wakeup: &photocraft_room_client::Wakeu
     Ok(())
 }
 
+fn preloaded_with_wakeup(
+    root: &Path,
+    ticket: Ticket,
+    bytes: Arc<Vec<u8>>,
+    downloads: &mut BTreeMap<AssetHash, Download>,
+    events: &SyncSender<Event>,
+    wakeup: &photocraft_room_client::WakeupNotifier,
+) -> Result<()> {
+    let download = downloads.remove(&ticket.frame.hash).ok_or_else(|| error("Unsolicited preloaded media"))?;
+    if download.ticket.scope != ticket.scope
+        || download.ticket.role != ticket.role
+        || !same_frame(&download.ticket.frame, &ticket.frame)
+        || bytes.len() as u64 != ticket.frame.byte_len
+    {
+        return Err(error("Preloaded media has a wrong scope, role, or size"));
+    }
+    world_media::decode_asset_png(&ticket.frame, &bytes, ticket.role)?;
+    save_with_role(root, &ticket.scope, &ticket.frame, ticket.role, &bytes)?;
+    if download.display {
+        emit_event(events, wakeup, Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes })?;
+    }
+    Ok(())
+}
+
+fn check_cancelled_copy(
+    pending_copy: &mut Option<copy_local::PendingCopyJob>,
+    events: &SyncSender<Event>,
+    generation: &AtomicU64,
+    wakeup: &photocraft_room_client::WakeupNotifier,
+) -> bool {
+    if pending_copy.as_ref().is_some_and(|job| !copy_local::alive(&job.job, generation))
+        && let Some(job) = pending_copy.take()
+        && current(&job.job.scope, generation)
+        && emit_event(
+            events,
+            wakeup,
+            Event::CopyCancelled { scope: job.job.scope.clone(), source_canvas: job.job.scope.canvas, target_name: job.job.target_name },
+        )
+        .is_err()
+    {
+        return false;
+    }
+    true
+}
+
+fn fail_matching_copy(
+    pending_copy: &mut Option<copy_local::PendingCopyJob>,
+    scope: &Scope,
+    hash: Option<AssetHash>,
+    message: &str,
+    events: &SyncSender<Event>,
+    wakeup: &photocraft_room_client::WakeupNotifier,
+) {
+    if pending_copy.as_ref().is_some_and(|job| &job.job.scope == scope && hash.is_none_or(|failed| job.frames.iter().any(|frame| frame.hash == failed)))
+        && let Some(job) = pending_copy.take()
+    {
+        let _ = emit_event(
+            events,
+            wakeup,
+            Event::CopyFailed {
+                scope: job.job.scope.clone(),
+                source_canvas: job.job.scope.canvas,
+                target_name: job.job.target_name,
+                message: message.to_owned(),
+            },
+        );
+    }
+}
+
 fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, generation: Arc<AtomicU64>, wakeup: photocraft_room_client::WakeupNotifier) {
     let mut downloads = BTreeMap::<AssetHash, Download>::new();
     let mut pending: Option<PendingJob> = None;
+    let mut pending_copy: Option<copy_local::PendingCopyJob> = None;
     while let Ok(command) = commands.recv() {
         downloads.retain(|_, download| current(&download.ticket.scope, &generation));
         if pending.as_ref().is_some_and(|job| !alive(&job.job, &generation))
             && let Some(job) = pending.take()
-            && current(&job.job.scope, &generation)
-            && emit_event(
-                &events,
-                &wakeup,
-                Event::Progress {
-                    scope: job.job.scope,
-                    status: ExportStatus { busy: false, completed: 0, total: 0, message: "Export cancelled; saved artwork is unchanged".into() },
-                },
-            )
-            .is_err()
         {
+            if pending_copy.is_none() {
+                downloads.retain(|_, d| d.display);
+            }
+            if current(&job.job.scope, &generation)
+                && emit_event(
+                    &events,
+                    &wakeup,
+                    Event::Progress {
+                        scope: job.job.scope,
+                        status: ExportStatus { busy: false, completed: 0, total: 0, message: "Export cancelled; saved artwork is unchanged".into() },
+                    },
+                )
+                .is_err()
+            {
+                return;
+            }
+        }
+        let had_copy = pending_copy.is_some();
+        if !check_cancelled_copy(&mut pending_copy, &events, &generation, &wakeup) {
             return;
+        }
+        if had_copy && pending_copy.is_none() && pending.is_none() {
+            downloads.retain(|_, d| d.display);
         }
         let (scope, hash, result) = match command {
             Command::Import(job) => {
@@ -455,6 +702,15 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
                 let result = chunk_with_wakeup(&root, ticket, bytes, total, &mut downloads, &events, &wakeup);
                 (scope, Some(hash), result)
             }
+            Command::Preloaded { ticket, bytes } => {
+                if !current(&ticket.scope, &generation) {
+                    continue;
+                }
+                let scope = ticket.scope.clone();
+                let hash = ticket.frame.hash;
+                let result = preloaded_with_wakeup(&root, ticket, bytes, &mut downloads, &events, &wakeup);
+                (scope, Some(hash), result)
+            }
             Command::Failure { ticket, message } => {
                 if !current(&ticket.scope, &generation) {
                     continue;
@@ -472,12 +728,32 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
                 });
                 (scope, None, result)
             }
+            Command::CopyToLocal(job) => {
+                let job = *job;
+                if !copy_local::alive(&job, &generation) {
+                    continue;
+                }
+                let scope = job.scope.clone();
+                let source_canvas = job.scope.canvas;
+                let target_name = job.target_name.clone();
+                match copy_local::prepare(job) {
+                    Ok(prepared) => {
+                        pending_copy = Some(prepared);
+                        (scope, None, Ok(()))
+                    }
+                    Err(err) => {
+                        let _ = emit_event(&events, &wakeup, Event::CopyFailed { scope: scope.clone(), source_canvas, target_name, message: err.to_string() });
+                        continue;
+                    }
+                }
+            }
         };
         if let Err(error) = result {
+            let msg = error.to_string();
             if let Some(hash) = hash {
                 downloads.remove(&hash);
             }
-            if emit_event(&events, &wakeup, Event::Failed { scope: scope.clone(), hash, message: error.to_string() }).is_err() {
+            if emit_event(&events, &wakeup, Event::Failed { scope: scope.clone(), hash, message: msg.clone() }).is_err() {
                 return;
             }
             if pending.as_ref().is_some_and(|job| job.job.scope == scope && hash.is_none_or(|failed| job.frames.iter().any(|frame| frame.hash == failed))) {
@@ -485,9 +761,10 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
                 let _ = emit_event(
                     &events,
                     &wakeup,
-                    Event::Progress { scope: scope.clone(), status: ExportStatus { busy: false, completed: 0, total: 0, message: error.to_string() } },
+                    Event::Progress { scope: scope.clone(), status: ExportStatus { busy: false, completed: 0, total: 0, message: msg.clone() } },
                 );
             }
+            fail_matching_copy(&mut pending_copy, &scope, hash, &msg, &events, &wakeup);
         }
         if let Some(mut job) = pending.take() {
             match advance(&root, &mut job, &mut downloads, &events, &generation, &wakeup) {
@@ -506,6 +783,28 @@ fn run(root: PathBuf, commands: Receiver<Command>, events: SyncSender<Event>, ge
                 }
             }
         }
+        if let Some(mut job) = pending_copy.take() {
+            match copy_local::advance(&root, &mut job, &mut downloads, &events, &generation, &wakeup) {
+                Ok(false) => pending_copy = Some(job),
+                Ok(true) => {}
+                Err(error) => {
+                    if emit_event(
+                        &events,
+                        &wakeup,
+                        Event::CopyFailed {
+                            scope: job.job.scope.clone(),
+                            source_canvas: job.job.scope.canvas,
+                            target_name: job.job.target_name,
+                            message: error.to_string(),
+                        },
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 fn current(scope: &Scope, generation: &AtomicU64) -> bool {
@@ -516,6 +815,13 @@ fn alive(job: &Job, generation: &AtomicU64) -> bool {
 }
 fn cache_path(root: &Path, scope: &Scope, frame: &MediaFrame) -> Result<PathBuf> {
     Ok(root.join(scope.key()?).join(format!("{}.png", frame.hash.as_str())))
+}
+fn resolve_asset_path(root: &Path, scope: &Scope, frame: &MediaFrame) -> Result<PathBuf> {
+    if let Some(local_root) = &scope.local_root {
+        Ok(photocraft_room_client::local_world::blob_path(local_root, scope.canvas, frame.hash))
+    } else {
+        cache_path(root, scope, frame)
+    }
 }
 fn read_with_role(path: &Path, frame: &MediaFrame, role: PatchAssetRole) -> Result<Option<Vec<u8>>> {
     let file = match std::fs::File::open(path) {
@@ -614,11 +920,14 @@ fn load_with_wakeup(
         download.display |= display;
         return Ok(());
     }
-    if let Some(bytes) = read_with_role(&cache_path(root, &ticket.scope, &ticket.frame)?, &ticket.frame, ticket.role)? {
+    if let Some(bytes) = read_with_role(&resolve_asset_path(root, &ticket.scope, &ticket.frame)?, &ticket.frame, ticket.role)? {
         if display {
             emit_event(events, wakeup, Event::Ready { scope: ticket.scope, frame: ticket.frame, bytes: Arc::new(bytes) })?;
         }
         return Ok(());
+    }
+    if ticket.scope.local_root.is_some() {
+        return Err(error("Local canvas media blob is missing on disk"));
     }
     if downloads.len() >= MAX_DOWNLOADS {
         return Err(error("Too many concurrent media downloads; retry shortly"));
@@ -676,7 +985,21 @@ fn prepare_job(mut job: Job) -> Result<PendingJob> {
     if matches!(job.action, WorldExport::View { .. })
         && let Some(revision) = job.view_revision
     {
-        job.world = Arc::new(job.world.replay_to(revision).map_err(error)?);
+        if !job.world.has_full_history()
+            && let Some(local_root) = &job.scope.local_root
+        {
+            let full = photocraft_room_client::local_world::load_canvas_state_full(local_root, job.scope.canvas).map_err(error)?;
+            job.world = Arc::new(full.replay_to(revision).map_err(error)?);
+        } else {
+            job.world = Arc::new(job.world.replay_to(revision).map_err(error)?);
+        }
+    }
+    if matches!(job.action, WorldExport::Archive { .. })
+        && !job.world.has_full_history()
+        && let Some(local_root) = &job.scope.local_root
+    {
+        let full = photocraft_room_client::local_world::load_canvas_state_full(local_root, job.scope.canvas).map_err(error)?;
+        job.world = Arc::new(full);
     }
     match &job.action {
         WorldExport::View { width, height, .. } => {
@@ -771,7 +1094,10 @@ fn advance(
     }
     while let Some(frame) = pending.frames.get(pending.next) {
         let role = pending.roles.get(&frame.hash).copied().unwrap_or(PatchAssetRole::Rgba8);
-        if read_with_role(&cache_path(root, &job.scope, frame)?, frame, role)?.is_none() {
+        if read_with_role(&resolve_asset_path(root, &job.scope, frame)?, frame, role)?.is_none() {
+            if job.scope.local_root.is_some() {
+                return Err(error("Local canvas media blob is missing on disk"));
+            }
             load_with_wakeup(root, Ticket { scope: job.scope.clone(), frame: frame.clone(), role, offset: 0 }, false, downloads, events, wakeup)?;
             emit_event(
                 events,
@@ -804,7 +1130,7 @@ fn advance(
             return Err(error("Export cancelled"));
         }
         let role = roles.get(&frame.hash).copied().unwrap_or(PatchAssetRole::Rgba8);
-        read_with_role(&cache_path(root, &job.scope, frame)?, frame, role)?.ok_or_else(|| error("Export media is not downloaded"))
+        read_with_role(&resolve_asset_path(root, &job.scope, frame)?, frame, role)?.ok_or_else(|| error("Export media is not downloaded"))
     };
     let mut progress = |completed, total| {
         alive(job, generation)

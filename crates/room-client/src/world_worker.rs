@@ -613,7 +613,7 @@ struct Coordinator {
     ui_wakeup: crate::WakeupNotifier,
 }
 mod directory;
-mod patch;
+pub(crate) mod patch;
 mod presence;
 struct RecoveryResume {
     sequence: u64,

@@ -1,8 +1,10 @@
-//! Hideable right dock (`[ Draw | World ]`) and shared section helpers for Shared Canvases.
+//! Hideable right dock (`[ Draw | World ]` in Shared mode, `[ Draw | Canvas ]` in Local mode)
+//! and shared section helpers for Unified Canvases.
 //!
 //! All durable mutations route through the existing `komaphone.world.*` and `tools.*` engine
 //! commands. Zero nested `ScrollArea`s are placed inside the right dock.
 use super::{PhotocraftApp, Tokens, WorldDockTab, button, json, remember, reviewing, run, scene};
+use crate::komaphone_account::semantic_emerald;
 use crate::komaphone_dock::{self, DockHost};
 use crate::komaphone_workspace::forget_rects;
 use egui::{Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -15,10 +17,21 @@ const INLINE_VIRTUALIZE_THRESHOLD: usize = 16;
 pub(super) const CONTROL_RADIUS: u8 = 4;
 pub(super) const CHIP_RADIUS: u8 = 3;
 
-const DOCK_TABS: [(WorldDockTab, &str, &str); 2] =
-    [(WorldDockTab::Draw, "Draw", "world.dock.tab.draw"), (WorldDockTab::World, "World", "world.dock.tab.world")];
-
 const DOCK_TAB_IDS: [&str; 3] = ["world.dock.tab.draw", "world.dock.tab.world", "world.sidebar.toggle"];
+
+const COPY_TO_LOCAL_DOCK_IDS: [&str; 4] =
+    ["world.canvas.copyLocalFolder", "world.canvas.newLocalFolderInput", "world.canvas.newLocalFolderConfirm", "komaphone.world.copyToLocal"];
+
+const RECOVERY_SECTION_IDS: [&str; 3] = ["world.section.recovery", "komaphone.world.recovery", "komaphone.world.recovery.resume"];
+
+const MEDIA_SECTION_IDS: [&str; 6] = [
+    "world.section.media",
+    "world.source.clear",
+    "komaphone.world.remix.prepare",
+    "komaphone.world.remix.place",
+    "komaphone.world.remix.paste",
+    "komaphone.world.stroke.paste",
+];
 
 const ACTIVE_WORLD_SECTION_IDS: [&str; 27] = [
     "world.section.bookmarks",
@@ -198,6 +211,7 @@ pub(super) fn paint_segment(ui: &egui::Ui, rect: Rect, resp: &Response, label: &
 fn forget_world_tab_rects(ctx: &egui::Context) {
     forget_rects(ctx, ACTIVE_WORLD_SECTION_IDS);
     forget_rects(ctx, GENERAL_WORLD_SECTION_IDS);
+    forget_rects(ctx, COPY_TO_LOCAL_DOCK_IDS);
 }
 
 pub(super) fn forget_dock_rects(ctx: &egui::Context, include_tabs: bool) {
@@ -228,10 +242,10 @@ fn paint_double_chevron_right(painter: &egui::Painter, rect: Rect, color: Color3
     }
 }
 
-/// Hideable right dock with `[ Draw | World ]` segmented tabs.
-/// Returns immediately (and forgets dock-only rects) when collapsed or signed out.
+/// Hideable right dock with `[ Draw | World ]` (Shared) or `[ Draw | Canvas ]` (Local) tabs.
+/// Returns immediately (and forgets dock-only rects) when collapsed or mode is not ready.
 pub(super) fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    if !super::is_right_dock_visible(app) || !app.session.worlds.connected() {
+    if !super::is_right_dock_visible(app) || !app.session.worlds.ready() {
         forget_dock_rects(ui.ctx(), true);
         komaphone_dock::forget_preset_rects(ui.ctx(), &app.session.tools.presets);
         return;
@@ -280,6 +294,8 @@ pub(super) fn right_dock(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
 fn right_dock_header(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens) {
     let active = app.ui.world.active_drawer;
+    let world_label = if app.session.worlds.is_local() { "Canvas" } else { "World" };
+    let tabs = [(WorldDockTab::Draw, "Draw", "world.dock.tab.draw"), (WorldDockTab::World, world_label, "world.dock.tab.world")];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let strip_w = (ui.available_width() - 30.0).max(120.0);
@@ -290,7 +306,7 @@ fn right_dock_header(app: &mut PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens
         let inner = outer.shrink(2.0);
         let gap = 1.0;
         let seg_w = ((inner.width() - gap) / 2.0).max(1.0);
-        for (idx, (tab, label, control_id)) in DOCK_TABS.into_iter().enumerate() {
+        for (idx, (tab, label, control_id)) in tabs.into_iter().enumerate() {
             let left = inner.left() + (idx as f32) * (seg_w + gap);
             let right = if idx == 1 { inner.right() } else { left + seg_w };
             let seg_rect = Rect::from_min_max(pos2(left, inner.top()), pos2(right, inner.bottom()));
@@ -342,7 +358,8 @@ struct CanvasMeta {
 }
 
 fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &Tokens) {
-    let has_source = app.ui.world.source.is_some();
+    let is_local = app.session.worlds.is_local();
+    let has_source = !is_local && app.ui.world.source.is_some();
     let has_active = app.session.worlds.active.is_some();
     if has_source {
         place_gallery_artwork_card(app, ui, idle, has_active, tokens);
@@ -350,7 +367,7 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
     }
 
     let Some((meta, active_name, bookmarks, is_reviewing)) = app.session.worlds.active.as_ref().map(|active| {
-        let owner = app.session.worlds.account.as_ref().is_some_and(|a| a.profile == active.info.owner);
+        let owner = app.session.worlds.active_account().is_some_and(|a| a.profile == active.info.owner);
         let is_reviewing = active.viewer.review.as_ref().is_some_and(|r| r.interval.is_some());
         (
             CanvasMeta { canvas: active.info.canvas, owner, epoch: active.info.epoch, imported: active.canonical.import_origin.is_some(), idle },
@@ -360,6 +377,7 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
         )
     }) else {
         forget_rects(ui.ctx(), ACTIVE_WORLD_SECTION_IDS);
+        forget_rects(ui.ctx(), COPY_TO_LOCAL_DOCK_IDS);
         ui.add(egui::Label::new(RichText::new("No canvas open yet.").size(11.5).color(tokens.text_dim)).wrap().selectable(false));
         ui.add_space(4.0);
         let open_gallery = ui.add(matte_primary_button(tokens, "Canvas Gallery...").min_size(vec2(ui.available_width().max(120.0), 26.0)));
@@ -373,11 +391,15 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
             .default_open(false)
             .show(ui, |ui| restore_archive(app, ui, idle));
         remember(ui, "world.section.restore", &restore.header_response);
-        let recovery = egui::CollapsingHeader::new("Saved edits needing review")
-            .id_salt("world-section-recovery-empty")
-            .default_open(false)
-            .show(ui, |ui| recovery_section(app, ui, idle));
-        remember(ui, "world.section.recovery", &recovery.header_response);
+        if is_local {
+            forget_rects(ui.ctx(), RECOVERY_SECTION_IDS);
+        } else {
+            let recovery = egui::CollapsingHeader::new("Saved edits needing review")
+                .id_salt("world-section-recovery-empty")
+                .default_open(false)
+                .show(ui, |ui| recovery_section(app, ui, idle));
+            remember(ui, "world.section.recovery", &recovery.header_response);
+        }
         world_tab_footer(ui, tokens);
         return;
     };
@@ -388,19 +410,22 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
         .show(ui, |ui| bookmarks_section(app, ui, idle, &bookmarks));
     remember(ui, "world.section.bookmarks", &bookmarks_sec.header_response);
 
-    let review_sec =
-        egui::CollapsingHeader::new("Since you were away").id_salt("world-section-review").default_open(is_reviewing).show(ui, |ui| review(app, ui, idle));
+    let review_title = if is_local { "History replay" } else { "Since you were away" };
+    let review_sec = egui::CollapsingHeader::new(review_title).id_salt("world-section-review").default_open(is_reviewing).show(ui, |ui| review(app, ui, idle));
     remember(ui, "world.section.review", &review_sec.header_response);
 
     let tours_sec = egui::CollapsingHeader::new("Guided tours").id_salt("world-section-tours").default_open(false).show(ui, |ui| tours(app, ui, idle));
     remember(ui, "world.section.tours", &tours_sec.header_response);
 
-    let has_source = app.ui.world.source.is_some();
-    let media_sec = egui::CollapsingHeader::new("Placed media")
-        .id_salt("world-section-media")
-        .default_open(false)
-        .show(ui, |ui| placed_media_section(app, ui, idle, has_source));
-    remember(ui, "world.section.media", &media_sec.header_response);
+    if is_local {
+        forget_rects(ui.ctx(), MEDIA_SECTION_IDS);
+    } else {
+        let media_sec = egui::CollapsingHeader::new("Placed media")
+            .id_salt("world-section-media")
+            .default_open(false)
+            .show(ui, |ui| placed_media_section(app, ui, idle, has_source));
+        remember(ui, "world.section.media", &media_sec.header_response);
+    }
 
     let export_sec = egui::CollapsingHeader::new("Export").id_salt("world-section-export").default_open(false).show(ui, |ui| export_section(app, ui, idle));
     remember(ui, "world.section.export", &export_sec.header_response);
@@ -412,6 +437,7 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
     remember(ui, "world.section.canvas", &canvas_sec.header_response);
     if canvas_sec.body_returned.is_none() {
         forget_rects(ui.ctx(), GENERAL_WORLD_SECTION_IDS);
+        forget_rects(ui.ctx(), COPY_TO_LOCAL_DOCK_IDS);
         forget_rects(ui.ctx(), ["world.dock.openShare", "world.rename", "world.canvas.folder", "komaphone.world.rename", "komaphone.world.delete"]);
     }
     world_tab_footer(ui, tokens);
@@ -509,6 +535,7 @@ fn bookmarks_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, boo
 }
 
 fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: CanvasMeta, canvas_name: &str, tokens: &Tokens) {
+    let is_local = app.session.worlds.is_local();
     if meta.imported {
         ui.small("Restored from an archive. Historical credits are recorded from that file.");
     }
@@ -523,7 +550,7 @@ fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: Canv
         run(app, "komaphone.world.rename", json!({"canvas":meta.canvas,"name":app.ui.world.rename}));
     }
 
-    if let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile) {
+    if let Some(profile) = app.session.worlds.active_account().map(|a| a.profile) {
         let folders = app.ui.world.folders.folders_for(profile).to_vec();
         if !folders.is_empty() {
             ui.add_space(4.0);
@@ -559,10 +586,22 @@ fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: Canv
     if gallery_btn.clicked() {
         app.ui.world.canvas_gallery_open = true;
     }
-    let share_btn = ui.add(matte_secondary_button(tokens, "Share & Members...").min_size(vec2(btn_w, 24.0)));
-    remember(ui, "world.dock.openShare", &share_btn);
-    if share_btn.clicked() {
-        app.ui.world.share_modal_open = true;
+    if is_local {
+        forget_rects(ui.ctx(), ["world.dock.openShare"]);
+        forget_rects(ui.ctx(), COPY_TO_LOCAL_DOCK_IDS);
+    } else {
+        let share_btn = ui.add(matte_secondary_button(tokens, "Share & Members...").min_size(vec2(btn_w, 24.0)));
+        remember(ui, "world.dock.openShare", &share_btn);
+        if share_btn.clicked() {
+            app.ui.world.share_modal_open = true;
+        }
+        if app.session.worlds.local_available()
+            && let Some(local_profile) = app.session.worlds.local_account.as_ref().map(|a| a.profile)
+        {
+            copy_to_local_dock_section(app, ui, local_profile, meta, canvas_name, btn_w, tokens);
+        } else {
+            forget_rects(ui.ctx(), COPY_TO_LOCAL_DOCK_IDS);
+        }
     }
     if meta.owner {
         ui.add_space(2.0);
@@ -583,11 +622,162 @@ fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: Canv
         .show(ui, |ui| restore_archive(app, ui, meta.idle));
     remember(ui, "world.section.restore", &restore.header_response);
 
-    let recovery = egui::CollapsingHeader::new("Saved edits needing review")
-        .id_salt("world-section-recovery")
-        .default_open(false)
-        .show(ui, |ui| recovery_section(app, ui, meta.idle));
-    remember(ui, "world.section.recovery", &recovery.header_response);
+    if is_local {
+        forget_rects(ui.ctx(), RECOVERY_SECTION_IDS);
+    } else {
+        let recovery = egui::CollapsingHeader::new("Saved edits needing review")
+            .id_salt("world-section-recovery")
+            .default_open(false)
+            .show(ui, |ui| recovery_section(app, ui, meta.idle));
+        remember(ui, "world.section.recovery", &recovery.header_response);
+    }
+}
+
+fn copy_to_local_dock_section(
+    app: &mut PhotocraftApp,
+    ui: &mut egui::Ui,
+    local_profile: scene::OwnerId,
+    meta: CanvasMeta,
+    canvas_name: &str,
+    btn_w: f32,
+    tokens: &Tokens,
+) {
+    if let Some(target_id) = app.ui.world.copy_local_folder_target.as_deref()
+        && app.ui.world.folders.folder_by_id(local_profile, target_id).is_none()
+    {
+        app.ui.world.copy_local_folder_target = None;
+    }
+    let local_folders = app.ui.world.folders.folders_for(local_profile).to_vec();
+    let current_id = app.ui.world.copy_local_folder_target.clone();
+    let current_label =
+        current_id.as_deref().and_then(|fid| local_folders.iter().find(|f| f.id == fid)).map_or_else(|| "Local (Unfiled)".to_owned(), |f| f.name.clone());
+
+    ui.add_space(4.0);
+    ui.add(egui::Label::new("Copy to Local").selectable(false));
+    let mut start_new_folder = false;
+    let combo_resp = craft_ui::ComboBox::from_id_salt("world-copy-local-folder").width(btn_w).selected_text(&current_label).show_ui(ui, |ui| {
+        if ui.selectable_label(current_id.is_none(), "Local (Unfiled)").clicked() {
+            app.ui.world.copy_local_folder_target = None;
+            app.ui.world.dock_new_local_folder = None;
+            app.ui.world.dock_new_local_folder_error = None;
+        }
+        for folder in &local_folders {
+            let selected = current_id.as_deref() == Some(folder.id.as_str());
+            if ui.selectable_label(selected, &folder.name).clicked() {
+                app.ui.world.copy_local_folder_target = Some(folder.id.clone());
+                app.ui.world.dock_new_local_folder = None;
+                app.ui.world.dock_new_local_folder_error = None;
+            }
+        }
+        ui.separator();
+        if ui.selectable_label(false, "+ New local folder…").clicked() {
+            start_new_folder = true;
+        }
+    });
+    remember(ui, "world.canvas.copyLocalFolder", &combo_resp.response);
+    if start_new_folder {
+        app.ui.world.dock_new_local_folder = Some(String::new());
+        app.ui.world.dock_new_local_folder_error = None;
+    }
+
+    if app.ui.world.dock_new_local_folder.is_some() {
+        dock_new_local_folder_inline(app, ui, local_profile, btn_w, tokens);
+    } else {
+        forget_rects(ui.ctx(), ["world.canvas.newLocalFolderInput", "world.canvas.newLocalFolderConfirm"]);
+    }
+
+    let copy_busy = app.ui.world.pending_copy_to_local.is_some() || app.session.worlds.copy_to_local.as_ref().is_some_and(|s| s.busy);
+    let can_copy = meta.idle && !copy_busy && app.session.is_enabled("komaphone.world.copyToLocal");
+    let copy_btn = ui
+        .add_enabled(can_copy, matte_secondary_button(tokens, "Copy to Local").min_size(vec2(btn_w, 24.0)))
+        .on_hover_text("Save a local offline copy of this shared canvas on this PC");
+    remember(ui, "komaphone.world.copyToLocal", &copy_btn);
+    if copy_btn.clicked() && !app.ui.world.unfinished() {
+        let target_folder = app.ui.world.copy_local_folder_target.clone();
+        super::begin_copy_to_local(app, meta.canvas, canvas_name.to_owned(), target_folder);
+    }
+
+    if !app.ui.world.canvas_gallery_open {
+        dock_copy_to_local_status(app, ui, btn_w, tokens);
+    }
+}
+
+fn dock_new_local_folder_inline(app: &mut PhotocraftApp, ui: &mut egui::Ui, local_profile: scene::OwnerId, btn_w: f32, tokens: &Tokens) {
+    let mut draft = app.ui.world.dock_new_local_folder.clone().unwrap_or_default();
+    let mut submit = false;
+    let mut cancel = false;
+    ui.add_space(2.0);
+    let input = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(btn_w).hint_text("Local folder name"));
+    remember(ui, "world.canvas.newLocalFolderInput", &input);
+    if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        submit = true;
+    }
+    ui.horizontal(|ui| {
+        let confirm = ui.add(matte_primary_button(tokens, "Create").min_size(vec2(0.0, 22.0)));
+        remember(ui, "world.canvas.newLocalFolderConfirm", &confirm);
+        if confirm.clicked() {
+            submit = true;
+        }
+        if ui.add(matte_secondary_button(tokens, "Cancel").min_size(vec2(0.0, 22.0))).clicked() {
+            cancel = true;
+        }
+    });
+    if let Some(err) = app.ui.world.dock_new_local_folder_error.as_deref() {
+        ui.add(egui::Label::new(RichText::new(err).size(11.0).color(tokens.danger)).wrap().selectable(false));
+    }
+    if cancel {
+        app.ui.world.dock_new_local_folder = None;
+        app.ui.world.dock_new_local_folder_error = None;
+    } else if submit {
+        match app.ui.world.folders.create_folder(local_profile, &draft) {
+            Ok(folder) => {
+                app.ui.world.copy_local_folder_target = Some(folder.id);
+                app.ui.world.dock_new_local_folder = None;
+                app.ui.world.dock_new_local_folder_error = None;
+            }
+            Err(err) => {
+                app.ui.world.dock_new_local_folder = Some(draft);
+                app.ui.world.dock_new_local_folder_error = Some(err);
+            }
+        }
+    } else {
+        app.ui.world.dock_new_local_folder = Some(draft);
+    }
+}
+
+fn dock_copy_to_local_status(app: &mut PhotocraftApp, ui: &mut egui::Ui, btn_w: f32, tokens: &Tokens) {
+    if let Some(status) = app.session.worlds.copy_to_local.clone().filter(|s| s.busy) {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(&status.message).size(11.0).color(tokens.text_dim)).wrap().selectable(false));
+        if status.total > 0 {
+            ui.add(egui::ProgressBar::new((status.completed as f32 / status.total as f32).clamp(0.0, 1.0)).desired_height(6.0));
+        }
+        let cancel = ui.add(matte_secondary_button(tokens, "Cancel copy").min_size(vec2(btn_w, 22.0)));
+        remember(ui, "world.copyToLocal.cancel", &cancel);
+        if cancel.clicked() {
+            app.ui.world.pending_copy_to_local = None;
+            run(app, "komaphone.world.copyToLocal.cancel", json!({}));
+        }
+    } else if let Some(notice) = app.ui.world.copy_completed_notice.clone() {
+        ui.add_space(2.0);
+        let summary = match notice.folder_name.as_deref() {
+            Some(fname) => format!("Saved to Local folder \"{fname}\"."),
+            None => "Saved to Local Canvases.".to_owned(),
+        };
+        ui.horizontal(|ui| {
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.5, semantic_emerald(tokens));
+            ui.add(egui::Label::new(RichText::new(summary).size(11.0).color(tokens.text)).wrap().selectable(false));
+        });
+        let open_btn = ui.add(matte_primary_button(tokens, "Open in Local").min_size(vec2(btn_w, 22.0)));
+        remember(ui, "world.copyToLocal.openLocal", &open_btn);
+        if open_btn.clicked() {
+            super::open_copied_local_canvas(app, notice.local_canvas, notice.folder_id);
+        }
+    } else if let Some(err) = app.session.worlds.copy_to_local.as_ref().and_then(|s| s.error.clone()) {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(err).size(11.0).color(tokens.danger)).wrap().selectable(false));
+    }
 }
 
 fn person_index(people: &[scene::world_protocol::Person], profile: scene::OwnerId) -> Option<usize> {

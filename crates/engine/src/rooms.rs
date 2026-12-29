@@ -231,7 +231,7 @@ impl Session {
                     if self.rooms.sending.is_none_or(|sequence| sequence <= handled_sequence)
                         && let Err(error) = self.world_access(access)
                     {
-                        self.worlds.error = Some(error.to_string());
+                        self.worlds.set_remote_error(error.to_string());
                     }
                 }
                 Some(Ok(photocraft_room_client::ClientEvent::Invitation(invitation))) => self.rooms.invitation = Some(invitation),
@@ -350,7 +350,7 @@ impl Session {
             self.rooms.clear_submission_error();
             self.sync_animation_guide_after_room_change();
             if let Err(error) = self.world_access(None) {
-                self.worlds.error = Some(error.to_string());
+                self.worlds.set_remote_error(error.to_string());
             }
         }
         // A stopped canvas worker must never prevent room cancellation/sign-out.

@@ -45,6 +45,56 @@ fn insert_party_dynamic_controls(app: &PhotocraftApp, ctx: &egui::Context, room_
     }
 }
 
+fn insert_control_rect(ctx: &egui::Context, room_controls: &mut serde_json::Map<String, Value>, id: String) {
+    if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+        room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+    }
+}
+
+fn insert_world_dynamic_controls(app: &PhotocraftApp, ctx: &egui::Context, room_controls: &mut serde_json::Map<String, Value>) {
+    let local_profile = (!app.session.worlds.is_local()).then(|| app.session.worlds.local_account.as_ref().map(|a| a.profile)).flatten();
+    for item in &app.session.worlds.items {
+        let cid = item.canvas.as_str();
+        for id in [
+            format!("world.open.{cid}"),
+            format!("world.thumbnail.{cid}"),
+            format!("world.card.folder.{cid}"),
+            format!("world.card.copyToLocal.{cid}.unfiled"),
+            format!("world.card.copyToLocal.{cid}.newFolder"),
+            format!("gallery.world.pick.{cid}"),
+            format!("gallery.worldStill.pick.{cid}"),
+        ] {
+            insert_control_rect(ctx, room_controls, id);
+        }
+        if let Some(lp) = local_profile {
+            for folder in app.ui.world.folders.folders_for(lp) {
+                insert_control_rect(ctx, room_controls, format!("world.card.copyToLocal.{cid}.folder.{}", folder.id));
+            }
+        }
+    }
+    if let Some(profile) = app.session.worlds.active_account().map(|a| a.profile) {
+        for folder in app.ui.world.folders.folders_for(profile) {
+            for id in [format!("world.folder.card.{}", folder.id), format!("world.folder.tab.{}", folder.id), format!("world.folder.menu.{}", folder.id)] {
+                insert_control_rect(ctx, room_controls, id);
+            }
+        }
+    }
+    for layer_id in 0..photocraft_engine::scene::shared::LAYER_COUNT {
+        for suffix in ["eye", "lock", "up", "down", "select"] {
+            insert_control_rect(ctx, room_controls, format!("world.layer.{layer_id}.{suffix}"));
+        }
+    }
+    for item in &app.session.worlds.trash {
+        insert_control_rect(ctx, room_controls, format!("world.undelete.{}", item.canvas.as_str()));
+        insert_control_rect(ctx, room_controls, format!("world.purge.{}", item.canvas.as_str()));
+    }
+    if let Some(active) = &app.session.worlds.active {
+        for stroke in active.canonical.strokes.keys() {
+            insert_control_rect(ctx, room_controls, format!("world.stroke.copy.{}", stroke.as_str()));
+        }
+    }
+}
+
 pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_hash: bool) -> Value {
     let screen = ctx.content_rect();
     let mut dialogs: Vec<Value> =
@@ -138,6 +188,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "home.banner.signIn",
         "home.quickJoin.input",
         "home.quickJoin.submit",
+        "home.localWorlds",
         "home.new",
         "home.resume",
         "home.recent.openGallery",
@@ -158,6 +209,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.home",
         "world.canvasMenu",
         "world.activeName",
+        "world.localStatus",
         "world.syncPill",
         "world.sync.retry",
         "world.sync.copyRetained",
@@ -167,6 +219,11 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.share",
         "world.return",
         "world.canvasGallery.close",
+        "world.gallery.mode.local",
+        "world.gallery.mode.shared",
+        "world.copyToLocal.cancel",
+        "world.copyToLocal.openLocal",
+        "world.copyToLocal.dismiss",
         "world.folders.new",
         "world.folders.createInput",
         "world.folders.createConfirm",
@@ -184,6 +241,10 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.folder.deleteConfirm",
         "world.folder.deleteCancel",
         "world.canvas.folder",
+        "world.canvas.copyLocalFolder",
+        "world.canvas.newLocalFolderInput",
+        "world.canvas.newLocalFolderConfirm",
+        "komaphone.world.copyToLocal",
         "world.shareModal.close",
         "world.empty.gallery",
         "world.disconnected.signIn",
@@ -237,6 +298,8 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.world.delete",
         "world.trashConfirm.confirm",
         "world.trashConfirm.cancel",
+        "world.purgeConfirm.confirm",
+        "world.purgeConfirm.cancel",
         "world.notice.dismiss",
         "komaphone.world.stroke.paste",
         "world.export.path",
@@ -576,54 +639,9 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
             .flat_map(|a| a.bookmarks.iter().enumerate().flat_map(|(i, _)| [format!("canvas.bookmark.{i}.go"), format!("canvas.bookmark.{i}.play")])),
     );
     for id in canvas_ids {
-        if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
-            room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
-        }
+        insert_control_rect(ctx, &mut room_controls, id);
     }
-    for item in &app.session.worlds.items {
-        for id in [
-            format!("world.open.{}", item.canvas.as_str()),
-            format!("world.thumbnail.{}", item.canvas.as_str()),
-            format!("world.card.folder.{}", item.canvas.as_str()),
-            format!("gallery.world.pick.{}", item.canvas.as_str()),
-            format!("gallery.worldStill.pick.{}", item.canvas.as_str()),
-        ] {
-            if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
-                room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
-            }
-        }
-    }
-    if let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile) {
-        for folder in app.ui.world.folders.folders_for(profile) {
-            for id in [format!("world.folder.card.{}", folder.id), format!("world.folder.tab.{}", folder.id), format!("world.folder.menu.{}", folder.id)] {
-                if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
-                    room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
-                }
-            }
-        }
-    }
-    for layer_id in 0..photocraft_engine::scene::shared::LAYER_COUNT {
-        for suffix in ["eye", "lock", "up", "down", "select"] {
-            let id = format!("world.layer.{layer_id}.{suffix}");
-            if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
-                room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
-            }
-        }
-    }
-    for item in &app.session.worlds.trash {
-        let id = format!("world.undelete.{}", item.canvas.as_str());
-        if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
-            room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
-        }
-    }
-    if let Some(active) = &app.session.worlds.active {
-        for stroke in active.canonical.strokes.keys() {
-            let id = format!("world.stroke.copy.{}", stroke.as_str());
-            if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
-                room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
-            }
-        }
-    }
+    insert_world_dynamic_controls(app, ctx, &mut room_controls);
     // Explicit inspection only, never the paint loop. Keep sampled metadata bounded;
     // invitation capabilities and local credential material are deliberately absent.
     let world_scene = app.session.worlds.active.as_ref().map(|active| {
@@ -647,11 +665,13 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         })
     });
     let mut world_ui = json!(app.ui.world);
+    world_ui["mode"] = json!(app.session.worlds.mode);
+    world_ui["copyToLocal"] = json!(app.session.worlds.copy_to_local);
     world_ui["frameSamples"] = json!(app.ui.world.tools.frame_samples);
     world_ui["canvasGalleryOpen"] = json!(app.ui.world.canvas_gallery_open);
     world_ui["shareModalOpen"] = json!(app.ui.world.share_modal_open);
     world_ui["rightDockVisible"] = json!(crate::komaphone_world::is_right_dock_visible(app));
-    world_ui["folderCount"] = json!(app.session.worlds.account.as_ref().map_or(0, |a| app.ui.world.folders.folders_for(a.profile).len()));
+    world_ui["folderCount"] = json!(app.session.worlds.active_account().map_or(0, |a| app.ui.world.folders.folders_for(a.profile).len()));
     world_ui["folderView"] = json!(match &app.ui.world.folder_ui.view {
         crate::komaphone_world::FolderView::Browse => "browse".to_owned(),
         crate::komaphone_world::FolderView::All => "all".to_owned(),

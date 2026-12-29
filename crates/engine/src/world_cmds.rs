@@ -22,6 +22,15 @@ fn error(value: impl std::fmt::Display) -> EngineError {
     EngineError::Other(value.to_string())
 }
 fn available(s: &Session) -> std::result::Result<(), String> {
+    if s.worlds.is_local() {
+        if !s.worlds.local_available() {
+            return Err("Local canvases require native storage".into());
+        }
+        if s.worlds.local_account.is_none() {
+            return Err("Local canvas identity is unavailable".into());
+        }
+        return Ok(());
+    }
     if !s.worlds.available() {
         return Err("Shared canvases require native storage".into());
     }
@@ -30,20 +39,45 @@ fn available(s: &Session) -> std::result::Result<(), String> {
     }
     Ok(())
 }
-fn opened(s: &Session) -> std::result::Result<(), String> {
-    available(s)?;
+fn shared_available(s: &Session) -> std::result::Result<(), String> {
+    if s.worlds.is_local() {
+        return Err("This action is only available for Shared Canvases".into());
+    }
+    available(s)
+}
+fn shared_opened(s: &Session) -> std::result::Result<(), String> {
+    shared_available(s)?;
     if s.worlds.active.is_none() {
         return Err("Open a shared canvas first".into());
     }
     Ok(())
 }
+fn local_available_cmd(s: &Session) -> std::result::Result<(), String> {
+    if !s.worlds.is_local() {
+        return Err("This action is only available for Local Canvases".into());
+    }
+    available(s)
+}
+fn require_shared(s: &Session) -> Result<()> {
+    if s.worlds.is_local() {
+        return Err(error("This action is only available for Shared Canvases"));
+    }
+    Ok(())
+}
+fn opened(s: &Session) -> std::result::Result<(), String> {
+    available(s)?;
+    if s.worlds.active.is_none() {
+        return Err(if s.worlds.is_local() { "Open a local canvas first" } else { "Open a shared canvas first" }.into());
+    }
+    Ok(())
+}
 fn can_history(s: &Session, redo: bool) -> std::result::Result<(), String> {
     opened(s)?;
-    let active = s.worlds.active.as_ref().ok_or_else(|| "Open a shared canvas first".to_owned())?;
+    let active = s.worlds.active.as_ref().ok_or_else(|| "Open a canvas first".to_owned())?;
     if active.viewer.review.as_ref().is_some_and(|r| r.interval.is_some()) {
         return Err("Exit catch-up playback before editing the current canvas".into());
     }
-    let account = s.worlds.account.as_ref().ok_or_else(|| "Connect your profile first".to_owned())?;
+    let account = s.worlds.active_account().ok_or_else(|| "Connect your profile first".to_owned())?;
     let Some(target) = history_target(&active.display, account.profile, account.device, redo) else {
         return Err(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }.into());
     };
@@ -59,10 +93,10 @@ fn can_redo(s: &Session) -> std::result::Result<(), String> {
     can_history(s, true)
 }
 fn active(s: &Session) -> Result<&crate::worlds::Canvas> {
-    s.worlds.active.as_ref().ok_or_else(|| error("Open a shared canvas first"))
+    s.worlds.active.as_ref().ok_or_else(|| error(if s.worlds.is_local() { "Open a local canvas first" } else { "Open a shared canvas first" }))
 }
 fn identity(s: &Session) -> Result<(OwnerId, DeviceId)> {
-    s.worlds.account.as_ref().map(|a| (a.profile, a.device)).ok_or_else(|| error("Connect your profile first"))
+    s.worlds.active_account().map(|a| (a.profile, a.device)).ok_or_else(|| error("Connect your profile first"))
 }
 fn owner(s: &Session) -> Result<()> {
     if active(s)?.info.owner != identity(s)?.0 {
@@ -282,34 +316,37 @@ pub fn specs() -> Vec<CommandSpec> {
                 "patch_count":a.display.patches.len(),"layers":a.display.layers,"layer_order":a.display.layer_order,"layers_revision":a.display.layers_revision,
                 "tours":a.display.tours.values().map(|tour|json!({"id":tour.id,"name":tour.name,"revision":tour.revision,"stops":tour.stops.len()})).collect::<Vec<_>>(),"viewer":a.viewer,"notice":a.notice})
             });
-            Ok(json!({"available":s.worlds.available(),"connected":s.worlds.connected(),"busy":s.worlds.busy(),"account":s.worlds.account,
+            Ok(
+                json!({"mode":s.worlds.mode,"available":s.worlds.available(),"local_available":s.worlds.local_available(),"connected":s.worlds.connected(),"ready":s.worlds.ready(),"busy":s.worlds.busy(),"account":s.worlds.account,"local_account":s.worlds.local_account,"active_account":s.worlds.active_account(),"copy_to_local":s.worlds.copy_to_local,
                 "requests_pending":s.worlds.requests_pending(),"presence_requests_pending":s.worlds.presence_requests_pending(),"flight":s.worlds.flight.as_ref().map(|flight|json!({"from":flight.from,"to":flight.to,"elapsed":flight.elapsed,"duration":flight.duration,"paused":flight.paused})),"invitation_id":s.worlds.invitation.as_ref().and_then(|value|value.get("id")),"invitation_short_code":s.worlds.invitation.as_ref().and_then(|value|value.get("short_code")),"invite_preview":s.worlds.invite_preview,
                 "active":canvas,"items":s.worlds.items,"trash":s.worlds.trash,"people":s.worlds.people,"members":s.worlds.members,"peers":s.worlds.peers,"dropped_previews":s.worlds.dropped_previews,
                 "error":s.worlds.error,"notice":s.worlds.notice,"state":s.worlds.status(),"export":s.worlds.assets.export,"media_error":s.worlds.assets.error,
                 "recovery":s.worlds.recovery.iter().map(|item|json!({"id":item.operation.id,"canvas":item.operation.canvas,"reason":item.reason})).collect::<Vec<_>>(),"recovery_next":s.worlds.recovery_next,
-                "prepared_media":s.worlds.assets.prepared().map(|media|json!({"frames":media.frames.len(),"looping":media.looping,"provenance":media.provenance,"dimensions":media.frames.first().map(|frame|[frame.width,frame.height])}))}))
+                "prepared_media":s.worlds.assets.prepared().map(|media|json!({"frames":media.frames.len(),"looping":media.looping,"provenance":media.provenance,"dimensions":media.frames.first().map(|frame|[frame.width,frame.height])}))}),
+            )
         }),
-        spec("komaphone.world.list", "Refresh shared canvases", "{}", available, |s, p| {
+        spec("komaphone.world.list", "Refresh canvases", "{}", available, |s, p| {
             empty(p)?;
             pending(s, wire::Action::List { after: None, limit: wire::MAX_PAGE })
         }),
-        spec("komaphone.world.people", "Find service members", "{}", available, |s, p| {
+        spec("komaphone.world.people", "Find service members", "{}", shared_available, |s, p| {
+            require_shared(s)?;
             empty(p)?;
             pending(s, wire::Action::People { after: None, limit: wire::MAX_PAGE })
         }),
-        spec("komaphone.world.create", "Create shared canvas", r#"{"name":string}"#, available, |s, p| {
+        spec("komaphone.world.create", "Create canvas", r#"{"name":string}"#, available, |s, p| {
             let p: Name = parse(p)?;
             photocraft_scene::validate_name(&p.name).map_err(error)?;
             let canvas = CanvasId::new(&fresh()?).map_err(error)?;
             s.world_create(canvas, p.name)?;
             Ok(json!({"pending":true,"accepted":false,"canvas":canvas}))
         }),
-        spec("komaphone.world.open", "Open shared canvas", r#"{"canvas":id}"#, available, |s, p| {
+        spec("komaphone.world.open", "Open canvas", r#"{"canvas":id}"#, available, |s, p| {
             let p: Open = parse(p)?;
             s.world_open(p.canvas)?;
             Ok(json!({"pending":true}))
         }),
-        spec("komaphone.world.rename", "Rename shared canvas", r#"{"canvas":id,"name":string,"expected_revision":integer?}"#, opened, |s, p| {
+        spec("komaphone.world.rename", "Rename canvas", r#"{"canvas":id,"name":string,"expected_revision":integer?}"#, opened, |s, p| {
             let p: Rename = parse(p)?;
             same(s, p.canvas)?;
             owner(s)?;
@@ -317,7 +354,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let expected_revision = p.expected_revision.unwrap_or(active(s)?.display.metadata_revision);
             edit(s, Edit::Rename { name: p.name, expected_revision })
         }),
-        spec("komaphone.world.members", "Canvas members", "{}", opened, |s, p| {
+        spec("komaphone.world.members", "Canvas members", "{}", shared_opened, |s, p| {
+            require_shared(s)?;
             empty(p)?;
             pending(s, wire::Action::Members { canvas: active(s)?.info.canvas, after: None, limit: wire::MAX_PAGE })
         }),
@@ -325,8 +363,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "komaphone.world.invite",
             "Invite to shared canvas",
             r#"{"recipient":profile_id,"expires_in_ms":integer=86400000(max604800000)}"#,
-            opened,
+            shared_opened,
             |s, p| {
+                require_shared(s)?;
                 let p: Invite = parse(p)?;
                 owner(s)?;
                 if p.recipient == identity(s)?.0 {
@@ -345,7 +384,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"pending":true,"accepted":false,"request":sequence}))
             },
         ),
-        spec("komaphone.world.previewInvite", "Preview canvas invitation", r#"{"code_or_token":string}"#, available, |s, p| {
+        spec("komaphone.world.previewInvite", "Preview canvas invitation", r#"{"code_or_token":string}"#, shared_available, |s, p| {
+            require_shared(s)?;
             let p: InviteCode = parse(p)?;
             let code_or_token = validate_code_or_token(&p.code_or_token)?;
             pending(s, wire::Action::PreviewInvite { code_or_token })
@@ -359,19 +399,23 @@ pub fn specs() -> Vec<CommandSpec> {
             "komaphone.world.accept",
             "Accept canvas invitation",
             r#"{"canvas":id,"id":invitation_id,"secret":capability}|{"code_or_token":string}"#,
-            available,
-            |s, p| match parse::<Accept>(p)? {
-                Accept::Full(p) => {
-                    photocraft_party::protocol::validate_secret(&p.secret).map_err(error)?;
-                    pending(s, wire::Action::Accept { canvas: p.canvas, id: p.id, secret: p.secret })
-                }
-                Accept::Code(p) => {
-                    let code_or_token = validate_code_or_token(&p.code_or_token)?;
-                    pending(s, wire::Action::AcceptCode { code_or_token })
+            shared_available,
+            |s, p| {
+                require_shared(s)?;
+                match parse::<Accept>(p)? {
+                    Accept::Full(p) => {
+                        photocraft_party::protocol::validate_secret(&p.secret).map_err(error)?;
+                        pending(s, wire::Action::Accept { canvas: p.canvas, id: p.id, secret: p.secret })
+                    }
+                    Accept::Code(p) => {
+                        let code_or_token = validate_code_or_token(&p.code_or_token)?;
+                        pending(s, wire::Action::AcceptCode { code_or_token })
+                    }
                 }
             },
         ),
-        spec("komaphone.world.remove", "Remove canvas member", r#"{"member":profile_id}"#, opened, |s, p| {
+        spec("komaphone.world.remove", "Remove canvas member", r#"{"member":profile_id}"#, shared_opened, |s, p| {
+            require_shared(s)?;
             let p: Member = parse(p)?;
             owner(s)?;
             if p.member == identity(s)?.0 {
@@ -379,7 +423,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             pending(s, wire::Action::Remove { canvas: active(s)?.info.canvas, member: p.member })
         }),
-        spec("komaphone.world.leave", "Leave shared canvas", "{}", opened, |s, p| {
+        spec("komaphone.world.leave", "Leave shared canvas", "{}", shared_opened, |s, p| {
+            require_shared(s)?;
             empty(p)?;
             if identity(s)?.0 == active(s)?.info.owner {
                 return Err(error("The canvas owner cannot leave"));
@@ -440,7 +485,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec("komaphone.world.undo", "Undo my device's last edit", "{}", can_undo, |s, p| undo_redo(s, p, false)),
         spec("komaphone.world.redo", "Redo my device's last edit", "{}", can_redo, |s, p| undo_redo(s, p, true)),
-        spec("komaphone.world.peers", "Shared canvas presence", "{}", opened, |s, p| {
+        spec("komaphone.world.peers", "Shared canvas presence", "{}", shared_opened, |s, p| {
+            require_shared(s)?;
             empty(p)?;
             pending(s, wire::Action::Peers { canvas: active(s)?.info.canvas })
         }),
@@ -448,8 +494,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "komaphone.world.presence",
             "Publish my transient canvas presence",
             r#"{"camera":camera,"preview":[[x,y]],"cursor":point?,"stroke":preview_style?,"active_layer":integer(0..7)?}"#,
-            opened,
+            shared_opened,
             |s, p| {
+                require_shared(s)?;
                 if p.get("preview").and_then(Value::as_array).is_none_or(|a| a.len() > wire::MAX_PREVIEW_POINTS) {
                     return Err(error("Presence preview exceeds 128 samples"));
                 }

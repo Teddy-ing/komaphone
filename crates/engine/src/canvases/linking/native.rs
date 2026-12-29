@@ -51,7 +51,7 @@ impl State {
     pub fn set_access(&mut self, access: Option<&WorldAccess>) {
         let same = access.zip(self.access.as_ref()).is_some_and(|(a, b)| a.scope() == b.scope());
         if !same {
-            let _ = self.generation.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1));
+            let _ = self.generation.try_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1));
             self.pending = None;
         }
         self.access = access.map(WorldAccess::copy_for_worker);
