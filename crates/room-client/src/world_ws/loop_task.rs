@@ -185,10 +185,8 @@ fn fatal_status_message(status: u16) -> Option<String> {
 }
 
 async fn connect_once(ctx: &TaskContext) -> ConnectOutcome {
-    if ctx.is_tls
-        && let Some(pem) = &ctx.trusted_certificate_pem
-    {
-        return connect_with_custom_tls(ctx, pem).await;
+    if ctx.is_tls {
+        return connect_with_tls(ctx, ctx.trusted_certificate_pem.as_deref()).await;
     }
 
     let Ok(mut request) = ctx.ws_url.as_str().into_client_request() else {
@@ -199,8 +197,8 @@ async fn connect_once(ctx: &TaskContext) -> ConnectOutcome {
     };
     request.headers_mut().insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, auth_header);
 
-    let connector = if ctx.is_tls { None } else { Some(Connector::Plain) };
-    let Ok(attempt) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_tls_with_config(request, Some(ws_config()), false, connector)).await else {
+    let Ok(attempt) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_tls_with_config(request, Some(ws_config()), false, Some(Connector::Plain))).await
+    else {
         return ConnectOutcome::Retryable;
     };
     match attempt {
@@ -219,13 +217,19 @@ async fn connect_once(ctx: &TaskContext) -> ConnectOutcome {
     }
 }
 
-async fn connect_with_custom_tls(ctx: &TaskContext, pem: &[u8]) -> ConnectOutcome {
-    let Ok(certs) = parse_certificates(pem) else {
-        return ConnectOutcome::Fatal { status: None, message: "Invalid trusted service certificate".into() };
-    };
+/// Connects all `wss://` sessions via `reqwest` HTTP/1.1 upgrade so TLS always uses
+/// `reqwest`'s explicit `aws-lc-rs` CryptoProvider and platform verifier (plus optional
+/// private CA roots) instead of `tokio-tungstenite`'s process-default `ClientConfig::builder()`,
+/// which panics when workspace feature unification enables both `aws-lc-rs` and `ring`.
+async fn connect_with_tls(ctx: &TaskContext, trusted_certificate_pem: Option<&[u8]>) -> ConnectOutcome {
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().http1_only().connect_timeout(Duration::from_secs(5));
-    for cert in certs {
-        builder = builder.add_root_certificate(cert);
+    if let Some(pem) = trusted_certificate_pem {
+        let Ok(certs) = parse_certificates(pem) else {
+            return ConnectOutcome::Fatal { status: None, message: "Invalid trusted service certificate".into() };
+        };
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     let Ok(client) = builder.build() else {
         return ConnectOutcome::Retryable;
@@ -256,8 +260,8 @@ async fn connect_with_custom_tls(ctx: &TaskContext, pem: &[u8]) -> ConnectOutcom
     }
 
     let valid_headers = response.headers().get(reqwest::header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        && response.headers().get(reqwest::header::CONNECTION).and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"))
-        && response.headers().get("Sec-WebSocket-Accept").and_then(|v| v.to_str().ok()).is_some_and(|v| v == expected_accept);
+        && response.headers().get_all(reqwest::header::CONNECTION).iter().any(|v| v.to_str().ok().is_some_and(|s| s.to_ascii_lowercase().contains("upgrade")))
+        && response.headers().get("Sec-WebSocket-Accept").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim() == expected_accept);
     if !valid_headers {
         return ConnectOutcome::Retryable;
     }

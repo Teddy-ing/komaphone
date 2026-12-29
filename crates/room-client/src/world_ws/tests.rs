@@ -384,3 +384,38 @@ fn ws_client_reconnects_on_idle_timeout_and_rejects_oversized_frames() {
     assert!(connections.load(Ordering::SeqCst) >= 3);
     srv.join().unwrap();
 }
+
+#[test]
+fn ws_client_public_tls_connect_does_not_panic_and_sends_tls_client_hello() {
+    use std::io::Read;
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let endpoint = format!("https://{addr}");
+    let saw_tls_hello = Arc::new(AtomicBool::new(false));
+    let saw_tls_hello_srv = Arc::clone(&saw_tls_hello);
+
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = std_listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut prefix = [0u8; 2];
+        if stream.read_exact(&mut prefix).is_ok() && prefix[0] == 0x16 && prefix[1] == 0x03 {
+            saw_tls_hello_srv.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let client = WsClient::start(WsConnectConfig {
+        endpoint,
+        credential: "a".repeat(64),
+        trusted_certificate_pem: None,
+        auth: test_auth(),
+        on_wake: Arc::new(|| {}),
+        keepalive_interval: KEEPALIVE_INTERVAL,
+        read_idle_timeout: READ_IDLE_TIMEOUT,
+    })
+    .unwrap();
+
+    srv.join().unwrap();
+    assert!(saw_tls_hello.load(Ordering::SeqCst), "public https:// WebSocket client must initialize TLS without panicking and send a TLS ClientHello");
+    drop(client);
+}
