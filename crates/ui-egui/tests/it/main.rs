@@ -39,6 +39,7 @@ mod komaphone_wave3_ui;
 mod komaphone_wave4_ui;
 mod komaphone_wave5_ui;
 mod komaphone_workspace;
+mod komaphone_world_folders;
 mod layout_perf;
 mod live_stroke_canvas;
 mod marching_ants_pixels;

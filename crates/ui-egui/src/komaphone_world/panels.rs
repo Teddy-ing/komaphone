@@ -20,7 +20,7 @@ const DOCK_TABS: [(WorldDockTab, &str, &str); 2] =
 
 const DOCK_TAB_IDS: [&str; 3] = ["world.dock.tab.draw", "world.dock.tab.world", "world.sidebar.toggle"];
 
-const ACTIVE_WORLD_SECTION_IDS: [&str; 26] = [
+const ACTIVE_WORLD_SECTION_IDS: [&str; 27] = [
     "world.section.bookmarks",
     "world.section.review",
     "world.section.tours",
@@ -30,6 +30,7 @@ const ACTIVE_WORLD_SECTION_IDS: [&str; 26] = [
     "world.dock.openShare",
     "world.source.clear",
     "world.rename",
+    "world.canvas.folder",
     "world.export.path",
     "world.export.png",
     "world.export.gif",
@@ -411,7 +412,7 @@ fn world_tab(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool, tokens: &To
     remember(ui, "world.section.canvas", &canvas_sec.header_response);
     if canvas_sec.body_returned.is_none() {
         forget_rects(ui.ctx(), GENERAL_WORLD_SECTION_IDS);
-        forget_rects(ui.ctx(), ["world.dock.openShare", "world.rename", "komaphone.world.rename", "komaphone.world.delete"]);
+        forget_rects(ui.ctx(), ["world.dock.openShare", "world.rename", "world.canvas.folder", "komaphone.world.rename", "komaphone.world.delete"]);
     }
     world_tab_footer(ui, tokens);
 }
@@ -520,6 +521,36 @@ fn canvas_options_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, meta: Canv
     remember(ui, "komaphone.world.rename", &rename_btn);
     if rename_btn.clicked() && !app.ui.world.unfinished() {
         run(app, "komaphone.world.rename", json!({"canvas":meta.canvas,"name":app.ui.world.rename}));
+    }
+
+    if let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile) {
+        let folders = app.ui.world.folders.folders_for(profile).to_vec();
+        if !folders.is_empty() {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new("Folder").selectable(false));
+            let current_id = app.ui.world.folders.folder_id_for_canvas(profile, meta.canvas).map(str::to_owned);
+            let current_label =
+                current_id.as_deref().and_then(|fid| folders.iter().find(|f| f.id == fid)).map_or_else(|| "None (Unfiled)".to_owned(), |f| f.name.clone());
+            let mut next_folder: Option<Option<String>> = None;
+            let combo_resp = craft_ui::ComboBox::from_id_salt("world-active-canvas-folder").width(btn_w).selected_text(&current_label).show_ui(ui, |ui| {
+                if ui.selectable_label(current_id.is_none(), "None (Unfiled)").clicked() {
+                    next_folder = Some(None);
+                }
+                for folder in &folders {
+                    let selected = current_id.as_deref() == Some(folder.id.as_str());
+                    if ui.selectable_label(selected, &folder.name).clicked() {
+                        next_folder = Some(Some(folder.id.clone()));
+                    }
+                }
+            });
+            remember(ui, "world.canvas.folder", &combo_resp.response);
+            if let Some(chosen) = next_folder {
+                let live: Vec<scene::CanvasId> = app.session.worlds.items.iter().map(|i| i.canvas).collect();
+                let _ = app.ui.world.folders.assign_canvas(profile, meta.canvas, chosen.as_deref(), &live);
+            }
+        } else {
+            forget_rects(ui.ctx(), ["world.canvas.folder"]);
+        }
     }
 
     ui.add_space(4.0);

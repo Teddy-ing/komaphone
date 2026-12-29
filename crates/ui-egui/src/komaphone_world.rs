@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 #[cfg(test)]
 mod batch8b_tests;
 mod collaborators;
+mod folder_ui;
+pub(crate) mod folders;
 mod hud;
 mod input;
 mod layers_panel;
@@ -67,6 +69,7 @@ pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
         app.ui.world.pending_layer_order = None;
         app.ui.world.last_stroke_end = None;
         app.ui.world.last_presence = None;
+        app.ui.world.folder_ui.reset_for_account_switch();
         #[cfg(not(target_arch = "wasm32"))]
         app.world_render.clear_live_blender();
         if !app.ui.world.unfinished() {
@@ -95,6 +98,7 @@ pub enum WorldDockTab {
     World,
 }
 
+pub use folders::{FolderView, WorldFolder, WorldFolderUi, WorldFoldersStore};
 pub use line::{WorldLineCap, WorldLineOptions, WorldLineStyle};
 pub use shape::{WorldShapeJoin, WorldShapeKind, WorldShapeMode, WorldShapeOptions};
 
@@ -337,6 +341,10 @@ pub struct WorldUi {
     pub(super) dismiss_pointer: Option<egui::PointerButton>,
     #[serde(skip)]
     pub(super) popup_open_at_frame_start: bool,
+    #[serde(skip)]
+    pub folders: WorldFoldersStore,
+    #[serde(skip)]
+    pub folder_ui: WorldFolderUi,
 }
 
 /// Last dispatched transient presence snapshot for idle delta-gating (`IRFP-03`).
@@ -474,6 +482,8 @@ impl Default for WorldUi {
             last_presence: None,
             dismiss_pointer: None,
             popup_open_at_frame_start: false,
+            folders: WorldFoldersStore::default(),
+            folder_ui: WorldFolderUi::default(),
         }
     }
 }
@@ -595,6 +605,7 @@ fn remembered_view_prefs(app: &PhotocraftApp) -> Value {
         map.insert("worldFillAllLayers".into(), Value::Bool(true));
     }
     crate::komaphone_presets::write_to_view_prefs(&app.ui.komaphone.dock, &app.ui.komaphone.quick_wheel, &mut map);
+    app.ui.world.folders.write_to_view_prefs(&mut map);
     if map.is_empty() { Value::Null } else { Value::Object(map) }
 }
 
@@ -611,6 +622,7 @@ pub(crate) fn persist_view_prefs(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.world.show_peer_labels,
         fill_opts,
         &app.ui.komaphone.quick_wheel.recent_colors,
+        &app.ui.world.folders,
     );
     if app.ui.komaphone.dock.last_saved_sig == Some(sig) {
         return;
@@ -651,6 +663,9 @@ pub(crate) fn restore_view_prefs(app: &mut PhotocraftApp) {
     }
     if saved.is_object() {
         crate::komaphone_presets::restore_from_view_prefs(&saved, &mut app.ui.komaphone.dock, &mut app.ui.komaphone.quick_wheel);
+        app.ui.world.folders = WorldFoldersStore::restore_from_view_prefs(&saved);
+    } else {
+        app.ui.world.folders = WorldFoldersStore::default();
     }
     crate::komaphone_presets::acknowledge_brush_state(app);
 }
@@ -919,6 +934,7 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.world.last_stroke_end = None;
     app.ui.world.dismiss_pointer = None;
     app.ui.world.popup_open_at_frame_start = false;
+    app.ui.world.folder_ui.clear_inline_editors();
     forget_controls(ctx);
     crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
 }
@@ -1036,10 +1052,18 @@ fn sync_pending_state(app: &mut PhotocraftApp) {
         let confirmed = app.session.worlds.active.as_ref().is_some_and(|a| a.info.canvas == created_canvas)
             || app.session.worlds.items.iter().any(|item| item.canvas == created_canvas);
         if confirmed {
+            if let Some((profile, pending_canvas, folder_id)) = app.ui.world.folder_ui.pending_create_canvas_folder.take()
+                && pending_canvas == created_canvas
+                && app.session.worlds.account.as_ref().is_some_and(|a| a.profile == profile)
+            {
+                let live: Vec<CanvasId> = app.session.worlds.items.iter().map(|i| i.canvas).collect();
+                let _ = app.ui.world.folders.assign_canvas(profile, created_canvas, Some(&folder_id), &live);
+            }
             app.ui.world.name.clear();
             app.ui.world.pending_create_canvas = None;
         } else if app.session.worlds.error.is_some() {
             app.ui.world.pending_create_canvas = None;
+            app.ui.world.folder_ui.pending_create_canvas_folder = None;
         }
     }
     if app.session.worlds.connected()

@@ -637,7 +637,14 @@ impl KomaphoneDockState {
     }
 
     /// Computes a fast fingerprint of persisted dock/view state to skip idle JSON rebuilds.
-    pub(crate) fn persistence_sig(&self, sidebar_collapsed: bool, show_peer_labels: bool, fill_opts: (u8, u8, bool, bool), recent: &[[f32; 3]]) -> u64 {
+    pub(crate) fn persistence_sig(
+        &self,
+        sidebar_collapsed: bool,
+        show_peer_labels: bool,
+        fill_opts: (u8, u8, bool, bool),
+        recent: &[[f32; 3]],
+        world_folders: &crate::komaphone_world::WorldFoldersStore,
+    ) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sidebar_collapsed.hash(&mut h);
         show_peer_labels.hash(&mut h);
@@ -658,6 +665,7 @@ impl KomaphoneDockState {
             k.hash(&mut h);
             v.hash_into(&mut h);
         }
+        world_folders.hash_into(&mut h);
         h.finish()
     }
 }

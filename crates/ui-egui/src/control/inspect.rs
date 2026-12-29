@@ -167,6 +167,23 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "world.share",
         "world.return",
         "world.canvasGallery.close",
+        "world.folders.new",
+        "world.folders.createInput",
+        "world.folders.createConfirm",
+        "world.folders.createCancel",
+        "world.folder.tab.browse",
+        "world.folder.tab.all",
+        "world.folder.back",
+        "world.folder.addCanvases",
+        "world.folder.emptyAdd",
+        "world.folder.rename",
+        "world.folder.renameInput",
+        "world.folder.renameSave",
+        "world.folder.renameCancel",
+        "world.folder.delete",
+        "world.folder.deleteConfirm",
+        "world.folder.deleteCancel",
+        "world.canvas.folder",
         "world.shareModal.close",
         "world.empty.gallery",
         "world.disconnected.signIn",
@@ -567,11 +584,21 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         for id in [
             format!("world.open.{}", item.canvas.as_str()),
             format!("world.thumbnail.{}", item.canvas.as_str()),
+            format!("world.card.folder.{}", item.canvas.as_str()),
             format!("gallery.world.pick.{}", item.canvas.as_str()),
             format!("gallery.worldStill.pick.{}", item.canvas.as_str()),
         ] {
             if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
                 room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+            }
+        }
+    }
+    if let Some(profile) = app.session.worlds.account.as_ref().map(|a| a.profile) {
+        for folder in app.ui.world.folders.folders_for(profile) {
+            for id in [format!("world.folder.card.{}", folder.id), format!("world.folder.tab.{}", folder.id), format!("world.folder.menu.{}", folder.id)] {
+                if let Some(rect) = crate::komaphone_workspace::control_rect(ctx, &id) {
+                    room_controls.insert(id, json!([rect.min.x, rect.min.y, rect.max.x, rect.max.y]));
+                }
             }
         }
     }
@@ -624,6 +651,12 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
     world_ui["canvasGalleryOpen"] = json!(app.ui.world.canvas_gallery_open);
     world_ui["shareModalOpen"] = json!(app.ui.world.share_modal_open);
     world_ui["rightDockVisible"] = json!(crate::komaphone_world::is_right_dock_visible(app));
+    world_ui["folderCount"] = json!(app.session.worlds.account.as_ref().map_or(0, |a| app.ui.world.folders.folders_for(a.profile).len()));
+    world_ui["folderView"] = json!(match &app.ui.world.folder_ui.view {
+        crate::komaphone_world::FolderView::Browse => "browse".to_owned(),
+        crate::komaphone_world::FolderView::All => "all".to_owned(),
+        crate::komaphone_world::FolderView::Folder(id) => format!("folder:{id}"),
+    });
     #[cfg(not(target_arch = "wasm32"))]
     let world_render = json!({"render_ms":app.world_render.render_ms,"preparing":app.world_render.preparing,"rendered_revision":app.world_render.rendered_revision,"stats":app.world_render.stats});
     #[cfg(target_arch = "wasm32")]

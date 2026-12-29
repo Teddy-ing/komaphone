@@ -32,30 +32,37 @@ pub(super) fn prune(app: &PhotocraftApp, ctx: &egui::Context) {
     });
 }
 
+fn resolve_texture(app: &mut PhotocraftApp, ctx: &egui::Context, canvas: scene::CanvasId) -> Option<egui::TextureHandle> {
+    let image = app.session.world_thumbnail(canvas).ok().flatten()?;
+    if image.width != 160 || image.height != 100 || image.rgba.len() != 64_000 {
+        return None;
+    }
+    let cached = ctx.data(|data| data.get_temp::<Cache>(cache_id()).and_then(|cache| cache.images.get(&canvas).cloned()));
+    let handle = match cached {
+        Some(cached) if Arc::ptr_eq(&cached.image, &image) => cached.handle,
+        _ => ctx.load_texture(
+            format!("shared-canvas-preview-{}", canvas.as_str()),
+            egui::ColorImage::from_rgba_unmultiplied([160, 100], &image.rgba),
+            egui::TextureOptions::LINEAR,
+        ),
+    };
+    ctx.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<Cache>(cache_id());
+        cache.images.insert(canvas, Texture { image, handle: handle.clone() });
+        cache.recent.retain(|id| *id != canvas);
+        cache.recent.push_back(canvas);
+        while cache.recent.len() > 32 {
+            if let Some(old) = cache.recent.pop_front() {
+                cache.images.remove(&old);
+            }
+        }
+    });
+    Some(handle)
+}
+
 pub(super) fn show_sized(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: scene::CanvasId, size: egui::Vec2) {
     let size = egui::vec2(if size.x.is_finite() { size.x.clamp(1.0, 160.0) } else { 64.0 }, if size.y.is_finite() { size.y.clamp(1.0, 100.0) } else { 40.0 });
-    let image = app.session.world_thumbnail(canvas).ok().flatten();
-    let response = if let Some(image) = image.filter(|image| image.width == 160 && image.height == 100 && image.rgba.len() == 64_000) {
-        let cached = ui.ctx().data(|data| data.get_temp::<Cache>(cache_id()).and_then(|cache| cache.images.get(&canvas).cloned()));
-        let handle = match cached {
-            Some(cached) if Arc::ptr_eq(&cached.image, &image) => cached.handle,
-            _ => ui.ctx().load_texture(
-                format!("shared-canvas-preview-{}", canvas.as_str()),
-                egui::ColorImage::from_rgba_unmultiplied([160, 100], &image.rgba),
-                egui::TextureOptions::LINEAR,
-            ),
-        };
-        ui.ctx().data_mut(|data| {
-            let cache = data.get_temp_mut_or_default::<Cache>(cache_id());
-            cache.images.insert(canvas, Texture { image, handle: handle.clone() });
-            cache.recent.retain(|id| *id != canvas);
-            cache.recent.push_back(canvas);
-            while cache.recent.len() > 32 {
-                if let Some(old) = cache.recent.pop_front() {
-                    cache.images.remove(&old);
-                }
-            }
-        });
+    let response = if let Some(handle) = resolve_texture(app, ui.ctx(), canvas) {
         ui.add(egui::Image::new(&handle).fit_to_exact_size(size))
     } else {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -67,6 +74,36 @@ pub(super) fn show_sized(app: &mut PhotocraftApp, ui: &mut egui::Ui, canvas: sce
         response
     };
     remember(ui, &format!("world.thumbnail.{}", canvas.as_str()), &response);
+}
+
+/// Paints a compact thumbnail tile inside a Folder card's 2×2 preview mosaic without registering
+/// a `world.thumbnail.<canvas>` hit-rect. Uses center-cover UV cropping to preserve the 16:10
+/// thumbnail aspect ratio without distortion at any modal width.
+pub(super) fn paint_mini(app: &mut PhotocraftApp, ui: &egui::Ui, canvas: scene::CanvasId, rect: egui::Rect, tokens: &Tokens) {
+    let radius = egui::CornerRadius::same(2);
+    ui.painter().rect_filled(rect, radius, tokens.card);
+    if let Some(handle) = resolve_texture(app, ui.ctx(), canvas) {
+        let inner = rect.shrink(0.5);
+        let uv = if inner.width() > 0.0 && inner.height() > 0.0 {
+            let dst_aspect = inner.width() / inner.height();
+            let src_aspect = 160.0_f32 / 100.0_f32;
+            if dst_aspect > src_aspect {
+                let v_span = (src_aspect / dst_aspect).clamp(0.1, 1.0);
+                let v_pad = (1.0 - v_span) * 0.5;
+                egui::Rect::from_min_max(egui::pos2(0.0, v_pad), egui::pos2(1.0, 1.0 - v_pad))
+            } else {
+                let u_span = (dst_aspect / src_aspect).clamp(0.1, 1.0);
+                let u_pad = (1.0 - u_span) * 0.5;
+                egui::Rect::from_min_max(egui::pos2(u_pad, 0.0), egui::pos2(1.0 - u_pad, 1.0))
+            }
+        } else {
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        };
+        ui.painter().image(handle.id(), inner, uv, egui::Color32::WHITE);
+    } else {
+        crate::icons::paint(ui, rect, "layers", (rect.height() * 0.42).clamp(10.0, 14.0), tokens.text_dim.gamma_multiply(0.55));
+    }
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, tokens.card_border), egui::StrokeKind::Inside);
 }
 
 #[cfg(test)]

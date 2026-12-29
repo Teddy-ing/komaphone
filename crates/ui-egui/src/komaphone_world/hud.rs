@@ -254,8 +254,20 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
         },
         tokens,
     );
+    let active_folder_name = app
+        .session
+        .worlds
+        .account
+        .as_ref()
+        .zip(app.session.worlds.active.as_ref())
+        .and_then(|(acct, active)| app.ui.world.folders.folder_for_canvas(acct.profile, active.info.canvas))
+        .map(|f| f.name.clone());
     let menu_tip = if let Some(name) = active_name {
-        format!("{name} - open Canvas Gallery to switch, create, or manage canvases")
+        if let Some(fname) = active_folder_name {
+            format!("{name} (in {fname}) - open Canvas Gallery to switch, create, or manage canvases")
+        } else {
+            format!("{name} - open Canvas Gallery to switch, create, or manage canvases")
+        }
     } else {
         "Open Canvas Gallery or sign in to choose a Shared Canvas".to_owned()
     };
