@@ -111,3 +111,53 @@ fn copied_stroke_navigation_and_hidden_history_use_exact_retained_bounds() {
     invalid.author = scene::OwnerId::new(&format!("{:032x}", 99)).unwrap();
     assert!(target(&world, &invalid).is_err());
 }
+
+#[test]
+fn cow_event_log_forked_review_target_lookup_crosses_chunk_boundaries() {
+    let mut world = fixture();
+    let canvas = world.canvas;
+    let owner = world.owner;
+    let mut snapshots = Vec::new();
+    let mut changes = Vec::new();
+
+    // Append >300 events and clone at revs 120, 256, and 280 to force multiple fork-sealed CowEventLog chunks.
+    for rev in 1u64..=310 {
+        let sid = StrokeId::new(&format!("{:032x}", rev + 5000)).unwrap();
+        let change = append(
+            &mut world,
+            Edit::AddStroke {
+                stroke: scene::Stroke {
+                    id: sid,
+                    canvas,
+                    owner,
+                    revision: 0,
+                    anchor: Default::default(),
+                    points: vec![[rev as f64 * 10.0, 0.0], [rev as f64 * 10.0 + 4.0, 4.0]],
+                    width: 2.0,
+                    color: scene::Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                    erase: false,
+                    preserve_alpha: false,
+                    brush: None,
+                    samples: None,
+                    layer: 0,
+                },
+            },
+        );
+        changes.push((sid, change));
+        if matches!(rev, 120 | 256 | 280) {
+            snapshots.push(world.clone());
+        }
+    }
+    let _keep_forks_alive = snapshots;
+
+    for idx in [0usize, 119, 120, 255, 256, 279, 280, 309] {
+        let (sid, ref change) = changes[idx];
+        let jump = target(&world, change).unwrap().expect("target must resolve across fork-sealed chunks");
+        assert_eq!(jump.stroke, Some(sid));
+        assert_eq!(jump.media, None);
+    }
+
+    let mut out_of_range = changes[0].1.clone();
+    out_of_range.revision = world.revision + 5;
+    assert!(target(&world, &out_of_range).is_err(), "out-of-range revision must return Err");
+}

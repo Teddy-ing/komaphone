@@ -385,7 +385,10 @@ pub(crate) struct LastPresenceState {
     pub(crate) dispatched_at: f64,
 }
 
-const MAX_REVIEW_CATCHUP_MS: u64 = 500;
+/// Maximum review playback wall-clock milliseconds drained on a single settled frame (`REV-01`).
+pub(super) const MAX_REVIEW_STEP_MS: u64 = 33;
+/// Maximum banked review catch-up backlog across unsettled frames (`REV-01`).
+pub(super) const MAX_REVIEW_CATCHUP_MS: u64 = 120;
 
 impl WorldUi {
     pub(super) fn tick_review_clock(&mut self, active: Option<(CanvasId, u64, u64, bool)>, delta_ms: u64, ready: bool) -> u64 {
@@ -402,8 +405,20 @@ impl WorldUi {
             self.review_pending_ms = 0;
             return 0;
         }
-        self.review_pending_ms = self.review_pending_ms.saturating_add(delta_ms).min(MAX_REVIEW_CATCHUP_MS);
-        if ready { std::mem::take(&mut self.review_pending_ms) } else { 0 }
+        let bank = self.review_pending_ms.saturating_add(delta_ms).min(MAX_REVIEW_CATCHUP_MS);
+        if ready {
+            let step_ms = bank.min(MAX_REVIEW_STEP_MS);
+            self.review_pending_ms = bank.saturating_sub(step_ms).min(MAX_REVIEW_CATCHUP_MS);
+            step_ms
+        } else {
+            self.review_pending_ms = bank;
+            0
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn review_pending_ms(&self) -> u64 {
+        self.review_pending_ms
     }
 }
 
@@ -1543,7 +1558,15 @@ fn advance_review_playback(app: &mut PhotocraftApp, ui: &egui::Ui, ms: u64) {
         match review.advance(review_advance_ms, active.canonical.revision) {
             Ok(()) => {
                 if let Some(interval) = review.interval.as_ref() {
-                    app.ui.world.review_clock_pos = if interval.playing { Some((active.info.canvas, interval.end_inclusive, interval.position)) } else { None };
+                    if interval.playing {
+                        app.ui.world.review_clock_pos = Some((active.info.canvas, interval.end_inclusive, interval.position));
+                        if app.ui.world.review_pending_ms > 0 {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                    } else {
+                        app.ui.world.review_clock_pos = None;
+                        app.ui.world.review_pending_ms = 0;
+                    }
                 }
             }
             Err(error) => {
@@ -2868,5 +2891,73 @@ mod tests {
             "WSCF-02: reopen dock handle must render at full opaque tokens.card ({:?}) at +16ms (no fade-in), got {handle_fills:?}",
             tokens.card
         );
+    }
+
+    #[test]
+    fn rev01_review_clock_caps_step_and_catchup_and_drains_smoothly_across_high_speeds() {
+        assert_eq!(MAX_REVIEW_STEP_MS, 33);
+        assert_eq!(MAX_REVIEW_CATCHUP_MS, 120);
+
+        let cid = CanvasId::new(&"42".repeat(16)).unwrap();
+        let viewer = scene::OwnerId::new(&"43".repeat(16)).unwrap();
+
+        // 1. After a simulated 400 ms stall, backlog caps at MAX_REVIEW_CATCHUP_MS (120 ms)
+        //    and drains across ready frames with every single frame <= MAX_REVIEW_STEP_MS (33 ms).
+        let mut ui = WorldUi::default();
+        assert_eq!(ui.tick_review_clock(Some((cid, 10_000, 0, true)), 16, true), 0);
+        assert_eq!(ui.tick_review_clock(Some((cid, 10_000, 0, true)), 400, false), 0);
+        assert_eq!(ui.review_pending_ms(), MAX_REVIEW_CATCHUP_MS, "400 ms stall must cap backlog at 120 ms");
+
+        let mut drained = Vec::new();
+        for _ in 0..8 {
+            let step = ui.tick_review_clock(Some((cid, 10_000, 0, true)), 0, true);
+            assert!(step <= MAX_REVIEW_STEP_MS, "single-frame drain {step} ms exceeded MAX_REVIEW_STEP_MS");
+            drained.push(step);
+        }
+        assert_eq!(drained, vec![33, 33, 33, 21, 0, 0, 0, 0]);
+        assert_eq!(drained.iter().sum::<u64>(), MAX_REVIEW_CATCHUP_MS);
+        assert_eq!(ui.review_pending_ms(), 0);
+
+        // 2. Smooth monotonic drain with real ReviewState::advance across 40x, 128x, 256x, 512x
+        //    after a 400 ms stall — proves zero 500 ms / 80-rev (or 1024-rev) leaps!
+        let total_revs = 10_000u64;
+        for speed in [40.0_f64, 128.0, 256.0, 512.0] {
+            let mut ui = WorldUi::default();
+            let mut review = scene::shared::review::ReviewState::first_visit(cid, viewer, 0).unwrap();
+            review.begin(total_revs).unwrap();
+            let interval = review.interval.as_mut().unwrap();
+            interval.playing = true;
+            interval.speed = speed;
+
+            // Anchor at position 0, then simulate a 400 ms stall while tiles rebuild.
+            assert_eq!(ui.tick_review_clock(Some((cid, total_revs, 0, true)), 16, true), 0);
+            assert_eq!(ui.tick_review_clock(Some((cid, total_revs, 0, true)), 400, false), 0);
+            assert_eq!(ui.review_pending_ms(), MAX_REVIEW_CATCHUP_MS);
+
+            let max_expected_step_revs = ((MAX_REVIEW_STEP_MS as f64) * speed / 250.0).ceil() as u64;
+            let mut prev_pos = 0u64;
+            let mut max_observed_jump = 0u64;
+            let mut ready_frames = 0usize;
+            while let Some(iv) = review.interval.as_ref()
+                && iv.playing
+                && ready_frames < 2000
+            {
+                let key = Some((cid, iv.end_inclusive, iv.position, iv.playing));
+                let step_ms = ui.tick_review_clock(key, 16, true);
+                assert!(step_ms <= MAX_REVIEW_STEP_MS, "speed {speed}x drained {step_ms} ms > {MAX_REVIEW_STEP_MS}");
+                review.advance(step_ms, total_revs).unwrap();
+                let iv_after = review.interval.as_ref().unwrap();
+                ui.review_clock_pos = if iv_after.playing { Some((cid, iv_after.end_inclusive, iv_after.position)) } else { None };
+                assert!(iv_after.position >= prev_pos, "review position must advance monotonically at {speed}x");
+                let delta_revs = iv_after.position - prev_pos;
+                assert!(delta_revs <= max_expected_step_revs, "speed {speed}x jumped {delta_revs} revs in one frame (max allowed {max_expected_step_revs})");
+                max_observed_jump = max_observed_jump.max(delta_revs);
+                prev_pos = iv_after.position;
+                ready_frames += 1;
+            }
+            assert!(max_observed_jump > 0, "speed {speed}x must advance smoothly");
+            assert!(max_observed_jump <= max_expected_step_revs);
+            assert!(prev_pos > 0);
+        }
     }
 }

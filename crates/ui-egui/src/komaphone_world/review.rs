@@ -98,7 +98,10 @@ struct Target {
 }
 /// One bounded immutable object lookup on navigation, including hidden originals.
 fn target(world: &WorldState, change: &Change) -> scene::Result<Option<Target>> {
-    let Some(event) = world.events_after(change.revision.saturating_sub(1), 1).map_err(|_| scene::Error::Invalid("review change"))?.first() else {
+    let Some(event) = world.event_at(change.revision) else {
+        if change.revision.saturating_sub(1) > world.revision || change.revision.saturating_sub(1) < world.base_revision() {
+            return Err(scene::Error::Invalid("review change"));
+        }
         return Ok(None);
     };
     if event.revision != change.revision || event.op.author != change.author {

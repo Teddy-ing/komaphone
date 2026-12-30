@@ -240,7 +240,9 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
                     return (Ok(prev_renderer.clone()), SceneDirtyDelta::default());
                 }
                 let delta_count = (*new_disp - *old_disp) as usize;
-                if let Ok(events) = request.source.events_after(*old_disp, delta_count) {
+                if let Ok(events) = request.source.iter_events_after(*old_disp, delta_count)
+                    && events.len() == delta_count
+                {
                     let mut dirty = SceneDirtyDelta::default();
                     let mut ok = true;
                     for ev in events {
@@ -351,14 +353,14 @@ pub(super) fn compute_diverged_dirty_delta(old: &WorldState, new: &WorldState) -
     let mut cursor = base;
     while cursor < common_end {
         let step = (common_end - cursor).min(MAX_EVENT_PAGE as u64) as usize;
-        let (Ok(old_page), Ok(new_page)) = (old.events_after(cursor, step), new.events_after(cursor, step)) else {
+        let (Ok(old_page), Ok(new_page)) = (old.iter_events_after(cursor, step), new.iter_events_after(cursor, step)) else {
             return SceneDirtyDelta::full_all_layers();
         };
         if old_page.len() != step || new_page.len() != step {
             return SceneDirtyDelta::full_all_layers();
         }
         let mut found = false;
-        for (idx, (a, b)) in old_page.iter().zip(new_page.iter()).enumerate() {
+        for (idx, (a, b)) in old_page.zip(new_page).enumerate() {
             if a.revision != b.revision || a.op.id != b.op.id {
                 first_diverged = cursor.saturating_add(idx as u64 + 1);
                 found = true;
@@ -401,10 +403,11 @@ pub(super) fn compute_diverged_dirty_delta(old: &WorldState, new: &WorldState) -
         let mut pos = start_after;
         while pos < state.revision {
             let step = (state.revision - pos).min(MAX_EVENT_PAGE as u64) as usize;
-            let Ok(page) = state.events_after(pos, step) else {
+            let Ok(page) = state.iter_events_after(pos, step) else {
                 return false;
             };
-            if page.is_empty() {
+            let page_len = page.len();
+            if page_len != step || page_len == 0 {
                 return false;
             }
             for ev in page {
@@ -414,7 +417,7 @@ pub(super) fn compute_diverged_dirty_delta(old: &WorldState, new: &WorldState) -
                     Err(()) => return false,
                 }
             }
-            pos = pos.saturating_add(page.len() as u64);
+            pos = pos.saturating_add(page_len as u64);
         }
         true
     };
@@ -457,13 +460,13 @@ pub(super) fn same_history_prefix(old: &WorldState, new: &WorldState, rev: u64, 
     if count == 0 {
         return false;
     }
-    let Ok(old_tail) = old.events_after(start, count) else {
+    let Ok(old_tail) = old.iter_events_after(start, count) else {
         return false;
     };
-    let Ok(new_tail) = new.events_after(start, count) else {
+    let Ok(new_tail) = new.iter_events_after(start, count) else {
         return false;
     };
-    old_tail.len() == count && new_tail.len() == count && old_tail.iter().zip(new_tail).all(|(a, b)| a.revision == b.revision && a.op.id == b.op.id)
+    old_tail.len() == count && new_tail.len() == count && old_tail.zip(new_tail).all(|(a, b)| a.revision == b.revision && a.op.id == b.op.id)
 }
 
 fn prepare(request: &Request) -> Result<WorldRenderer, String> {

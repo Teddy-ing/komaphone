@@ -1208,3 +1208,169 @@ fn live_mode_invalidated_static_tile_retains_resident_gpu_slot_without_white_dro
     assert!(center[0] > 200 && center[1] < 50 && center[2] < 50, "live invalidated tile dropped to {center:?} instead of holding resident red pixels");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn skip24_02_gpu_ring_presents_active_and_retained_brushes_on_overlapping_and_separate_tiles() {
+    use photocraft_engine::paint::presets;
+    use photocraft_engine::world_brush::to_stroke_brush;
+    use photocraft_engine::world_tiles::{ScopeKey, TileBudget, WorldTileManager};
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(95)).unwrap();
+    let author = OwnerId::new(&hex(96)).unwrap();
+    let device = DeviceId::new(&hex(97)).unwrap();
+    let world = WorldState::new(canvas, author, "GPU Ring Multi-Slot".into()).unwrap();
+    let renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ring-gpu.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let target_lod = gpu.target_lod(&view, 1.0).unwrap();
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Settle initial blank frame so cold-open hold is complete.
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+
+    let all = presets::builtin();
+    let mut b = presets::find(&all, "Hard Round").unwrap().brush.clone();
+    b.size = 24.0;
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let mk = |n: u128, layer: u8, color: [f32; 4], pts: Vec<[f64; 2]>| Stroke {
+        id: StrokeId::new(&hex(n)).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 24.0,
+        color: Srgba { rgba: color },
+        erase: false,
+        preserve_alpha: false,
+        brush: Some(Box::new(sb.clone())),
+        samples: None,
+        layer,
+    };
+
+    // Stroke A (red, retained, layer 0, horizontal across center)
+    // Stroke B (blue, active, layer 0, vertical overlapping A at center)
+    // Stroke C (green, retained, layer 1, separate stroke on the right)
+    let stroke_a = mk(9501, 0, [0.95, 0.08, 0.08, 1.0], vec![[-80.0, 0.0], [20.0, 0.0]]);
+    let stroke_b = mk(9502, 0, [0.08, 0.15, 0.95, 1.0], vec![[0.0, -70.0], [0.0, 70.0]]);
+    let stroke_c = mk(9503, 1, [0.08, 0.85, 0.15, 1.0], vec![[70.0, -50.0], [70.0, 50.0]]);
+    let previews = vec![
+        SharedStroke { stroke: stroke_a.clone(), device, provenance: None, visible: true, created_revision: 1, changed_revision: 1 },
+        SharedStroke { stroke: stroke_b.clone(), device, provenance: None, visible: true, created_revision: 2, changed_revision: 2 },
+        SharedStroke { stroke: stroke_c.clone(), device, provenance: None, visible: true, created_revision: 3, changed_revision: 3 },
+    ];
+    let mut ltb_a = LiveTileBrush::new(&stroke_a, target_lod).unwrap();
+    let mut ltb_b = LiveTileBrush::new(&stroke_b, target_lod).unwrap();
+    let mut ltb_c = LiveTileBrush::new(&stroke_c, target_lod).unwrap();
+    let mut ring: Vec<&mut LiveTileBrush> = vec![&mut ltb_b, &mut ltb_a, &mut ltb_c];
+
+    gpu.present_interactive_layers_with_ring(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &previews,
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut ring,
+        &mut resolve,
+    )
+    .unwrap();
+
+    assert_eq!(gpu.stats.anim_pending_tiles, 0, "multi-slot ring must NOT drop retained brushes to async dynamic rebuilds");
+    let pixels = readback(&gpu);
+    let at = |x: usize, y: usize| pixels[y * 256 + x];
+    // (-50, 0) -> screen (78, 128): retained red stroke A
+    let px_a = at(78, 128);
+    assert!(px_a[0] > 200 && px_a[1] < 50 && px_a[2] < 50, "retained stroke A must render red, got {px_a:?}");
+    // (0, 0) -> screen (128, 128): active blue stroke B composited over A
+    let px_ab = at(128, 128);
+    assert!(px_ab[2] > 200 && px_ab[0] < 50, "overlapping active stroke B must composite over retained A in order, got {px_ab:?}");
+    // (70, 0) -> screen (198, 128): retained green stroke C on layer 1
+    let px_c = at(198, 128);
+    assert!(px_c[1] > 180 && px_c[0] < 50 && px_c[2] < 60, "retained stroke C on layer 1 must render green, got {px_c:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn cow_event_log_forked_is_undo_or_visibility_edit_crosses_chunk_boundaries() {
+    let canvas = CanvasId::new(&hex(98)).unwrap();
+    let author = OwnerId::new(&hex(99)).unwrap();
+    let device = DeviceId::new(&hex(100)).unwrap();
+    let mut world = WorldState::new(canvas, author, "ForkedFallback".into()).unwrap();
+    let mut snapshots = Vec::new();
+    let mut first_stroke_id = None;
+
+    // Build 265 events with fork-sealing clones at revs 255 and 260, including a hide at rev 10 so we can redo it at rev 266.
+    for rev in 1u64..=265 {
+        let action = if rev == 10 {
+            Edit::SetStrokeVisible { stroke: first_stroke_id.unwrap(), visible: false }
+        } else {
+            let sid = StrokeId::new(&hex(5000 + u128::from(rev))).unwrap();
+            if rev == 1 {
+                first_stroke_id = Some(sid);
+            }
+            Edit::AddStroke {
+                stroke: Stroke {
+                    id: sid,
+                    canvas,
+                    owner: author,
+                    revision: 0,
+                    anchor: RegionKey::default(),
+                    points: vec![[rev as f64, 0.0], [rev as f64 + 2.0, 0.0]],
+                    width: 4.0,
+                    color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                    erase: false,
+                    preserve_alpha: false,
+                    brush: None,
+                    samples: None,
+                    layer: 0,
+                },
+            }
+        };
+        world
+            .apply(&AcceptedOp {
+                revision: rev,
+                op: WorldOp { id: OpId::new(&hex(6000 + u128::from(rev))).unwrap(), canvas, author, device, sequence: rev, authority_epoch: 1, action },
+            })
+            .unwrap();
+        if matches!(rev, 255 | 260) {
+            snapshots.push(world.clone());
+        }
+    }
+    let _keep_forks = snapshots;
+    // Append a visibility redo (visible: true) at rev 266 so visible_objects INCREASES (forcing the event-scan path!).
+    world
+        .apply(&AcceptedOp {
+            revision: 266,
+            op: WorldOp {
+                id: OpId::new(&hex(6266)).unwrap(),
+                canvas,
+                author,
+                device,
+                sequence: 266,
+                authority_epoch: 1,
+                action: Edit::SetStrokeVisible { stroke: first_stroke_id.unwrap(), visible: true },
+            },
+        })
+        .unwrap();
+
+    // Walking 254 -> 266 crosses fork-sealed chunks at 255, 256, and 260.
+    // Old `events_after(254, 12)` short-read only rev 255 and missed rev 266; `iter_events_after` MUST detect it!
+    assert!(
+        fallback::is_undo_or_visibility_edit(&world, 254, 250, 250, 265, 265),
+        "is_undo_or_visibility_edit must scan across fork-sealed CowEventLog chunks via iter_events_after"
+    );
+}

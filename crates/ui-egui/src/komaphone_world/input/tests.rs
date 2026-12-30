@@ -677,7 +677,7 @@ fn spp01_saved_stroke_retains_visual_draft_until_renderer_absorbs_and_clears_on_
 
     let (previews, local_live) = super::super::render::collect_previews(&app, &view, false, None);
     assert!(previews.iter().any(|p| p.stroke.id == draft_id), "retained draft must keep rendering in previews");
-    assert!(local_live.as_ref().is_some_and(|(id, _, _)| *id == draft_id), "retained brush draft must keep LiveTileBrush continuity");
+    assert!(local_live.iter().any(|spec| spec.id == draft_id), "retained brush draft must keep LiveTileBrush continuity");
 
     // Draw a rapid consecutive 2nd stroke immediately before Event::State absorption — input stays unblocked
     // and both drafts stay represented in `collect_previews` without any 1-2 s disappearance!
@@ -698,7 +698,8 @@ fn spp01_saved_stroke_retains_visual_draft_until_renderer_absorbs_and_clears_on_
     let (previews_both, local_live_2) = super::super::render::collect_previews(&app, &view, false, None);
     assert!(previews_both.iter().any(|p| p.stroke.id == draft_id), "1st retained visual draft must stay visible alongside 2nd stroke");
     assert!(previews_both.iter().any(|p| p.stroke.id == draft2_id), "2nd stroke draft must also render immediately");
-    assert!(local_live_2.as_ref().is_some_and(|(id, _, _)| *id == draft2_id));
+    assert_eq!(local_live_2.first().map(|spec| spec.id), Some(draft2_id), "active draft must hold priority 0");
+    assert!(local_live_2.iter().any(|spec| spec.id == draft_id), "1st retained visual draft must stay in LiveTileBrushRing specs");
 
     // Once rendered_world contains `draft_id`, collect_previews stops returning it and sync retires it cleanly.
     let mut world_with_stroke = (*app.session.worlds.active.as_ref().unwrap().display).clone();
@@ -1070,14 +1071,20 @@ fn review_playback_clock_anchors_and_accumulates_across_unsettled_frames() {
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, true), 0);
     // Settled frame advances by its exact delta.
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, true), 16);
-    // Unsettled frames accumulate elapsed wall time until the frame settles.
+    // Unsettled frames accumulate elapsed wall time, then drain smoothly capped at MAX_REVIEW_STEP_MS (33 ms/frame).
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, false), 0);
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, false), 0);
-    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, true), 48);
-    // Long stalls clamp safely to 500 ms.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 16, true), super::super::MAX_REVIEW_STEP_MS);
+    assert_eq!(ui.review_pending_ms(), 15);
+    // Remaining 15 ms drains cleanly on the next ready frame.
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 0, true), 15);
+    assert_eq!(ui.review_pending_ms(), 0);
+    // Long stalls clamp safely to MAX_REVIEW_CATCHUP_MS (120 ms) and drain in <= 33 ms steps.
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, false), 0);
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, false), 0);
-    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, true), 500);
+    assert_eq!(ui.review_pending_ms(), super::super::MAX_REVIEW_CATCHUP_MS);
+    assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 250, true), super::super::MAX_REVIEW_STEP_MS);
+    assert_eq!(ui.review_pending_ms(), super::super::MAX_REVIEW_CATCHUP_MS - super::super::MAX_REVIEW_STEP_MS);
     // External scrub resets the accumulator cleanly.
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 0, true)), 40, false), 0);
     assert_eq!(ui.tick_review_clock(Some((cid, 11_500, 4200, true)), 16, true), 0);
@@ -1128,13 +1135,13 @@ fn tbf04_alpha_lock_blocks_eraser_with_cursor_toast_and_stamps_preserve_alpha_on
     let (previews, local_brush) = super::super::render::collect_previews(&app, &view, false, None);
     assert_eq!(previews.len(), 1);
     assert!(previews[0].stroke.preserve_alpha, "live active draft preview must carry preserve_alpha=true");
-    assert!(local_brush.as_ref().is_some_and(|(_, _, s)| s.preserve_alpha), "local_brush_draft must carry preserve_alpha=true");
+    assert!(local_brush.first().is_some_and(|spec| spec.stroke.preserve_alpha), "local_brush_drafts must carry preserve_alpha=true");
     let retained_draft = app.ui.world.draft.take().unwrap();
     app.ui.world.retained_visual_drafts.push(super::super::RetainedVisualDraft { scope_gen: 1, draft: retained_draft, retained_at: web_time::Instant::now() });
     let (ret_previews, ret_local) = super::super::render::collect_previews(&app, &view, false, None);
     assert_eq!(ret_previews.len(), 1);
     assert!(ret_previews[0].stroke.preserve_alpha, "retained visual draft preview must carry preserve_alpha=true");
-    assert!(ret_local.as_ref().is_some_and(|(_, _, s)| s.preserve_alpha), "retained local_brush_draft must carry preserve_alpha=true");
+    assert!(ret_local.first().is_some_and(|spec| spec.stroke.preserve_alpha), "retained local_brush_drafts must carry preserve_alpha=true");
     app.ui.world.retained_visual_drafts.clear();
 
     // 3. Line and Shape drafts stamp `preserve_alpha = true`, build patches with `preserve_alpha = true`,

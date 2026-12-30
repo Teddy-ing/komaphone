@@ -100,6 +100,128 @@ mod preparation;
 use output::OutputCache;
 use preparation::{Key, Revision, Scope, Worker, accumulate_dirty_delta, merge_dirty_delta};
 
+pub(super) const LIVE_TILE_BRUSH_RING_CAP: usize = 8;
+
+#[derive(Clone, Debug)]
+pub(super) struct LocalBrushDraftSpec {
+    pub(super) id: scene::StrokeId,
+    pub(super) layer: u8,
+    pub(super) drawing: bool,
+    pub(super) stroke: scene::Stroke,
+}
+
+/// Bounded LRU ring (`cap = 8`) of active + recently committed local [`LiveTileBrush`]
+/// instances fenced by `scope_gen` (`SKIP24-02` / `GPU-06`, `HIC-07`).
+///
+/// Updates matching strokes in place via `sync_points` + `ensure_lod(target_lod)` so
+/// `committed_dabs` survive rapid back-to-back strokes and pan/zoom LOD shifts without
+/// rebuilding `LiveTileBrush::new` from scratch.
+#[derive(Default)]
+pub(super) struct LiveTileBrushRing {
+    scope_gen: u64,
+    /// Entries stored in LRU-to-MRU order (`entries[0]` = LRU, `entries.last()` = MRU).
+    entries: Vec<(scene::StrokeId, u8, LiveTileBrush)>,
+    #[cfg(test)]
+    rebuild_count: usize,
+}
+
+impl LiveTileBrushRing {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn reset_scope(&mut self, scope_gen: u64) {
+        self.entries.clear();
+        self.scope_gen = scope_gen;
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn scope_gen(&self) -> u64 {
+        self.scope_gen
+    }
+
+    pub(super) fn get(&self, id: scene::StrokeId) -> Option<&LiveTileBrush> {
+        self.entries.iter().find(|(eid, _, _)| *eid == id).map(|(_, _, b)| b)
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_mut(&mut self, id: scene::StrokeId) -> Option<&mut LiveTileBrush> {
+        self.entries.iter_mut().find(|(eid, _, _)| *eid == id).map(|(_, _, b)| b)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rebuild_count(&self) -> usize {
+        self.rebuild_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn ids_lru_to_mru(&self) -> Vec<scene::StrokeId> {
+        self.entries.iter().map(|(id, _, _)| *id).collect()
+    }
+
+    pub(super) fn upsert(&mut self, scope_gen: u64, target_lod: u8, spec: &LocalBrushDraftSpec) -> Result<(), String> {
+        if self.scope_gen != scope_gen {
+            self.reset_scope(scope_gen);
+        }
+        if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == spec.id) {
+            if let Some((_, layer, live)) = self.entries.get_mut(pos) {
+                *layer = spec.layer;
+                live.sync_points(&spec.stroke.points, spec.stroke.samples.as_deref()).map_err(|e| e.to_string())?;
+                live.ensure_lod(target_lod);
+            }
+            if let Some(tail) = self.entries.get_mut(pos..) {
+                tail.rotate_left(1);
+            }
+            return Ok(());
+        }
+        let live = LiveTileBrush::new(&spec.stroke, target_lod).map_err(|e| e.to_string())?;
+        while self.entries.len() >= LIVE_TILE_BRUSH_RING_CAP {
+            self.entries.remove(0);
+        }
+        #[cfg(test)]
+        {
+            self.rebuild_count = self.rebuild_count.saturating_add(1);
+        }
+        self.entries.push((spec.id, spec.layer, live));
+        Ok(())
+    }
+
+    pub(super) fn sync(&mut self, scope_gen: u64, target_lod: u8, specs: &[LocalBrushDraftSpec]) -> Result<(), String> {
+        if self.scope_gen != scope_gen {
+            self.reset_scope(scope_gen);
+        }
+        let mut kept: Vec<&LocalBrushDraftSpec> = Vec::with_capacity(specs.len().min(LIVE_TILE_BRUSH_RING_CAP));
+        for spec in specs {
+            if kept.len() >= LIVE_TILE_BRUSH_RING_CAP {
+                break;
+            }
+            if !kept.iter().any(|existing| existing.id == spec.id) {
+                kept.push(spec);
+            }
+        }
+        self.entries.retain(|(id, _, _)| kept.iter().any(|s| s.id == *id));
+        // Process lowest priority -> highest priority so `specs[0]` (active draft) lands at MRU.
+        for spec in kept.iter().rev() {
+            self.upsert(scope_gen, target_lod, spec)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn brushes_mut(&mut self) -> Vec<&mut LiveTileBrush> {
+        self.entries.iter_mut().rev().map(|(_, _, b)| b).collect()
+    }
+}
+
 #[derive(Default)]
 pub struct Presentation {
     activation: u64,
@@ -115,7 +237,7 @@ pub struct Presentation {
     output: OutputCache,
     texture: Option<egui::TextureId>,
     texture_scope: Option<Scope>,
-    live_tile: Option<Box<(scene::StrokeId, LiveTileBrush)>>,
+    live_tile_ring: LiveTileBrushRing,
     pub(super) live_blender: Option<Box<ActiveBlender>>,
     smoothing_string: Option<([f64; 2], [f64; 2])>,
     last_view_lod: Option<(Viewport, u8)>,
@@ -457,6 +579,9 @@ impl Presentation {
         });
         let trigger_undo_barrier =
             same_scope && review_end.is_none() && self.renderer.as_ref().is_some_and(|old_r| is_live_undo_or_hide(old_r.world(), renderer.world()));
+        if trigger_undo_barrier || !same_scope {
+            self.live_tile_ring.clear();
+        }
         if self.tile_manager.is_some() {
             if same_scope {
                 let effective_dirty = self.take_merged_pending_dirty(dirty);
@@ -495,19 +620,15 @@ fn is_live_undo_or_hide(old: &WorldState, new: &WorldState) -> bool {
     }
     let delta = new.revision.saturating_sub(old.revision);
     let prefix_matches = old.revision == old.base_revision()
-        || (old.revision > old.base_revision()
-            && old
-                .events_after(old.revision - 1, 1)
-                .ok()
-                .zip(new.events_after(old.revision - 1, 1).ok())
-                .is_some_and(|(a, b)| a.len() == 1 && b.len() == 1 && a == b));
+        || (old.revision > old.base_revision() && old.event_at(old.revision).zip(new.event_at(old.revision)).is_some_and(|(a, b)| a == b));
     if prefix_matches
         && new.base_revision() == old.base_revision()
         && delta > 0
         && delta <= 64
-        && let Ok(events) = new.events_after(old.revision, delta as usize)
+        && let Ok(mut events) = new.iter_events_after(old.revision, delta as usize)
+        && events.len() == delta as usize
     {
-        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. }));
+        return events.any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. }));
     }
     for (id, old_s) in &old.strokes {
         match new.strokes.get(id) {
@@ -726,7 +847,7 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.output.clear();
     p.texture = None;
     p.texture_scope = None;
-    p.live_tile = None;
+    p.live_tile_ring.clear();
     p.live_blender = None;
     *blender_active = false;
     p.smoothing_string = None;
@@ -955,7 +1076,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     }
 
     let rendered_world = p.renderer.as_ref().map(WorldRenderer::world);
-    let (previews, local_brush_draft) = collect_previews(app, view, cursor.is_some(), rendered_world);
+    let (previews, local_brush_drafts) = collect_previews(app, view, cursor.is_some(), rendered_world);
     let density = ui.ctx().pixels_per_point();
     let target_lod = match p.gpu.as_ref() {
         Some(gpu) => gpu.target_lod(view, density)?,
@@ -964,7 +1085,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     p.last_view_lod = Some((view.clone(), target_lod));
 
     let (stack, active_layer, active_overlay) = build_layer_stack_and_overlay(app, ui, view, p, active_canvas_id, active_hidden_layers, cursor, density);
-    sync_local_brush_draft(p, view, target_lod, local_brush_draft)?;
+    let scope_gen = p.tile_manager_scope_gen();
+    sync_local_brush_ring(p, view, scope_gen, target_lod, &local_brush_drafts)?;
 
     // Guided tour playback lookahead prefetch (`t + 250 ms`).
     let lookahead_view = tour_lookahead_viewport(app, view);
@@ -1014,8 +1136,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
                 Err(_) => Ok(None),
             }
         };
-        let live_arg = p.live_tile.as_deref_mut().map(|(_, lb)| lb);
-        match gpu.present_interactive_layers(
+        let mut ring_brushes = p.live_tile_ring.brushes_mut();
+        match gpu.present_interactive_layers_with_ring(
             mgr,
             InteractivePresentParams {
                 view,
@@ -1024,11 +1146,12 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
                 stack: &stack,
                 active_layer,
                 previews: &previews,
-                live_tile_brush: live_arg,
+                live_tile_brush: None,
                 live_blend: live_blend_input,
                 overlay: overlay_ref,
                 retain_stale_for_review,
             },
+            &mut ring_brushes,
             &mut resolve_media,
         ) {
             Ok(tex) => {
@@ -1079,7 +1202,8 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
                 Err(_) => Ok(None),
             }
         };
-        match present_cpu_fallback(
+        let mut ring_brushes = p.live_tile_ring.brushes_mut();
+        match present_cpu_fallback_with_ring(
             ui.ctx(),
             &mut p.cpu_presenter,
             mgr,
@@ -1089,7 +1213,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             &stack,
             active_layer,
             &previews,
-            p.live_tile.as_deref_mut().map(|(_, lb)| lb),
+            &mut ring_brushes,
             live_blend_input,
             overlay_ref,
             &mut resolve_media,
@@ -1174,11 +1298,11 @@ pub(super) fn collect_previews(
     view: &Viewport,
     in_review: bool,
     rendered_world: Option<&WorldState>,
-) -> (Vec<SharedStroke>, Option<(scene::StrokeId, bool, scene::Stroke)>) {
+) -> (Vec<SharedStroke>, Vec<LocalBrushDraftSpec>) {
     let mut previews = Vec::new();
-    let mut local_brush_draft = None;
+    let mut local_brush_drafts = Vec::new();
     if in_review {
-        return (previews, local_brush_draft);
+        return (previews, local_brush_drafts);
     }
     let is_rendered = |id: &scene::StrokeId| rendered_world.is_some_and(|w| w.canvas == view.camera.canvas && w.strokes.contains_key(id));
     let local_draft_id = app
@@ -1257,7 +1381,7 @@ pub(super) fn collect_previews(
             preserve_alpha: draft.preserve_alpha,
         };
         if draft_stroke.brush.is_some() {
-            local_brush_draft = Some((draft.id, draft.drawing, draft_stroke.clone()));
+            local_brush_drafts.push(LocalBrushDraftSpec { id: draft.id, layer: draft.layer, drawing: draft.drawing, stroke: draft_stroke.clone() });
         }
         if seen_ids.insert(draft.id) {
             previews.push(SharedStroke {
@@ -1270,6 +1394,7 @@ pub(super) fn collect_previews(
             });
         }
     }
+    let mut retained_brush_specs: Vec<LocalBrushDraftSpec> = Vec::new();
     for entry in &app.ui.world.retained_visual_drafts {
         let draft = &entry.draft;
         if app.session.worlds.active_account() != Some(&draft.account) || draft.stroke.viewport.camera.canvas != view.camera.canvas || is_rendered(&draft.id) {
@@ -1291,8 +1416,8 @@ pub(super) fn collect_previews(
             layer: draft.layer,
             preserve_alpha: draft.preserve_alpha,
         };
-        if local_brush_draft.is_none() && draft_stroke.brush.is_some() {
-            local_brush_draft = Some((draft.id, false, draft_stroke.clone()));
+        if draft_stroke.brush.is_some() && local_draft_id != Some(draft.id) {
+            retained_brush_specs.push(LocalBrushDraftSpec { id: draft.id, layer: draft.layer, drawing: false, stroke: draft_stroke.clone() });
         }
         if seen_ids.insert(draft.id) {
             previews.push(SharedStroke {
@@ -1305,7 +1430,14 @@ pub(super) fn collect_previews(
             });
         }
     }
-    (previews, local_brush_draft)
+    // Active draft holds priority 0; append up to 7 most recent retained brush drafts (cap 8).
+    let remaining_slots = LIVE_TILE_BRUSH_RING_CAP.saturating_sub(local_brush_drafts.len());
+    for spec in retained_brush_specs.into_iter().rev().take(remaining_slots) {
+        if !local_brush_drafts.iter().any(|existing| existing.id == spec.id) {
+            local_brush_drafts.push(spec);
+        }
+    }
+    (previews, local_brush_drafts)
 }
 
 fn tour_lookahead_viewport(app: &PhotocraftApp, current: &Viewport) -> Option<Viewport> {
@@ -1409,36 +1541,34 @@ fn build_layer_stack_and_overlay(
     (stack, active_layer, active_overlay)
 }
 
-fn sync_local_brush_draft(
+fn sync_local_brush_ring(
     p: &mut Presentation,
     view: &Viewport,
+    scope_gen: u64,
     target_lod: u8,
-    local_brush_draft: Option<(scene::StrokeId, bool, scene::Stroke)>,
+    local_brush_drafts: &[LocalBrushDraftSpec],
 ) -> Result<(), String> {
     p.smoothing_string = None;
-    if let Some((draft_id, drawing, draft_stroke)) = local_brush_draft {
-        let reuse = p.live_tile.as_deref().is_some_and(|(id, live)| *id == draft_id && live.lod() == target_lod);
-        if reuse {
-            if let Some((_, live)) = p.live_tile.as_deref_mut() {
-                live.sync_points(&draft_stroke.points, draft_stroke.samples.as_deref()).map_err(|e| e.to_string())?;
-            }
-        } else {
-            let live = LiveTileBrush::new(&draft_stroke, target_lod).map_err(|e| e.to_string())?;
-            p.live_tile = Some(Box::new((draft_id, live)));
-        }
-        if let Some((_, live)) = p.live_tile.as_deref()
-            && drawing
-            && draft_stroke.brush.as_deref().and_then(|b| b.smoothing.as_ref()).is_some_and(|sm| sm.pulled_string)
-        {
-            p.smoothing_string = live.smoothing_string(view);
-        }
-    } else {
-        p.live_tile = None;
+    p.live_tile_ring.sync(scope_gen, target_lod, local_brush_drafts)?;
+    if let Some(active) = local_brush_drafts.first()
+        && active.drawing
+        && active.stroke.brush.as_deref().and_then(|b| b.smoothing.as_ref()).is_some_and(|sm| sm.pulled_string)
+        && let Some(live) = p.live_tile_ring.get(active.id)
+    {
+        p.smoothing_string = live.smoothing_string(view);
     }
     Ok(())
 }
 
 type OwnedCpuLayerQuad = (WorldRect, [f32; 4], Arc<Vec<u8>>);
+
+#[derive(Clone, Copy)]
+struct CpuLocalBrushMeta {
+    idx: usize,
+    id: scene::StrokeId,
+    layer: u8,
+    noop_on_empty: bool,
+}
 
 #[derive(Default)]
 struct CpuFallbackAccum {
@@ -1452,6 +1582,19 @@ struct CpuFallbackAccum {
     has_any_local_brush: bool,
 }
 
+fn are_cpu_preview_refs_aliased(previews: &[&SharedStroke]) -> bool {
+    let mut any = false;
+    for p in previews {
+        if let Some(b) = p.stroke.brush.as_deref() {
+            any = true;
+            if !b.aliased {
+                return false;
+            }
+        }
+    }
+    any
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_cpu_layer_quads(
     mgr: &mut WorldTileManager,
@@ -1462,10 +1605,9 @@ fn collect_cpu_layer_quads(
     uv: [f32; 4],
     dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
     previews: &[SharedStroke],
-    live_id: Option<scene::StrokeId>,
-    local_noop_on_empty: bool,
+    local_meta: &[CpuLocalBrushMeta],
     skip_disk_fallback: bool,
-    live_tile_brush: &mut Option<&mut LiveTileBrush>,
+    live_brushes: &mut [&mut LiveTileBrush],
     live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
     dst: &mut Vec<OwnedCpuLayerQuad>,
@@ -1473,6 +1615,7 @@ fn collect_cpu_layer_quads(
 ) -> Result<(), String> {
     let layer_seq = mgr.layer_edit_seq(layer_id);
     let mut live_blend_tiles = Vec::new();
+    let layer_local_ids: Vec<scene::StrokeId> = local_meta.iter().filter(|m| m.layer == layer_id).map(|m| m.id).collect();
     for &tile in visible {
         let phys = tile.physical_rect();
         let lkey = LayerTileKey::new(tile, layer_id);
@@ -1481,32 +1624,37 @@ fn collect_cpu_layer_quads(
             live_blend_tiles.push(tile);
             continue;
         }
-        let has_peer_or_anim = dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && live_id != Some(*sid) && r.intersects(&phys))
-            || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
-        let has_local_brush =
-            live_id.is_some_and(|lsid| dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == lsid && r.intersects(&phys)));
-        if has_local_brush
-            && let Some(lsid) = live_id
-            && !(local_noop_on_empty && !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none())
-        {
-            acc.has_any_local_brush = true;
-            collect_cpu_local_brush_tile(
-                mgr,
-                layer_id,
-                tile,
-                scope_gen,
-                layer_seq,
-                elapsed_ms,
-                uv,
-                dynamic_items,
-                previews,
-                lsid,
-                live_tile_brush,
-                resolve_media,
-                dst,
-                acc,
-            )?;
-            continue;
+        let has_peer_or_anim =
+            dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && !local_meta.iter().any(|m| m.id == *sid) && r.intersects(&phys))
+                || dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
+        let matching: Vec<CpuLocalBrushMeta> = local_meta
+            .iter()
+            .copied()
+            .filter(|m| m.layer == layer_id && dynamic_items.previews.iter().any(|(l, r, (sid, _))| *l == layer_id && *sid == m.id && r.intersects(&phys)))
+            .collect();
+        if !matching.is_empty() {
+            let all_noop_on_empty = matching.iter().all(|m| m.noop_on_empty);
+            if !(all_noop_on_empty && !has_peer_or_anim && mgr.is_layer_tile_empty(lkey) && mgr.get_live_blend_layer_handoff(lkey).is_none()) {
+                acc.has_any_local_brush = true;
+                collect_cpu_local_brush_tile(
+                    mgr,
+                    layer_id,
+                    tile,
+                    scope_gen,
+                    layer_seq,
+                    elapsed_ms,
+                    uv,
+                    dynamic_items,
+                    previews,
+                    &matching,
+                    &layer_local_ids,
+                    live_brushes,
+                    resolve_media,
+                    dst,
+                    acc,
+                )?;
+                continue;
+            }
         }
         if has_peer_or_anim {
             collect_cpu_async_tile(mgr, lkey, scope_gen, layer_seq, elapsed_ms, uv, dynamic_items, skip_disk_fallback, dst, acc);
@@ -1540,28 +1688,93 @@ fn collect_cpu_local_brush_tile(
     uv: [f32; 4],
     dynamic_items: &crate::komaphone_world_gpu::DynamicItems,
     previews: &[SharedStroke],
-    lsid: scene::StrokeId,
-    live_tile_brush: &mut Option<&mut LiveTileBrush>,
+    matching: &[CpuLocalBrushMeta],
+    layer_local_ids: &[scene::StrokeId],
+    live_brushes: &mut [&mut LiveTileBrush],
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
     dst: &mut Vec<OwnedCpuLayerQuad>,
     acc: &mut CpuFallbackAccum,
 ) -> Result<(), String> {
     let lkey = LayerTileKey::new(tile, layer_id);
     let phys = tile.physical_rect();
-    let live_r = match live_tile_brush.as_deref_mut() {
-        Some(lb) => {
-            lb.ensure_lod(tile.lod);
-            lb.raster_for_tile(tile).map_err(|e| e.to_string())?.map(|(_, r)| (lsid, r))
-        }
-        None => None,
-    };
     let has_anim = dynamic_items.anim_media.iter().any(|(l, r, _)| *l == layer_id && r.intersects(&phys));
-    let bg_sig =
-        if has_anim { crate::komaphone_world_gpu::compute_bg_anim_layer_tile_sig(scope_gen, layer_seq, layer_id, Some(lsid), phys, dynamic_items) } else { 0 };
-    let batch = mgr
-        .render_live_layer_tiles_nonblocking(layer_id, &[(tile, bg_sig, has_anim, live_r)], lsid, elapsed_ms, previews, resolve_media)
-        .map_err(|e| e.to_string())?;
-    if let Some((_, res)) = batch.into_iter().next() {
+    let bg_sig = if has_anim {
+        crate::komaphone_world_gpu::compute_bg_anim_layer_tile_sig_excluding(scope_gen, layer_seq, layer_id, layer_local_ids, phys, dynamic_items)
+    } else {
+        0
+    };
+    let (composed, handoff_sid) = if matching.len() == 1
+        && let Some(owner) = matching.first()
+    {
+        let live_r = match live_brushes.get_mut(owner.idx) {
+            Some(lb) => {
+                lb.ensure_lod(tile.lod);
+                lb.raster_for_tile(tile).map_err(|e| e.to_string())?.map(|(_, r)| (owner.id, r))
+            }
+            None => None,
+        };
+        let batch = mgr
+            .render_live_layer_tiles_nonblocking(layer_id, &[(tile, bg_sig, has_anim, live_r)], owner.id, elapsed_ms, previews, resolve_media)
+            .map_err(|e| e.to_string())?;
+        (batch.into_iter().next().map(|(_, res)| res), Some(owner.id))
+    } else {
+        for m in matching {
+            if let Some(lb) = live_brushes.get_mut(m.idx) {
+                lb.ensure_lod(tile.lod);
+                let _ = lb.raster_for_tile(tile).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut active_previews: Vec<&SharedStroke> = previews
+            .iter()
+            .filter(|p| {
+                p.visible
+                    && p.stroke.layer == layer_id
+                    && !mgr.scene().is_some_and(|s| s.world().strokes.contains_key(&p.stroke.id))
+                    && stroke_world_rect(&p.stroke).is_ok_and(|r| r.intersects(&phys))
+            })
+            .collect();
+        active_previews.sort_unstable_by_key(|p| (p.created_revision, p.device, p.stroke.id));
+        let base_sid =
+            active_previews.iter().find_map(|p| matching.iter().find(|m| m.id == p.stroke.id).map(|m| m.id)).or_else(|| matching.first().map(|m| m.id));
+        let Some(base_sid) = base_sid else {
+            return Ok(());
+        };
+        let base_batch = mgr
+            .render_live_layer_tiles_nonblocking(layer_id, &[(tile, bg_sig, has_anim, None)], base_sid, elapsed_ms, &[], resolve_media)
+            .map_err(|e| e.to_string())?;
+        let Some((_, mut res)) = base_batch.into_iter().next() else {
+            return Ok(());
+        };
+        let all_aliased = are_cpu_preview_refs_aliased(&active_previews);
+        let mut current = res.rgba8;
+        let mut rendered = 0usize;
+        for shared in &active_previews {
+            let live_raster = matching
+                .iter()
+                .find(|m| m.id == shared.stroke.id)
+                .and_then(|m| live_brushes.get(m.idx))
+                .and_then(|lb| lb.get_prepared_tile(tile))
+                .map(|(_, r)| (shared.stroke.id, r));
+            current = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+                lkey,
+                &shared.stroke,
+                live_raster,
+                current.as_deref(),
+                all_aliased,
+            )
+            .map_err(|e| e.to_string())?;
+            rendered = rendered.saturating_add(1);
+        }
+        res.rgba8 = current;
+        res.rendered_objects = rendered;
+        let handoff = if mgr.has_valid_layer_tile(lkey) {
+            active_previews.iter().rev().find_map(|p| matching.iter().find(|m| m.id == p.stroke.id).map(|m| m.id))
+        } else {
+            None
+        };
+        (Some(res), handoff)
+    };
+    if let Some(res) = composed {
         acc.pending_assets = acc.pending_assets.saturating_add(res.pending_assets.len());
         let stale_anim = has_anim && bg_sig != 0 && mgr.get_valid_dynamic_layer_tile(lkey, bg_sig).is_none();
         if stale_anim {
@@ -1574,8 +1787,12 @@ fn collect_cpu_local_brush_tile(
         }
         if let Some(rgba_vec) = res.rgba8 {
             let rgba8 = Arc::new(rgba_vec);
-            if !res.used_stale_base && !stale_anim && res.pending_assets.is_empty() {
-                mgr.record_live_layer_handoff(lkey, lsid, layer_seq, Arc::clone(&rgba8));
+            if !res.used_stale_base
+                && !stale_anim
+                && res.pending_assets.is_empty()
+                && let Some(hsid) = handoff_sid
+            {
+                mgr.record_live_layer_handoff(lkey, hsid, layer_seq, Arc::clone(&rgba8));
             }
             dst.push((tile.logical_rect(), uv, rgba8));
         }
@@ -1673,6 +1890,7 @@ fn collect_cpu_static_tile(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn present_cpu_fallback(
     ctx: &egui::Context,
@@ -1684,7 +1902,52 @@ fn present_cpu_fallback(
     stack: &LayerStackSpec,
     active_layer: u8,
     previews: &[SharedStroke],
-    mut live_tile_brush: Option<&mut LiveTileBrush>,
+    live_tile_brush: Option<&mut LiveTileBrush>,
+    live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
+    overlay: Option<crate::komaphone_world_gpu::LayerOverlayInput<'_>>,
+    resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
+    retain_stale_for_review: bool,
+    stats: &mut crate::komaphone_world_gpu::Stats,
+) -> Result<Option<egui::TextureId>, String> {
+    let mut single: [&mut LiveTileBrush; 1];
+    let brushes: &mut [&mut LiveTileBrush] = match live_tile_brush {
+        Some(lb) => {
+            single = [lb];
+            &mut single[..]
+        }
+        None => &mut [],
+    };
+    present_cpu_fallback_with_ring(
+        ctx,
+        presenter,
+        mgr,
+        view,
+        density,
+        elapsed_ms,
+        stack,
+        active_layer,
+        previews,
+        brushes,
+        live_blend,
+        overlay,
+        resolve_media,
+        retain_stale_for_review,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_cpu_fallback_with_ring(
+    ctx: &egui::Context,
+    presenter: &mut crate::komaphone_world_gpu::CpuTilePresenter,
+    mgr: &mut WorldTileManager,
+    view: &Viewport,
+    density: f32,
+    elapsed_ms: u64,
+    stack: &LayerStackSpec,
+    active_layer: u8,
+    previews: &[SharedStroke],
+    live_brushes: &mut [&mut LiveTileBrush],
     live_blend: Option<crate::komaphone_world_gpu::LiveBlendInput<'_>>,
     overlay: Option<crate::komaphone_world_gpu::LayerOverlayInput<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> photocraft_engine::Result<Option<Arc<RgbaFrame>>>,
@@ -1711,7 +1974,7 @@ fn present_cpu_fallback(
     let settled_candidate = (!retain_stale_for_review
         && completed_static.is_empty()
         && previews.is_empty()
-        && live_tile_brush.is_none()
+        && live_brushes.is_empty()
         && live_blend.is_none()
         && overlay.is_none()
         && dynamic_items.previews.is_empty()
@@ -1741,12 +2004,15 @@ fn present_cpu_fallback(
         return Ok(Some(tex));
     }
 
-    let live_id = live_tile_brush.as_deref().map(LiveTileBrush::stroke_id);
-    let local_brush_layer = live_id.and_then(|lsid| previews.iter().find(|p| p.visible && p.stroke.id == lsid).map(|p| p.stroke.layer));
-    let local_noop_on_empty = live_id.zip(local_brush_layer).is_some_and(|(lsid, lbl)| {
-        previews.iter().find(|p| p.visible && p.stroke.id == lsid).is_some_and(|p| p.stroke.erase || p.stroke.preserve_alpha)
-            || stack.layers.get(usize::from(lbl)).is_some_and(|l| l.lock_alpha)
-    });
+    let mut local_meta: Vec<CpuLocalBrushMeta> = Vec::with_capacity(live_brushes.len());
+    for (idx, lb) in live_brushes.iter().enumerate() {
+        let lsid = lb.stroke_id();
+        if let Some(preview) = previews.iter().find(|p| p.visible && p.stroke.id == lsid) {
+            let lbl = preview.stroke.layer;
+            let noop_on_empty = preview.stroke.erase || preview.stroke.preserve_alpha || stack.layers.get(usize::from(lbl)).is_some_and(|l| l.lock_alpha);
+            local_meta.push(CpuLocalBrushMeta { idx, id: lsid, layer: lbl, noop_on_empty });
+        }
+    }
     let cold_initial_open = !presenter.has_presented_for_canvas(canvas_scope) && !retain_stale_for_review;
     let allow_initial_hold = cold_initial_open && presenter.within_initial_hold_window();
 
@@ -1761,7 +2027,7 @@ fn present_cpu_fallback(
     for (layer_id, _) in stack.visible_layers_bottom_to_top() {
         let scene_has_layer = mgr.scene().is_some_and(|s| s.layer_object_count(layer_id) > 0);
         let has_layer_dynamic = live_blend.is_some_and(|lb| lb.preview.layer == layer_id)
-            || local_brush_layer == Some(layer_id)
+            || local_meta.iter().any(|m| m.layer == layer_id)
             || dynamic_items.previews.iter().any(|(l, _, _)| *l == layer_id)
             || dynamic_items.anim_media.iter().any(|(l, _, _)| *l == layer_id);
         if !scene_has_layer && !has_layer_dynamic && !visible.iter().any(|&t| mgr.get_live_blend_layer_handoff(LayerTileKey::new(t, layer_id)).is_some()) {
@@ -1781,10 +2047,9 @@ fn present_cpu_fallback(
                 uv,
                 &dynamic_items,
                 previews,
-                live_id,
-                local_noop_on_empty && local_brush_layer == Some(layer_id),
+                &local_meta,
                 allow_initial_hold,
-                &mut live_tile_brush,
+                live_brushes,
                 live_blend,
                 resolve_media,
                 dst,
@@ -1796,8 +2061,8 @@ fn present_cpu_fallback(
         }
     }
 
-    if let Some(lsid) = live_id {
-        let peer_only: Vec<SharedStroke> = previews.iter().filter(|p| p.stroke.id != lsid).cloned().collect();
+    if !local_meta.is_empty() {
+        let peer_only: Vec<SharedStroke> = previews.iter().filter(|p| !local_meta.iter().any(|m| m.id == p.stroke.id)).cloned().collect();
         mgr.schedule_dynamic_layer_tiles(acc.active_async, &acc.async_jobs, &peer_only);
     } else {
         mgr.schedule_dynamic_layer_tiles(acc.active_async, &acc.async_jobs, previews);
@@ -2628,5 +2893,353 @@ mod b8_render_tests {
         }
         assert!(fills.contains(&expected_canvas), "WSCF-02: Ok(None) with no retained texture must fill with tokens.canvas, got {fills:?}");
         assert!(!fills.contains(&egui::Color32::WHITE), "WSCF-02: Ok(None) with no retained texture must NOT flash blinding Color32::WHITE, got {fills:?}");
+    }
+
+    #[test]
+    fn skip24_02_live_tile_brush_ring_preserves_dabs_across_back_to_back_lod_shifts_lru_and_clears() {
+        let (canvas, profile, scope) = test_scope();
+        let all = photocraft_paint::presets::builtin();
+        let mut b = photocraft_paint::presets::find(&all, "Hard Round").unwrap().brush.clone();
+        b.size = 24.0;
+        let sb = photocraft_engine::world_brush::to_stroke_brush(&b, 1.0, false).unwrap();
+
+        let make_spec = |hex_n: u128, layer: u8, drawing: bool, pts: Vec<[f64; 2]>| -> LocalBrushDraftSpec {
+            let id = scene::StrokeId::new(&format!("{hex_n:032x}")).unwrap();
+            let stroke = scene::Stroke {
+                id,
+                canvas,
+                owner: profile,
+                revision: 0,
+                layer,
+                anchor: scene::RegionKey::default(),
+                width: 24.0,
+                color: Srgba { rgba: [0.9, 0.15, 0.15, 1.0] },
+                erase: false,
+                points: pts,
+                brush: Some(Box::new(sb.clone())),
+                samples: None,
+                preserve_alpha: false,
+            };
+            LocalBrushDraftSpec { id, layer, drawing, stroke }
+        };
+
+        let mut ring = LiveTileBrushRing::default();
+        let spec_a = make_spec(1, 0, true, vec![[20.0, 20.0], [120.0, 80.0]]);
+        let spec_b = make_spec(2, 1, true, vec![[40.0, 100.0], [140.0, 140.0]]);
+        let tile_94 = TileKey::new(94, 0, 0).unwrap();
+        let tile_95 = TileKey::new(95, 0, 0).unwrap();
+
+        // 1. Start stroke A at LOD 94.
+        ring.sync(1, 94, std::slice::from_ref(&spec_a)).unwrap();
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.rebuild_count(), 1);
+        assert!(ring.get_mut(spec_a.id).unwrap().raster_for_tile(tile_94).unwrap().is_some());
+
+        // 2. Commit A -> start B rapidly: A stays alive in ring with zero rebuilds!
+        let mut spec_a_retained = spec_a.clone();
+        spec_a_retained.drawing = false;
+        ring.sync(1, 94, &[spec_b.clone(), spec_a_retained.clone()]).unwrap();
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.rebuild_count(), 2, "starting B must not rebuild retained stroke A");
+        assert_eq!(ring.ids_lru_to_mru(), vec![spec_a.id, spec_b.id]);
+
+        // 3. Zoom to LOD+1 (95): ensure_lod re-targets in place, preserving committed_dabs with ZERO rebuilds!
+        ring.sync(1, 95, &[spec_b.clone(), spec_a_retained.clone()]).unwrap();
+        assert_eq!(ring.rebuild_count(), 2, "LOD+1 shift must use ensure_lod instead of LiveTileBrush::new");
+        assert_eq!(ring.get(spec_a.id).unwrap().lod(), 95);
+        assert_eq!(ring.get(spec_b.id).unwrap().lod(), 95);
+        // Verify A's committed_dabs are genuinely intact by rasterizing at LOD 95 with zero new points!
+        let a_live = ring.get_mut(spec_a.id).unwrap();
+        a_live.sync_points(&[], None).unwrap();
+        assert!(a_live.raster_for_tile(tile_95).unwrap().is_some(), "A's committed_dabs must survive LOD+1 shift");
+
+        // 4. Pan/zoom back to LOD 94: still zero rebuilds and A still rasterizes cleanly!
+        ring.sync(1, 94, &[spec_b.clone(), spec_a_retained.clone()]).unwrap();
+        assert_eq!(ring.rebuild_count(), 2, "zooming back to LOD 94 must preserve committed_dabs with zero rebuilds");
+        assert_eq!(ring.get(spec_a.id).unwrap().lod(), 94);
+        assert!(ring.get_mut(spec_a.id).unwrap().raster_for_tile(tile_94).unwrap().is_some());
+
+        // 5. Settled eviction: when A leaves local_brush_drafts, it is evicted cleanly.
+        ring.sync(1, 94, std::slice::from_ref(&spec_b)).unwrap();
+        assert_eq!(ring.len(), 1);
+        assert!(ring.get(spec_a.id).is_none());
+        assert!(ring.get(spec_b.id).is_some());
+
+        // 6. Cap = 8 LRU eviction: insert S1..=S8, touch S1 to promote to MRU, insert S9 -> S2 (LRU) evicted!
+        ring.clear();
+        let specs: Vec<LocalBrushDraftSpec> = (10u128..=18u128).map(|n| make_spec(n, (n % 4) as u8, false, vec![[10.0, 10.0], [50.0, 50.0]])).collect();
+        for spec in &specs[..LIVE_TILE_BRUSH_RING_CAP] {
+            ring.upsert(1, 94, spec).unwrap();
+        }
+        assert_eq!(ring.len(), LIVE_TILE_BRUSH_RING_CAP);
+        let rebuilds_before_touch = ring.rebuild_count();
+        ring.upsert(1, 94, &specs[0]).unwrap();
+        assert_eq!(ring.rebuild_count(), rebuilds_before_touch, "touching existing slot must not rebuild");
+        assert_eq!(ring.ids_lru_to_mru().first().copied(), Some(specs[1].id), "S2 must now be LRU");
+        assert_eq!(ring.ids_lru_to_mru().last().copied(), Some(specs[0].id), "S1 must now be MRU");
+        ring.upsert(1, 94, &specs[LIVE_TILE_BRUSH_RING_CAP]).unwrap();
+        assert_eq!(ring.len(), LIVE_TILE_BRUSH_RING_CAP);
+        assert!(ring.get(specs[1].id).is_none(), "LRU slot S2 must be evicted on 9th insert");
+        assert!(ring.get(specs[0].id).is_some(), "recently touched slot S1 must survive 9th insert");
+        assert!(ring.get(specs[LIVE_TILE_BRUSH_RING_CAP].id).is_some(), "new slot S9 must be present");
+
+        // 7. scope_gen bump clears all old entries cleanly (HIC-07).
+        ring.sync(2, 94, &[]).unwrap();
+        assert!(ring.is_empty());
+        assert_eq!(ring.scope_gen(), 2);
+        ring.upsert(2, 94, &spec_a).unwrap();
+        assert_eq!(ring.len(), 1);
+        ring.upsert(3, 94, &spec_b).unwrap();
+        assert_eq!(ring.scope_gen(), 3);
+        assert_eq!(ring.len(), 1);
+        assert!(ring.get(spec_a.id).is_none(), "scope_gen bump must discard prior scope's ring slots");
+
+        // 8. Undo barrier (`install_with_dirty` with SetStrokeVisible) and `reset_scope_presentation` clear the ring!
+        let mut world = WorldState::new(canvas, profile, "RingUndo".into()).unwrap();
+        world
+            .apply(&scene::shared::AcceptedOp {
+                revision: 1,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&"1".repeat(32)).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: scope.account.device,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: scene::shared::Edit::AddStroke { stroke: spec_a.stroke.clone() },
+                },
+            })
+            .unwrap();
+        let mut p = Presentation::default();
+        let k1 = Key { scope: scope.clone(), revision: Revision::Live { canonical: 1, display: 1, pending: 0 } };
+        p.install(WorldRenderer::new(&world).unwrap(), k1);
+        p.live_tile_ring.upsert(1, 94, &spec_b).unwrap();
+        assert_eq!(p.live_tile_ring.len(), 1);
+
+        let mut undone = world.clone();
+        undone
+            .apply(&scene::shared::AcceptedOp {
+                revision: 2,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&"2".repeat(32)).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: scope.account.device,
+                    sequence: 2,
+                    authority_epoch: 1,
+                    action: scene::shared::Edit::SetStrokeVisible { stroke: spec_a.id, visible: false },
+                },
+            })
+            .unwrap();
+        let k2 = Key { scope, revision: Revision::Live { canonical: 2, display: 2, pending: 0 } };
+        p.install_with_dirty(WorldRenderer::new(&undone).unwrap(), k2, SceneDirtyDelta::full_layers(1));
+        assert!(p.live_tile_ring.is_empty(), "live undo barrier must clear LiveTileBrushRing");
+
+        p.live_tile_ring.upsert(1, 94, &spec_b).unwrap();
+        let mut blender_active = true;
+        reset_scope_presentation(&mut blender_active, &mut p);
+        assert!(p.live_tile_ring.is_empty(), "reset_scope_presentation must clear LiveTileBrushRing");
+    }
+
+    #[test]
+    fn skip24_02_cpu_fallback_ring_renders_separate_and_overlapping_brushes_without_async_drop() {
+        let (canvas, profile, scope) = test_scope();
+        let all = photocraft_paint::presets::builtin();
+        let mut b = photocraft_paint::presets::find(&all, "Hard Round").unwrap().brush.clone();
+        b.size = 24.0;
+        let sb = photocraft_engine::world_brush::to_stroke_brush(&b, 1.0, false).unwrap();
+
+        let world = WorldState::new(canvas, profile, "RingCPU".into()).unwrap();
+        let renderer = WorldRenderer::new(&world).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk = ScopeKey::new(1, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr.set_scope(sk, Arc::clone(renderer.index()));
+
+        let ctx = egui::Context::default();
+        let pt = coordinates::point(&scene::RegionKey::default(), [0.0, 80.0]).unwrap();
+        let view = Viewport { camera: coordinates::target(canvas, pt, 0, 1.0).unwrap(), width: 512, height: 256 };
+        let stack = LayerStackSpec::from_world(&world, 0, None, None);
+        let target_lod = select_target_lod(&view, 1.0, mgr.budget().max_visible_tiles, None).unwrap();
+        let tile_right = TileKey::new(target_lod, 0, 0).unwrap();
+        let tile_left = TileKey::new(target_lod, -1, 0).unwrap();
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+        let mut presenter = crate::komaphone_world_gpu::CpuTilePresenter::default();
+        presenter.sync_scope(mgr.scope_gen(), mgr.canvas_scope_id());
+        presenter.finish_initial_hold();
+        let mut stats = crate::komaphone_world_gpu::Stats::default();
+
+        // Stroke A (retained, layer 0, right tile) + Stroke B (active, layer 1, left tile) + Stroke C (overlapping A on layer 0, right tile).
+        let make_stroke = |hex_ch: &str, layer: u8, color: [f32; 4], pts: Vec<[f64; 2]>| scene::Stroke {
+            id: scene::StrokeId::new(&hex_ch.repeat(32)).unwrap(),
+            canvas,
+            owner: profile,
+            revision: 0,
+            layer,
+            anchor: scene::RegionKey::default(),
+            width: 24.0,
+            color: Srgba { rgba: color },
+            erase: false,
+            points: pts,
+            brush: Some(Box::new(sb.clone())),
+            samples: None,
+            preserve_alpha: false,
+        };
+        let sa = make_stroke("a", 0, [0.9, 0.1, 0.1, 1.0], vec![[40.0, 80.0], [160.0, 80.0]]);
+        let sb_stroke = make_stroke("b", 1, [0.1, 0.2, 0.9, 1.0], vec![[-160.0, 80.0], [-40.0, 80.0]]);
+        let sc = make_stroke("c", 0, [0.1, 0.85, 0.2, 1.0], vec![[80.0, 40.0], [80.0, 120.0]]);
+        let previews = vec![
+            SharedStroke { stroke: sa.clone(), device: scope.account.device, provenance: None, visible: true, created_revision: 1, changed_revision: 1 },
+            SharedStroke { stroke: sb_stroke.clone(), device: scope.account.device, provenance: None, visible: true, created_revision: 2, changed_revision: 2 },
+            SharedStroke { stroke: sc.clone(), device: scope.account.device, provenance: None, visible: true, created_revision: 3, changed_revision: 3 },
+        ];
+        let mut ltb_a = LiveTileBrush::new(&sa, target_lod).unwrap();
+        let mut ltb_b = LiveTileBrush::new(&sb_stroke, target_lod).unwrap();
+        let mut ltb_c = LiveTileBrush::new(&sc, target_lod).unwrap();
+        let mut ring_refs: Vec<&mut LiveTileBrush> = vec![&mut ltb_c, &mut ltb_b, &mut ltb_a];
+        let tex = present_cpu_fallback_with_ring(
+            &ctx,
+            &mut presenter,
+            &mut mgr,
+            &view,
+            1.0,
+            0,
+            &stack,
+            0,
+            &previews,
+            &mut ring_refs,
+            None,
+            None,
+            &mut resolve,
+            false,
+            &mut stats,
+        )
+        .unwrap();
+        assert!(tex.is_some());
+        assert_eq!(stats.anim_pending_tiles, 0, "all ring brushes (separate & overlapping) must bypass async dynamic queue");
+        assert!(ltb_a.get_prepared_tile(tile_right).is_some(), "retained ring brush A must prepare its tile");
+        assert!(ltb_b.get_prepared_tile(tile_left).is_some(), "separate-layer ring brush B must prepare its tile");
+        assert!(ltb_c.get_prepared_tile(tile_right).is_some(), "overlapping ring brush C must prepare its tile");
+    }
+
+    #[test]
+    fn cow_event_log_forked_is_live_undo_or_hide_and_preparation_cross_chunk_boundaries() {
+        let (canvas, profile, scope) = test_scope();
+        let dev = scope.account.device;
+        let mut world = WorldState::new(canvas, profile, "ForkedLogUI".into()).unwrap();
+        let mut anchors: Vec<WorldState> = Vec::new();
+        let mut stroke_ids: Vec<scene::StrokeId> = Vec::new();
+
+        // Build >270 events and clone mid-stream at revs 250, 255, and 260 to force multiple fork-sealed CowEventLog chunks.
+        for rev in 1u64..=265 {
+            let sid = scene::StrokeId::new(&format!("{rev:032x}")).unwrap();
+            stroke_ids.push(sid);
+            world
+                .apply(&scene::shared::AcceptedOp {
+                    revision: rev,
+                    op: scene::shared::WorldOp {
+                        id: scene::shared::OpId::new(&format!("{rev:032x}")).unwrap(),
+                        canvas,
+                        author: profile,
+                        device: dev,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke {
+                            stroke: scene::Stroke {
+                                id: sid,
+                                canvas,
+                                owner: profile,
+                                revision: 0,
+                                layer: 0,
+                                anchor: scene::RegionKey::default(),
+                                width: 4.0,
+                                color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                                erase: false,
+                                points: vec![[rev as f64, 0.0], [rev as f64 + 2.0, 0.0]],
+                                brush: None,
+                                samples: None,
+                                preserve_alpha: false,
+                            },
+                        },
+                    },
+                })
+                .unwrap();
+            if matches!(rev, 250 | 254 | 255 | 260) {
+                anchors.push(world.clone());
+            }
+        }
+        // `old_254` is at rev 254; `world` is at rev 265 across fork-sealed chunk boundaries at 254, 255, 256, 260.
+        let old_254 = anchors[1].clone();
+        assert!(!is_live_undo_or_hide(&old_254, &world), "pure stroke additions across forked chunks must not trigger undo barrier");
+
+        // Append a SetStrokeVisible hide at rev 266 (after fork boundary 260) and verify detection across chunks!
+        let mut with_hide = world.clone();
+        with_hide
+            .apply(&scene::shared::AcceptedOp {
+                revision: 266,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&format!("{:032x}", 9999u128)).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: dev,
+                    sequence: 266,
+                    authority_epoch: 1,
+                    action: Edit::SetStrokeVisible { stroke: stroke_ids[10], visible: false },
+                },
+            })
+            .unwrap();
+        assert!(is_live_undo_or_hide(&old_254, &with_hide), "SetStrokeVisible across multiple fork-sealed CowEventLog chunks must be detected");
+
+        // Verify `preparation::same_history_prefix` crosses fork-sealed chunk boundaries cleanly.
+        assert!(preparation::same_history_prefix(&old_254, &with_hide, 254, 16), "same_history_prefix must succeed across fork-sealed chunk boundaries");
+
+        // Verify `preparation::compute_diverged_dirty_delta` handles mismatched fork chunk boundaries
+        // (`old_div` forked at 254 + stroke at 262 vs `new_div` forked at 260 + different stroke at 262)
+        // and returns targeted layer-0 dirty rects instead of falling back to full_all_layers!
+        let mut old_div = anchors[2].clone(); // rev 255
+        let mut new_div = anchors[2].clone(); // rev 255
+        // Diverge at rev 257 after cloning at different offsets (255 vs 256) so chunk boundaries don't align!
+        for rev in 256u64..=258 {
+            let mk_op = |id_base: u128, x: f64| scene::shared::AcceptedOp {
+                revision: rev,
+                op: scene::shared::WorldOp {
+                    id: scene::shared::OpId::new(&format!("{:032x}", id_base + u128::from(rev))).unwrap(),
+                    canvas,
+                    author: profile,
+                    device: dev,
+                    sequence: rev,
+                    authority_epoch: 1,
+                    action: Edit::AddStroke {
+                        stroke: scene::Stroke {
+                            id: scene::StrokeId::new(&format!("{:032x}", id_base + u128::from(rev))).unwrap(),
+                            canvas,
+                            owner: profile,
+                            revision: 0,
+                            layer: 0,
+                            anchor: scene::RegionKey::default(),
+                            width: 4.0,
+                            color: Srgba { rgba: [1.0, 0.0, 0.0, 1.0] },
+                            erase: false,
+                            points: vec![[x, 0.0], [x + 4.0, 0.0]],
+                            brush: None,
+                            samples: None,
+                            preserve_alpha: false,
+                        },
+                    },
+                },
+            };
+            if rev == 256 {
+                let shared_ev = mk_op(50_000, 100.0);
+                old_div.apply(&shared_ev).unwrap();
+                let _hold_old = old_div.clone(); // seal old_div at 256
+                new_div.apply(&shared_ev).unwrap();
+            } else {
+                old_div.apply(&mk_op(60_000, 200.0)).unwrap();
+                new_div.apply(&mk_op(70_000, 400.0)).unwrap();
+            }
+        }
+        let delta = preparation::compute_diverged_dirty_delta(&old_div, &new_div);
+        assert_eq!(delta.full_layers, 0, "mismatched fork-sealed chunks must return targeted dirty rects, not full_all_layers");
+        assert!(delta.affects_layer(0) && !delta.affects_layer(1));
     }
 }

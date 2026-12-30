@@ -1203,9 +1203,9 @@ pub(super) fn is_undo_or_visibility_edit(
     let delta = world.revision.saturating_sub(prev_world_rev);
     if delta > 0
         && delta <= 64
-        && let Ok(events) = world.events_after(prev_world_rev, delta as usize)
+        && let Ok(mut events) = world.iter_events_after(prev_world_rev, delta as usize)
     {
-        return events.iter().any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. }));
+        return events.any(|ev| matches!(ev.op.action, Edit::SetStrokeVisible { .. } | Edit::SetMediaVisible { .. } | Edit::SetPatchVisible { .. }));
     }
     false
 }
