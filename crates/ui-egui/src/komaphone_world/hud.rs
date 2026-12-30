@@ -249,26 +249,24 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
     }
 
     let default_menu_label = if is_local { "Local Canvases" } else { "Shared Canvases" };
+    let (active_folder_name, disambiguate_folder) = if active_name.is_some() { resolve_active_canvas_folder(app) } else { (None, None) };
     let menu_label = active_name.unwrap_or(default_menu_label);
-    let menu_resp = paint_dropdown_pill(
-        ui,
-        DropdownSpec {
-            label: menu_label,
-            icon: None,
-            max_width: name_max_w,
-            active: app.ui.world.canvas_gallery_open,
-            enabled: visual_enabled,
-            text_color: tokens.text,
-        },
-        tokens,
-    );
-    let active_folder_name = app
-        .session
-        .worlds
-        .active_account()
-        .zip(app.session.worlds.active.as_ref())
-        .and_then(|(acct, active)| app.ui.world.folders.folder_for_canvas(acct.profile, active.info.canvas))
-        .map(|f| f.name.clone());
+    let menu_spec = DropdownSpec {
+        label: menu_label,
+        icon: None,
+        max_width: name_max_w,
+        active: app.ui.world.canvas_gallery_open,
+        enabled: visual_enabled,
+        text_color: tokens.text,
+    };
+    let (menu_resp, a11y_label) = match (active_name, disambiguate_folder.as_deref()) {
+        (Some(name), Some(folder_prefix)) => {
+            let clean_name = name.trim();
+            let resp = paint_prefixed_dropdown_pill(ui, folder_prefix, clean_name, menu_spec, tokens);
+            (resp, format!("{folder_prefix} / {clean_name}"))
+        }
+        _ => (paint_dropdown_pill(ui, menu_spec, tokens), menu_label.to_owned()),
+    };
     let menu_tip = if let Some(name) = active_name {
         if let Some(fname) = active_folder_name {
             format!("{name} (in {fname}) - open Canvas Gallery to switch, create, or manage canvases")
@@ -280,7 +278,7 @@ fn top_bar_left(app: &mut PhotocraftApp, ui: &mut Ui, info: TopBarLeft<'_>, toke
     } else {
         "Open Canvas Gallery or sign in to choose a Shared Canvas".to_owned()
     };
-    menu_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_enabled, menu_label));
+    menu_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visual_enabled, &a11y_label));
     let menu_resp = attach_tooltip(menu_resp, &menu_tip, visual_enabled);
     remember(ui, "world.canvasMenu", &menu_resp);
     if active_name.is_some() {
@@ -2978,6 +2976,149 @@ fn paint_pill_button(ui: &mut Ui, label: &str, selected: bool, enabled: bool, to
     resp
 }
 
+/// Case-insensitive, trimmed canvas-name comparison for active-catalog duplicate detection.
+fn canvas_names_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
+}
+
+/// True when another canvas in the active catalog shares `active_name` (trimmed, case-insensitive).
+fn has_duplicate_canvas_name(items: &[photocraft_engine::scene::world_protocol::CanvasSummary], active_canvas: CanvasId, active_name: &str) -> bool {
+    if active_name.trim().is_empty() {
+        return false;
+    }
+    items.iter().any(|item| item.canvas != active_canvas && canvas_names_match(&item.name, active_name))
+}
+
+/// Returns `(active_folder_name, disambiguate_prefix)` for the active canvas in the active mode.
+///
+/// `disambiguate_prefix` is populated ONLY when the active canvas belongs to a folder under
+/// `active_account()` AND another canvas in the active catalog shares its name.
+fn resolve_active_canvas_folder(app: &PhotocraftApp) -> (Option<String>, Option<String>) {
+    if !app.session.worlds.ready() {
+        return (None, None);
+    }
+    let Some((acct, active)) = app.session.worlds.active_account().zip(app.session.worlds.active.as_ref()) else {
+        return (None, None);
+    };
+    let Some(folder) = app.ui.world.folders.folder_for_canvas(acct.profile, active.info.canvas) else {
+        return (None, None);
+    };
+    let folder_name = folder.name.trim();
+    if folder_name.is_empty() {
+        return (None, None);
+    }
+    let folder_owned = folder_name.to_owned();
+    let prefix = has_duplicate_canvas_name(&app.session.worlds.items, active.info.canvas, &active.info.name).then(|| folder_owned.clone());
+    (Some(folder_owned), prefix)
+}
+
+/// Splits `text_max` between `(folder_budget, name_budget, truncated)` around a separator of width
+/// `sep_w` so both folder prefix and canvas title remain legible inside compact header budgets.
+fn split_disambiguated_widths(text_max: f32, sep_w: f32, folder_nat: f32, name_nat: f32) -> (f32, f32, bool) {
+    let text_max = if text_max.is_finite() { text_max.max(16.0) } else { 16.0 };
+    let sep_w = if sep_w.is_finite() { sep_w.max(0.0) } else { 0.0 };
+    let folder_nat = if folder_nat.is_finite() { folder_nat.max(0.0) } else { 0.0 };
+    let name_nat = if name_nat.is_finite() { name_nat.max(0.0) } else { 0.0 };
+    if folder_nat + sep_w + name_nat <= text_max {
+        return (folder_nat, name_nat, false);
+    }
+    let avail = (text_max - sep_w).max(8.0);
+    let min_part = (avail * 0.35).min(36.0);
+    if name_nat <= avail - min_part {
+        (avail - name_nat, name_nat, true)
+    } else if folder_nat <= (avail * 0.42).max(min_part) {
+        (folder_nat, (avail - folder_nat).max(min_part), true)
+    } else {
+        let folder_w = (avail * 0.40).floor().max(min_part);
+        (folder_w, (avail - folder_w).max(1.0), true)
+    }
+}
+
+fn paint_prefixed_dropdown_pill(ui: &mut Ui, prefix: &str, label: &str, spec: DropdownSpec<'_>, tokens: &Tokens) -> Response {
+    const SEP: &str = " / ";
+    let pad_x = 7.0_f32;
+    let chevron_w = 11.0_f32;
+    let text_max = (spec.max_width - pad_x * 2.0 - chevron_w).max(16.0);
+    let enabled = spec.enabled && ui.is_enabled();
+    let ink = if enabled { spec.text_color } else { tokens.text_faint };
+    let font = FontId::proportional(11.5);
+
+    let folder_nat_galley = ui.painter().layout_no_wrap(prefix.to_owned(), font.clone(), ink);
+    let sep_galley = ui.painter().layout_no_wrap(SEP.to_owned(), font.clone(), ink);
+    let name_nat_galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), ink);
+
+    let (folder_budget, _name_budget, truncated) =
+        split_disambiguated_widths(text_max, sep_galley.size().x, folder_nat_galley.size().x, name_nat_galley.size().x);
+
+    let (folder_galley, name_galley) = if truncated {
+        let fg = if folder_nat_galley.size().x > folder_budget + 0.5 {
+            crate::tab_strip::elided(ui, prefix, font.clone(), ink, folder_budget)
+        } else {
+            folder_nat_galley
+        };
+        let rem_for_name = (text_max - fg.size().x - sep_galley.size().x).max(8.0);
+        let ng =
+            if name_nat_galley.size().x > rem_for_name + 0.5 { crate::tab_strip::elided(ui, label, font.clone(), ink, rem_for_name) } else { name_nat_galley };
+        (fg, ng)
+    } else {
+        (folder_nat_galley, name_nat_galley)
+    };
+
+    let content_w = (folder_galley.size().x + sep_galley.size().x + name_galley.size().x).min(text_max);
+    let width = (pad_x * 2.0 + content_w + chevron_w).min(spec.max_width);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let fill = if !enabled {
+            tokens.field
+        } else if resp.is_pointer_button_down_on() {
+            tokens.pressed
+        } else if resp.hovered() || spec.active {
+            tokens.hover
+        } else {
+            tokens.field
+        };
+        let border = if spec.active || resp.has_focus() { tokens.accent_border } else { tokens.field_border };
+        ui.painter().rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+
+        let prefix_ink = if enabled { tokens.accessible_meta_on(fill) } else { tokens.text_faint };
+        let text_clip =
+            Rect::from_min_max(pos2(rect.left() + pad_x, rect.top()), pos2((rect.right() - pad_x - chevron_w + 1.0).max(rect.left() + pad_x), rect.bottom()))
+                .intersect(ui.clip_rect());
+        let text_painter = ui.painter().with_clip_rect(text_clip);
+
+        if !truncated {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(prefix, 0.0, egui::TextFormat::simple(font.clone(), prefix_ink));
+            job.append(SEP, 0.0, egui::TextFormat::simple(font.clone(), prefix_ink));
+            job.append(label, 0.0, egui::TextFormat::simple(font, ink));
+            let combined = text_painter.layout_job(job);
+            text_painter.galley(pos2(rect.left() + pad_x, rect.center().y - combined.size().y * 0.5), combined, ink);
+        } else {
+            let mut x = rect.left() + pad_x;
+            let fy = rect.center().y - folder_galley.size().y * 0.5;
+            let fw = folder_galley.size().x;
+            text_painter.galley_with_override_text_color(pos2(x, fy), folder_galley, prefix_ink);
+            x += fw;
+            let sy = rect.center().y - sep_galley.size().y * 0.5;
+            let sw = sep_galley.size().x;
+            text_painter.galley_with_override_text_color(pos2(x, sy), sep_galley, prefix_ink);
+            x += sw;
+            let ny = rect.center().y - name_galley.size().y * 0.5;
+            text_painter.galley_with_override_text_color(pos2(x, ny), name_galley, ink);
+        }
+
+        let chevron_rect = Rect::from_min_size(pos2(rect.right() - pad_x - 7.0, rect.top()), vec2(7.0, rect.height()));
+        let visuals = if enabled { ui.style().interact(&resp) } else { &ui.style().visuals.widgets.noninteractive };
+        widgets::chevron_icon(ui, chevron_rect, visuals, false);
+    }
+    resp
+}
+
 fn paint_dropdown_pill(ui: &mut Ui, spec: DropdownSpec<'_>, tokens: &Tokens) -> Response {
     let pad_x = 7.0_f32;
     let icon_extra = if spec.icon.is_some() { 16.0 } else { 0.0 };
@@ -3161,8 +3302,89 @@ fn rgba_to_color32(c: [f32; 4]) -> Color32 {
 
 #[cfg(test)]
 mod tests {
-    use super::PEER_AVATAR_PALETTE;
-    use egui::Color32;
+    use super::{PEER_AVATAR_PALETTE, canvas_names_match, has_duplicate_canvas_name, resolve_active_canvas_folder, split_disambiguated_widths, top_bar};
+    use crate::komaphone_workspace;
+    use crate::theme::ThemeKind;
+    use crate::{PhotocraftApp, Services};
+    use egui::{Color32, Pos2, Rect, Vec2, vec2};
+    use photocraft_engine::Session;
+    use photocraft_engine::scene::{
+        CanvasId, OwnerId, coordinates,
+        shared::{DeviceId as WorldDeviceId, WorldState},
+        world_protocol::CanvasSummary,
+    };
+    use photocraft_engine::worlds::{Account, Canvas, Viewer, WorldMode};
+    use std::sync::Arc;
+
+    fn owner(n: u128) -> OwnerId {
+        OwnerId::new(&format!("{n:032x}")).unwrap()
+    }
+
+    fn device(n: u128) -> WorldDeviceId {
+        WorldDeviceId::new(&format!("{n:032x}")).unwrap()
+    }
+
+    fn canvas_id(n: u128) -> CanvasId {
+        CanvasId::new(&format!("{n:032x}")).unwrap()
+    }
+
+    fn summary(canvas: CanvasId, owner_id: OwnerId, name: &str) -> CanvasSummary {
+        CanvasSummary {
+            canvas,
+            owner: owner_id,
+            name: name.into(),
+            initial_name: name.into(),
+            revision: 7,
+            epoch: 1,
+            updated_ms: 1_795_200_000_000,
+            import_origin: None,
+        }
+    }
+
+    fn make_active_canvas(info: CanvasSummary) -> Canvas {
+        let world = Arc::new(WorldState::new(info.canvas, info.owner, info.name.clone()).unwrap());
+        Canvas {
+            viewer: Viewer { camera: coordinates::home(info.canvas), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
+            info,
+            canonical: Arc::clone(&world),
+            display: world,
+            pending: 0,
+            notice: None,
+        }
+    }
+
+    fn paint_top_bar(app: &mut PhotocraftApp, ctx: &egui::Context, size: Vec2) -> Vec<(String, Rect)> {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() }, |ui| {
+            top_bar(app, ui);
+        });
+        let mut texts = Vec::new();
+        fn visit(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = t.visual_bounding_rect().intersect(clip);
+                    if r.is_positive() {
+                        out.push((t.galley.text().to_owned(), r));
+                    }
+                }
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        visit(s, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            visit(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        out.textures_delta.clear();
+        texts
+    }
+
+    fn pill_texts(texts: &[(String, Rect)], pill: Rect) -> Vec<String> {
+        let expanded = pill.expand(1.0);
+        texts.iter().filter(|(_, r)| expanded.intersects(*r)).map(|(t, _)| t.clone()).collect()
+    }
 
     #[test]
     fn peer_avatar_palette_meets_wcag_aa_against_white() {
@@ -3170,6 +3392,175 @@ mod tests {
         for (idx, color) in PEER_AVATAR_PALETTE.into_iter().enumerate() {
             let ratio = crate::theme::contrast_ratio(color, Color32::WHITE);
             assert!(ratio >= 4.5, "PEER_AVATAR_PALETTE[{idx}] {color:?} contrast {ratio:.2} < 4.5 against white");
+        }
+    }
+
+    #[test]
+    fn canvas_name_duplicate_detection_is_trimmed_and_case_insensitive() {
+        let o = owner(1);
+        let c1 = canvas_id(1);
+        let c2 = canvas_id(2);
+        let c3 = canvas_id(3);
+
+        assert!(canvas_names_match("12/28/26", "12/28/26"));
+        assert!(canvas_names_match("  12/28/26 ", "12/28/26"));
+        assert!(canvas_names_match("Sketchbook", "sketchbook"));
+        assert!(canvas_names_match("Été", "été"));
+        assert!(!canvas_names_match("   ", "   "));
+        assert!(!canvas_names_match("", "12/28/26"));
+        assert!(!canvas_names_match("Alpha", "Beta"));
+
+        let items = vec![summary(c1, o, "12/28/26"), summary(c2, o, "  12/28/26  "), summary(c3, o, "Unique Mural")];
+        assert!(has_duplicate_canvas_name(&items, c1, "12/28/26"));
+        assert!(has_duplicate_canvas_name(&items, c2, "12/28/26"));
+        assert!(!has_duplicate_canvas_name(&items, c3, "Unique Mural"), "unrelated duplicate pair must not trigger for unique active canvas");
+        assert!(!has_duplicate_canvas_name(&[summary(c1, o, "12/28/26")], c1, "12/28/26"), "canvas must never duplicate itself");
+        assert!(!has_duplicate_canvas_name(&items, c1, "   "));
+    }
+
+    #[test]
+    fn split_disambiguated_widths_respects_budget_and_handles_edge_cases() {
+        let (fw, nw, truncated) = split_disambiguated_widths(139.0, 10.0, 40.0, 50.0);
+        assert!(!truncated);
+        assert_eq!((fw, nw), (40.0, 50.0));
+
+        // Long folder + short name keeps full canvas name intact.
+        let (fw, nw, truncated) = split_disambiguated_widths(139.0, 10.0, 180.0, 48.0);
+        assert!(truncated);
+        assert!((nw - 48.0).abs() < 0.01);
+        assert!(fw + 10.0 + nw <= 139.0 + 0.01);
+
+        // Short folder + long name keeps full folder intact.
+        let (fw, nw, truncated) = split_disambiguated_widths(139.0, 10.0, 38.0, 180.0);
+        assert!(truncated);
+        assert!((fw - 38.0).abs() < 0.01);
+        assert!(fw + 10.0 + nw <= 139.0 + 0.01);
+
+        // Both long stay strictly within budget.
+        let (fw, nw, truncated) = split_disambiguated_widths(139.0, 10.0, 200.0, 200.0);
+        assert!(truncated);
+        assert!(fw + 10.0 + nw <= 139.0 + 0.01);
+
+        // Adversarial NaN / negative inputs remain finite and non-panicking.
+        let (fw, nw, _) = split_disambiguated_widths(f32::NAN, f32::INFINITY, -10.0, f32::NAN);
+        assert!(fw.is_finite() && nw.is_finite());
+    }
+
+    #[test]
+    fn active_header_pill_disambiguates_duplicates_only_and_isolates_shared_and_local_modes() {
+        let size = vec2(1280.0, 720.0);
+        let shared_owner = owner(0x1001);
+        let shared_dev = device(0x2001);
+        let local_owner = owner(0x9001);
+        let local_dev = device(0x9002);
+
+        let c_comics = canvas_id(0xA1);
+        let c_dnd = canvas_id(0xA2);
+        let c_unfiled = canvas_id(0xA3);
+        let c_unique = canvas_id(0xA4);
+        let c_long = canvas_id(0xA5);
+
+        for theme in [ThemeKind::ProMedium, ThemeKind::ProLight] {
+            let mut app = PhotocraftApp::new(Session::new(), Services::default());
+            app.ui.komaphone.enabled = true;
+            app.custom_titlebar = true;
+            app.ui.theme = theme;
+            app.session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: shared_owner, device: shared_dev });
+            app.session.worlds.local_account = Some(Account { endpoint: "local".into(), profile: local_owner, device: local_dev });
+
+            let f_comics = app.ui.world.folders.create_folder(shared_owner, "Comics").unwrap();
+            let f_dnd = app.ui.world.folders.create_folder(shared_owner, "D&D Maps").unwrap();
+            let f_long = app.ui.world.folders.create_folder(shared_owner, "Very Long Collaborative Studies").unwrap();
+            let f_local_secret = app.ui.world.folders.create_folder(local_owner, "Local Private").unwrap();
+
+            let shared_items = vec![
+                summary(c_comics, shared_owner, "12/28/26"),
+                summary(c_dnd, shared_owner, "  12/28/26 "),
+                summary(c_unfiled, shared_owner, "12/28/26"),
+                summary(c_unique, shared_owner, "Unique Sunset"),
+                summary(c_long, shared_owner, "12/28/26"),
+            ];
+            let live_ids: Vec<CanvasId> = shared_items.iter().map(|i| i.canvas).collect();
+            app.ui.world.folders.assign_canvas(shared_owner, c_comics, Some(&f_comics.id), &live_ids).unwrap();
+            app.ui.world.folders.assign_canvas(shared_owner, c_dnd, Some(&f_dnd.id), &live_ids).unwrap();
+            app.ui.world.folders.assign_canvas(shared_owner, c_unique, Some(&f_comics.id), &live_ids).unwrap();
+            app.ui.world.folders.assign_canvas(shared_owner, c_long, Some(&f_long.id), &live_ids).unwrap();
+            // Assign c_unfiled ONLY in Local folder store to prove Shared mode never reads Local folders.
+            app.ui.world.folders.assign_canvas(local_owner, c_unfiled, Some(&f_local_secret.id), &live_ids).unwrap();
+
+            app.session.worlds.mode = WorldMode::Shared;
+            app.session.worlds.items = shared_items.clone();
+
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, theme);
+
+            // 1. Unique filed canvas -> plain name (no folder prefix).
+            app.session.worlds.active = Some(make_active_canvas(shared_items[3].clone()));
+            assert_eq!(resolve_active_canvas_folder(&app), (Some("Comics".into()), None));
+            let _ = paint_top_bar(&mut app, &ctx, size);
+            let texts = paint_top_bar(&mut app, &ctx, size);
+            let pill = komaphone_workspace::control_rect(&ctx, "world.canvasMenu").expect("pill");
+            let inside = pill_texts(&texts, pill);
+            assert!(inside.iter().any(|t| t == "Unique Sunset"), "{theme:?}: expected plain title, got {inside:?}");
+            assert!(!inside.iter().any(|t| t.contains("Comics")), "{theme:?}: unique canvas must not show folder prefix: {inside:?}");
+
+            // 2. Duplicate filed canvas -> compact "folder / name".
+            app.session.worlds.active = Some(make_active_canvas(shared_items[0].clone()));
+            assert_eq!(resolve_active_canvas_folder(&app), (Some("Comics".into()), Some("Comics".into())));
+            let _ = paint_top_bar(&mut app, &ctx, size);
+            let texts = paint_top_bar(&mut app, &ctx, size);
+            let pill = komaphone_workspace::control_rect(&ctx, "world.canvasMenu").expect("pill");
+            let inside = pill_texts(&texts, pill);
+            assert!(inside.iter().any(|t| t == "Comics / 12/28/26"), "{theme:?}: expected disambiguated prefix, got {inside:?}");
+
+            // 3. Unfiled duplicate canvas -> plain name (and never leaks Local folder for same CanvasId).
+            app.session.worlds.active = Some(make_active_canvas(shared_items[2].clone()));
+            assert_eq!(resolve_active_canvas_folder(&app), (None, None));
+            let _ = paint_top_bar(&mut app, &ctx, size);
+            let texts = paint_top_bar(&mut app, &ctx, size);
+            let pill = komaphone_workspace::control_rect(&ctx, "world.canvasMenu").expect("pill");
+            let inside = pill_texts(&texts, pill);
+            assert!(inside.iter().any(|t| t == "12/28/26"), "{theme:?}: expected plain unfiled title, got {inside:?}");
+            assert!(!inside.iter().any(|t| t.contains(" / ") || t.contains("Local Private")), "{theme:?}: unexpected prefix: {inside:?}");
+
+            // 4. Long folder + duplicate name -> truncates inside compact 164px budget with zero overlap.
+            app.session.worlds.active = Some(make_active_canvas(shared_items[4].clone()));
+            assert_eq!(resolve_active_canvas_folder(&app), (Some("Very Long Collaborative Studies".into()), Some("Very Long Collaborative Studies".into())));
+            let _ = paint_top_bar(&mut app, &ctx, size);
+            let _ = paint_top_bar(&mut app, &ctx, size);
+            let pill = komaphone_workspace::control_rect(&ctx, "world.canvasMenu").expect("pill");
+            assert!(pill.width() <= 164.5, "{theme:?}: pill exceeded 1280x720 budget: {pill:?}");
+            let sync_pill = komaphone_workspace::control_rect(&ctx, "world.syncPill").expect("syncPill");
+            let rev = komaphone_workspace::control_rect(&ctx, "world.revision").expect("revision");
+            let share = komaphone_workspace::control_rect(&ctx, "world.share").expect("share");
+            assert!(pill.right() <= sync_pill.left() + 0.1, "{theme:?}: pill overlaps syncPill: {pill:?} vs {sync_pill:?}");
+            assert!(sync_pill.right() <= rev.left() + 0.1, "{theme:?}: syncPill overlaps revision");
+            assert!(rev.right() <= share.left() + 0.1, "{theme:?}: revision overlaps share");
+
+            // 5. Local mode uses Local catalog & Local folder store without Shared bleed.
+            let l1 = canvas_id(0xB1);
+            let l2 = canvas_id(0xB2);
+            let local_items = vec![summary(l1, local_owner, "Local Sketch"), summary(l2, local_owner, "local sketch")];
+            let local_ids = vec![l1, l2];
+            app.ui.world.folders.assign_canvas(local_owner, l1, Some(&f_local_secret.id), &local_ids).unwrap();
+            // Assign l2 ONLY in Shared folders -> must not leak into Local mode.
+            app.ui.world.folders.assign_canvas(shared_owner, l2, Some(&f_comics.id), &local_ids).unwrap();
+            app.session.worlds.mode = WorldMode::Local;
+            app.session.worlds.items = local_items.clone();
+            app.session.worlds.active = Some(make_active_canvas(local_items[0].clone()));
+            assert_eq!(resolve_active_canvas_folder(&app), (Some("Local Private".into()), Some("Local Private".into())));
+            let _ = paint_top_bar(&mut app, &ctx, size);
+            let texts = paint_top_bar(&mut app, &ctx, size);
+            let pill = komaphone_workspace::control_rect(&ctx, "world.canvasMenu").expect("local pill");
+            let local_status = komaphone_workspace::control_rect(&ctx, "world.localStatus").expect("localStatus");
+            assert!(pill.width() <= 164.5, "{theme:?}: local pill exceeded budget: {pill:?}");
+            assert!(pill.right() <= local_status.left() + 0.1, "{theme:?}: local pill overlaps localStatus");
+            let inside = pill_texts(&texts, pill);
+            assert!(inside.iter().any(|t| t.contains("Local Private")), "{theme:?}: expected Local folder prefix: {inside:?}");
+
+            // Local l2 is unfiled in Local store (even though assigned in Shared store) -> plain name!
+            app.session.worlds.active = Some(make_active_canvas(local_items[1].clone()));
+            assert_eq!(resolve_active_canvas_folder(&app), (None, None));
         }
     }
 }

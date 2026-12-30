@@ -2512,24 +2512,82 @@ fn world_picker_body(app: &PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, sp
     canvas_pick_list(app, ui, tokens, spec).map(|canvas| WorldPickerAction::Choose(Some(canvas)))
 }
 
+/// Looks up a Shared canvas's folder name strictly against the Shared account's folder store.
+/// Never reads Local account state or Local canvases.
+fn shared_canvas_folder_name(app: &PhotocraftApp, canvas: CanvasId) -> Option<&str> {
+    if app.session.worlds.is_local() {
+        return None;
+    }
+    let profile = app.session.worlds.account.as_ref()?.profile;
+    app.ui.world.folders.folder_for_canvas(profile, canvas).map(|f| f.name.as_str())
+}
+
+fn canvas_pick_row(ui: &mut egui::Ui, tokens: &Tokens, title: &str, folder: Option<&str>) -> egui::Response {
+    let pad_x = 8.0_f32;
+    let width = ui.available_width().max(120.0);
+    let height = if folder.is_some() { 38.0 } else { 26.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let a11y_label = match folder {
+        Some(fname) => format!("{title} ({fname})"),
+        None => title.to_owned(),
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &a11y_label));
+
+    if ui.is_rect_visible(rect) {
+        let fill = if response.is_pointer_button_down_on() {
+            tokens.pressed
+        } else if response.hovered() {
+            tokens.hover
+        } else {
+            tokens.field
+        };
+        let border = if response.hovered() || response.has_focus() { tokens.accent_border } else { tokens.field_border };
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(CHIP_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+
+        let text_max = (rect.width() - pad_x * 2.0).max(16.0);
+        let title_galley = crate::tab_strip::elided(ui, title, FontId::proportional(11.5), tokens.text, text_max);
+        if let Some(fname) = folder {
+            let sub_color = tokens.accessible_meta_on(fill);
+            let icon_size = 10.0_f32;
+            let icon_gap = 4.0_f32;
+            let sub_max = (text_max - icon_size - icon_gap).max(16.0);
+            let sub_galley = crate::tab_strip::elided(ui, fname, FontId::proportional(10.0), sub_color, sub_max);
+            let total_h = title_galley.size().y + 1.5 + sub_galley.size().y;
+            let start_y = (rect.center().y - total_h * 0.5).max(rect.top() + 3.0);
+            let title_pos = pos2(rect.left() + pad_x, start_y);
+            let sub_y = start_y + title_galley.size().y + 1.5;
+            let icon_rect = Rect::from_min_size(pos2(rect.left() + pad_x, sub_y + (sub_galley.size().y - icon_size) * 0.5), vec2(icon_size, icon_size));
+            painter.galley(title_pos, title_galley, tokens.text);
+            crate::icons::paint(ui, icon_rect, "folder", icon_size, sub_color);
+            painter.galley(pos2(icon_rect.right() + icon_gap, sub_y), sub_galley, sub_color);
+        } else {
+            let title_pos = pos2(rect.left() + pad_x, rect.center().y - title_galley.size().y * 0.5);
+            painter.galley(title_pos, title_galley, tokens.text);
+        }
+    }
+
+    let tip = match folder {
+        Some(fname) => format!("{title} (in {fname})"),
+        None => title.to_owned(),
+    };
+    response.on_hover_text(tip)
+}
+
 fn canvas_pick_list(app: &PhotocraftApp, ui: &mut egui::Ui, tokens: &Tokens, spec: WorldPickerSpec) -> Option<CanvasId> {
+    if app.session.worlds.is_local() || !app.session.worlds.connected() {
+        return None;
+    }
     let pick_prefix = if spec.still { "gallery.worldStill.pick" } else { "gallery.world.pick" };
-    let canvases: Vec<(CanvasId, String)> = app.session.worlds.items.iter().map(|item| (item.canvas, item.name.clone())).collect();
+    let canvases: Vec<(CanvasId, String, Option<String>)> =
+        app.session.worlds.items.iter().map(|item| (item.canvas, item.name.clone(), shared_canvas_folder_name(app, item.canvas).map(str::to_owned))).collect();
     let mut selected = None;
-    egui::ScrollArea::vertical().id_salt((spec.popup_salt, "scroll")).max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt((spec.popup_salt, "scroll")).max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        for (canvas, name) in canvases {
+        for (canvas, name, folder) in canvases {
             let title = if name.trim().is_empty() { "Untitled canvas" } else { name.as_str() };
-            let btn = ui
-                .add(
-                    egui::Button::new(RichText::new(title).size(11.5).color(tokens.text))
-                        .fill(tokens.field)
-                        .stroke(Stroke::new(1.0, tokens.field_border))
-                        .corner_radius(CornerRadius::same(CHIP_RADIUS))
-                        .min_size(vec2(ui.available_width(), 24.0))
-                        .truncate(),
-                )
-                .on_hover_text(title);
+            let btn = canvas_pick_row(ui, tokens, title, folder.as_deref());
             remember(ui, &format!("{pick_prefix}.{}", canvas.as_str()), &btn);
             if btn.clicked() {
                 selected = Some(canvas);
@@ -3014,6 +3072,115 @@ mod grid_tests {
                 !out.shapes.iter().any(|clipped| has_rect_fill(&clipped.shape, tokens.primary_bg)),
                 "{kind:?}: disabled primary button must not paint tokens.primary_bg"
             );
+        }
+    }
+
+    #[test]
+    fn shared_canvas_picker_renders_muted_folder_subtitles_and_isolates_local_state() {
+        use super::{WorldPickerSpec, canvas_pick_list, shared_canvas_folder_name};
+        use crate::theme::{ThemeKind, Tokens};
+        use photocraft_engine::scene::{CanvasId, OwnerId, shared::DeviceId as WorldDeviceId, world_protocol::CanvasSummary};
+        use photocraft_engine::worlds::{Account, WorldMode};
+
+        let shared_owner = OwnerId::new(&format!("{:032x}", 0x101)).unwrap();
+        let shared_dev = WorldDeviceId::new(&format!("{:032x}", 0x201)).unwrap();
+        let local_owner = OwnerId::new(&format!("{:032x}", 0x901)).unwrap();
+        let local_dev = WorldDeviceId::new(&format!("{:032x}", 0x902)).unwrap();
+
+        let c_comics = CanvasId::new(&format!("{:032x}", 0xC01)).unwrap();
+        let c_dnd = CanvasId::new(&format!("{:032x}", 0xC02)).unwrap();
+        let c_unfiled = CanvasId::new(&format!("{:032x}", 0xC03)).unwrap();
+        let all_ids = [c_comics, c_dnd, c_unfiled];
+
+        let mk_summary = |canvas: CanvasId, name: &str| CanvasSummary {
+            canvas,
+            owner: shared_owner,
+            name: name.into(),
+            initial_name: name.into(),
+            revision: 3,
+            epoch: 1,
+            updated_ms: 1_795_200_000_000,
+            import_origin: None,
+        };
+
+        for kind in [ThemeKind::ProMedium, ThemeKind::ProLight] {
+            let mut app = PhotocraftApp::new(Session::new(), Services::default());
+            app.ui.komaphone.enabled = true;
+            app.ui.theme = kind;
+            app.session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: shared_owner, device: shared_dev });
+            app.session.worlds.local_account = Some(Account { endpoint: "local".into(), profile: local_owner, device: local_dev });
+            app.session.worlds.mode = WorldMode::Shared;
+            app.session.worlds.items = vec![mk_summary(c_comics, "12/28/26"), mk_summary(c_dnd, "12/28/26"), mk_summary(c_unfiled, "Weekend Mural")];
+
+            let f_comics = app.ui.world.folders.create_folder(shared_owner, "Comics").unwrap();
+            let f_dnd = app.ui.world.folders.create_folder(shared_owner, "D&D Maps").unwrap();
+            let f_local = app.ui.world.folders.create_folder(local_owner, "Secret Local Folder").unwrap();
+            app.ui.world.folders.assign_canvas(shared_owner, c_comics, Some(&f_comics.id), &all_ids).unwrap();
+            app.ui.world.folders.assign_canvas(shared_owner, c_dnd, Some(&f_dnd.id), &all_ids).unwrap();
+            // Assign c_unfiled ONLY in Local folders -> must NEVER leak into Shared Canvas picker!
+            app.ui.world.folders.assign_canvas(local_owner, c_unfiled, Some(&f_local.id), &all_ids).unwrap();
+
+            assert_eq!(shared_canvas_folder_name(&app, c_comics), Some("Comics"));
+            assert_eq!(shared_canvas_folder_name(&app, c_dnd), Some("D&D Maps"));
+            assert_eq!(shared_canvas_folder_name(&app, c_unfiled), None);
+
+            let tokens = Tokens::for_kind(kind);
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, kind);
+            let spec = WorldPickerSpec {
+                label: "Place in Shared Canvas",
+                control_id: "gallery.world",
+                popup_salt: "test-world-picker",
+                other_popup_salt: "test-world-still-picker",
+                still: false,
+            };
+
+            let mut last_shapes = Vec::new();
+            for _ in 0..2 {
+                let mut out =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 260.0))), ..Default::default() }, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = canvas_pick_list(&app, ui, &tokens, spec);
+                        });
+                    });
+                last_shapes = out.shapes;
+                out.textures_delta.clear();
+            }
+
+            let r_comics = komaphone_workspace::control_rect(&ctx, &format!("gallery.world.pick.{}", c_comics.as_str())).expect("comics row");
+            let r_dnd = komaphone_workspace::control_rect(&ctx, &format!("gallery.world.pick.{}", c_dnd.as_str())).expect("dnd row");
+            let r_unfiled = komaphone_workspace::control_rect(&ctx, &format!("gallery.world.pick.{}", c_unfiled.as_str())).expect("unfiled row");
+            assert!(r_comics.height() >= 37.0, "{kind:?}: filed canvas row must fit subtitle: {r_comics:?}");
+            assert!(r_dnd.height() >= 37.0, "{kind:?}: filed canvas row must fit subtitle: {r_dnd:?}");
+            assert!(r_unfiled.height() <= 27.0, "{kind:?}: unfiled canvas row must omit subtitle: {r_unfiled:?}");
+            assert!(r_comics.bottom() <= r_dnd.top() + 0.5 && r_dnd.bottom() <= r_unfiled.top() + 0.5, "{kind:?}: rows must stack cleanly");
+
+            let mut texts: Vec<(String, egui::Color32)> = Vec::new();
+            fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.fallback_color)),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                    _ => {}
+                }
+            }
+            for cs in &last_shapes {
+                collect_texts(&cs.shape, &mut texts);
+            }
+            let muted = tokens.accessible_meta_on(tokens.field);
+            assert!(texts.iter().any(|(t, c)| t == "Comics" && *c == muted), "{kind:?}: expected muted 'Comics' subtitle ({muted:?}), got {texts:?}");
+            assert!(texts.iter().any(|(t, c)| t == "D&D Maps" && *c == muted), "{kind:?}: expected muted 'D&D Maps' subtitle ({muted:?}), got {texts:?}");
+            assert!(!texts.iter().any(|(t, _)| t.contains("Secret Local Folder")), "{kind:?}: local folder leaked into picker: {texts:?}");
+
+            // Switching Worlds to Local mode must suppress both lookup and list rendering defensively.
+            app.session.worlds.mode = WorldMode::Local;
+            assert_eq!(shared_canvas_folder_name(&app, c_comics), None);
+            let mut picked_local = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 260.0))), ..Default::default() }, |ui| {
+                picked_local = canvas_pick_list(&app, ui, &tokens, spec);
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(picked_local, None);
         }
     }
 }
