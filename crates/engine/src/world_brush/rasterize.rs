@@ -1,4 +1,5 @@
-use super::convert::{blend_mode_to_paint, decode_gray_tile_png, generate_procedural_tip, mask_mode_to_paint, pattern_style_to_paint, to_generator_settings};
+use super::convert::{blend_mode_to_paint, decode_gray_tile_png, generate_procedural_tip, mask_mode_to_paint, pattern_style_to_paint};
+use super::dab_cache::{DAB_CHUNK, ResolvedStrokeDabs, StrokeDabCache, global_stroke_dab_cache, rects_intersect, resolve_stroke_dabs};
 use super::{DITHER_SALT, DoubleExt, MAX_STROKE_DABS, NOISE_SALT, SMALL_TIP_RADIUS, SUBPIXEL, TIP_EDGE_PX, TIP_SHAPE, WORLD_BRUSH_TILE, err};
 use crate::Result;
 use photocraft_color::BlendMode;
@@ -448,6 +449,58 @@ impl BrushTransform {
         let cx = self.cam_bx.value();
         let cy = self.cam_by.value();
         [cx - half_w, cy - half_h, cx + half_w, cy + half_h]
+    }
+
+    /// Conservative brush-space query rect `[min_x, min_y, max_x, max_y]` for culling
+    /// cached zoom-independent dab/chunk AABBs.
+    ///
+    /// Expands the physical viewport/tile rect by the transform-dependent pixel margin
+    /// (`2 * max(brush_per_phys_x, brush_per_phys_y)`) plus 106-bit `Double -> f64` ULP slack
+    /// so every dab for which `prepare_dab` would return `Some(_)` is guaranteed to intersect.
+    /// Returns `None` on non-invertible, zero-scale, or non-finite edge cases so callers fall
+    /// back cleanly to scanning all chunks without dropping pixels.
+    pub(super) fn query_brush_rect(&self) -> Option<[f64; 4]> {
+        if self.phys_w == 0 || self.phys_h == 0 {
+            return None;
+        }
+        if !self.phys_per_brush_x.is_finite()
+            || !self.phys_per_brush_y.is_finite()
+            || self.phys_per_brush_x <= 0.0
+            || self.phys_per_brush_y <= 0.0
+            || !self.brush_per_phys_x.is_finite()
+            || !self.brush_per_phys_y.is_finite()
+            || self.brush_per_phys_x <= 0.0
+            || self.brush_per_phys_y <= 0.0
+        {
+            return None;
+        }
+        let cx = self.cam_bx.value();
+        let cy = self.cam_by.value();
+        if !cx.is_finite() || !cy.is_finite() || !self.cam_bx.lo.is_finite() || !self.cam_by.lo.is_finite() {
+            return None;
+        }
+        let max_bpp = self.brush_per_phys_x.max(self.brush_per_phys_y);
+        let ulp_x = self.cam_bx.lo.abs() + cx.abs() * 1e-14;
+        let ulp_y = self.cam_by.lo.abs() + cy.abs() * 1e-14;
+        let half_w = f64::from(self.phys_w) * 0.5 * self.brush_per_phys_x + 2.0 * max_bpp + ulp_x;
+        let half_h = f64::from(self.phys_h) * 0.5 * self.brush_per_phys_y + 2.0 * max_bpp + ulp_y;
+        let min_x = cx - half_w;
+        let max_x = cx + half_w;
+        let min_y = cy - half_h;
+        let max_y = cy + half_h;
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() || min_x > max_x || min_y > max_y {
+            return None;
+        }
+        Some([min_x, min_y, max_x, max_y])
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_scale(mut self, phys_w: u32, phys_per_brush_x: f64, brush_per_phys_x: f64, cam_bx: Double) -> Self {
+        self.phys_w = phys_w;
+        self.phys_per_brush_x = phys_per_brush_x;
+        self.brush_per_phys_x = brush_per_phys_x;
+        self.cam_bx = cam_bx;
+        self
     }
 
     /// Exact pattern-period-wrapped brush coordinates `(bx0, by0)` at tile pixel `(x0, y0)`.
@@ -2273,11 +2326,24 @@ pub(super) fn dab_reach_brush_params(brush: &StrokeBrush, assets: &PreparedAsset
 /// Rasterize one shared-canvas brush stroke clipped to `view` at `density`.
 /// Returns `Ok(None)` when `stroke.brush` is `None` or the stroke is completely offscreen.
 pub fn rasterize_world_stroke(stroke: &Stroke, view: &Viewport, density: f32, work: &mut u64, max_work: u64) -> Result<Option<RasterizedBrushStroke>> {
+    rasterize_world_stroke_with_dab_cache(stroke, view, density, work, max_work, Some(global_stroke_dab_cache()))
+}
+
+/// Explicit dab-cache seam for [`rasterize_world_stroke`]: pass `Some(&cache)` for isolated
+/// cached runs or `None` for the uncached/unchunked reference baseline.
+pub fn rasterize_world_stroke_with_dab_cache(
+    stroke: &Stroke,
+    view: &Viewport,
+    density: f32,
+    work: &mut u64,
+    max_work: u64,
+    dab_cache: Option<&StrokeDabCache>,
+) -> Result<Option<RasterizedBrushStroke>> {
     let Some(brush) = stroke.brush.as_deref() else {
         return Ok(None);
     };
     let xf = BrushTransform::new(stroke, brush, view, density)?;
-    rasterize_with_transform(stroke, brush, xf, work, max_work, true, None)
+    rasterize_with_transform(stroke, brush, xf, work, RasterizeOpts { max_work, allow_parallel: true, cancel: None, dab_cache })
 }
 
 /// Thumbnail/overview-only variant of [`rasterize_world_stroke`] allowing depth-0 zoom below
@@ -2287,7 +2353,13 @@ pub fn rasterize_world_stroke_overview(stroke: &Stroke, view: &Viewport, density
         return Ok(None);
     };
     let xf = BrushTransform::new_overview(stroke, brush, view, density)?;
-    rasterize_with_transform(stroke, brush, xf, work, max_work, true, None)
+    rasterize_with_transform(
+        stroke,
+        brush,
+        xf,
+        work,
+        RasterizeOpts { max_work, allow_parallel: true, cancel: None, dab_cache: Some(global_stroke_dab_cache()) },
+    )
 }
 
 /// Directly rasterize one brush stroke across the full `260×260` (`TILE_PHYSICAL`)
@@ -2300,13 +2372,27 @@ pub fn rasterize_world_stroke_in_tile(
     allow_parallel: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<RasterizedBrushStroke>> {
+    rasterize_world_stroke_in_tile_with_dab_cache(stroke, tile, work, max_work, allow_parallel, cancel, Some(global_stroke_dab_cache()))
+}
+
+/// Explicit dab-cache seam for [`rasterize_world_stroke_in_tile`]: pass `Some(&cache)` for
+/// isolated cached runs or `None` for the uncached/unchunked reference baseline.
+pub fn rasterize_world_stroke_in_tile_with_dab_cache(
+    stroke: &Stroke,
+    tile: photocraft_scene::spatial::TileKey,
+    work: &mut u64,
+    max_work: u64,
+    allow_parallel: bool,
+    cancel: Option<&AtomicBool>,
+    dab_cache: Option<&StrokeDabCache>,
+) -> Result<Option<RasterizedBrushStroke>> {
     let Some(brush) = stroke.brush.as_deref() else {
         return Ok(None);
     };
     let Some(xf) = BrushTransform::for_world_tile(stroke, brush, tile)? else {
         return Ok(None);
     };
-    rasterize_with_transform(stroke, brush, xf, work, max_work, allow_parallel, cancel)
+    rasterize_with_transform(stroke, brush, xf, work, RasterizeOpts { max_work, allow_parallel, cancel, dab_cache })
 }
 
 /// Deterministic world-pixel hash in `[0, 1)` anchored to exact `i128` world-tile
@@ -2408,10 +2494,20 @@ pub fn pack_world_layer_tile_rgba8(tile: photocraft_scene::spatial::TileKey, lay
     any_nonzero.then_some(out)
 }
 
+#[cfg(test)]
 pub(super) fn generate_capped_dabs(
     generator: &mut DabGenerator,
     points: &[photocraft_paint::StrokePoint],
     cancel: Option<&AtomicBool>,
+) -> Option<(Vec<Dab>, Vec<Dab>)> {
+    generate_capped_dabs_with_hook(generator, points, cancel, |_| {})
+}
+
+pub(super) fn generate_capped_dabs_with_hook(
+    generator: &mut DabGenerator,
+    points: &[photocraft_paint::StrokePoint],
+    cancel: Option<&AtomicBool>,
+    mut on_chunk: impl FnMut(usize),
 ) -> Option<(Vec<Dab>, Vec<Dab>)> {
     let mut dabs = Vec::new();
     let mut duals = Vec::new();
@@ -2435,7 +2531,7 @@ pub(super) fn generate_capped_dabs(
             duals.append(chunk_duals);
         }
     };
-    for chunk in points.chunks(64) {
+    for (chunk_idx, chunk) in points.chunks(64).enumerate() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
         }
@@ -2443,6 +2539,7 @@ pub(super) fn generate_capped_dabs(
         chunk_duals.clear();
         generator.push(chunk, &mut chunk_dabs, &mut chunk_duals);
         append_capped(&mut chunk_dabs, &mut chunk_duals, &mut dabs, &mut duals);
+        on_chunk(chunk_idx);
         if dabs.len() >= MAX_STROKE_DABS {
             break;
         }
@@ -2459,29 +2556,39 @@ pub(super) fn generate_capped_dabs(
     Some((dabs, duals))
 }
 
+struct RasterizeOpts<'a> {
+    max_work: u64,
+    allow_parallel: bool,
+    cancel: Option<&'a AtomicBool>,
+    dab_cache: Option<&'a StrokeDabCache>,
+}
+
 fn rasterize_with_transform(
     stroke: &Stroke,
     brush: &StrokeBrush,
     xf: BrushTransform,
     work: &mut u64,
-    max_work: u64,
-    allow_parallel: bool,
-    cancel: Option<&AtomicBool>,
+    opts: RasterizeOpts<'_>,
 ) -> Result<Option<RasterizedBrushStroke>> {
+    let RasterizeOpts { max_work, allow_parallel, cancel, dab_cache } = opts;
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(None);
     }
     let assets = prepare_assets(brush)?;
-    let settings = to_generator_settings(stroke, brush);
-    let smoothing_zoom = brush.smoothing.as_ref().map_or(1.0, |sm| sm.zoom);
-    let mut generator = DabGenerator::new(&settings, smoothing_zoom);
-    let points = stroke_points_in_brush_space(stroke, brush);
-    let Some((dabs, duals)) = generate_capped_dabs(&mut generator, &points, cancel) else {
+    let Some(resolved) = resolve_stroke_dabs(stroke, brush, dab_cache, cancel) else {
         return Ok(None);
     };
 
+    let query_rect = xf.query_brush_rect();
+    if let ResolvedStrokeDabs::Cached(ref cached) = resolved
+        && let Some(qrect) = query_rect
+        && !rects_intersect(cached.dabs_aabb, qrect)
+    {
+        return Ok(None);
+    }
+
     let ctx = StrokeRenderCtx::new(stroke, brush, assets, xf);
-    let mut prepared = Vec::with_capacity(dabs.len().saturating_add(duals.len()).min(MAX_STROKE_DABS));
+    let mut prepared = Vec::new();
     let mut stroke_samples = 0u64;
     let mut bucket_entries = 0u64;
     const MAX_BUCKET_ENTRIES: u64 = 16_777_216;
@@ -2489,13 +2596,15 @@ fn rasterize_with_transform(
     let mut max_tx = 0u32;
     let mut min_ty = u32::MAX;
     let mut max_ty = 0u32;
+    let mut dab_step = 0usize;
 
-    for (idx, (d, dual)) in dabs.iter().map(|d| (d, false)).chain(duals.iter().map(|d| (d, true))).take(MAX_STROKE_DABS).enumerate() {
-        if (idx & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Ok(None);
+    let mut process_dab = |d: &Dab, dual: bool| -> Result<bool> {
+        if (dab_step & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(false);
         }
+        dab_step += 1;
         let Some(pd) = ctx.prepare_dab(d, dual) else {
-            continue;
+            return Ok(true);
         };
         let t0x = pd.x0 / WORLD_BRUSH_TILE;
         let t1x = (pd.x1 - 1) / WORLD_BRUSH_TILE;
@@ -2512,6 +2621,64 @@ fn rasterize_with_transform(
         min_ty = min_ty.min(t0y);
         max_ty = max_ty.max(t1y);
         prepared.push(pd);
+        Ok(true)
+    };
+
+    match &resolved {
+        ResolvedStrokeDabs::Cached(cached) => {
+            let mut emitted_total = 0usize;
+            for (chunk_idx, chunk) in cached.dabs.chunks(DAB_CHUNK).enumerate() {
+                if (chunk_idx & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(None);
+                }
+                let remaining = MAX_STROKE_DABS.saturating_sub(emitted_total);
+                if remaining == 0 {
+                    break;
+                }
+                let take_len = chunk.len().min(remaining);
+                emitted_total += take_len;
+                if let Some(qrect) = query_rect
+                    && let Some(&caabb) = cached.chunk_aabbs.get(chunk_idx)
+                    && !rects_intersect(caabb, qrect)
+                {
+                    continue;
+                }
+                for d in chunk.get(..take_len).unwrap_or_default() {
+                    if !process_dab(d, false)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            for (chunk_idx, chunk) in cached.duals.chunks(DAB_CHUNK).enumerate() {
+                if (chunk_idx & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(None);
+                }
+                let remaining = MAX_STROKE_DABS.saturating_sub(emitted_total);
+                if remaining == 0 {
+                    break;
+                }
+                let take_len = chunk.len().min(remaining);
+                emitted_total += take_len;
+                if let Some(qrect) = query_rect
+                    && let Some(&caabb) = cached.dual_chunk_aabbs.get(chunk_idx)
+                    && !rects_intersect(caabb, qrect)
+                {
+                    continue;
+                }
+                for d in chunk.get(..take_len).unwrap_or_default() {
+                    if !process_dab(d, true)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        ResolvedStrokeDabs::Direct { dabs, duals } => {
+            for (d, dual) in dabs.iter().map(|d| (d, false)).chain(duals.iter().map(|d| (d, true))).take(MAX_STROKE_DABS) {
+                if !process_dab(d, dual)? {
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     if prepared.is_empty() || min_tx > max_tx || min_ty > max_ty {

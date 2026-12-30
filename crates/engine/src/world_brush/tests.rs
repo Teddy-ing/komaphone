@@ -951,3 +951,599 @@ fn ew23_05_capped_dab_generation_bounds_allocations_and_is_bit_exact_with_and_wi
         assert!(max_raster_diff(&fast, &reference) <= 1e-5, "{label}: fast raster differed from reference");
     }
 }
+
+// ---------------------------------------------------------------------------
+// SKIP24-01 (PERF-DZ-01) Part 1: Cross-tile StrokeDabCache + Chunk AABB tests
+// ---------------------------------------------------------------------------
+
+fn assert_bit_exact_rasters(label: &str, cached: &Option<RasterizedBrushStroke>, uncached: &Option<RasterizedBrushStroke>) {
+    assert_eq!(cached.is_some(), uncached.is_some(), "{label}: cached vs uncached Some/None mismatch");
+    let (Some(a), Some(b)) = (cached, uncached) else {
+        return;
+    };
+    assert_eq!(a.mode, b.mode, "{label}: mode mismatch");
+    assert_eq!(a.behind, b.behind, "{label}: behind mismatch");
+    assert_eq!(a.erase, b.erase, "{label}: erase mismatch");
+    assert_eq!(a.aliased, b.aliased, "{label}: aliased mismatch");
+    assert_eq!((a.phys_w, a.phys_h), (b.phys_w, b.phys_h), "{label}: physical dims mismatch");
+    let ma = tiles_map(cached);
+    let mb = tiles_map(uncached);
+    assert_eq!(ma.keys().collect::<Vec<_>>(), mb.keys().collect::<Vec<_>>(), "{label}: tile keys differ");
+    let stride = WORLD_BRUSH_TILE as usize;
+    for (k, ta) in &ma {
+        let tb = mb[k];
+        assert_eq!((ta.width, ta.height), (tb.width, tb.height), "{label}: tile {k:?} dims differ");
+        assert_eq!(ta.uniform_pixel.is_some(), tb.uniform_pixel.is_some(), "{label}: tile {k:?} uniform_pixel mismatch");
+        if let (Some((pa, ma_v)), Some((pb, mb_v))) = (ta.uniform_pixel, tb.uniform_pixel) {
+            for c in 0..4 {
+                assert_eq!(pa[c].to_bits(), pb[c].to_bits(), "{label}: tile {k:?} uniform ch {c} bits differ");
+            }
+            assert_eq!(ma_v.to_bits(), mb_v.to_bits(), "{label}: tile {k:?} uniform mask bits differ");
+        } else {
+            for ly in 0..ta.height as usize {
+                for lx in 0..ta.width as usize {
+                    let i = ly * stride + lx;
+                    let pa = ta.pixels.get(i).copied().unwrap_or([0.0; 4]);
+                    let pb = tb.pixels.get(i).copied().unwrap_or([0.0; 4]);
+                    for c in 0..4 {
+                        assert_eq!(pa[c].to_bits(), pb[c].to_bits(), "{label}: tile {k:?} px ({lx},{ly}) ch {c} bits differ: {} vs {}", pa[c], pb[c]);
+                    }
+                    let xa = ta.mask.get(i).copied().unwrap_or(0.0);
+                    let xb = tb.mask.get(i).copied().unwrap_or(0.0);
+                    assert_eq!(xa.to_bits(), xb.to_bits(), "{label}: tile {k:?} px ({lx},{ly}) mask bits differ: {xa} vs {xb}");
+                }
+            }
+        }
+        if a.is_direct_premul() {
+            let pa8 = ta.to_premul_rgba8_padded(a.aliased);
+            let pb8 = tb.to_premul_rgba8_padded(b.aliased);
+            let max_u8 = pa8.iter().zip(&pb8).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+            assert_eq!(max_u8, 0, "{label}: tile {k:?} max_u8 diff = {max_u8} (expected 0-LSB)");
+        }
+    }
+}
+
+fn make_spiral_points(center: [f64; 2], r_start: f64, r_end: f64, turns: f64, count: usize) -> Vec<[f64; 2]> {
+    (0..count)
+        .map(|i| {
+            let t = i as f64 / (count.saturating_sub(1).max(1)) as f64;
+            let angle = t * turns * std::f64::consts::TAU;
+            let radius = r_start + (r_end - r_start) * t;
+            [center[0] + angle.cos() * radius, center[1] + angle.sin() * radius]
+        })
+        .collect()
+}
+
+fn make_stroke_id_u64(n: u64) -> StrokeId {
+    StrokeId::new(&format!("{n:032x}")).unwrap()
+}
+
+#[test]
+fn skip24_01_dab_cache_0_lsb_parity_hollow_spirals_smoothed_pulled_string_and_all_brushes() {
+    use photocraft_scene::spatial::{TILE_PHYSICAL, TileKey};
+
+    let (canvas, owner, _) = test_ids();
+    let spiral_pts = make_spiral_points([128.0, 128.0], 420.0, 720.0, 2.5, 360);
+    let spiral_samples: Vec<StrokeSample> = (0..spiral_pts.len())
+        .map(|i| StrokeSample {
+            time_ms: i as f64 * 12.0,
+            pressure: 0.4 + 0.6 * ((i as f32 * 0.07).sin() * 0.5 + 0.5),
+            tilt_x: 15.0 * (i as f32 * 0.05).cos(),
+            tilt_y: 10.0 * (i as f32 * 0.05).sin(),
+            rotation: (i as f32 * 3.0) % 360.0,
+            wheel: 0.8,
+        })
+        .collect();
+
+    // Tiles at LOD 94 (1 world local px == 1 physical px):
+    // - (0, 0) covers [0..256]^2 -> strictly inside the hollow interior of the r=420..720 spiral!
+    // - (2, 0), (3, 0), (-2, 0), (0, 2), (1, 2) -> boundary tiles intersecting the spiral rings.
+    // - (12, 12) -> strictly outside the global dabs_aabb!
+    // Plus LOD 93 (zoomed out 2x) and LOD 96 (zoomed in 4x) to test cross-LOD cache hits.
+    let tiles = [
+        TileKey::new(94, 0, 0).unwrap(),
+        TileKey::new(94, 2, 0).unwrap(),
+        TileKey::new(94, 3, 0).unwrap(),
+        TileKey::new(94, -2, 0).unwrap(),
+        TileKey::new(94, 0, 2).unwrap(),
+        TileKey::new(94, 1, 2).unwrap(),
+        TileKey::new(94, 12, 12).unwrap(),
+        TileKey::new(93, 1, 0).unwrap(),
+        TileKey::new(96, 8, 2).unwrap(),
+    ];
+
+    let presets = photocraft_paint::presets::builtin();
+
+    // (a) Giant unsmoothed soft-round outer spiral
+    let mut unsmoothed = BrushSettings { size: 36.0, hardness: 0.0, spacing: 0.12, opacity: 0.85, flow: 0.45, seed: 11, ..Default::default() };
+    unsmoothed.smoothing.enabled = false;
+
+    // (b1) Giant exponential-smoothed outer spiral
+    let mut smoothed_exp = BrushSettings { size: 34.0, hardness: 0.4, spacing: 0.12, opacity: 0.9, flow: 0.55, seed: 22, ..Default::default() };
+    smoothed_exp.smoothing.enabled = true;
+    smoothed_exp.smoothing.amount = 0.75;
+    smoothed_exp.smoothing.pulled_string = false;
+    smoothed_exp.smoothing.catch_up_on_end = true;
+
+    // (b2) Giant pulled-string smoothed outer spiral (lags behind raw polyline by up to 85 px!)
+    let mut smoothed_string = BrushSettings { size: 32.0, hardness: 0.6, spacing: 0.12, opacity: 0.8, flow: 0.7, seed: 33, ..Default::default() };
+    smoothed_string.smoothing.enabled = true;
+    smoothed_string.smoothing.amount = 0.85;
+    smoothed_string.smoothing.pulled_string = true;
+    smoothed_string.smoothing.catch_up_on_end = true;
+
+    // (c1) Scattered both-axes + dual brush with procedural tip
+    let mut scatter_dual = BrushSettings { size: 28.0, hardness: 0.5, spacing: 0.2, opacity: 0.85, flow: 0.7, seed: 44, ..Default::default() };
+    scatter_dual.smoothing.enabled = false;
+    scatter_dual.scattering.enabled = true;
+    scatter_dual.scattering.both_axes = true;
+    scatter_dual.scattering.count = 3;
+    scatter_dual.scattering.scatter.jitter = 1.2;
+    scatter_dual.dual_brush.enabled = true;
+    scatter_dual.dual_brush.tip = TipShape::Sampled(chalk_tip(64, 7));
+    scatter_dual.dual_brush.size = 24.0;
+    scatter_dual.dual_brush.spacing = 0.25;
+    scatter_dual.dual_brush.scatter = 0.8;
+    scatter_dual.dual_brush.count = 2;
+
+    // (c2) Scattered perpendicular-only + shape dynamics + color dynamics + Multiply
+    let mut scatter_perp = BrushSettings { size: 26.0, hardness: 0.7, spacing: 0.18, opacity: 0.9, flow: 0.6, seed: 55, ..Default::default() };
+    scatter_perp.smoothing.enabled = false;
+    scatter_perp.scattering.enabled = true;
+    scatter_perp.scattering.both_axes = false;
+    scatter_perp.scattering.scatter.jitter = 0.9;
+    scatter_perp.shape_dynamics.enabled = true;
+    scatter_perp.shape_dynamics.size.jitter = 0.5;
+    scatter_perp.shape_dynamics.angle.jitter = 0.8;
+    scatter_perp.color_dynamics.enabled = true;
+    scatter_perp.color_dynamics.per_tip = true;
+    scatter_perp.color_dynamics.hue_jitter = 0.35;
+    scatter_perp.mode = BlendMode::Multiply;
+
+    // (d1) Textured watercolor + each_tip texture + wet_edges + noise
+    let mut textured =
+        BrushSettings { size: 38.0, hardness: 0.25, spacing: 0.15, opacity: 0.85, flow: 0.5, wet_edges: true, noise: true, seed: 66, ..Default::default() };
+    textured.smoothing.enabled = false;
+    textured.texture.enabled = true;
+    textured.texture.each_tip = true;
+    textured.texture.pattern = Pattern::Procedural { style: PatternStyle::Paper, size: 128, seed: 9 };
+
+    // (d2) Procedural Bristle / Rake brush
+    let mut rake = photocraft_paint::presets::find(&presets, "Rake").unwrap().brush.clone();
+    rake.size = 40.0;
+    rake.spacing = 0.15;
+    rake.smoothing.enabled = false;
+    rake.seed = 77;
+
+    // (d3) Custom tiny 2x2 Sampled PNG tip (exercises max_dim edge case `1 + 2/big`)
+    let tiny_img = Image::from_u8(2, 2, ChannelLayout::Gray, vec![255, 180, 120, 255]).unwrap();
+    let tiny_png = photocraft_codecs::encode(&tiny_img, Format::Png, &EncodeOptions::default()).unwrap();
+    let mut custom_sampled_sb = to_stroke_brush(&unsmoothed, 1.0, false).unwrap();
+    custom_sampled_sb.tip = photocraft_scene::brush::BrushTip::Sampled { width: 2, height: 2, png_b64: b64_encode(&tiny_png) };
+    custom_sampled_sb.hardness = 1.0;
+
+    // (d4) Aliased square pencil
+    let mut pencil =
+        BrushSettings { size: 14.0, hardness: 1.0, spacing: 0.15, aliased: true, square: true, opacity: 1.0, flow: 1.0, seed: 88, ..Default::default() };
+    pencil.smoothing.enabled = false;
+
+    // (d5) Soft eraser
+    let mut eraser = BrushSettings { size: 32.0, hardness: 0.3, spacing: 0.15, opacity: 0.75, flow: 0.6, erase: true, seed: 99, ..Default::default() };
+    eraser.smoothing.enabled = false;
+
+    let mut cases: Vec<(&str, photocraft_scene::brush::StrokeBrush, bool, bool, bool)> = vec![
+        ("unsmoothed_soft_spiral", to_stroke_brush(&unsmoothed, 1.0, false).unwrap(), false, false, false),
+        ("smoothed_exp_spiral", to_stroke_brush(&smoothed_exp, 1.0, false).unwrap(), false, false, false),
+        ("smoothed_pulled_string_spiral", to_stroke_brush(&smoothed_string, 1.0, false).unwrap(), false, false, false),
+        ("scatter_dual_spiral", to_stroke_brush(&scatter_dual, 1.0, false).unwrap(), false, false, false),
+        ("scatter_perp_colordyn_spiral", to_stroke_brush(&scatter_perp, 1.0, false).unwrap(), false, false, false),
+        ("textured_wet_noise_spiral", to_stroke_brush(&textured, 1.0, false).unwrap(), false, false, false),
+        ("bristle_rake_spiral", to_stroke_brush(&rake, 1.0, false).unwrap(), false, false, false),
+        ("custom_2x2_sampled_spiral", custom_sampled_sb, false, false, false),
+        ("aliased_square_pencil_spiral", to_stroke_brush(&pencil, 1.0, false).unwrap(), false, false, false),
+        ("eraser_spiral", to_stroke_brush(&eraser, 1.0, false).unwrap(), true, false, false),
+        ("preserve_alpha_spiral", to_stroke_brush(&unsmoothed, 1.0, false).unwrap(), false, true, true),
+    ];
+
+    for (idx, (label, sb, is_erase, preserve_alpha, test_composite)) in cases.drain(..).enumerate() {
+        let stroke = Stroke {
+            id: make_stroke_id_u64(0x100 + idx as u64),
+            canvas,
+            owner,
+            revision: 1,
+            anchor: RegionKey::default(),
+            points: spiral_pts.clone(),
+            width: f64::from(sb.authored_size),
+            color: Srgba { rgba: [0.22, 0.58, 0.84, 1.0] },
+            erase: is_erase,
+            brush: Some(Box::new(sb)),
+            samples: Some(spiral_samples.clone()),
+            layer: 0,
+            preserve_alpha,
+        };
+        let cache = StrokeDabCache::new();
+        let mut saw_nonempty_boundary = false;
+        for (t_idx, &tile) in tiles.iter().enumerate() {
+            let mut w_cached = 0u64;
+            let mut w_uncached = 0u64;
+            let r_cached =
+                rasterize_world_stroke_in_tile_with_dab_cache(&stroke, tile, &mut w_cached, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&cache)).unwrap();
+            let r_uncached = rasterize_world_stroke_in_tile_with_dab_cache(&stroke, tile, &mut w_uncached, MAX_BRUSH_WORK_SAMPLES, false, None, None).unwrap();
+            let tag = format!("{label}@tile[{t_idx}](lod={},tx={},ty={})", tile.lod, tile.tx, tile.ty);
+            assert_bit_exact_rasters(&tag, &r_cached, &r_uncached);
+            assert_eq!(w_cached, w_uncached, "{tag}: work budget mismatch (cached={w_cached}, uncached={w_uncached})");
+            if t_idx == 0 {
+                // Hollow center tile (0, 0) at LOD 94 must reject cleanly with zero work!
+                assert!(r_cached.is_none(), "{tag}: hollow interior tile should be empty");
+                assert_eq!(w_cached, 0, "{tag}: hollow interior tile should charge zero work");
+            }
+            if t_idx == 6 {
+                // Far exterior tile (12, 12) must reject via dabs_aabb with zero work!
+                assert!(r_cached.is_none(), "{tag}: far exterior tile should be empty");
+                assert_eq!(w_cached, 0, "{tag}: far exterior tile should charge zero work");
+            }
+            if r_cached.is_some() {
+                saw_nonempty_boundary = true;
+                if test_composite {
+                    let side = TILE_PHYSICAL as usize;
+                    let mut layer_a = vec![[0.2, 0.3, 0.4, 0.6]; side * side];
+                    let mut layer_b = layer_a.clone();
+                    composite_brush_onto_layer(r_cached.as_ref().unwrap(), &mut layer_a, TILE_PHYSICAL, preserve_alpha, |_| {});
+                    composite_brush_onto_layer(r_uncached.as_ref().unwrap(), &mut layer_b, TILE_PHYSICAL, preserve_alpha, |_| {});
+                    assert_eq!(layer_a, layer_b, "{tag}: preserve_alpha composited layer diverged");
+                }
+            }
+        }
+        assert!(saw_nonempty_boundary, "{label}: expected at least one boundary tile to rasterize pixels");
+        let st = cache.stats();
+        assert_eq!(st.entries, 1, "{label}: expected exactly 1 cached stroke");
+        assert_eq!(st.inserts, 1, "{label}: expected single insert");
+        assert_eq!(st.misses, 1, "{label}: expected single miss on first tile");
+        assert_eq!(st.hits, (tiles.len() - 1) as u64, "{label}: expected hits on every subsequent tile");
+    }
+
+    // (e) Legacy `brush: None` stroke returns Ok(None) identically and leaves cache untouched.
+    let legacy = Stroke {
+        id: make_stroke_id_u64(0x999),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: spiral_pts,
+        width: 12.0,
+        color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
+        erase: false,
+        brush: None,
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let legacy_cache = StrokeDabCache::new();
+    let mut wl_c = 0u64;
+    let mut wl_u = 0u64;
+    let rl_c = rasterize_world_stroke_in_tile_with_dab_cache(&legacy, tiles[1], &mut wl_c, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&legacy_cache)).unwrap();
+    let rl_u = rasterize_world_stroke_in_tile_with_dab_cache(&legacy, tiles[1], &mut wl_u, MAX_BRUSH_WORK_SAMPLES, false, None, None).unwrap();
+    assert!(rl_c.is_none() && rl_u.is_none());
+    assert_eq!((wl_c, wl_u), (0, 0));
+    let lst = legacy_cache.stats();
+    assert_eq!((lst.entries, lst.hits, lst.misses, lst.inserts), (0, 0, 0, 0));
+}
+
+#[test]
+fn skip24_01_dab_cache_viewport_seam_and_max_stroke_dabs_cap_bit_exact() {
+    let (canvas, owner, _) = test_ids();
+    // Over-cap primary + dual stroke (> MAX_STROKE_DABS) across multiple viewports & zooms.
+    let pts: Vec<[f64; 2]> = (0..200).map(|i| [if i % 2 == 0 { 10.0 } else { 80.0 }, 20.0 + i as f64 * 0.25]).collect();
+    let mut b = BrushSettings { size: 12.0, hardness: 0.6, spacing: 0.025, opacity: 0.6, flow: 0.5, seed: 123, ..Default::default() };
+    b.smoothing.enabled = false;
+    b.dual_brush.enabled = true;
+    b.dual_brush.size = 8.0;
+    b.dual_brush.spacing = 0.04;
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let stroke = Stroke {
+        id: make_stroke_id_u64(0x200),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 12.0,
+        color: Srgba { rgba: [0.7, 0.25, 0.4, 1.0] },
+        erase: false,
+        brush: Some(Box::new(sb)),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+
+    let cache = StrokeDabCache::new();
+    for (label, zoom, center) in [
+        ("zoom_0_05_out", 0.05, [45.0, 45.0]),
+        ("zoom_1x_hit", 1.0, [45.0, 45.0]),
+        ("zoom_8x_detail", 8.0, [45.0, 45.0]),
+        ("zoom_1x_miss_offscreen", 1.0, [2000.0, 2000.0]),
+    ] {
+        let view = make_view(canvas, zoom, 0, center);
+        let mut wc = 0u64;
+        let mut wu = 0u64;
+        let rc = rasterize_world_stroke_with_dab_cache(&stroke, &view, 1.0, &mut wc, MAX_BRUSH_WORK_SAMPLES, Some(&cache)).unwrap();
+        let ru = rasterize_world_stroke_with_dab_cache(&stroke, &view, 1.0, &mut wu, MAX_BRUSH_WORK_SAMPLES, None).unwrap();
+        assert_bit_exact_rasters(label, &rc, &ru);
+        assert_eq!(wc, wu, "{label}: work mismatch");
+    }
+    let st = cache.stats();
+    assert_eq!(st.entries, 1);
+    assert_eq!(st.inserts, 1);
+    assert_eq!(st.hits, 3);
+}
+
+#[test]
+fn skip24_01_dab_cache_behavior_hits_bypass_cancel_lru_eviction_and_clear() {
+    use super::dab_cache::{ResolvedStrokeDabs, resolve_stroke_dabs_with_hook, stroke_dab_cache_key};
+    use photocraft_scene::spatial::TileKey;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (canvas, owner, _) = test_ids();
+    let tile_a = TileKey::new(94, 0, 0).unwrap();
+    let tile_b = TileKey::new(94, 1, 0).unwrap();
+
+    // 1. Small stroke (<48 pts and <128 dabs) bypasses cache completely.
+    let mut small_b = BrushSettings { size: 20.0, hardness: 1.0, spacing: 0.5, opacity: 1.0, flow: 1.0, seed: 1, ..Default::default() };
+    small_b.smoothing.enabled = false;
+    let small_sb = to_stroke_brush(&small_b, 1.0, false).unwrap();
+    let small_stroke = Stroke {
+        id: make_stroke_id_u64(0x301),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: (0..10).map(|i| [10.0 + i as f64 * 10.0, 20.0]).collect(),
+        width: 20.0,
+        color: Srgba { rgba: [0.2, 0.3, 0.4, 1.0] },
+        erase: false,
+        brush: Some(Box::new(small_sb)),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let small_cache = StrokeDabCache::new();
+    for tile in [tile_a, tile_b, tile_a] {
+        let mut w = 0u64;
+        let _ = rasterize_world_stroke_in_tile_with_dab_cache(&small_stroke, tile, &mut w, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&small_cache)).unwrap();
+    }
+    let sst = small_cache.stats();
+    assert_eq!(sst.entries, 0, "small stroke must not enter cache");
+    assert_eq!(sst.used_bytes, 0, "small stroke must use 0 cache bytes");
+    assert_eq!(sst.inserts, 0);
+    assert_eq!(sst.bypassed_small, 3);
+
+    // 2. Heavy stroke qualifies via >= 128 dabs even with only 2 points, and hits on second tile.
+    let mut dense_b = BrushSettings { size: 20.0, hardness: 0.8, spacing: 0.05, opacity: 0.9, flow: 0.8, seed: 2, ..Default::default() };
+    dense_b.smoothing.enabled = false;
+    let dense_sb = to_stroke_brush(&dense_b, 1.0, false).unwrap();
+    let two_pt_heavy = Stroke {
+        id: make_stroke_id_u64(0x302),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: vec![[10.0, 40.0], [350.0, 40.0]], // 340 px / (20*0.05=1px) => ~341 dabs >= 128
+        width: 20.0,
+        color: Srgba { rgba: [0.8, 0.2, 0.1, 1.0] },
+        erase: false,
+        brush: Some(Box::new(dense_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let hit_cache = StrokeDabCache::new();
+    let mut w1 = 0u64;
+    let mut w2 = 0u64;
+    let _ = rasterize_world_stroke_in_tile_with_dab_cache(&two_pt_heavy, tile_a, &mut w1, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&hit_cache)).unwrap();
+    let _ = rasterize_world_stroke_in_tile_with_dab_cache(&two_pt_heavy, tile_b, &mut w2, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&hit_cache)).unwrap();
+    let hst = hit_cache.stats();
+    assert_eq!((hst.entries, hst.misses, hst.hits, hst.inserts), (1, 1, 1, 1));
+    assert!(hst.used_bytes > 0);
+
+    // Mutating content under the SAME StrokeId misses and caches separately (blake3 signature safety).
+    let mut mutated = two_pt_heavy.clone();
+    mutated.points[1][0] += 5.0;
+    let mut w3 = 0u64;
+    let _ = rasterize_world_stroke_in_tile_with_dab_cache(&mutated, tile_a, &mut w3, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&hit_cache)).unwrap();
+    let hst2 = hit_cache.stats();
+    assert_eq!((hst2.entries, hst2.misses, hst2.hits, hst2.inserts), (2, 2, 1, 2));
+
+    // Local clear drops entries & used_bytes to exact 0.
+    hit_cache.clear();
+    let hst_cleared = hit_cache.stats();
+    assert_eq!((hst_cleared.entries, hst_cleared.used_bytes), (0, 0));
+
+    // 3. Cancel mid-generation (after partial chunks have generated dabs) does NOT insert partial entry!
+    let heavy_pts: Vec<[f64; 2]> = (0..260).map(|i| [10.0 + i as f64 * 2.0, 50.0 + (i as f64 * 0.2).sin() * 20.0]).collect();
+    let heavy_stroke = Stroke {
+        id: make_stroke_id_u64(0x303),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: heavy_pts,
+        width: 20.0,
+        color: Srgba { rgba: [0.3, 0.7, 0.2, 1.0] },
+        erase: false,
+        brush: Some(Box::new(dense_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let cancel_cache = StrokeDabCache::new();
+    let cancel = AtomicBool::new(false);
+    let mut chunks_seen = 0usize;
+    let mid_cancelled = resolve_stroke_dabs_with_hook(&heavy_stroke, &dense_sb, Some(&cancel_cache), Some(&cancel), |chunk_idx| {
+        chunks_seen += 1;
+        if chunk_idx == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(mid_cancelled.is_none(), "mid-generation cancel must abort");
+    assert_eq!(chunks_seen, 2, "cancel must fire mid-generation after chunk 1");
+    let cst = cancel_cache.stats();
+    assert_eq!((cst.entries, cst.used_bytes, cst.inserts), (0, 0, 0), "mid-generation cancel must NOT insert partial entry");
+
+    // Pre-cancelled rasterize_world_stroke_in_tile also does zero work and inserts nothing.
+    let mut wc = 0u64;
+    let pre_cancelled =
+        rasterize_world_stroke_in_tile_with_dab_cache(&heavy_stroke, tile_a, &mut wc, MAX_BRUSH_WORK_SAMPLES, false, Some(&cancel), Some(&cancel_cache))
+            .unwrap();
+    assert!(pre_cancelled.is_none());
+    assert_eq!(wc, 0);
+    assert_eq!(cancel_cache.stats().entries, 0);
+
+    // Subsequent uncancelled call completes and inserts full dab set cleanly.
+    let full_ok = resolve_stroke_dabs_with_hook(&heavy_stroke, &dense_sb, Some(&cancel_cache), None, |_| {});
+    let Some(ResolvedStrokeDabs::Cached(full_cached)) = full_ok else {
+        panic!("expected cached result on uncancelled heavy stroke");
+    };
+    assert!(full_cached.dabs.len() >= 400);
+    assert_eq!(cancel_cache.stats().entries, 1);
+
+    // 4. LRU eviction strictly respects 256-entry cap AND preserves recently-touched entries.
+    let make_50pt_stroke = |id_num: u64| Stroke {
+        id: make_stroke_id_u64(id_num),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: (0..STROKE_DAB_CACHE_MIN_POINTS).map(|i| [i as f64 * 4.0, (id_num % 17) as f64]).collect(),
+        width: 20.0,
+        color: Srgba { rgba: [0.1, 0.2, 0.3, 1.0] },
+        erase: false,
+        brush: Some(Box::new(dense_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let entry_cap_cache = StrokeDabCache::new();
+    let s0 = make_50pt_stroke(0x1000);
+    let _ = resolve_stroke_dabs_with_hook(&s0, &dense_sb, Some(&entry_cap_cache), None, |_| {});
+    for i in 1..STROKE_DAB_CACHE_MAX_ENTRIES as u64 {
+        let s = make_50pt_stroke(0x1000 + i);
+        let _ = resolve_stroke_dabs_with_hook(&s, &dense_sb, Some(&entry_cap_cache), None, |_| {});
+    }
+    assert_eq!(entry_cap_cache.stats().entries, STROKE_DAB_CACHE_MAX_ENTRIES);
+    // Touch s0 so it becomes MRU, making s1 the LRU victim!
+    let _ = resolve_stroke_dabs_with_hook(&s0, &dense_sb, Some(&entry_cap_cache), None, |_| {});
+    let s_overflow = make_50pt_stroke(0x2000);
+    let _ = resolve_stroke_dabs_with_hook(&s_overflow, &dense_sb, Some(&entry_cap_cache), None, |_| {});
+    let est = entry_cap_cache.stats();
+    assert_eq!(est.entries, STROKE_DAB_CACHE_MAX_ENTRIES, "entry cap 256 must hold strictly");
+    assert_eq!(est.evictions, 1);
+    // Verify s0 survived (hit) while s1 was evicted (miss).
+    let hits_before = entry_cap_cache.stats().hits;
+    let _ = resolve_stroke_dabs_with_hook(&s0, &dense_sb, Some(&entry_cap_cache), None, |_| {});
+    assert_eq!(entry_cap_cache.stats().hits, hits_before + 1, "recently used s0 must survive LRU eviction");
+    let s1 = make_50pt_stroke(0x1001);
+    let misses_before = entry_cap_cache.stats().misses;
+    let _ = resolve_stroke_dabs_with_hook(&s1, &dense_sb, Some(&entry_cap_cache), None, |_| {});
+    assert_eq!(entry_cap_cache.stats().misses, misses_before + 1, "oldest untouched s1 must be evicted");
+
+    // 5. Byte budget cap strictly respects 16 MiB (default) and tight custom byte limits.
+    let mut ultra_dense = BrushSettings { size: 10.0, hardness: 1.0, spacing: 0.025, opacity: 1.0, flow: 1.0, seed: 5, ..Default::default() };
+    ultra_dense.smoothing.enabled = false;
+    let ultra_sb = to_stroke_brush(&ultra_dense, 1.0, false).unwrap();
+    // Each stroke produces ~16,000 dabs (~1.4 MiB) -> 16 strokes (~22 MiB) must trigger eviction under 16 MiB!
+    let byte_cap_cache = StrokeDabCache::new();
+    for i in 0..16u64 {
+        let pts: Vec<[f64; 2]> = (0..64).map(|k| [if k % 2 == 0 { 0.0 } else { 128.0 }, (k + i as usize) as f64]).collect();
+        let st = Stroke {
+            id: make_stroke_id_u64(0x3000 + i),
+            canvas,
+            owner,
+            revision: 1,
+            anchor: RegionKey::default(),
+            points: pts,
+            width: 10.0,
+            color: Srgba { rgba: [0.5, 0.5, 0.5, 1.0] },
+            erase: false,
+            brush: Some(Box::new(ultra_sb.clone())),
+            samples: None,
+            layer: 0,
+            preserve_alpha: false,
+        };
+        let _ = resolve_stroke_dabs_with_hook(&st, &ultra_sb, Some(&byte_cap_cache), None, |_| {});
+        let snap = byte_cap_cache.stats();
+        assert!(snap.used_bytes <= STROKE_DAB_CACHE_MAX_BYTES, "used_bytes {} exceeded 16 MiB cap", snap.used_bytes);
+        assert!(snap.entries <= STROKE_DAB_CACHE_MAX_ENTRIES);
+    }
+    assert!(byte_cap_cache.stats().evictions > 0, "expected byte-budget LRU evictions beyond 16 MiB");
+
+    // Oversized single entry (> max_bytes) never violates budget.
+    let tiny_budget_cache = StrokeDabCache::with_limits(512, 16);
+    let _ = resolve_stroke_dabs_with_hook(&heavy_stroke, &dense_sb, Some(&tiny_budget_cache), None, |_| {});
+    assert_eq!(tiny_budget_cache.stats().entries, 0);
+    assert_eq!(tiny_budget_cache.stats().used_bytes, 0);
+
+    // 6. Global cache clear_stroke_dab_cache() drops global usage / removes resident entries.
+    let global_unique = make_50pt_stroke(0xdead_beef_cafe);
+    let gkey = stroke_dab_cache_key(&global_unique, &dense_sb);
+    let mut wg = 0u64;
+    let _ = rasterize_world_stroke_in_tile(&global_unique, tile_a, &mut wg, MAX_BRUSH_WORK_SAMPLES, false, None).unwrap();
+    assert!(stroke_dab_cache_stats().entries >= 1);
+    assert!(stroke_dab_cache_stats().used_bytes > 0);
+    assert!(global_stroke_dab_cache().get(&gkey).is_some());
+    clear_stroke_dab_cache();
+    assert!(global_stroke_dab_cache().get(&gkey).is_none(), "clear_stroke_dab_cache() must evict global entries");
+}
+
+#[test]
+fn skip24_01_rects_intersect_handles_empty_sentinel_and_non_finite_safely() {
+    use super::dab_cache::{EMPTY_AABB, rects_intersect};
+    let normal = [0.0, 0.0, 10.0, 10.0];
+    assert!(!rects_intersect(EMPTY_AABB, normal));
+    assert!(!rects_intersect(normal, EMPTY_AABB));
+    assert!(rects_intersect(normal, [10.0, 10.0, 20.0, 20.0]));
+    assert!(!rects_intersect(normal, [10.01, 0.0, 20.0, 10.0]));
+    // Non-finite query/box fails safe (never drops dabs).
+    assert!(rects_intersect(normal, [f64::NAN, 0.0, 10.0, 10.0]));
+    assert!(rects_intersect(normal, [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY]));
+
+    // Degenerate / non-invertible BrushTransform::query_brush_rect returns None cleanly (triggers full fallback).
+    let (canvas, owner, id) = test_ids();
+    let b = BrushSettings { size: 20.0, hardness: 1.0, spacing: 0.1, ..Default::default() };
+    let sb = to_stroke_brush(&b, 1.0, false).unwrap();
+    let stroke = Stroke {
+        id,
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: make_spiral_points([0.0, 0.0], 40.0, 120.0, 1.5, 64),
+        width: 20.0,
+        color: Srgba { rgba: [0.1, 0.4, 0.7, 1.0] },
+        erase: false,
+        brush: Some(Box::new(sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    let view = make_view(canvas, 1.0, 0, [0.0, 0.0]);
+    let base_xf = BrushTransform::new(&stroke, &sb, &view, 1.0).unwrap();
+    assert!(base_xf.query_brush_rect().is_some());
+    assert!(base_xf.with_test_scale(0, 1.0, 1.0, Double::scalar(0.0)).query_brush_rect().is_none());
+    assert!(base_xf.with_test_scale(64, 0.0, 1.0, Double::scalar(0.0)).query_brush_rect().is_none());
+    assert!(base_xf.with_test_scale(64, 1.0, f64::INFINITY, Double::scalar(0.0)).query_brush_rect().is_none());
+    assert!(base_xf.with_test_scale(64, 1.0, 1.0, Double::scalar(f64::NAN)).query_brush_rect().is_none());
+    assert!(base_xf.with_test_scale(64, 1.0, f64::MAX, Double::scalar(0.0)).query_brush_rect().is_none());
+
+    // Deep-zoom (depth 12) bit-exact parity across interior and rim points.
+    let cache = StrokeDabCache::new();
+    for center in [[0.0, 0.0], [40.0, 0.0], [80.0, 0.0]] {
+        let deep_view = make_view(canvas, 1.0, 12, center);
+        let mut wc = 0u64;
+        let mut wu = 0u64;
+        let rc = rasterize_world_stroke_with_dab_cache(&stroke, &deep_view, 1.0, &mut wc, MAX_BRUSH_WORK_SAMPLES, Some(&cache)).unwrap();
+        let ru = rasterize_world_stroke_with_dab_cache(&stroke, &deep_view, 1.0, &mut wu, MAX_BRUSH_WORK_SAMPLES, None).unwrap();
+        assert_bit_exact_rasters("deep_zoom_d12", &rc, &ru);
+        assert_eq!(wc, wu);
+    }
+    assert_eq!(cache.stats().hits, 2);
+}

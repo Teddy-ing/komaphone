@@ -14,15 +14,20 @@ mod convert;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod cp2_tests;
+mod dab_cache;
 mod live;
 mod rasterize;
 
 pub use convert::{blend_mode_from_paint, blend_mode_to_paint, to_color_blend_mode, to_paint_settings, to_stroke_brush, validate_stroke_brush_assets};
+pub use dab_cache::{
+    CachedStrokeDabs, DAB_CHUNK, STROKE_DAB_CACHE_MAX_BYTES, STROKE_DAB_CACHE_MAX_ENTRIES, STROKE_DAB_CACHE_MIN_DABS, STROKE_DAB_CACHE_MIN_POINTS,
+    StrokeDabCache, StrokeDabCacheKey, StrokeDabCacheStats, clear_stroke_dab_cache, global_stroke_dab_cache, stroke_dab_cache_stats,
+};
 pub use live::{LiveTileBrush, LiveWorldBrush};
 pub use rasterize::{
     BrushTile, RasterizedBrushStroke, composite_brush_onto_layer, composite_brush_onto_layer_rgba8_tile, composite_brush_onto_rgba8_tile,
-    pack_world_layer_tile_rgba8, pack_world_tile_rgba8, rasterize_world_stroke, rasterize_world_stroke_in_tile, rasterize_world_stroke_overview,
-    stroke_points_in_brush_space, world_layer_dither_noise,
+    pack_world_layer_tile_rgba8, pack_world_tile_rgba8, rasterize_world_stroke, rasterize_world_stroke_in_tile, rasterize_world_stroke_in_tile_with_dab_cache,
+    rasterize_world_stroke_overview, rasterize_world_stroke_with_dab_cache, stroke_points_in_brush_space, world_layer_dither_noise,
 };
 
 /// Edge of one viewport brush tile in physical pixels. `64 * 4 = 256` bytes per row,
