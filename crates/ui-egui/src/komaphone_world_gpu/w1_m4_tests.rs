@@ -3853,8 +3853,11 @@ fn skip04_coarse_lod97_backdrop_triggers_cold_coarse_while_delta_le_2_covers() {
     let lod95 = TileKey::new(95, 0, 0).unwrap();
     let lod94 = TileKey::new(94, 0, 0).unwrap();
 
-    // 1a. Only valid LOD 97 (delta = 5 > 4 above LOD 92): EW24-01 rejects delta > 4 so it does NOT draw
-    //     a stair-stepped/blocky backdrop AND reports `fully_covered = false` so ColdCoarse (LOD 94) is scheduled!
+    // 1a. Only valid LOD 97 (delta = 5 > 4 above LOD 92):
+    //     - Unpinned LOD 97 is rejected by EW24-01 (`drew_any == false`, `fully_covered == false`).
+    //     - Once marked `pinned_overview` (`GPU-01` Option A), depth-0 `target92` (`lod = 92 >= 88`)
+    //       falls back to resident pinned LOD 97 (`drew_any == true`) while STILL reporting
+    //       `fully_covered = false` so urgent `ColdCoarse` (`LOD 94`) + target bakes still run!
     let _ = gpu.atlas.allocate(
         SlotAllocRequest {
             key: LayerTileSlotKey { layer_id: 0, tile: lod97, dynamic: false },
@@ -3871,7 +3874,7 @@ fn skip04_coarse_lod97_backdrop_triggers_cold_coarse_while_delta_le_2_covers() {
     let mut used = 0usize;
     let mut child_budget = 64usize;
     gpu.layer_quads[0].clear();
-    let fb97 = gpu
+    let fb97_unpinned = gpu
         .try_draw_layer_fallback(
             &mut mgr,
             &LayerFallbackCtx { layer_id: 0, target: target92, view: &view, scope_gen: sg, frame: 5, hidden_layers_mask: 0 },
@@ -3880,8 +3883,22 @@ fn skip04_coarse_lod97_backdrop_triggers_cold_coarse_while_delta_le_2_covers() {
             &mut child_budget,
         )
         .unwrap();
-    assert!(!fb97.drew_any, "EW24-01: delta=5 LOD 97 backdrop above LOD 92 must be rejected");
-    assert!(!fb97.fully_covered, "SKIP-04: LOD 97 (delta=5 > 2) must NOT suppress ColdCoarse");
+    assert!(!fb97_unpinned.drew_any, "EW24-01/GPU-01: unpinned delta=5 LOD 97 backdrop above LOD 92 must be rejected");
+    assert!(!fb97_unpinned.fully_covered, "SKIP-04: unpinned LOD 97 (delta=5 > 2) must NOT suppress ColdCoarse");
+
+    assert!(gpu.atlas.mark_overview_pinned(0, lod97, sg, true));
+    gpu.layer_quads[0].clear();
+    let fb97_pinned = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: target92, view: &view, scope_gen: sg, frame: 5, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb97_pinned.drew_any, "GPU-01: depth-0 LOD 92 must fall back to resident pinned_overview LOD 97 when 1..=4 is empty");
+    assert!(!fb97_pinned.fully_covered, "SKIP-04/GPU-01: pinned LOD 97 (delta=5 > 2) must NOT suppress ColdCoarse");
 
     // 1b. For target LOD 93, valid LOD 97 has delta = 4 <= 4: draws immediately but MUST report
     //     `fully_covered = false` so ColdCoarse (LOD 95) is still scheduled!
@@ -5182,4 +5199,361 @@ fn gpu05_single_encoder_upload_and_composite_pixel_parity() {
     assert_eq!(single_px, split_px, "GPU-05: single-encoder inline upload+composite must match split-submit byte-for-byte");
     assert!(gpu_single.health.is_ok(), "{:?}", gpu_single.health.fault());
     assert!(gpu_split.health.is_ok(), "{:?}", gpu_split.health.fault());
+}
+
+#[test]
+fn gpu01_depth0_pinned_overview_second_chance_fallback_and_strict_deep_zoom_gate() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9991)).unwrap();
+    let author = OwnerId::new(&hex(9992)).unwrap();
+    let device = DeviceId::new(&hex(9993)).unwrap();
+    let mut world = WorldState::new(cid, author, "GPU01-Depth0OverviewFallback".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9994, vec![[0.0, 0.0], [500.0, 500.0]], 40.0, [0.88, 0.14, 0.16, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9995, Edit::AddStroke { stroke });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://gpu01-matrix.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let lod97 = TileKey::new(97, 0, 0).unwrap();
+    let lod96 = TileKey::new(96, 0, 0).unwrap();
+    let lod95 = TileKey::new(95, 0, 0).unwrap();
+    let lod94 = TileKey::new(94, 0, 0).unwrap();
+    let skey97 = LayerTileSlotKey { layer_id: 0, tile: lod97, dynamic: false };
+    let skey96 = LayerTileSlotKey { layer_id: 0, tile: lod96, dynamic: false };
+    let skey95 = LayerTileSlotKey { layer_id: 0, tile: lod95, dynamic: false };
+    let skey94 = LayerTileSlotKey { layer_id: 0, tile: lod94, dynamic: false };
+
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 64usize;
+
+    // 1. CPU-cached LOD 96/97 (not resident/pinned on GPU) MUST NOT be used by depth-0 second-chance fallback.
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    mgr.render_static_layer_tile_blocking(LayerTileKey::new(lod97, 0), 0, &mut resolve).unwrap();
+    mgr.render_static_layer_tile_blocking(LayerTileKey::new(lod96, 0), 0, &mut resolve).unwrap();
+    gpu.layer_quads[0].clear();
+    let fb_cpu_only = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: TileKey::new(90, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 2, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(!fb_cpu_only.drew_any, "GPU-01: CPU-only unpinned LOD 96/97 must NOT be used at depth-0");
+    assert!(!fb_cpu_only.fully_covered);
+    assert!(uploads.is_empty() && used == 0);
+
+    // Reset scope to clear CPU-cached LOD 96/97 so subsequent depth-0 tests start with a genuinely cold CPU cache.
+    mgr.set_scope(ScopeKey::new(2, "https://gpu01-matrix.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+    let seq0 = mgr.layer_edit_seq(0);
+
+    // 2. Non-pinned resident coarse tiles (`delta > 4`, including LOD 95, 96, 97) MUST NOT be used even at depth-0.
+    for anc in [lod97, lod96, lod95] {
+        let _ = gpu.atlas.allocate(
+            SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: 0, tile: anc, dynamic: false },
+                kind: LayerSlotKind::CoarseFallback,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: seq0,
+                scope_gen: sg,
+                frame: 1,
+                hidden_layers_mask: 0,
+            },
+            true,
+        );
+    }
+    for depth0_lod in [88u8, 89, 90] {
+        gpu.layer_quads[0].clear();
+        let fb_unpinned = gpu
+            .try_draw_layer_fallback(
+                &mut mgr,
+                &LayerFallbackCtx { layer_id: 0, target: TileKey::new(depth0_lod, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 3, hidden_layers_mask: 0 },
+                &mut uploads,
+                &mut used,
+                &mut child_budget,
+            )
+            .unwrap();
+        assert!(!fb_unpinned.drew_any, "GPU-01: unpinned coarse tiles (delta > 4) must NOT draw at depth-0 LOD {depth0_lod}");
+        assert!(!fb_unpinned.fully_covered);
+    }
+    // Even pinning LOD 95 (below the LOD 96/97 overview tier) must NOT trigger second-chance fallback at LOD 88..90.
+    assert!(gpu.atlas.mark_overview_pinned(0, lod95, sg, true));
+    gpu.layer_quads[0].clear();
+    let fb_pin95 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: TileKey::new(88, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 4, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(!fb_pin95.drew_any, "GPU-01: only pinned LOD 96/97 (not LOD 95 at delta=7) participates in second-chance fallback");
+    assert!(!fb_pin95.fully_covered);
+    assert!(gpu.atlas.mark_overview_pinned(0, lod95, sg, false));
+    gpu.atlas.remove_slot(skey95);
+
+    // 3. Pin ONLY LOD 97 (`pinned_overview == true`):
+    //    - Depth-0 LODs 88..=92 (when 1..=4 pass is empty; remove unpinned LOD 96 first so LOD 92 has empty 1..=4)
+    //      MUST fall back to pinned LOD 97 with `fully_covered == false` and 0 uploads.
+    gpu.atlas.remove_slot(skey96);
+    assert!(gpu.atlas.mark_overview_pinned(0, lod97, sg, true));
+    for (idx, depth0_lod) in [88u8, 89, 90, 91, 92].into_iter().enumerate() {
+        let frame = 10 + idx as u64;
+        gpu.layer_quads[0].clear();
+        let fb = gpu
+            .try_draw_layer_fallback(
+                &mut mgr,
+                &LayerFallbackCtx { layer_id: 0, target: TileKey::new(depth0_lod, 0, 0).unwrap(), view: &view, scope_gen: sg, frame, hidden_layers_mask: 0 },
+                &mut uploads,
+                &mut used,
+                &mut child_budget,
+            )
+            .unwrap();
+        assert!(fb.drew_any, "GPU-01: depth-0 LOD {depth0_lod} must fall back to resident pinned LOD 97 when 1..=4 is empty");
+        assert!(!fb.fully_covered, "GPU-01: depth-0 pinned LOD 97 fallback at LOD {depth0_lod} must keep fully_covered == false");
+        assert_eq!(gpu.atlas.peek_slot(skey97).unwrap().1.last_frame, frame, "pinned LOD 97 must be touched on frame {frame}");
+        assert!(uploads.is_empty() && used == 0, "pinned overview fallback must consume 0 CPU uploads");
+    }
+
+    // 4. Deep zoom (`target.lod < 88`: LOD 47, LOD 77, and exact boundary LOD 87) MUST strictly reject
+    //    delta > 4 EVEN WHEN BOTH LOD 96 and LOD 97 are valid, resident, and `pinned_overview == true`!
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: skey96,
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    assert!(gpu.atlas.mark_overview_pinned(0, lod96, sg, true));
+    let lod97_frame_before = gpu.atlas.peek_slot(skey97).unwrap().1.last_frame;
+    let lod96_frame_before = gpu.atlas.peek_slot(skey96).unwrap().1.last_frame;
+    for (idx, deep_lod) in [47u8, 77, 87].into_iter().enumerate() {
+        let frame = 30 + idx as u64;
+        gpu.layer_quads[0].clear();
+        let fb_deep = gpu
+            .try_draw_layer_fallback(
+                &mut mgr,
+                &LayerFallbackCtx { layer_id: 0, target: TileKey::new(deep_lod, 0, 0).unwrap(), view: &view, scope_gen: sg, frame, hidden_layers_mask: 0 },
+                &mut uploads,
+                &mut used,
+                &mut child_budget,
+            )
+            .unwrap();
+        assert!(!fb_deep.drew_any, "EW24-01/GPU-01: deep zoom LOD {deep_lod} (< 88) MUST strictly reject pinned LOD 96/97");
+        assert!(!fb_deep.fully_covered, "deep zoom LOD {deep_lod} must enter missing_no_fallback for ColdCoarse");
+    }
+    assert_eq!(gpu.atlas.peek_slot(skey96).unwrap().1.last_frame, lod96_frame_before, "deep zoom must never touch pinned LOD 96");
+    assert_eq!(gpu.atlas.peek_slot(skey97).unwrap().1.last_frame, lod97_frame_before, "deep zoom must never touch pinned LOD 97");
+
+    // 5. When BOTH pinned LOD 96 and pinned LOD 97 are valid at depth-0 LOD 88..91, finer LOD 96 wins (still fully_covered == false).
+    gpu.layer_quads[0].clear();
+    let fb_pref96 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: TileKey::new(90, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 40, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_pref96.drew_any);
+    assert!(!fb_pref96.fully_covered);
+    assert_eq!(gpu.atlas.peek_slot(skey96).unwrap().1.last_frame, 40, "finer valid pinned LOD 96 must beat pinned LOD 97");
+    assert_eq!(gpu.atlas.peek_slot(skey97).unwrap().1.last_frame, lod97_frame_before);
+
+    // 6. Primary `1..=4` pass MUST still win unconditionally whenever ANY `delta <= 4` tile exists!
+    let _ = gpu.atlas.allocate(
+        SlotAllocRequest {
+            key: skey94,
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    gpu.layer_quads[0].clear();
+    let fb_primary = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: TileKey::new(90, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 50, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_primary.drew_any, "primary delta=4 LOD 94 must draw");
+    assert!(!fb_primary.fully_covered, "delta=4 > 2 still schedules ColdCoarse");
+    assert_eq!(gpu.atlas.peek_slot(skey94).unwrap().1.last_frame, 50, "primary delta <= 4 tile must win over pinned LOD 96/97");
+    assert_eq!(gpu.atlas.peek_slot(skey96).unwrap().1.last_frame, 40, "pinned LOD 96 must NOT override primary delta <= 4 pass");
+    assert_eq!(gpu.atlas.peek_slot(skey97).unwrap().1.last_frame, lod97_frame_before, "pinned LOD 97 must NOT override primary delta <= 4 pass");
+
+    // 7. When an edit bumps layer_edit_seq so pinned LOD 96 is stale while pinned LOD 97 is upgraded to valid,
+    //    valid pinned LOD 97 beats stale pinned LOD 96; and when ONLY stale pinned LOD 97 exists, it still draws
+    //    with `fully_covered == false` (avoiding white cutouts during rapid zoom-out right after a stroke).
+    gpu.atlas.remove_slot(skey94);
+    let edit_stroke = make_brush_stroke(cid, author, 9996, vec![[20.0, 20.0], [180.0, 180.0]], 20.0, [0.1, 0.2, 0.9, 1.0]);
+    let ev = apply_op(&mut world, author, device, 9997, Edit::AddStroke { stroke: edit_stroke });
+    let delta = renderer.apply_accepted(&ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &delta);
+    let seq1 = mgr.layer_edit_seq(0);
+    assert!(seq1 > seq0);
+
+    // Both pinned LOD 96 and 97 are now stale at seq0: upgrade ONLY pinned LOD 97 to seq1 -> LOD 97 wins.
+    let s97 = gpu.atlas.peek_slot(skey97).unwrap().0;
+    gpu.atlas.update_validated_seq(s97, seq1);
+    gpu.layer_quads[0].clear();
+    let fb_valid97_over_stale96 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: TileKey::new(90, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 60, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_valid97_over_stale96.drew_any);
+    assert!(!fb_valid97_over_stale96.fully_covered);
+    assert_eq!(gpu.atlas.peek_slot(skey97).unwrap().1.last_frame, 60, "valid pinned LOD 97 must beat stale pinned LOD 96");
+    assert_eq!(gpu.atlas.peek_slot(skey96).unwrap().1.last_frame, 40);
+
+    // Downgrade LOD 97 back to stale seq0 and remove LOD 96 -> stale pinned LOD 97 still draws with fully_covered == false.
+    gpu.atlas.remove_slot(skey96);
+    gpu.atlas.update_validated_seq(s97, seq0);
+    gpu.layer_quads[0].clear();
+    let fb_stale97 = gpu
+        .try_draw_layer_fallback(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: TileKey::new(88, 0, 0).unwrap(), view: &view, scope_gen: sg, frame: 70, hidden_layers_mask: 0 },
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_stale97.drew_any, "stale resident pinned LOD 97 must still prevent depth-0 white cutout");
+    assert!(!fb_stale97.fully_covered);
+    assert_eq!(gpu.atlas.peek_slot(skey97).unwrap().1.last_frame, 70);
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn gpu01_rapid_406x_to_4x_depth0_zoom_out_shows_pinned_overview_without_white_cutout() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9998)).unwrap();
+    let author = OwnerId::new(&hex(9999)).unwrap();
+    let device = DeviceId::new(&hex(10000)).unwrap();
+    let mut world = WorldState::new(cid, author, "GPU01-406xTo4xZoomOut".into()).unwrap();
+    // Solid bright red paint covering the depth-0 region around (256, 256).
+    let red = make_brush_stroke(cid, author, 10001, vec![[-64.0, 256.0], [576.0, 256.0]], 700.0, [0.94, 0.06, 0.06, 1.0]);
+    let _ = apply_op(&mut world, author, device, 10002, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    // Small CPU cache so intermediate depth-0 LODs are easily evicted while pinned LOD 97 stays resident.
+    let tile_rgba_bytes = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
+    let small_cpu_budget = TileBudget { cpu_cache_bytes: 8 * tile_rgba_bytes, ..TileBudget::desktop() };
+    let mut mgr = WorldTileManager::new(small_cpu_budget, None);
+    mgr.set_scope(ScopeKey::new(1, "https://gpu01-406x-4x.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    let anchor_pt = coordinates::point(&RegionKey::default(), [256.0, 256.0]).unwrap();
+    let view_home = Viewport { camera: coordinates::target(cid, anchor_pt, 0, 0.5).unwrap(), width: 256, height: 256 };
+    // 406x deep zoom (`depth = 1, zoom = 4.06`, target LOD < 88) -> 4x depth-0 (`LOD 92`) and 8x depth-0 (`LOD 91`).
+    let view_406x = Viewport { camera: coordinates::target(cid, anchor_pt, 1, 4.06).unwrap(), width: 256, height: 256 };
+    let view_4x = Viewport { camera: coordinates::target(cid, anchor_pt, 0, 4.0).unwrap(), width: 256, height: 256 };
+    let view_8x = Viewport { camera: coordinates::target(cid, anchor_pt, 0, 8.0).unwrap(), width: 256, height: 256 };
+
+    // 1. Settle home view and ensure root LOD 97 overview tile is rendered and pinned in GPU atlas.
+    let lod97_tile = TileKey::new(MAX_TILE_LOD, 0, 0).unwrap();
+    let lod97_skey = LayerTileSlotKey { layer_id: 0, tile: lod97_tile, dynamic: false };
+    let settle_dl = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        gpu.present_interactive(&mut mgr, &view_home, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining && mgr.stats().pending_jobs == 0 && gpu.atlas.peek_slot(lod97_skey).is_some_and(|(_, m)| m.pinned_overview) {
+            break;
+        }
+        assert!(std::time::Instant::now() < settle_dl, "home view + pinned LOD 97 failed to settle");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // 2. Enter 406x deep zoom, then strip ALL non-LOD-97 tiles from GPU atlas and flood CPU cache
+    //    so ONLY resident `pinned_overview` LOD 97 remains (simulating a cold 406x -> 4x zoom-out where
+    //    the 1..=4 primary pass at LOD 92 (`93..=96`) and LOD 91 (`92..=95`) is completely empty!).
+    gpu.present_interactive(&mut mgr, &view_406x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.stats.target_lod < 88, "406x view must be deep zoom (< 88), got {}", gpu.stats.target_lod);
+
+    let to_remove: Vec<LayerTileSlotKey> = gpu.atlas.iter_slots().map(|(_, m)| m.key).filter(|k| k.tile.lod != MAX_TILE_LOD).collect();
+    for k in to_remove {
+        gpu.atlas.remove_slot(k);
+    }
+    for tx in 300..330 {
+        let far = TileKey::new(80, tx, 300).unwrap();
+        mgr.render_static_layer_tile_blocking(LayerTileKey::new(far, 0), 0, &mut resolve).unwrap();
+    }
+    assert!(gpu.atlas.peek_slot(lod97_skey).is_some_and(|(_, m)| m.pinned_overview), "pinned LOD 97 must stay resident");
+
+    // 3. Rapid zoom-out straight from 406x -> 4x (`LOD 92`): Frame 1 MUST show red pinned LOD 97 pixels
+    //    (ZERO white cutout!) while staying `is_refining == true` so ColdCoarse + LOD 92 bake urgently.
+    gpu.present_interactive(&mut mgr, &view_4x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert_eq!(gpu.stats.target_lod, 92, "4x depth-0 view must target LOD 92");
+    assert!(gpu.stats.fallback_tiles > 0, "GPU-01: 4x zoom-out must render pinned LOD 97 fallback");
+    assert!(gpu.stats.is_refining, "GPU-01: 4x pinned LOD 97 fallback must keep refining so ColdCoarse/target bakes run");
+    let frame_4x = readback(&gpu);
+    for (qx, qy) in [(32, 32), (128, 128), (224, 224)] {
+        let px = frame_4x[qy * 256 + qx];
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "GPU-01: rapid 406x -> 4x exposed white cutout at ({qx},{qy}): {px:?}");
+    }
+
+    // 4. Also verify 8x (`LOD 91`, delta = 6 below LOD 97) with empty 1..=4 pass renders red without white cutout!
+    let to_remove2: Vec<LayerTileSlotKey> = gpu.atlas.iter_slots().map(|(_, m)| m.key).filter(|k| k.tile.lod != MAX_TILE_LOD).collect();
+    for k in to_remove2 {
+        gpu.atlas.remove_slot(k);
+    }
+    gpu.present_interactive(&mut mgr, &view_8x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert_eq!(gpu.stats.target_lod, 91, "8x depth-0 view must target LOD 91");
+    assert!(gpu.stats.fallback_tiles > 0);
+    assert!(gpu.stats.is_refining);
+    let frame_8x = readback(&gpu);
+    for (qx, qy) in [(32, 32), (128, 128), (224, 224)] {
+        let px = frame_8x[qy * 256 + qx];
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "GPU-01: rapid zoom-out to 8x (LOD 91) exposed white cutout at ({qx},{qy}): {px:?}");
+    }
+
+    // 5. Settle 4x cleanly and verify sharp converged red pixels with `!is_refining`.
+    let conv_dl = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        gpu.present_interactive(&mut mgr, &view_4x, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        assert!(std::time::Instant::now() < conv_dl, "4x view failed to converge after pinned LOD 97 fallback");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let settled_4x = readback(&gpu);
+    for (qx, qy) in [(32, 32), (128, 128), (224, 224)] {
+        let px = settled_4x[qy * 256 + qx];
+        assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "settled 4x view must be crisp red at ({qx},{qy}): {px:?}");
+    }
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

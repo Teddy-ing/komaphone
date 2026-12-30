@@ -23,6 +23,12 @@ const MAX_BACKDROP_FULLY_COVERED_LOD_DELTA: u8 = 2;
 /// Matches `has_fresher_layer_fallback`'s `1..=4` window and caps texel stretch to `<= 16x`,
 /// eliminating both LOD 95..97 solid/gradient blocks (`C23-01A`) and `+5`-octave stair-stepping (`C23-06`).
 const MAX_LAYER_A_FALLBACK_LOD_DELTA: u8 = 4;
+/// Lowest LOD belonging to depth 0 (`64x..=1x` are LODs `88..=94`; overviews are `95..=97`).
+/// Deep zoom (`target.lod < 88`, depths `1..=12`) strictly enforces `MAX_LAYER_A_FALLBACK_LOD_DELTA`
+/// to preserve `C23-01A` / `EW24-01` spiral protection (`GPU-01`).
+const DEPTH_0_MIN_LOD: u8 = 88;
+/// Lowest LOD eligible for the depth-0 last-resort `pinned_overview` fallback (`LOD 96/97`, `GPU-01`).
+const PINNED_OVERVIEW_FALLBACK_MIN_LOD: u8 = MAX_TILE_LOD.saturating_sub(1);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct FallbackResult {
@@ -108,38 +114,54 @@ impl WorldGpu {
         static_uploads_used: &mut usize,
     ) -> Result<LayerABackdrop> {
         let max_f_lod = ctx.target.lod.saturating_add(MAX_LAYER_A_FALLBACK_LOD_DELTA).min(MAX_TILE_LOD);
-        let has_any_ancestor_lod = (ctx.target.lod.saturating_add(1)..=max_f_lod)
+        let has_primary_ancestor_lod = (ctx.target.lod.saturating_add(1)..=max_f_lod)
             .any(|f_lod| self.atlas.has_resident_layer_lod(ctx.scope_gen, ctx.layer_id, f_lod) || mgr.has_cpu_cached_layer_lod(ctx.layer_id, f_lod));
-        if !has_any_ancestor_lod {
+        let overview_start_lod = ctx.target.lod.saturating_add(1).max(PINNED_OVERVIEW_FALLBACK_MIN_LOD);
+        let has_pinned_overview_fallback_lod = ctx.target.lod >= DEPTH_0_MIN_LOD
+            && overview_start_lod <= MAX_TILE_LOD
+            && (overview_start_lod..=MAX_TILE_LOD).any(|f_lod| self.atlas.has_resident_layer_lod(ctx.scope_gen, ctx.layer_id, f_lod));
+        if !has_primary_ancestor_lod && !has_pinned_overview_fallback_lod {
             return Ok(LayerABackdrop::default());
         }
-        #[cfg(test)]
-        let mut empty_queries = 0usize;
-        let target_populated = !is_layer_tile_empty_fast(
-            mgr,
-            &self.atlas,
-            ctx.scope_gen,
-            LayerTileKey::new(ctx.target, ctx.layer_id),
+        if has_primary_ancestor_lod {
             #[cfg(test)]
-            &mut empty_queries,
-        );
-        let remaining_uploads = self.budget.max_uploads_per_frame.saturating_sub(*static_uploads_used);
-        let best_backdrop = self.find_best_backdrop_candidate(
-            mgr,
-            ctx,
-            target_populated,
-            remaining_uploads,
+            let mut empty_queries = 0usize;
+            let target_populated = !is_layer_tile_empty_fast(
+                mgr,
+                &self.atlas,
+                ctx.scope_gen,
+                LayerTileKey::new(ctx.target, ctx.layer_id),
+                #[cfg(test)]
+                &mut empty_queries,
+            );
+            let remaining_uploads = self.budget.max_uploads_per_frame.saturating_sub(*static_uploads_used);
+            let best_backdrop = self.find_best_backdrop_candidate(
+                mgr,
+                ctx,
+                target_populated,
+                remaining_uploads,
+                #[cfg(test)]
+                &mut empty_queries,
+            );
             #[cfg(test)]
-            &mut empty_queries,
-        );
-        #[cfg(test)]
-        {
-            self.fallback_spatial_queries = self.fallback_spatial_queries.saturating_add(empty_queries);
+            {
+                self.fallback_spatial_queries = self.fallback_spatial_queries.saturating_add(empty_queries);
+            }
+            if let Some(best_backdrop) = best_backdrop {
+                let primary = self.materialize_backdrop_quads(mgr, ctx, target_populated, best_backdrop, uploads, static_uploads_used)?;
+                if primary.lod.is_some() {
+                    return Ok(primary);
+                }
+            }
         }
-        let Some(best_backdrop) = best_backdrop else {
-            return Ok(LayerABackdrop::default());
-        };
-        self.materialize_backdrop_quads(mgr, ctx, target_populated, best_backdrop, uploads, static_uploads_used)
+        // Last-resort depth-0 fallback (`GPU-01` Option A): ONLY when the primary `1..=4` pass
+        // yields zero coverage at depth 0 (`target.lod >= 88`), allow resident `pinned_overview`
+        // (`LOD 96/97`) slots with `all_valid = false` / `fully_covered = false` so urgent
+        // `ColdCoarse`/target bakes still run at top priority and rapid zoom-outs never flash white.
+        if has_pinned_overview_fallback_lod && let Some(overview_backdrop) = self.find_pinned_overview_backdrop_candidate(mgr, ctx, overview_start_lod) {
+            return Ok(self.materialize_pinned_overview_backdrop_quads(mgr, ctx, overview_backdrop));
+        }
+        Ok(LayerABackdrop::default())
     }
 
     fn find_best_backdrop_candidate(
@@ -435,6 +457,127 @@ impl WorldGpu {
         let backdrop_min_seq = if resolved == 0 { 0 } else { min_seq };
         let lod = (resolved > 0).then_some(candidate_lod);
         Ok(LayerABackdrop { quads: backdrop_quads, all_valid: backdrop_all_valid, min_seq: backdrop_min_seq, lod })
+    }
+
+    fn find_pinned_overview_backdrop_candidate(&self, mgr: &WorldTileManager, ctx: &LayerFallbackCtx<'_>, start_lod: u8) -> Option<BackdropCandidate> {
+        let layer_id = ctx.layer_id;
+        let target = ctx.target;
+        let scope_gen = ctx.scope_gen;
+        if target.lod < DEPTH_0_MIN_LOD || !(PINNED_OVERVIEW_FALLBACK_MIN_LOD..=MAX_TILE_LOD).contains(&start_lod) {
+            return None;
+        }
+        let cur_seq = mgr.layer_edit_seq(layer_id);
+
+        let target_rect = target.logical_rect();
+        let inclusive = WorldRect {
+            min_x: target_rect.min_x,
+            min_y: target_rect.min_y,
+            max_x: target_rect.max_x.saturating_sub(1).max(target_rect.min_x),
+            max_y: target_rect.max_y.saturating_sub(1).max(target_rect.min_y),
+        };
+        let mut best_backdrop: Option<BackdropCandidate> = None;
+
+        for f_lod in start_lod..=MAX_TILE_LOD {
+            if !self.atlas.has_resident_layer_lod(scope_gen, layer_id, f_lod) {
+                continue;
+            }
+            let bounds @ (tx0, tx1, ty0, ty1) = tile_bounds_for_rect(inclusive, f_lod);
+            let nx = tx1.saturating_sub(tx0).saturating_add(1);
+            let ny = ty1.saturating_sub(ty0).saturating_add(1);
+            if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > 4 || !self.lod_has_any_pinned_overview(layer_id, scope_gen, f_lod, bounds) {
+                continue;
+            }
+            let quads = fallback_quads(target, f_lod, 4);
+            if quads.is_empty() {
+                continue;
+            }
+            let mut resolved_count = 0usize;
+            let mut all_valid = true;
+            let mut min_seq = u64::MAX;
+            for &(fkey, _, _) in &quads {
+                let flkey = LayerTileKey::new(fkey, layer_id);
+                let stat = self
+                    .atlas
+                    .peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false })
+                    .filter(|(_, m)| m.scope_gen == scope_gen && m.pinned_overview);
+                if let Some((_, m)) = stat {
+                    resolved_count += 1;
+                    if !matches!(m.origin, SlotOrigin::PartialMip { .. }) && mgr.is_layer_tile_valid_at(flkey, m.validated_seq) {
+                        min_seq = min_seq.min(cur_seq);
+                    } else {
+                        all_valid = false;
+                        min_seq = min_seq.min(m.validated_seq);
+                    }
+                } else {
+                    all_valid = false;
+                }
+            }
+            if resolved_count == 0 {
+                continue;
+            }
+            let full = resolved_count == quads.len();
+            let valid_full = full && all_valid;
+            let rank = (valid_full, full, all_valid, std::cmp::Reverse(f_lod), min_seq);
+            let better = best_backdrop.as_ref().is_none_or(|b| rank > (b.valid_full, b.full, b.all_valid, std::cmp::Reverse(b.lod), b.min_seq));
+            if better {
+                best_backdrop = Some(BackdropCandidate { valid_full, full, all_valid, min_seq, lod: f_lod, quads });
+                if valid_full {
+                    break;
+                }
+            }
+        }
+        best_backdrop
+    }
+
+    fn lod_has_any_pinned_overview(&self, layer_id: u8, scope_gen: u64, f_lod: u8, bounds: (i128, i128, i128, i128)) -> bool {
+        let (tx0, tx1, ty0, ty1) = bounds;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let fkey = TileKey { lod: f_lod, tx, ty };
+                if self
+                    .atlas
+                    .peek_slot(LayerTileSlotKey { layer_id, tile: fkey, dynamic: false })
+                    .is_some_and(|(_, m)| m.scope_gen == scope_gen && m.pinned_overview)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn materialize_pinned_overview_backdrop_quads(
+        &mut self,
+        mgr: &WorldTileManager,
+        ctx: &LayerFallbackCtx<'_>,
+        candidate: BackdropCandidate,
+    ) -> LayerABackdrop {
+        let layer_id = ctx.layer_id;
+        let scope_gen = ctx.scope_gen;
+        let frame = ctx.frame;
+        let cur_seq = mgr.layer_edit_seq(layer_id);
+
+        let mut backdrop_quads: Vec<(WorldRect, [f32; 4], u32)> = Vec::new();
+        let mut resolved = 0usize;
+        let mut min_seq = u64::MAX;
+        for (fkey, rect, uv) in candidate.quads {
+            let skey = LayerTileSlotKey { layer_id, tile: fkey, dynamic: false };
+            if let Some((_, m)) = self.atlas.peek_slot(skey).filter(|(_, m)| m.scope_gen == scope_gen && m.pinned_overview)
+                && let Some((slot, _)) = self.atlas.get_slot(skey, frame)
+            {
+                let flkey = LayerTileKey::new(fkey, layer_id);
+                let is_valid = !matches!(m.origin, SlotOrigin::PartialMip { .. }) && mgr.is_layer_tile_valid_at(flkey, m.validated_seq);
+                backdrop_quads.push((rect, uv, slot));
+                resolved += 1;
+                min_seq = min_seq.min(if is_valid { cur_seq } else { m.validated_seq });
+            }
+        }
+        let backdrop_min_seq = if resolved == 0 { 0 } else { min_seq };
+        let lod = (resolved > 0).then_some(candidate.lod);
+        // Last-resort pinned-overview fallback ALWAYS reports `all_valid = false` (and exceeds
+        // `MAX_BACKDROP_FULLY_COVERED_LOD_DELTA`), guaranteeing `fully_covered = false` so urgent
+        // `ColdCoarse`/target-LOD bakes always run at top priority (`GPU-01`).
+        LayerABackdrop { quads: backdrop_quads, all_valid: false, min_seq: backdrop_min_seq, lod }
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
