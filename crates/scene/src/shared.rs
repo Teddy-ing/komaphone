@@ -15,10 +15,14 @@ pub use crate::LAYER_COUNT;
 use crate::{CanvasId, OwnerId, RegionKey, Stroke, StrokeId};
 
 pub mod archive_import;
+pub mod cow_events;
+pub mod cow_map;
 pub mod event_codec;
 pub mod media;
 pub mod patch;
 pub use archive_import::{ImportOrigin, ImportedActor};
+pub use cow_events::{CowEventLog, EventRangeIter};
+pub use cow_map::CowMap;
 pub mod review;
 mod stroke_copy;
 pub mod tours;
@@ -773,17 +777,17 @@ pub struct WorldState {
     pub name: String,
     pub revision: u64,
     pub metadata_revision: u64,
-    pub strokes: BTreeMap<StrokeId, SharedStroke>,
-    pub tours: BTreeMap<TourId, Tour>,
-    pub media: BTreeMap<MediaId, SharedMedia>,
+    pub strokes: CowMap<StrokeId, SharedStroke>,
+    pub tours: CowMap<TourId, Tour>,
+    pub media: CowMap<MediaId, SharedMedia>,
     #[serde(default = "default_world_layers", skip_serializing_if = "is_default_world_layers")]
     pub layers: [WorldLayer; LAYER_COUNT],
     #[serde(default = "default_layer_order", skip_serializing_if = "is_default_layer_order")]
     pub layer_order: [u8; LAYER_COUNT],
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub layers_revision: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub patches: BTreeMap<PatchId, SharedPatch>,
+    #[serde(default, skip_serializing_if = "CowMap::is_empty")]
+    pub patches: CowMap<PatchId, SharedPatch>,
     /// Untrusted archive provenance, never live membership or authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_origin: Option<Box<ImportOrigin>>,
@@ -793,8 +797,8 @@ pub struct WorldState {
     media_frames: usize,
     sequences: BTreeMap<DeviceId, u64>,
     device_authors: BTreeMap<DeviceId, OwnerId>,
-    receipts: BTreeMap<OpId, usize>,
-    events: Vec<AcceptedOp>,
+    receipts: CowMap<OpId, usize>,
+    events: CowEventLog,
     tour_revisions: BTreeMap<TourId, u64>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     base_revision: u64,
@@ -814,21 +818,21 @@ impl WorldState {
             name,
             revision: 0,
             metadata_revision: 0,
-            strokes: BTreeMap::new(),
-            tours: BTreeMap::new(),
-            media: BTreeMap::new(),
+            strokes: CowMap::new(),
+            tours: CowMap::new(),
+            media: CowMap::new(),
             layers: default_world_layers(),
             layer_order: default_layer_order(),
             layers_revision: 0,
-            patches: BTreeMap::new(),
+            patches: CowMap::new(),
             import_origin: None,
             limits,
             points: 0,
             media_frames: 0,
             sequences: BTreeMap::new(),
             device_authors: BTreeMap::new(),
-            receipts: BTreeMap::new(),
-            events: Vec::new(),
+            receipts: CowMap::new(),
+            events: CowEventLog::new(),
             tour_revisions: BTreeMap::new(),
             base_revision: 0,
         })
@@ -843,21 +847,21 @@ impl WorldState {
             initial_name: ckpt.initial_name,
             revision: ckpt.revision,
             metadata_revision: ckpt.metadata_revision,
-            strokes: ckpt.strokes,
-            tours: ckpt.tours,
-            media: ckpt.media,
+            strokes: CowMap::from_btree_map(ckpt.strokes),
+            tours: CowMap::from_btree_map(ckpt.tours),
+            media: CowMap::from_btree_map(ckpt.media),
             layers: ckpt.layers,
             layer_order: ckpt.layer_order,
             layers_revision: ckpt.layers_revision,
-            patches: ckpt.patches,
+            patches: CowMap::from_btree_map(ckpt.patches),
             import_origin: ckpt.import_origin,
             limits: ckpt.limits,
             points: ckpt.points,
             media_frames: ckpt.media_frames,
             sequences: ckpt.sequences,
             device_authors: ckpt.device_authors,
-            receipts: BTreeMap::new(),
-            events: Vec::new(),
+            receipts: CowMap::new(),
+            events: CowEventLog::new(),
             tour_revisions: ckpt.tour_revisions,
             base_revision: ckpt.revision,
         })
@@ -871,13 +875,13 @@ impl WorldState {
             initial_name: self.initial_name.clone(),
             revision: self.revision,
             metadata_revision: self.metadata_revision,
-            strokes: self.strokes.clone(),
-            tours: self.tours.clone(),
-            media: self.media.clone(),
+            strokes: self.strokes.to_btree_map(),
+            tours: self.tours.to_btree_map(),
+            media: self.media.to_btree_map(),
             layers: self.layers.clone(),
             layer_order: self.layer_order,
             layers_revision: self.layers_revision,
-            patches: self.patches.clone(),
+            patches: self.patches.to_btree_map(),
             import_origin: self.import_origin.clone(),
             limits: self.limits,
             points: self.points,
@@ -928,8 +932,28 @@ impl WorldState {
             return Err(Error::Invalid("event page"));
         }
         let start = usize::try_from(after - self.base_revision).map_err(|_| Error::Limit("event offset"))?;
+        self.events.slice_from(start, limit).ok_or(Error::Invalid("event range"))
+    }
+    /// Returns the retained accepted operation at exact `revision`, or `None` if
+    /// `revision` is out of bounds or predates `base_revision`.
+    pub fn event_at(&self, revision: u64) -> Option<&AcceptedOp> {
+        if revision <= self.base_revision || revision > self.revision {
+            return None;
+        }
+        let offset = revision.checked_sub(self.base_revision)?.checked_sub(1)?;
+        let index = usize::try_from(offset).ok()?;
+        self.events.get(index)
+    }
+    /// Returns a zero-allocation `ExactSizeIterator` over up to `limit` retained
+    /// accepted operations strictly after `after`, crossing internal COW chunk and
+    /// fork-sealed boundaries seamlessly.
+    pub fn iter_events_after(&self, after: u64, limit: usize) -> Result<EventRangeIter<'_>> {
+        if after > self.revision || after < self.base_revision {
+            return Err(Error::Invalid("event page"));
+        }
+        let start = usize::try_from(after - self.base_revision).map_err(|_| Error::Limit("event offset"))?;
         let end = start.saturating_add(limit).min(self.events.len());
-        self.events.get(start..end).ok_or(Error::Invalid("event range"))
+        self.events.iter_range(start, end).ok_or(Error::Invalid("event range"))
     }
     /// Pure read-only count of accepted revisions strictly after `reviewed_revision` without
     /// allocating or clamping to `MAX_EVENT_PAGE`, and without mutating `reviewed_revision`.
@@ -961,7 +985,7 @@ impl WorldState {
         };
         let scan_after = reviewed_revision.max(effective_base);
         let start = usize::try_from(scan_after.saturating_sub(self.base_revision)).unwrap_or(self.events.len());
-        let retained = self.events.get(start..).unwrap_or(&[]).iter().filter(|event| event.op.author != viewer).count() as u64;
+        let retained = self.events.iter_range(start, self.events.len()).into_iter().flatten().filter(|event| event.op.author != viewer).count() as u64;
         pre_checkpoint.saturating_add(retained)
     }
     pub fn is_layer_locked(&self, layer: u8) -> Result<bool> {
@@ -1256,7 +1280,7 @@ impl WorldState {
             return Err(Error::Invalid("full history before checkpoint must be fetched before historical replay"));
         }
         let count = usize::try_from(revision).map_err(|_| Error::Limit("replay revision"))?;
-        for event in self.events.get(..count).ok_or(Error::Invalid("replay history gap"))? {
+        for event in self.events.iter_range(0, count).ok_or(Error::Invalid("replay history gap"))? {
             result.apply(event)?;
         }
         Ok(result)

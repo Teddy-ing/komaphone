@@ -184,13 +184,16 @@ impl ReviewState {
         if remaining == 0 {
             return Ok(ChangePage { changes: Vec::new(), scanned_through: after, end_inclusive: interval.end_inclusive });
         }
-        let events = world.events_after(after, remaining)?;
-        let changes = events
-            .iter()
-            .filter(|event| (include_own || event.op.author != self.viewer) && authors.is_none_or(|filter| filter.contains(&event.op.author)))
-            .map(|event| world.change(event))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(ChangePage { changes, scanned_through: events.last().map_or(after, |event| event.revision), end_inclusive: interval.end_inclusive })
+        let events = world.iter_events_after(after, remaining)?;
+        let mut scanned_through = after;
+        let mut changes = Vec::new();
+        for event in events {
+            scanned_through = event.revision;
+            if (include_own || event.op.author != self.viewer) && authors.is_none_or(|filter| filter.contains(&event.op.author)) {
+                changes.push(world.change(event)?);
+            }
+        }
+        Ok(ChangePage { changes, scanned_through, end_inclusive: interval.end_inclusive })
     }
     /// Deliberately has no author-filter parameter: filtered highlights must not
     /// remove causal operations from the canonical replay scene.
