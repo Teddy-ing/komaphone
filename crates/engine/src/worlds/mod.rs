@@ -220,6 +220,14 @@ impl Worlds {
     pub fn ready(&self) -> bool {
         self.active_account().is_some()
     }
+    /// Currently selected canvas ID (set while an open/switch is in flight even before `active` loads).
+    pub fn selected_canvas(&self) -> Option<CanvasId> {
+        self.selected
+    }
+    /// True when a canvas open/switch is in flight (`selected` set, `active` not yet loaded, no error).
+    pub fn is_opening_canvas(&self) -> bool {
+        self.selected.is_some() && self.active.is_none() && self.error.is_none()
+    }
     pub fn clear_copy_to_local(&mut self) {
         if self.copy_to_local.as_ref().is_some_and(|status| !status.busy) {
             self.copy_to_local = None;

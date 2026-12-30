@@ -115,12 +115,28 @@ pub(super) fn forget_modal_rects(ctx: &egui::Context) {
     forget_tracked_canvas_rects(ctx, &[], &[]);
 }
 
+fn gallery_trash_state_id_key() -> egui::Id {
+    egui::Id::unique("world-gallery-trash-state-id")
+}
+
+fn reset_gallery_trash_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    app.ui.world.gallery_trash_open = false;
+    if let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(gallery_trash_state_id_key())) {
+        if let Some(mut state) = egui::collapsing_header::CollapsingState::load(ctx, id) {
+            state.set_open(false);
+            state.store(ctx);
+        }
+        ctx.animate_bool_with_time(id, false, 0.0);
+    }
+}
+
 /// Renders the Canvas Gallery modal, Share & Members modal, and Trash/Purge confirmations when open.
 pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if app.session.worlds.is_local() && app.ui.world.share_modal_open {
         app.ui.world.share_modal_open = false;
     }
     if !app.ui.world.canvas_gallery_open {
+        reset_gallery_trash_state(app, ctx);
         forget_rects(ctx, GALLERY_UNIQUE_IDS);
         folder_ui::forget_folder_rects(ctx);
         let local_folders = app.session.worlds.local_account.as_ref().map_or(&[][..], |a| app.ui.world.folders.folders_for(a.profile));
@@ -199,6 +215,7 @@ fn trash_confirm_modal(app: &mut PhotocraftApp, ctx: &egui::Context, pending: su
         app.ui.world.last_deleted_name = Some(pending.name);
         app.ui.world.pending_trash = None;
         app.ui.world.canvas_gallery_open = false;
+        reset_gallery_trash_state(app, ctx);
         run(app, "komaphone.world.delete", json!({ "canvas": pending.canvas, "expected_epoch": pending.expected_epoch }));
     } else if cancel {
         app.ui.world.pending_trash = None;
@@ -347,18 +364,20 @@ fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 
     if let Some(target_mode) = actions.switch_mode {
-        switch_gallery_mode(app, target_mode, idle);
+        switch_gallery_mode(app, ctx, target_mode, idle);
     } else if actions.open_solo && idle && !app.ui.world.unfinished() {
         app.ui.world.canvas_gallery_open = false;
+        reset_gallery_trash_state(app, ctx);
         app.ui.world.folder_ui.clear_inline_editors();
         crate::komaphone_workspace::open_workroom(app);
     } else if actions.close {
         app.ui.world.canvas_gallery_open = false;
+        reset_gallery_trash_state(app, ctx);
         app.ui.world.folder_ui.clear_inline_editors();
     }
 }
 
-fn switch_gallery_mode(app: &mut PhotocraftApp, target_mode: WorldMode, idle: bool) {
+fn switch_gallery_mode(app: &mut PhotocraftApp, ctx: &egui::Context, target_mode: WorldMode, idle: bool) {
     if target_mode == app.session.worlds.mode || !idle || app.ui.world.unfinished() {
         return;
     }
@@ -367,6 +386,7 @@ fn switch_gallery_mode(app: &mut PhotocraftApp, target_mode: WorldMode, idle: bo
         WorldMode::Shared => "shared",
     };
     if run(app, "komaphone.world.mode", json!({ "mode": mode_str })) {
+        reset_gallery_trash_state(app, ctx);
         super::sync_account_transition(app);
         if app.session.worlds.ready() {
             run(app, "komaphone.world.list", json!({}));
@@ -1034,7 +1054,10 @@ fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, is_local: bool, idl
         let is_owner = app.session.worlds.active_account().is_some_and(|a| a.profile == active.info.owner);
         is_owner.then_some((active.info.canvas, active.info.name.clone(), active.info.epoch))
     });
-    let section = egui::CollapsingHeader::new(heading).id_salt("world-gallery-trash").default_open(false).show(ui, |ui| {
+    // WSCF-04: keep Trash open state strictly transient (`WorldUi::gallery_trash_open`) so it
+    // never permanently latches open via persisted `ui.ron` across gallery close/reopen or mode switches.
+    let desired_open = app.ui.world.gallery_trash_open;
+    let section = egui::CollapsingHeader::new(heading).id_salt("world-gallery-trash").default_open(false).open(Some(desired_open)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             button(app, ui, "Refresh Trash", "komaphone.world.trash", json!({}), idle);
             if let Some((canvas, name, epoch)) = active_owned {
@@ -1086,6 +1109,11 @@ fn trash_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, is_local: bool, idl
             });
         });
     });
+    ui.ctx().data_mut(|d| d.insert_temp(gallery_trash_state_id_key(), section.header_response.id));
+    if section.header_response.clicked() {
+        app.ui.world.gallery_trash_open = !desired_open;
+        ui.ctx().request_repaint();
+    }
     remember(ui, "world.section.trash", &section.header_response);
 }
 
@@ -1436,5 +1464,111 @@ mod tests {
         assert!(app.ui.world.pending_create_canvas.is_none());
         assert!(app.ui.world.folder_ui.pending_create_canvas_folder.is_none());
         assert_eq!(app.ui.world.folders.folder_id_for_canvas(owner, failed.canvas), None);
+    }
+
+    #[test]
+    fn wscf04_gallery_trash_starts_collapsed_on_reopen_and_mode_switch() {
+        let (owner, account) = test_account();
+        let live = summary("a", owner, "Active Mural");
+        let trashed_id = scene::CanvasId::new(&"9".repeat(32)).unwrap();
+        let trashed = scene::world_protocol::TrashedCanvas {
+            canvas: trashed_id,
+            name: "Old Sketch".into(),
+            revision: 3,
+            owner_epoch: 1,
+            deleted_at_ms: 1_700_000_000_000,
+        };
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.account = Some(account.clone());
+        app.session.worlds.local_account = Some(account);
+        app.session.worlds.items = vec![live];
+        app.session.worlds.trash = vec![trashed];
+        app.ui.world.open = true;
+        app.ui.world.canvas_gallery_open = true;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+
+        let run_step = |app: &mut PhotocraftApp, t: &mut f64, events: Vec<Event>| {
+            *t += 0.05;
+            ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() }, |ui| show(app, ui.ctx())).textures_delta.clear();
+        };
+        let mut t = 0.0;
+
+        // 1. Gallery opens with Trash collapsed by default.
+        for _ in 0..2 {
+            run_step(&mut app, &mut t, vec![]);
+        }
+        assert!(!app.ui.world.gallery_trash_open, "Trash must open collapsed initially");
+        let undelete_key = format!("world.undelete.{}", trashed_id.as_str());
+        assert!(crate::komaphone_workspace::control_rect(&ctx, &undelete_key).is_none(), "collapsed Trash must not expose restore button");
+
+        // 2. Click Trash header to expand and verify it opens cleanly.
+        let trash_pos = crate::komaphone_workspace::control_rect(&ctx, "world.section.trash").unwrap().center();
+        run_step(
+            &mut app,
+            &mut t,
+            vec![
+                Event::PointerMoved(trash_pos),
+                Event::PointerButton { pos: trash_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ],
+        );
+        run_step(
+            &mut app,
+            &mut t,
+            vec![
+                Event::PointerMoved(trash_pos),
+                Event::PointerButton { pos: trash_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ],
+        );
+        for _ in 0..8 {
+            run_step(&mut app, &mut t, vec![]);
+        }
+        assert!(app.ui.world.gallery_trash_open, "clicking Trash header must expand Trash");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, &undelete_key).is_some(), "expanded Trash must render restore button");
+
+        // 3. Close gallery via Escape and reopen: Trash MUST reset to collapsed (never latched open!).
+        run_step(&mut app, &mut t, vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!(!app.ui.world.canvas_gallery_open);
+        assert!(!app.ui.world.gallery_trash_open);
+        run_step(&mut app, &mut t, vec![]);
+
+        app.ui.world.canvas_gallery_open = true;
+        for _ in 0..2 {
+            run_step(&mut app, &mut t, vec![]);
+        }
+        assert!(!app.ui.world.gallery_trash_open, "WSCF-04: Trash must start collapsed after gallery close/reopen");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, &undelete_key).is_none(), "WSCF-04: collapsed Trash body must stay closed on reopen");
+
+        // 4. Expand Trash again, then switch Shared -> Local mode: Trash MUST reset to collapsed!
+        let trash_pos2 = crate::komaphone_workspace::control_rect(&ctx, "world.section.trash").unwrap().center();
+        run_step(
+            &mut app,
+            &mut t,
+            vec![
+                Event::PointerMoved(trash_pos2),
+                Event::PointerButton { pos: trash_pos2, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ],
+        );
+        run_step(
+            &mut app,
+            &mut t,
+            vec![
+                Event::PointerMoved(trash_pos2),
+                Event::PointerButton { pos: trash_pos2, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ],
+        );
+        for _ in 0..8 {
+            run_step(&mut app, &mut t, vec![]);
+        }
+        assert!(app.ui.world.gallery_trash_open);
+
+        app.session.worlds.mode = photocraft_engine::worlds::WorldMode::Local;
+        super::super::sync_account_transition(&mut app);
+        for _ in 0..2 {
+            run_step(&mut app, &mut t, vec![]);
+        }
+        assert!(!app.ui.world.gallery_trash_open, "WSCF-04: Trash must reset collapsed on Local/Shared mode switch");
     }
 }

@@ -4337,3 +4337,849 @@ fn ew24_02_ancient_stale_static_slot_is_not_resurrected_and_never_marks_fully_co
     assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 50);
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
+
+#[test]
+fn ls01_gpu_live_brush_entry_preserves_sharp_complete_mip_over_coarse_overview_pin() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9941)).unwrap();
+    let author = OwnerId::new(&hex(9942)).unwrap();
+    let device = DeviceId::new(&hex(9943)).unwrap();
+    let mut world = WorldState::new(cid, author, "LS01-CompleteMipGuard".into()).unwrap();
+    let base_stroke = make_brush_stroke(cid, author, 9944, vec![[10.0, 10.0], [200.0, 200.0]], 40.0, [0.1, 0.85, 0.2, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9945, Edit::AddStroke { stroke: base_stroke });
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ls01-gpu.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(&idx));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let view = Viewport { camera: coordinates::target(cid, photocraft_engine::scene::Point::default(), 0, 1.0).unwrap(), width: 256, height: 256 };
+    let target_lod = gpu.target_lod(&view, 1.0).unwrap();
+    let tile = visible_tiles(&view, target_lod, gpu.budget().max_visible_tiles).unwrap()[0];
+    let lkey = LayerTileKey::new(tile, 0);
+    let skey = LayerTileSlotKey { layer_id: 0, tile, dynamic: false };
+    let dkey = LayerTileSlotKey { layer_id: 0, tile, dynamic: true };
+    let seq = mgr.layer_edit_seq(0);
+
+    // 1. Seed a sharp GPU-only CompleteMip static tile (solid bright green) while CPU cache is COLD
+    //    at `target_lod` and `target_lod - 1`, and holds ONLY a `target_lod + 4` red OverviewPin!
+    let tile_bytes = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
+    let fill_rgba = |px: [u8; 4]| {
+        let mut buf = vec![0u8; tile_bytes];
+        for p in buf.as_chunks_mut::<4>().0 {
+            *p = px;
+        }
+        Arc::new(buf)
+    };
+    let sharp_green = fill_rgba([20, 220, 40, 255]);
+    let coarse_red = fill_rgba([220, 20, 20, 255]);
+
+    let s_slot = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CompleteMip { mip_depth: 1 },
+            validated_seq: seq,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.upload_pending_tiles(&[PendingUpload { slot: s_slot, rgba8: Arc::clone(&sharp_green) }]).unwrap();
+
+    let coarse_lod = target_lod.saturating_add(4).min(MAX_TILE_LOD);
+    for (anc, _, _) in fallback_quads(tile, coarse_lod, 4) {
+        mgr.render_static_layer_tile_blocking(LayerTileKey::new(anc, 0), 0, &mut |_| Ok(None)).unwrap();
+        let _ = mgr.render_static_layer_tile_blocking(LayerTileKey::new(anc, 0), 0, &mut |_| Ok(None));
+    }
+    // Directly confirm CPU cache is cold at `target_lod` and populated at `coarse_lod`.
+    assert!(mgr.get_any_layer_tile(lkey).is_none());
+    assert!(mgr.has_cpu_cached_layer_lod(0, coarse_lod));
+
+    // Start a live local brush stroke entering `tile`.
+    let live_stroke = make_brush_stroke(cid, author, 9946, vec![[12.0, 12.0], [32.0, 32.0]], 12.0, [0.1, 0.2, 0.95, 1.0]);
+    let preview = SharedStroke { stroke: live_stroke.clone(), device, provenance: None, visible: true, created_revision: 99, changed_revision: 99 };
+    let previews = [preview];
+    let dyn_items = collect_dynamic_items(&mgr, &view, &previews, 0).unwrap();
+    let mut uploads = Vec::new();
+    let mut active_async = BTreeSet::new();
+    let mut async_jobs = Vec::new();
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    gpu.layer_quads[0].clear();
+    let _ = gpu
+        .present_local_brush_layer_tiles(
+            &mut mgr,
+            LayerLocalBrushCtx {
+                layer_id: 0,
+                view: &view,
+                scope_gen: sg,
+                layer_seq: seq,
+                frame: 2,
+                elapsed_ms: 0,
+                hidden_layers_mask: 0,
+                tiles: &[tile],
+                dynamic_items: &dyn_items,
+                live_stroke_id: live_stroke.id,
+                live_tile_brush: None,
+                previews: &previews,
+            },
+            &mut resolve,
+            &mut uploads,
+            &mut active_async,
+            &mut async_jobs,
+        )
+        .unwrap();
+
+    // LS-01: coarse ancestor fallback MUST activate `provisional_live_tiles`, hold the sharp GPU
+    // CompleteMip `skey` without allocating/uploading a coarse red blob `dkey`!
+    assert!(mgr.is_live_layer_tile_provisional(lkey), "coarse ancestor fallback must mark tile provisional");
+    assert!(uploads.is_empty(), "must not upload a 16x16 coarse blob over sharp resident GPU CompleteMip");
+    assert!(gpu.atlas.peek_slot(dkey).is_none(), "must not allocate dynamic slot with coarse blob while CompleteMip is resident");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 2, "sharp resident CompleteMip slot must be held and presented");
+    let _ = coarse_red;
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ls02_coarse_overview_pin_never_preempts_sharp_dkey_or_stationary_skey_and_preserves_post_drag_skey() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9951)).unwrap();
+    let author = OwnerId::new(&hex(9952)).unwrap();
+    let device = DeviceId::new(&hex(9953)).unwrap();
+    let mut world = WorldState::new(cid, author, "LS02-CoarsePreempt".into()).unwrap();
+    let stroke = make_brush_stroke(cid, author, 9954, vec![[10.0, 10.0], [180.0, 180.0]], 28.0, [0.1, 0.2, 0.9, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9955, Edit::AddStroke { stroke });
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ls02-gpu.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(&idx));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let tile = TileKey::new(90, 0, 0).unwrap();
+    let ov_tile = fallback_quads(tile, 94, 4)[0].0;
+    let skey = LayerTileSlotKey { layer_id: 0, tile, dynamic: false };
+    let dkey = LayerTileSlotKey { layer_id: 0, tile, dynamic: true };
+    let okey = LayerTileSlotKey { layer_id: 0, tile: ov_tile, dynamic: false };
+
+    let seq_old = mgr.layer_edit_seq(0);
+    mgr.update_scene(Arc::clone(&idx), &SceneDirtyDelta::from_rect(0, tile.logical_rect()));
+    let seq_new = mgr.layer_edit_seq(0);
+    assert!(seq_new > seq_old);
+
+    // Seed a strictly valid, fresher `lod + 4` OverviewPin at `seq_new`!
+    let _ = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: okey,
+            kind: LayerSlotKind::CoarseFallback,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq_new,
+            scope_gen: sg,
+            frame: 10,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+
+    // (a) Sharp non-provisional post-commit `dkey` at `seq_old` MUST win over fresher `lod + 4` OverviewPin!
+    let _ = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq_old,
+            scope_gen: sg,
+            frame: 10,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    let d_slot = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq_old,
+            scope_gen: sg,
+            frame: 39,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.atlas.set_provisional(d_slot, false);
+
+    let mut uploads = Vec::new();
+    let mut used = 0usize;
+    let mut child_budget = 64usize;
+    gpu.layer_quads[0].clear();
+    let fb_dkey = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 40, hidden_layers_mask: 0 },
+            false,
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_dkey.drew_any);
+    assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 40, "LS-02: sharp non-provisional dkey must be drawn instead of +4 OverviewPin");
+    assert_eq!(gpu.atlas.peek_slot(okey).unwrap().1.last_frame, 10, "LS-02: +4 OverviewPin must NOT preempt sharp dkey");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 40, "LS-02: drawing dkey must keep resident skey.last_frame warm");
+
+    // (b) After undo clears `dkey` on frame 41, post-drag `skey` (`last_frame = 40`, now `frame = 41`)
+    //     MUST NOT be evicted by EW24-02 and MUST win over the valid fresher `lod + 4` OverviewPin!
+    gpu.clear_all_dynamic_slots();
+    gpu.layer_quads[0].clear();
+    let fb_skey = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 41, hidden_layers_mask: 0 },
+            false,
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(fb_skey.drew_any);
+    assert!(gpu.atlas.peek_slot(skey).is_some(), "LS-02: post-drag skey must be preserved on undo");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 41, "LS-02: stationary skey must draw instead of +4 OverviewPin");
+    assert_eq!(gpu.atlas.peek_slot(okey).unwrap().1.last_frame, 10, "LS-02: +4 OverviewPin must NOT preempt stationary skey");
+
+    // (c) Genuinely ancient pre-zoom `skey` (`last_frame = 41`, now `frame = 80`, no active `dkey`)
+    //     is STILL evicted by EW24-02 and falls through to the fresher `lod + 4` OverviewPin!
+    gpu.layer_quads[0].clear();
+    let fb_ancient = gpu
+        .present_cold_or_stale_layer_tile(
+            &mut mgr,
+            &LayerFallbackCtx { layer_id: 0, target: tile, view: &view, scope_gen: sg, frame: 80, hidden_layers_mask: 0 },
+            false,
+            &mut uploads,
+            &mut used,
+            &mut child_budget,
+        )
+        .unwrap();
+    assert!(gpu.atlas.peek_slot(skey).is_none(), "EW24-02 must still evict ancient pre-zoom skey");
+    assert!(fb_ancient.drew_any);
+    assert_eq!(gpu.atlas.peek_slot(okey).unwrap().1.last_frame, 80, "after ancient skey eviction, +4 OverviewPin supplies backdrop");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ls03_and_ls04_commit_promotes_dkey_and_skips_partial_mip_over_cpu_static_skey() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9961)).unwrap();
+    let author = OwnerId::new(&hex(9962)).unwrap();
+    let device = DeviceId::new(&hex(9963)).unwrap();
+    let mut world = WorldState::new(cid, author, "LS03-LS04".into()).unwrap();
+    // Base stroke across quadrants of parent tile `(95, 0, 0)` [0..512, 0..512].
+    let base = make_brush_stroke(cid, author, 9964, vec![[300.0, 120.0], [420.0, 420.0]], 60.0, [0.15, 0.25, 0.90, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9965, Edit::AddStroke { stroke: base });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ls03-04.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(256_i128 * unit), y: photocraft_engine::scene::Wide(256_i128 * unit) };
+    let view = Viewport { camera: coordinates::target(cid, center, 0, 0.5).unwrap(), width: 256, height: 256 };
+    let target_lod = gpu.target_lod(&view, 1.0).unwrap();
+    assert_eq!(target_lod, 95);
+    let parent = TileKey::new(95, 0, 0).unwrap();
+    let children = parent.dyadic_children().unwrap();
+    let skey = LayerTileSlotKey { layer_id: 0, tile: parent, dynamic: false };
+    let dkey = LayerTileSlotKey { layer_id: 0, tile: parent, dynamic: true };
+    let seq0 = mgr.layer_edit_seq(0);
+
+    let tile_bytes = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
+    let fill_rgba = |px: [u8; 4]| {
+        let mut buf = vec![0u8; tile_bytes];
+        for p in buf.as_chunks_mut::<4>().0 {
+            *p = px;
+        }
+        Arc::new(buf)
+    };
+    let blue_static = fill_rgba([20, 40, 220, 255]);
+    let green_committed = fill_rgba([20, 225, 45, 255]);
+
+    // Seed parent `skey` as `SlotOrigin::CpuStatic` at `seq0` + 3 untouched LOD-94 children (`c10, c01, c11`)
+    // leaving `c00` missing so `plan_parent_mip` would produce a `KeepSeed` `PartialMip`!
+    let mut seed_uploads = Vec::new();
+    let s_slot = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    seed_uploads.push(PendingUpload { slot: s_slot, rgba8: Arc::clone(&blue_static) });
+    for &child in &children[1..] {
+        let c_slot = gpu
+            .allocate_slot(SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: 0, tile: child, dynamic: false },
+                kind: LayerSlotKind::Static,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: seq0,
+                scope_gen: sg,
+                frame: 1,
+                hidden_layers_mask: 0,
+            })
+            .unwrap()
+            .unwrap();
+        seed_uploads.push(PendingUpload { slot: c_slot, rgba8: Arc::clone(&blue_static) });
+    }
+    // Seed non-provisional `dkey` at `seq0` containing the committed bright green stroke!
+    let d_slot = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.atlas.set_provisional(d_slot, false);
+    seed_uploads.push(PendingUpload { slot: d_slot, rgba8: Arc::clone(&green_committed) });
+    gpu.upload_pending_tiles(&seed_uploads).unwrap();
+
+    // Commit a stroke strictly inside `c00 = (94, 0, 0)` [30..180, 30..180] so `c10, c01, c11` stay untouched!
+    let s_commit = make_brush_stroke(cid, author, 9966, vec![[40.0, 40.0], [160.0, 160.0]], 40.0, [0.08, 0.90, 0.18, 1.0]);
+    let ev = apply_op(&mut world, author, device, 9967, Edit::AddStroke { stroke: s_commit });
+    let delta = renderer.apply_accepted(&ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &delta);
+    let seq1 = mgr.layer_edit_seq(0);
+    assert!(seq1 > seq0);
+
+    // Ensure `parent` is NOT yet in CPU cache (simulating Frame N+1 during background CPU bake).
+    assert!(mgr.get_valid_layer_tile(LayerTileKey::new(parent, 0)).is_none());
+
+    // Confirm `plan_parent_mip` indeed sees a non-authoritative KeepSeed PartialMip candidate!
+    let mip_plan = plan_parent_mip(&gpu.atlas, 0, parent, sg, seq1, |lid, t, sq| mgr.is_layer_tile_valid_at(LayerTileKey::new(t, lid), sq));
+    assert!(
+        matches!(mip_plan, MipPlanOutcome::Synthesize(j) if !j.authoritative && matches!(j.result_origin, SlotOrigin::PartialMip { .. })),
+        "test setup must trigger KeepSeed PartialMip candidate: {mip_plan:?}"
+    );
+
+    // --- LS-03 check: Frame N+1 presents `dkey` (bright green committed stroke, ZERO blink-out, ZERO PartialMip)! ---
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    gpu.has_presented_canvas = true;
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(gpu.stats.mip_syntheses_this_frame, 0, "LS-03: must not dispatch PartialMip over post-commit dkey");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.origin, SlotOrigin::CpuStatic, "LS-03: skey must remain CpuStatic");
+    let px = readback(&gpu);
+    let q00 = px[64 * 256 + 64];
+    assert!(q00[1] > 200 && q00[2] < 80, "LS-03: Frame N+1 must show bright green dkey stroke (zero blink-out), got {q00:?}");
+
+    // --- LS-04 check: Even WITHOUT `dkey` (e.g. off-cursor or undo), `try_present_static_cpu_or_mip`
+    //     MUST NOT dispatch a PartialMip overwriting an existing `SlotOrigin::CpuStatic` `skey`! ---
+    gpu.clear_all_dynamic_slots();
+    let mut frame_state = InteractiveFrameState {
+        uploads: Vec::new(),
+        mip_dispatches: Vec::new(),
+        mip_dispatched_keys: BTreeSet::new(),
+        gpu_satisfied: BTreeSet::new(),
+        missing_no_fallback: Vec::new(),
+        active_async_set: BTreeSet::new(),
+        async_jobs_to_schedule: Vec::new(),
+        uploaded_static_for_mip: Vec::new(),
+        layer_has_overlap: [false; LAYER_COUNT],
+        static_uploads_used: 0,
+        async_dyn_uploads_used: 0,
+        fallback_tiles: 0,
+        pending_tiles: 0,
+        anim_pending_tiles: 0,
+        pending_assets: 0,
+        fallback_child_quads_remaining: 64,
+        any_live_blend_tiles: false,
+        any_local_brush_tiles: false,
+    };
+    let empty_dyn = DynamicItems { previews: Vec::new(), anim_media: Vec::new() };
+    let pass_ctx = TileLayerPassCtx {
+        layer_id: 0,
+        view: &view,
+        scope_gen: sg,
+        frame: gpu.frame_counter + 1,
+        elapsed_ms: 0,
+        hidden_layers_mask: 0,
+        patch_assets_gen: mgr.patch_assets_gen(),
+        retain_stale_for_review: false,
+        dynamic_items: &empty_dyn,
+    };
+    // Make sure CPU cache didn't finish `parent` in the background before testing LS-04 directly.
+    let s_extra = make_brush_stroke(cid, author, 9968, vec![[50.0, 50.0], [100.0, 100.0]], 20.0, [0.9, 0.2, 0.1, 1.0]);
+    let ev2 = apply_op(&mut world, author, device, 9969, Edit::AddStroke { stroke: s_extra });
+    let delta2 = renderer.apply_accepted(&ev2).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &delta2);
+    let seq2 = mgr.layer_edit_seq(0);
+    assert!(mgr.get_valid_layer_tile(LayerTileKey::new(parent, 0)).is_none());
+
+    let handled = gpu.try_present_static_cpu_or_mip(&mut mgr, &pass_ctx, seq2, parent, &mut frame_state).unwrap();
+    assert!(!handled, "LS-04: must decline non-authoritative PartialMip over existing CpuStatic skey");
+    assert!(frame_state.mip_dispatches.is_empty(), "LS-04: mip_dispatches must stay 0 during CPU rebuild");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.origin, SlotOrigin::CpuStatic, "LS-04: skey must NOT be overwritten by PartialMip");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lod_minus_2() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(9960)).unwrap();
+    let author = OwnerId::new(&hex(9959)).unwrap();
+    let device = DeviceId::new(&hex(9958)).unwrap();
+    let mut world = WorldState::new(cid, author, "LS03-EW24-FinerFallback".into()).unwrap();
+    let base = make_brush_stroke(cid, author, 9957, vec![[30.0, 30.0], [480.0, 480.0]], 50.0, [0.15, 0.25, 0.90, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9956, Edit::AddStroke { stroke: base });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ls03-repair.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+
+    let unit = coordinates::local_unit(0).unwrap();
+    let center = photocraft_engine::scene::Point { x: photocraft_engine::scene::Wide(256_i128 * unit), y: photocraft_engine::scene::Wide(256_i128 * unit) };
+    let view = Viewport { camera: coordinates::target(cid, center, 0, 0.5).unwrap(), width: 256, height: 256 };
+    let target_lod = gpu.target_lod(&view, 1.0).unwrap();
+    assert_eq!(target_lod, 95);
+    let parent = TileKey::new(95, 0, 0).unwrap();
+    let lkey = LayerTileKey::new(parent, 0);
+    let skey = LayerTileSlotKey { layer_id: 0, tile: parent, dynamic: false };
+    let dkey = LayerTileSlotKey { layer_id: 0, tile: parent, dynamic: true };
+    let seq0 = mgr.layer_edit_seq(0);
+
+    let tile_bytes = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
+    let fill_rgba = |px: [u8; 4]| {
+        let mut buf = vec![0u8; tile_bytes];
+        for p in buf.as_chunks_mut::<4>().0 {
+            *p = px;
+        }
+        Arc::new(buf)
+    };
+    let stale_blue = fill_rgba([20, 40, 220, 255]);
+    let fresh_red = fill_rgba([225, 25, 25, 255]);
+
+    // Dirty `parent` to `seq1 > seq0` while keeping CPU cache cold at `parent`.
+    let edit_stroke = make_brush_stroke(cid, author, 9955, vec![[80.0, 80.0], [420.0, 420.0]], 45.0, [0.9, 0.1, 0.1, 1.0]);
+    let ev = apply_op(&mut world, author, device, 9954, Edit::AddStroke { stroke: edit_stroke });
+    let delta = renderer.apply_accepted(&ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &delta);
+    let seq1 = mgr.layer_edit_seq(0);
+    assert!(seq1 > seq0);
+    assert!(mgr.get_valid_layer_tile(lkey).is_none());
+
+    // (1) Ancient stale `dkey` + `skey` pair (`last_frame = 1`, now `frame = 50`):
+    //     Phase 2a must NOT stamp `dkey`/`skey` to `frame = 50`, Phase 2b LS-03 must NOT resurrect
+    //     `dkey`, and EW24-02 must evict both ancient stale slots cleanly.
+    let s_slot = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    let d_slot = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.atlas.set_provisional(d_slot, false);
+    gpu.atlas.set_erase_provisional(d_slot, false);
+    gpu.upload_pending_tiles(&[PendingUpload { slot: s_slot, rgba8: Arc::clone(&stale_blue) }, PendingUpload { slot: d_slot, rgba8: Arc::clone(&stale_blue) }])
+        .unwrap();
+
+    let empty_dyn = DynamicItems { previews: Vec::new(), anim_media: Vec::new() };
+    let pass_ctx_50 = TileLayerPassCtx {
+        layer_id: 0,
+        view: &view,
+        scope_gen: sg,
+        frame: 50,
+        elapsed_ms: 0,
+        hidden_layers_mask: 0,
+        patch_assets_gen: mgr.patch_assets_gen(),
+        retain_stale_for_review: false,
+        dynamic_items: &empty_dyn,
+    };
+    let mut state_50 = InteractiveFrameState {
+        uploads: Vec::new(),
+        mip_dispatches: Vec::new(),
+        mip_dispatched_keys: BTreeSet::new(),
+        gpu_satisfied: BTreeSet::new(),
+        missing_no_fallback: Vec::new(),
+        active_async_set: BTreeSet::new(),
+        async_jobs_to_schedule: Vec::new(),
+        uploaded_static_for_mip: Vec::new(),
+        layer_has_overlap: [false; LAYER_COUNT],
+        static_uploads_used: 0,
+        async_dyn_uploads_used: 0,
+        fallback_tiles: 0,
+        pending_tiles: 0,
+        anim_pending_tiles: 0,
+        pending_assets: 0,
+        fallback_child_quads_remaining: 64,
+        any_live_blend_tiles: false,
+        any_local_brush_tiles: false,
+    };
+    gpu.layer_quads[0].clear();
+
+    let phase2a_handled = gpu.try_present_static_resident_no_alloc(&mut mgr, &pass_ctx_50, seq1, parent, &mut state_50).unwrap();
+    assert!(!phase2a_handled);
+    assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 1, "Phase 2a must NOT stamp ancient pre-zoom dkey to frame 50");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 1, "Phase 2a must NOT stamp ancient pre-zoom skey to frame 50");
+
+    gpu.present_single_static_tile_alloc_or_fallback(&mut mgr, &pass_ctx_50, seq1, parent, &mut state_50).unwrap();
+    assert!(gpu.atlas.peek_slot(skey).is_none(), "EW24-02 must evict ancient pre-zoom skey at frame 50");
+    assert!(gpu.atlas.peek_slot(dkey).is_none(), "ancient pre-zoom stale dkey must be evicted rather than resurrected at frame 50");
+    assert_eq!(gpu.layer_quads[0].vertex_count(), 0, "evicted ancient dkey+skey with no valid fallback must not draw stale cutout");
+    assert!(state_50.missing_no_fallback.contains(&lkey), "evicted ancient tile must request urgent ColdCoarse");
+
+    // (2) Stale `dkey` (`seq0`, even with recent `last_frame = 50` on `frame = 51`) MUST yield to
+    //     strictly fresher valid `LOD - 2` children (`seq1`) when `LOD - 1` has `NoCoverage`!
+    let mut lod2_uploads = Vec::new();
+    let d_slot_2 = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: dkey,
+            kind: LayerSlotKind::Dynamic,
+            origin: SlotOrigin::Dynamic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 50,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    gpu.atlas.set_provisional(d_slot_2, false);
+    gpu.atlas.set_erase_provisional(d_slot_2, false);
+    lod2_uploads.push(PendingUpload { slot: d_slot_2, rgba8: Arc::clone(&stale_blue) });
+
+    let s_slot_2 = gpu
+        .allocate_slot(SlotAllocRequest {
+            key: skey,
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: seq0,
+            scope_gen: sg,
+            frame: 50,
+            hidden_layers_mask: 0,
+        })
+        .unwrap()
+        .unwrap();
+    lod2_uploads.push(PendingUpload { slot: s_slot_2, rgba8: Arc::clone(&stale_blue) });
+
+    let lod_minus_2 = fallback_quads(parent, 93, 256);
+    assert_eq!(lod_minus_2.len(), 16, "LOD 95 parent must cover 16 LOD 93 (LOD - 2) children");
+    for &(child_tile, _, _) in &lod_minus_2 {
+        let cslot = gpu
+            .allocate_slot(SlotAllocRequest {
+                key: LayerTileSlotKey { layer_id: 0, tile: child_tile, dynamic: false },
+                kind: LayerSlotKind::Static,
+                origin: SlotOrigin::CpuStatic,
+                validated_seq: seq1,
+                scope_gen: sg,
+                frame: 50,
+                hidden_layers_mask: 0,
+            })
+            .unwrap()
+            .unwrap();
+        lod2_uploads.push(PendingUpload { slot: cslot, rgba8: Arc::clone(&fresh_red) });
+    }
+    gpu.upload_pending_tiles(&lod2_uploads).unwrap();
+
+    // Confirm `plan_parent_mip` sees `NoCoverage` (no LOD 94 children), while
+    // `has_fresher_finer_layer_fallback` detects the strictly fresher valid LOD 93 children.
+    assert!(matches!(
+        plan_parent_mip(&gpu.atlas, 0, parent, sg, seq1, |lid, t, sq| mgr.is_layer_tile_valid_at(LayerTileKey::new(t, lid), sq)),
+        MipPlanOutcome::NoCoverage
+    ));
+    assert!(has_fresher_finer_layer_fallback(&mgr, &gpu.atlas, 0, parent, sg, seq0));
+
+    // Present via full `present_interactive_layers` at `frame = 51` (`dkey.last_frame + 1 >= 51`):
+    // stale blue `dkey` MUST yield to the strictly fresher red `LOD - 2` children!
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    gpu.has_presented_canvas = true;
+    gpu.frame_counter = 50;
+    gpu.present_interactive_layers(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &[],
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 50, "Phase 2a/LS-03 must NOT pin or promote stale seq0 dkey over fresher LOD-2 children");
+    assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 50, "stale seq0 skey must NOT be touched over fresher LOD-2 children");
+    for &(child_tile, _, _) in &lod_minus_2 {
+        assert_eq!(
+            gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: child_tile, dynamic: false }).unwrap().1.last_frame,
+            51,
+            "strictly fresher LOD-2 child {child_tile:?} must be drawn"
+        );
+    }
+    let px = readback(&gpu);
+    let mid = px[128 * 256 + 128];
+    assert!(mid[0] > 200 && mid[2] < 80, "LOD-2 fresh red seq1 children must render instead of stale blue seq0 dkey, got {mid:?}");
+
+    // Also verify when Tier-1 `skey` was already evicted (only Tier-4 `dkey` survives at `seq0`):
+    // Phase 2a and Phase 2b still yield to the strictly fresher `LOD - 2` children.
+    gpu.atlas.remove_slot(skey);
+    let _ = gpu.atlas.get_slot(dkey, 51);
+    let pass_ctx_52 = TileLayerPassCtx { frame: 52, ..pass_ctx_50 };
+    let mut state_52 = InteractiveFrameState {
+        uploads: Vec::new(),
+        mip_dispatches: Vec::new(),
+        mip_dispatched_keys: BTreeSet::new(),
+        gpu_satisfied: BTreeSet::new(),
+        missing_no_fallback: Vec::new(),
+        active_async_set: BTreeSet::new(),
+        async_jobs_to_schedule: Vec::new(),
+        uploaded_static_for_mip: Vec::new(),
+        layer_has_overlap: [false; LAYER_COUNT],
+        static_uploads_used: 0,
+        async_dyn_uploads_used: 0,
+        fallback_tiles: 0,
+        pending_tiles: 0,
+        anim_pending_tiles: 0,
+        pending_assets: 0,
+        fallback_child_quads_remaining: 64,
+        any_live_blend_tiles: false,
+        any_local_brush_tiles: false,
+    };
+    assert!(!gpu.try_present_static_resident_no_alloc(&mut mgr, &pass_ctx_52, seq1, parent, &mut state_52).unwrap());
+    assert!(!gpu.try_present_static_cpu_or_mip(&mut mgr, &pass_ctx_52, seq1, parent, &mut state_52).unwrap());
+    assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 51, "Tier-4 dkey without skey must also yield to fresher LOD-2 children");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn gpu02_cold_open_initial_hold_enters_exits_resets_and_stays_inactive_on_live_edits() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid_a = CanvasId::new(&hex(9971)).unwrap();
+    let cid_b = CanvasId::new(&hex(9972)).unwrap();
+    let author = OwnerId::new(&hex(9973)).unwrap();
+    let device = DeviceId::new(&hex(9974)).unwrap();
+
+    let mut world_a = WorldState::new(cid_a, author, "GPU02-A".into()).unwrap();
+    let s_a = make_brush_stroke(cid_a, author, 9975, vec![[-80.0, -80.0], [80.0, 80.0]], 40.0, [0.9, 0.2, 0.2, 1.0]);
+    let _ = apply_op(&mut world_a, author, device, 9976, Edit::AddStroke { stroke: s_a });
+    let mut renderer_a = WorldRenderer::new(&world_a).unwrap();
+
+    let mut world_b = WorldState::new(cid_b, author, "GPU02-B".into()).unwrap();
+    let s_b = make_brush_stroke(cid_b, author, 9977, vec![[-80.0, -80.0], [80.0, 80.0]], 40.0, [0.2, 0.8, 0.2, 1.0]);
+    let _ = apply_op(&mut world_b, author, device, 9978, Edit::AddStroke { stroke: s_b });
+    let renderer_b = WorldRenderer::new(&world_b).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://gpu02.invalid", author.as_str(), device.as_str(), cid_a, None), Arc::clone(renderer_a.index()));
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let view_a = Viewport { camera: coordinates::home(cid_a), width: 256, height: 256 };
+
+    // 1. Fresh canvas scope with incomplete tiles enters bounded cold-open hold.
+    gpu.present_interactive(&mut mgr, &view_a, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.is_holding_cold_open(), "GPU-02: fresh cold canvas with pending tiles must enter cold-open hold");
+    assert!(gpu.initial_hold_remaining().is_some(), "GPU-02: active cold-open hold must expose remaining timer");
+    assert!(gpu.stats.is_refining);
+
+    // 2. Exits hold immediately once all visible tiles complete.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view_a, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert!(!gpu.is_holding_cold_open(), "GPU-02: cold-open hold must exit immediately once tiles complete");
+    assert!(gpu.initial_hold_remaining().is_none());
+
+    // 3. Normal live edit on the SAME canvas after first presentation must NEVER re-enter cold-open hold!
+    let s_a2 = make_brush_stroke(cid_a, author, 9979, vec![[-20.0, 0.0], [60.0, 40.0]], 24.0, [0.1, 0.2, 0.9, 1.0]);
+    let ev2 = apply_op(&mut world_a, author, device, 9980, Edit::AddStroke { stroke: s_a2 });
+    let delta2 = renderer_a.apply_accepted(&ev2).unwrap();
+    mgr.update_scene(Arc::clone(renderer_a.index()), &delta2);
+    gpu.present_interactive(&mut mgr, &view_a, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(!gpu.is_holding_cold_open(), "GPU-02: live edit after first presentation must NOT trigger cold-open hold");
+
+    // 4. Scope change to canvas B resets hold cleanly and enters cold-open hold again,
+    //    and expiring the bounded hold window exits cleanly even if tiles remain incomplete!
+    mgr.set_scope(ScopeKey::new(2, "https://gpu02.invalid", author.as_str(), device.as_str(), cid_b, None), Arc::clone(renderer_b.index()));
+    let view_b = Viewport { camera: coordinates::home(cid_b), width: 256, height: 256 };
+    gpu.present_interactive(&mut mgr, &view_b, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.is_holding_cold_open(), "GPU-02: switching to a new canvas scope must reset and enter cold-open hold");
+
+    gpu.expire_initial_hold_for_test();
+    gpu.present_interactive(&mut mgr, &view_b, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(!gpu.is_holding_cold_open(), "GPU-02: expired cold-open hold window must exit cleanly");
+    assert!(gpu.initial_hold_remaining().is_none());
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn gpu05_single_encoder_upload_and_composite_pixel_parity() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+
+    let cid = CanvasId::new(&hex(9981)).unwrap();
+    let author = OwnerId::new(&hex(9982)).unwrap();
+    let device = DeviceId::new(&hex(9983)).unwrap();
+    let mut world = WorldState::new(cid, author, "GPU05-SingleSubmit".into()).unwrap();
+    let s0 = make_brush_stroke(cid, author, 9984, vec![[-80.0, -40.0], [80.0, 60.0]], 50.0, [0.92, 0.20, 0.15, 1.0]);
+    let _ = apply_op(&mut world, author, device, 9985, Edit::AddStroke { stroke: s0 });
+    let mut s1 = make_brush_stroke(cid, author, 9986, vec![[-60.0, 60.0], [90.0, -50.0]], 45.0, [0.15, 0.85, 0.35, 0.85]);
+    s1.layer = 1;
+    let _ = apply_op(&mut world, author, device, 9987, Edit::AddStroke { stroke: s1 });
+    let _ = apply_op(
+        &mut world,
+        author,
+        device,
+        9988,
+        Edit::UpdateLayer {
+            layer: 1,
+            name: "Layer 2".into(),
+            opacity: 0.85,
+            locked: false,
+            blend_mode: LayerBlendMode::Multiply,
+            lock_alpha: false,
+            expected_revision: 0,
+        },
+    );
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Pre-warm CPU tiles so both GPUs receive identical uploads on Frame 1.
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://gpu05-parity.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(&idx));
+    let mut gpu_single = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let lod = gpu_single.target_lod(&view, 1.0).unwrap();
+    let vis = visible_tiles(&view, lod, gpu_single.budget().max_visible_tiles).unwrap();
+    for &tile in &vis {
+        for layer in [0u8, 1] {
+            mgr.render_static_layer_tile_blocking(LayerTileKey::new(tile, layer), 0, &mut resolve).unwrap();
+        }
+    }
+
+    // 1. Single-encoder inline upload + composite path (uploads.len() <= staging_slots).
+    gpu_single
+        .present_interactive_layers(
+            &mut mgr,
+            InteractivePresentParams {
+                view: &view,
+                density: 1.0,
+                elapsed_ms: 0,
+                stack: &stack,
+                active_layer: 1,
+                previews: &[],
+                live_tile_brush: None,
+                live_blend: None,
+                overlay: None,
+                retain_stale_for_review: false,
+            },
+            &mut resolve,
+        )
+        .unwrap();
+    assert!(gpu_single.stats.uploads_this_frame >= 2, "must upload tiles across both layers");
+    assert_eq!(gpu_single.last_frame_queue_submits(), 1, "GPU-05: uploads + composite must use a single queue.submit()");
+    let single_px = readback(&gpu_single);
+
+    // 2. Reference split-submit path (separate upload_pending_tiles + render_layer_stack with empty inline_uploads).
+    let mut gpu_split = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    gpu_split.reset_scope_if_changed(mgr.scope_gen(), mgr.canvas_scope_id());
+    let mut uploads = Vec::new();
+    for layer in [0u8, 1] {
+        for &tile in &vis {
+            let lkey = LayerTileKey::new(tile, layer);
+            if let Some(rgba8) = mgr.get_valid_layer_tile(lkey).and_then(|c| c.rgba8) {
+                let slot = gpu_split
+                    .allocate_slot(SlotAllocRequest {
+                        key: LayerTileSlotKey { layer_id: layer, tile, dynamic: false },
+                        kind: LayerSlotKind::Static,
+                        origin: SlotOrigin::CpuStatic,
+                        validated_seq: mgr.layer_edit_seq(layer),
+                        scope_gen: mgr.scope_gen(),
+                        frame: 1,
+                        hidden_layers_mask: 0,
+                    })
+                    .unwrap()
+                    .unwrap();
+                uploads.push(PendingUpload { slot, rgba8 });
+                let layout = gpu_split.atlas.layout();
+                gpu_split.layer_quads[usize::from(layer)].push_slot_tile(tile, slot, layout, &view).unwrap();
+            }
+        }
+    }
+    gpu_split.upload_pending_tiles(&uploads).unwrap();
+    gpu_split.render_layer_stack([256, 256], &stack, &[false; LAYER_COUNT], None, &[], &[]).unwrap();
+    assert_eq!(gpu_split.last_frame_queue_submits(), 2);
+    let split_px = readback(&gpu_split);
+
+    assert_eq!(single_px, split_px, "GPU-05: single-encoder inline upload+composite must match split-submit byte-for-byte");
+    assert!(gpu_single.health.is_ok(), "{:?}", gpu_single.health.fault());
+    assert!(gpu_split.health.is_ok(), "{:?}", gpu_split.health.fault());
+}

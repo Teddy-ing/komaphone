@@ -50,7 +50,13 @@ const MAX_LIVE_FALLBACK_BASE_CACHE: usize = 64;
 /// never collide on `scope_gen` when sharing a `WorldGpu` presenter.
 static NEXT_SCOPE_GEN: AtomicU64 = AtomicU64::new(1);
 
-type PreparedLiveLayerItem<'a> = (TileKey, Option<Arc<Vec<u8>>>, bool, bool, Option<(StrokeId, &'a RasterizedBrushStroke)>);
+struct PreparedLiveLayerItem<'a> {
+    tile: TileKey,
+    base_rgba: Option<Arc<Vec<u8>>>,
+    exact_static: bool,
+    coarse_fallback: bool,
+    live_brush: Option<(StrokeId, &'a RasterizedBrushStroke)>,
+}
 
 fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
@@ -84,7 +90,7 @@ impl TileBudget {
             reserved_fallback_slots: 96,
             reserved_dynamic_slots: 48,
             max_uploads_per_frame: 32,
-            staging_ring_bytes: 8 * 1024 * 1024,
+            staging_ring_bytes: 12 * 1024 * 1024,
             cpu_cache_bytes: 256 * 1024 * 1024,
             dynamic_tile_cache_bytes: 16 * 1024 * 1024,
             live_handoff_bytes: 16 * 1024 * 1024,
@@ -449,6 +455,7 @@ struct FallbackCandidate {
 struct CachedLiveFallbackBase {
     seq: u64,
     rgba: Option<Arc<Vec<u8>>>,
+    coarse_fallback: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1805,6 +1812,18 @@ impl WorldTileManager {
         Some((entry.seq, Arc::clone(&entry.rgba8), exact))
     }
 
+    /// Return a causally exact post-stroke local-brush handoff RGBA8 for `key` when `live_handoff`
+    /// matches the committed edit(s) on `key` (`LS-03`).
+    pub fn get_exact_live_layer_handoff(&self, key: LayerTileKey) -> Option<Arc<Vec<u8>>> {
+        let scene = self.scene.as_ref()?;
+        let entry = self.live_handoff.get(&key)?;
+        let full_seq = self.layer_dirty_logs.get(usize::from(key.layer))?.full_invalidation_seq();
+        if entry.seq < full_seq {
+            return None;
+        }
+        self.is_handoff_chain_exact(key, scene, entry.base_world_rev, entry.base_head_op, &entry.strokes).then(|| Arc::clone(&entry.rgba8))
+    }
+
     fn cpu_cache_has_lod_layer(&self, lod: u8, layer: u8) -> bool {
         self.has_cpu_cached_layer_lod(layer, lod)
     }
@@ -1841,23 +1860,13 @@ impl WorldTileManager {
     fn find_fallback_candidate(&self, key: LayerTileKey) -> Option<FallbackCandidate> {
         let mut best_sources: Option<FallbackCandidate> = None;
         if !self.cpu_cache.is_empty() {
-            let max_f_lod = key.tile.lod.saturating_add(MAX_CPU_FALLBACK_LOD_DELTA).min(MAX_TILE_LOD);
-            for f_lod in key.tile.lod.saturating_add(1)..=max_f_lod {
-                let Some(cand) = self.collect_cpu_fallback_for_lod(key, f_lod, 4) else {
-                    continue;
-                };
-                let cand_rank = (cand.valid, cand.full, std::cmp::Reverse(f_lod), cand.min_seq);
-                let better = best_sources.as_ref().is_none_or(|b| cand_rank > (b.valid, b.full, std::cmp::Reverse(b.lod), b.min_seq));
-                if better {
-                    let is_valid = cand.valid;
-                    best_sources = Some(cand);
-                    if is_valid {
-                        return best_sources;
-                    }
-                }
-            }
+            let target_lod = key.tile.lod;
+            let rank_of = |c: &FallbackCandidate| (c.valid, c.full, c.lod < target_lod, std::cmp::Reverse(c.lod.abs_diff(target_lod)), c.min_seq);
+            // LS-01: search valid full finer children (`lod - 1`, `lod - 2`) BEFORE coarse
+            // ancestors (`lod + 1..=lod + 4`) so GPU-only `CompleteMip` tiles zoomed out from
+            // finer LODs synthesize a sharp 260×260 base at 0 ms instead of a 16×16 OverviewPin.
             for (delta, max_q) in [(1u8, 16usize), (2u8, 64usize)] {
-                let Some(child_lod) = key.tile.lod.checked_sub(delta) else {
+                let Some(child_lod) = target_lod.checked_sub(delta) else {
                     break;
                 };
                 let Some(cand) = self.collect_cpu_fallback_for_lod(key, child_lod, max_q) else {
@@ -1866,10 +1875,25 @@ impl WorldTileManager {
                 if !cand.full {
                     continue;
                 }
-                let take_children = best_sources.as_ref().is_none_or(|b| (cand.valid, cand.full, cand.min_seq) > (b.valid, b.full, b.min_seq));
-                if take_children {
+                let better = best_sources.as_ref().is_none_or(|b| rank_of(&cand) > rank_of(b));
+                if better {
+                    let is_valid = cand.valid;
                     best_sources = Some(cand);
-                    if best_sources.as_ref().is_some_and(|b| b.valid) {
+                    if is_valid {
+                        return best_sources;
+                    }
+                }
+            }
+            let max_f_lod = target_lod.saturating_add(MAX_CPU_FALLBACK_LOD_DELTA).min(MAX_TILE_LOD);
+            for f_lod in target_lod.saturating_add(1)..=max_f_lod {
+                let Some(cand) = self.collect_cpu_fallback_for_lod(key, f_lod, 4) else {
+                    continue;
+                };
+                let better = best_sources.as_ref().is_none_or(|b| rank_of(&cand) > rank_of(b));
+                if better {
+                    let is_valid = cand.valid;
+                    best_sources = Some(cand);
+                    if is_valid {
                         return best_sources;
                     }
                 }
@@ -1879,10 +1903,14 @@ impl WorldTileManager {
     }
 
     /// Synthesize a temporary isolated transparent premultiplied `260×260` RGBA8 base for `key`
-    /// by sampling ONLY Layer `key.layer`'s freshest cached coarse ancestor or finer children.
+    /// by sampling ONLY Layer `key.layer`'s freshest cached finer children or coarse ancestor.
     /// Starts from transparent `[0, 0, 0, 0]` (never opaque white) and returns `None` if all
     /// sampled pixels are transparent.
     pub fn synthesize_layer_fallback_rgba8(&self, key: LayerTileKey) -> Option<Arc<Vec<u8>>> {
+        self.synthesize_layer_fallback_rgba8_with_lod(key).map(|(_, rgba)| rgba)
+    }
+
+    fn synthesize_layer_fallback_rgba8_with_lod(&self, key: LayerTileKey) -> Option<(u8, Arc<Vec<u8>>)> {
         let FallbackCandidate { lod: src_lod, sources, .. } = self.find_fallback_candidate(key)?;
         if sources.is_empty() || sources.iter().all(|(_, buf)| buf.is_none()) {
             return None;
@@ -1964,7 +1992,7 @@ impl WorldTileManager {
                 }
             }
         }
-        any_nonzero.then(|| Arc::new(out))
+        any_nonzero.then(|| (src_lod, Arc::new(out)))
     }
 
     fn touch_dynamic_lru(&mut self, key: LayerTileKey) {
@@ -2212,6 +2240,7 @@ impl WorldTileManager {
                 if is_exact_current {
                     ready.push((done.key, cached));
                 } else if done.near_current
+                    && !matches!(done.priority, pool::JobPriority::OverviewPin(_) | pool::JobPriority::Prefetch(_))
                     && let Some(scene) = self.scene.as_ref().map(Arc::clone)
                 {
                     let cur_seq = self.layer_edit_seq(done.key.layer);
@@ -2547,7 +2576,6 @@ impl WorldTileManager {
         plan: &ScheduledLayerPlan<'_>,
         gens: (u64, u64),
         exhausted_seqs: &BTreeMap<LayerTileKey, u64>,
-        missing_visible_count: usize,
     ) -> Vec<pool::TileJob> {
         let (sg, vg) = gens;
         let cpu_slot_cap = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
@@ -2564,7 +2592,7 @@ impl WorldTileManager {
                 }
             }
         }
-        let overview_slot_budget = cpu_slot_cap.saturating_sub(visible_cached.saturating_add(missing_visible_count));
+        let overview_slot_budget = cpu_slot_cap.saturating_sub(visible_cached);
         let center = self.overview_center_world;
         let mut layer_rank = [LAYER_COUNT; LAYER_COUNT];
         for (pos, &layer) in plan.ordered_layers.iter().enumerate() {
@@ -2616,12 +2644,14 @@ impl WorldTileManager {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_scheduled_layer_jobs(
         &mut self,
         scene: &Arc<WorldSceneIndex>,
         req: &ScheduleViewRequest<'_>,
         plan: &ScheduledLayerPlan<'_>,
         gens: (u64, u64),
+        active_set: BTreeSet<LayerTileKey>,
         content_cache: &mut BTreeMap<LayerTileKey, bool>,
         #[cfg(test)] query_count: &mut usize,
     ) {
@@ -2675,8 +2705,10 @@ impl WorldTileManager {
         }
 
         let cpu_slot_cap = self.budget.cpu_cache_bytes / TILE_RGBA_BYTES;
-        if req.allow_prefetch && !plan.overview_layer_keys.is_empty() {
-            batch.extend(self.enqueue_overview_pin_jobs(scene, req, plan, gens, &exhausted_seqs, missing_visible_count));
+        // LS-02: gate OverviewPin jobs on `missing_visible_count == 0` (matching Prefetch) so
+        // coarse `target_lod + 4` overview jobs never race active visible tile rebuilds on workers.
+        if missing_visible_count == 0 && req.allow_prefetch && !plan.overview_layer_keys.is_empty() {
+            batch.extend(self.enqueue_overview_pin_jobs(scene, req, plan, gens, &exhausted_seqs));
         }
 
         if missing_visible_count == 0 && req.allow_prefetch {
@@ -2737,7 +2769,7 @@ impl WorldTileManager {
             }
         }
 
-        self.pool.enqueue_batch(batch);
+        self.pool.set_active_and_enqueue_batch(active_set, req.gpu_satisfied, batch);
     }
 
     /// Schedule missing visible per-layer tiles, cold `lod + 2` preview tiles, overview pins, and
@@ -2809,12 +2841,12 @@ impl WorldTileManager {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.pool.set_active_tiles(active_set, req.gpu_satisfied);
             self.enqueue_scheduled_layer_jobs(
                 &scene,
                 req,
                 &plan,
                 (sg, vg),
+                active_set,
                 &mut content_cache,
                 #[cfg(test)]
                 &mut query_count,
@@ -3035,33 +3067,39 @@ impl WorldTileManager {
             use rayon::prelude::*;
             let results: Vec<Result<(TileKey, bool, LayerTileComposeResult)>> = prepared
                 .par_iter()
-                .map(|(tile, base_arc, _exact_anim, exact_static, live_brush)| {
-                    let key = LayerTileKey::new(*tile, layer);
+                .map(|item| {
+                    let key = LayerTileKey::new(item.tile, layer);
                     let (rgba8, rendered_objects) =
-                        composite_previews_onto_layer_rgba8(key, &active_previews, *live_brush, base_arc.as_deref().map(Vec::as_slice), all_aliased)?;
-                    let res =
-                        LayerTileComposeResult { rgba8, pending_assets: BTreeSet::new(), rendered_objects, cancelled: false, used_stale_base: !*exact_static };
-                    Ok((*tile, base_arc.is_none(), res))
+                        composite_previews_onto_layer_rgba8(key, &active_previews, item.live_brush, item.base_rgba.as_deref().map(Vec::as_slice), all_aliased)?;
+                    let res = LayerTileComposeResult {
+                        rgba8,
+                        pending_assets: BTreeSet::new(),
+                        rendered_objects,
+                        cancelled: false,
+                        used_stale_base: !item.exact_static,
+                    };
+                    Ok((item.tile, item.base_rgba.is_none() || item.coarse_fallback, res))
                 })
                 .collect();
             let mut out = Vec::with_capacity(results.len());
             for r in results {
-                let (tile, missing_base, res) = r?;
-                self.record_live_provisional_state(LayerTileKey::new(tile, layer), local_stroke_id, cur_seq, missing_base, &res);
+                let (tile, missing_or_coarse_base, res) = r?;
+                self.record_live_provisional_state(LayerTileKey::new(tile, layer), local_stroke_id, cur_seq, missing_or_coarse_base, &res);
                 out.push((tile, res));
             }
             return Ok(out);
         }
 
         let mut out = Vec::with_capacity(prepared.len());
-        for (tile, base_arc, _exact_anim, exact_static, live_brush) in prepared {
-            let key = LayerTileKey::new(tile, layer);
-            let missing_base = base_arc.is_none();
+        for item in prepared {
+            let key = LayerTileKey::new(item.tile, layer);
+            let missing_or_coarse_base = item.base_rgba.is_none() || item.coarse_fallback;
             let (rgba8, rendered_objects) =
-                composite_previews_onto_layer_rgba8(key, &active_previews, live_brush, base_arc.as_deref().map(Vec::as_slice), all_aliased)?;
-            let res = LayerTileComposeResult { rgba8, pending_assets: BTreeSet::new(), rendered_objects, cancelled: false, used_stale_base: !exact_static };
-            self.record_live_provisional_state(key, local_stroke_id, cur_seq, missing_base, &res);
-            out.push((tile, res));
+                composite_previews_onto_layer_rgba8(key, &active_previews, item.live_brush, item.base_rgba.as_deref().map(Vec::as_slice), all_aliased)?;
+            let res =
+                LayerTileComposeResult { rgba8, pending_assets: BTreeSet::new(), rendered_objects, cancelled: false, used_stale_base: !item.exact_static };
+            self.record_live_provisional_state(key, local_stroke_id, cur_seq, missing_or_coarse_base, &res);
+            out.push((item.tile, res));
         }
         Ok(out)
     }
@@ -3118,7 +3156,7 @@ impl WorldTileManager {
         if prepared.len() >= 2 {
             use rayon::prelude::*;
             let results: Vec<Result<(TileKey, LayerTileComposeResult)>> =
-                prepared.par_iter().map(|(tile, base_arc, _, exact_static, _)| compose_one(*tile, base_arc.as_ref(), *exact_static)).collect();
+                prepared.par_iter().map(|item| compose_one(item.tile, item.base_rgba.as_ref(), item.exact_static)).collect();
             let mut out = Vec::with_capacity(results.len());
             for r in results {
                 out.push(r?);
@@ -3127,8 +3165,8 @@ impl WorldTileManager {
         }
 
         let mut out = Vec::with_capacity(prepared.len());
-        for (tile, base_arc, _, exact_static, _) in prepared {
-            out.push(compose_one(tile, base_arc.as_ref(), exact_static)?);
+        for item in prepared {
+            out.push(compose_one(item.tile, item.base_rgba.as_ref(), item.exact_static)?);
         }
         Ok(out)
     }
@@ -3162,69 +3200,91 @@ impl WorldTileManager {
             if bg_sig != 0
                 && let Some(hit) = self.get_valid_dynamic_layer_tile(key, bg_sig)
             {
-                return (tile, hit.rgba8, true, true, live_brush);
+                return PreparedLiveLayerItem { tile, base_rgba: hit.rgba8, exact_static: true, coarse_fallback: false, live_brush };
             }
             if let Some(prev) = self.get_any_valid_dynamic_layer_tile(key) {
-                return (tile, prev.rgba8, false, true, live_brush);
+                return PreparedLiveLayerItem { tile, base_rgba: prev.rgba8, exact_static: true, coarse_fallback: false, live_brush };
             }
             if let Some(cpu) = self.get_valid_layer_tile(key) {
-                return (tile, cpu.rgba8, false, true, live_brush);
+                return PreparedLiveLayerItem { tile, base_rgba: cpu.rgba8, exact_static: true, coarse_fallback: false, live_brush };
             }
             if let Some((_, handoff_rgba8, exact)) = self.get_live_handoff_for_stroke(key, local_stroke_id, scene) {
-                return (tile, Some(handoff_rgba8), false, exact, live_brush);
+                return PreparedLiveLayerItem { tile, base_rgba: Some(handoff_rgba8), exact_static: exact, coarse_fallback: false, live_brush };
             }
             if !scene.layer_tile_has_content(key) {
-                return (tile, None, true, true, live_brush);
+                return PreparedLiveLayerItem { tile, base_rgba: None, exact_static: true, coarse_fallback: false, live_brush };
             }
-            let fallback = self.get_any_layer_tile(key).and_then(|c| c.rgba8).or_else(|| self.cached_or_synthesize_live_fallback(key, cur_seq));
-            return (tile, fallback, false, false, live_brush);
+            let (base_rgba, coarse_fallback) = match self.get_any_layer_tile(key).and_then(|c| c.rgba8) {
+                Some(rgba) => (Some(rgba), false),
+                None => self.cached_or_synthesize_live_fallback(key, cur_seq),
+            };
+            return PreparedLiveLayerItem { tile, base_rgba, exact_static: false, coarse_fallback, live_brush };
         }
 
         if let Some(cpu) = self.get_valid_layer_tile(key) {
-            return (tile, cpu.rgba8, true, true, live_brush);
+            return PreparedLiveLayerItem { tile, base_rgba: cpu.rgba8, exact_static: true, coarse_fallback: false, live_brush };
         }
         let stale_cpu = self.get_any_layer_tile(key);
         let cpu_seq = stale_cpu.as_ref().map_or(0, |c| c.validated_seq);
         if let Some((_, handoff_rgba8, exact)) = self.get_live_handoff_for_stroke(key, local_stroke_id, scene).filter(|(h_seq, _, _)| *h_seq >= cpu_seq) {
-            return (tile, Some(handoff_rgba8), true, exact, live_brush);
+            return PreparedLiveLayerItem { tile, base_rgba: Some(handoff_rgba8), exact_static: exact, coarse_fallback: false, live_brush };
         }
         if let Some(blend) = self.live_blend_handoff.get(&key)
             && blend.min_static_seq >= cpu_seq
         {
-            return (tile, Some(Arc::clone(&blend.rgba8)), true, blend.patch_id.is_some(), live_brush);
+            return PreparedLiveLayerItem {
+                tile,
+                base_rgba: Some(Arc::clone(&blend.rgba8)),
+                exact_static: blend.patch_id.is_some(),
+                coarse_fallback: false,
+                live_brush,
+            };
         }
         if !scene.layer_tile_has_content(key) {
-            return (tile, None, true, true, live_brush);
+            return PreparedLiveLayerItem { tile, base_rgba: None, exact_static: true, coarse_fallback: false, live_brush };
         }
-        let fallback = stale_cpu.and_then(|c| c.rgba8).or_else(|| self.cached_or_synthesize_live_fallback(key, cur_seq));
-        (tile, fallback, true, false, live_brush)
+        let (base_rgba, coarse_fallback) = match stale_cpu.and_then(|c| c.rgba8) {
+            Some(rgba) => (Some(rgba), false),
+            None => self.cached_or_synthesize_live_fallback(key, cur_seq),
+        };
+        PreparedLiveLayerItem { tile, base_rgba, exact_static: false, coarse_fallback, live_brush }
     }
 
-    fn cached_or_synthesize_live_fallback(&mut self, key: LayerTileKey, cur_seq: u64) -> Option<Arc<Vec<u8>>> {
+    fn cached_or_synthesize_live_fallback(&mut self, key: LayerTileKey, cur_seq: u64) -> (Option<Arc<Vec<u8>>>, bool) {
         if let Some(entry) = self.live_fallback_base_cache.get(&key)
             && entry.seq == cur_seq
         {
-            return entry.rgba.clone();
+            return (entry.rgba.clone(), entry.coarse_fallback);
         }
         #[cfg(test)]
         {
             self.live_fallback_synth_calls = self.live_fallback_synth_calls.saturating_add(1);
         }
-        let synthesized = self.synthesize_layer_fallback_rgba8(key);
+        let (synthesized, coarse_fallback) = match self.synthesize_layer_fallback_rgba8_with_lod(key) {
+            Some((src_lod, rgba)) => (Some(rgba), src_lod > key.tile.lod),
+            None => (None, false),
+        };
         if !self.live_fallback_base_cache.contains_key(&key)
             && self.live_fallback_base_cache.len() >= MAX_LIVE_FALLBACK_BASE_CACHE
             && let Some(evict) = self.live_fallback_base_cache.keys().next().copied()
         {
             self.live_fallback_base_cache.remove(&evict);
         }
-        self.live_fallback_base_cache.insert(key, CachedLiveFallbackBase { seq: cur_seq, rgba: synthesized.clone() });
-        synthesized
+        self.live_fallback_base_cache.insert(key, CachedLiveFallbackBase { seq: cur_seq, rgba: synthesized.clone(), coarse_fallback });
+        (synthesized, coarse_fallback)
     }
 
-    fn record_live_provisional_state(&mut self, key: LayerTileKey, local_stroke_id: StrokeId, cur_seq: u64, missing_base: bool, res: &LayerTileComposeResult) {
-        if missing_base && res.used_stale_base {
+    fn record_live_provisional_state(
+        &mut self,
+        key: LayerTileKey,
+        local_stroke_id: StrokeId,
+        cur_seq: u64,
+        missing_or_coarse_base: bool,
+        res: &LayerTileComposeResult,
+    ) {
+        if missing_or_coarse_base && res.used_stale_base {
             self.provisional_live_tiles.insert(key, (local_stroke_id, cur_seq));
-        } else if !res.used_stale_base {
+        } else {
             self.provisional_live_tiles.remove(&key);
         }
     }

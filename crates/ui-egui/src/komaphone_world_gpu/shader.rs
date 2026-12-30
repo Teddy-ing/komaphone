@@ -89,6 +89,11 @@ impl WorldGpu {
             fallback_spatial_queries: 0,
             held_review_frames: 0,
             review_hold_started: None,
+            initial_hold_started: None,
+            has_presented_canvas: false,
+            holding_cold_open: false,
+            #[cfg(test)]
+            last_frame_queue_submits: 0,
             last_layer_edit_seqs: [0; LAYER_COUNT],
             last_world_rev: 0,
             last_visible_objects: 0,
@@ -147,41 +152,60 @@ impl WorldGpu {
         Ok(())
     }
 
-    pub(super) fn upload_pending_tiles(&mut self, uploads: &[PendingUpload]) -> Result<()> {
+    /// Encode a batch of `<= self.staging_slots` tile uploads directly into `encoder` so tile
+    /// uploads, mip synthesis, and layer compositing share a single `queue.submit()` (`GPU-05`).
+    pub(super) fn encode_tile_uploads_into(&mut self, encoder: &mut wgpu::CommandEncoder, uploads: &[PendingUpload]) -> Result<()> {
         if uploads.is_empty() {
             return Ok(());
         }
+        if uploads.len() > self.staging_slots {
+            return Err("Tile upload batch exceeds staging ring capacity".into());
+        }
         let layout = self.atlas.layout();
-        for chunk in uploads.chunks(self.staging_slots.max(1)) {
-            let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world layer tile upload") });
-            for (slot_idx, item) in chunk.iter().enumerate() {
-                let offset = (slot_idx * STAGING_TILE_BYTES) as u64;
-                write_tile_to_atlas(
-                    &mut encoder,
-                    &self.rs.queue,
-                    AtlasTileUpload {
-                        staging_ring: &self.staging_ring,
-                        staging_offset: offset,
-                        pad_scratch: &mut self.pad_scratch,
-                        tile_rgba8: &item.rgba8,
-                        atlas_texture: &self.tile_array,
-                        addr: layout.slot_address(item.slot),
-                    },
-                )?;
-            }
-            self.rs.queue.submit([encoder.finish()]);
+        for (slot_idx, item) in uploads.iter().enumerate() {
+            let offset = (slot_idx * STAGING_TILE_BYTES) as u64;
+            write_tile_to_atlas(
+                encoder,
+                &self.rs.queue,
+                AtlasTileUpload {
+                    staging_ring: &self.staging_ring,
+                    staging_offset: offset,
+                    pad_scratch: &mut self.pad_scratch,
+                    tile_rgba8: &item.rgba8,
+                    atlas_texture: &self.tile_array,
+                    addr: layout.slot_address(item.slot),
+                },
+            )?;
         }
         Ok(())
     }
 
-    /// Execute any queued `TRL-09-A` dyadic mip dispatches and then composite all visible layers
-    /// bottom-to-top over opaque white paper in a single command encoder submission.
+    pub(super) fn upload_pending_tiles(&mut self, uploads: &[PendingUpload]) -> Result<()> {
+        if uploads.is_empty() {
+            return Ok(());
+        }
+        for chunk in uploads.chunks(self.staging_slots.max(1)) {
+            let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world layer tile upload") });
+            self.encode_tile_uploads_into(&mut encoder, chunk)?;
+            self.rs.queue.submit([encoder.finish()]);
+            #[cfg(test)]
+            {
+                self.last_frame_queue_submits = self.last_frame_queue_submits.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute any inline tile uploads (`<= staging_slots`), queued `TRL-09-A` dyadic mip
+    /// dispatches, and all visible layer compositing passes over opaque white paper in a single
+    /// command encoder submission (`GPU-05`).
     pub(super) fn render_layer_stack(
         &mut self,
         size: [u32; 2],
         stack: &LayerStackSpec,
         layer_has_overlap: &[bool; LAYER_COUNT],
         overlay: Option<LayerOverlayInput<'_>>,
+        inline_uploads: &[PendingUpload],
         mip_dispatches: &[MipDyadicDispatch],
     ) -> Result<(egui::TextureId, usize)> {
         self.ensure_targets(size)?;
@@ -212,8 +236,15 @@ impl WorldGpu {
             }
         }
 
-        let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
         let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world layer composite pass") });
+
+        // 0. Encode inline tile uploads (`<= staging_slots`) before mip/composite passes so the
+        //    entire frame executes in a single `queue.submit()` (`GPU-05`).
+        if !inline_uploads.is_empty() {
+            self.encode_tile_uploads_into(&mut encoder, inline_uploads)?;
+        }
+
+        let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
 
         // 1. Run TRL-09-A dyadic mip synthesis into `mip_scratch` -> copy to `tile_array`.
         if !mip_dispatches.is_empty()
@@ -365,6 +396,10 @@ impl WorldGpu {
         }
 
         self.rs.queue.submit([encoder.finish()]);
+        #[cfg(test)]
+        {
+            self.last_frame_queue_submits = self.last_frame_queue_submits.saturating_add(1);
+        }
         self.last_active_is_b = active_is_b;
         let id = targets.present_texture_id(active_is_b).ok_or("Missing GPU present texture ID")?;
         Ok((id, layer_passes))

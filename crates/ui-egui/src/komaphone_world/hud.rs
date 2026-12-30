@@ -2095,6 +2095,7 @@ fn reopen_dock_handle(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect)
     let disable = app.ui.world.close_prompt;
     let pos = pos2(canvas_rect.right() - 6.0, canvas_rect.top() + 50.0);
     let resp = Area::new(Id::unique("world-dock-reopen-handle"))
+        .fade_in(false)
         .order(Order::Middle)
         .pivot(Align2::RIGHT_TOP)
         .fixed_pos(pos)
@@ -2170,6 +2171,7 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
         Frame::NONE.fill(tokens.card).stroke(Stroke::new(1.0, accent)).corner_radius(CornerRadius::same(CONTROL_RADIUS)).inner_margin(Margin::symmetric(8, 5));
     let mut dismiss = false;
     let resp = Area::new(Id::unique("world-toast"))
+        .fade_in(false)
         .order(Order::Middle)
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(pos2(bounds.center().x, bottom_y.max(bounds.top() + 36.0)))
@@ -2216,13 +2218,22 @@ fn transient_toast(app: &mut PhotocraftApp, ctx: &Context, bounds: Rect, bottom_
 
 // ------------------------------------------------------------------ 4. Disconnected / Empty State
 
-/// Centered Krita-matte sign-in card (when disconnected in Shared mode) or empty-canvas chooser.
+/// Centered Krita-matte sign-in card (when disconnected in Shared mode), calm loading indicator
+/// (when a canvas open is in flight), or empty-canvas chooser.
 pub(super) fn disconnected_or_empty_state(app: &mut PhotocraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
     if app.session.worlds.is_local() {
         forget_rect(ui.ctx(), "world.disconnected.signIn");
         if app.session.worlds.ready() {
-            empty_canvas_card(app, ui, true, &tokens);
+            if app.session.worlds.is_opening_canvas() {
+                forget_rect(ui.ctx(), "world.empty.gallery");
+                if !app.ui.world.canvas_gallery_open {
+                    forget_rects(ui.ctx(), ["world.name", "komaphone.world.create"]);
+                }
+                opening_canvas_indicator(ui, &tokens);
+            } else {
+                empty_canvas_card(app, ui, true, &tokens);
+            }
         } else {
             forget_rect(ui.ctx(), "world.empty.gallery");
             if !app.ui.world.canvas_gallery_open {
@@ -2238,8 +2249,27 @@ pub(super) fn disconnected_or_empty_state(app: &mut PhotocraftApp, ui: &mut Ui) 
         disconnected_card(app, ui, &tokens);
     } else {
         forget_rect(ui.ctx(), "world.disconnected.signIn");
-        empty_canvas_card(app, ui, false, &tokens);
+        if app.session.worlds.is_opening_canvas() {
+            forget_rect(ui.ctx(), "world.empty.gallery");
+            if !app.ui.world.canvas_gallery_open {
+                forget_rects(ui.ctx(), ["world.name", "komaphone.world.create"]);
+            }
+            opening_canvas_indicator(ui, &tokens);
+        } else {
+            empty_canvas_card(app, ui, false, &tokens);
+        }
     }
+}
+
+fn opening_canvas_indicator(ui: &mut Ui, tokens: &Tokens) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap("Opening canvas…".to_owned(), FontId::proportional(13.0), tokens.text);
+    let at = rect.min + vec2(14.0, 14.0);
+    let backing = Rect::from_min_size(at, galley.size()).expand2(vec2(8.0, 4.0));
+    painter.rect_filled(backing, 4.0, tokens.card);
+    painter.rect_stroke(backing, 4.0, Stroke::new(1.0, tokens.card_border), StrokeKind::Inside);
+    painter.galley(at, galley, tokens.text);
 }
 
 fn local_unavailable_card(ui: &mut Ui, tokens: &Tokens) {
@@ -2806,6 +2836,7 @@ fn floating_pill_area<R>(
         .inner_margin(anchor.margin);
     let safe_bounds = if anchor.bounds.is_positive() { anchor.bounds } else { ctx.content_rect() };
     let resp = Area::new(Id::unique(anchor.id))
+        .fade_in(false)
         .order(Order::Middle)
         .pivot(anchor.pivot)
         .fixed_pos(anchor.pos)

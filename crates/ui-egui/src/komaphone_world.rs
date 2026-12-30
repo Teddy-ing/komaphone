@@ -64,6 +64,7 @@ pub(crate) fn sync_account_transition(app: &mut PhotocraftApp) {
         if !mode_changed {
             app.ui.world.canvas_gallery_open = false;
         }
+        app.ui.world.gallery_trash_open = false;
         app.ui.world.share_modal_open = false;
         app.ui.world.pending_trash = None;
         app.ui.world.pending_purge = None;
@@ -365,6 +366,8 @@ pub struct WorldUi {
     #[serde(skip)]
     pub(super) popup_open_at_frame_start: bool,
     #[serde(skip)]
+    pub(crate) gallery_trash_open: bool,
+    #[serde(skip)]
     pub folders: WorldFoldersStore,
     #[serde(skip)]
     pub folder_ui: WorldFolderUi,
@@ -538,6 +541,7 @@ impl Default for WorldUi {
             last_presence: None,
             dismiss_pointer: None,
             popup_open_at_frame_start: false,
+            gallery_trash_open: false,
             folders: WorldFoldersStore::default(),
             folder_ui: WorldFolderUi::default(),
         }
@@ -1088,6 +1092,7 @@ pub(crate) fn clear_closed_state(app: &mut PhotocraftApp, ctx: &egui::Context) {
     app.ui.world.last_stroke_end = None;
     app.ui.world.dismiss_pointer = None;
     app.ui.world.popup_open_at_frame_start = false;
+    app.ui.world.gallery_trash_open = false;
     app.ui.world.folder_ui.clear_inline_editors();
     forget_controls(ctx);
     crate::komaphone_dock::forget_preset_rects(ctx, &app.session.tools.presets);
@@ -2760,5 +2765,108 @@ mod tests {
             ],
         );
         assert_eq!(app.session.tools.brush.mode, photocraft_color::BlendMode::Multiply, "clicking inside foreground popup must still select Multiply");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wscf02_opening_canvas_hides_empty_card_and_floating_pills_render_full_opacity_on_frame_0() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = photocraft_engine::Session::new();
+        session.enable_local_worlds(tmp.path().to_path_buf()).unwrap();
+        session.worlds.mode = photocraft_engine::worlds::WorldMode::Local;
+        let canvas = scene::CanvasId::new(&"7".repeat(32)).unwrap();
+        // Dispatch an open request so `worlds.is_opening_canvas()` (`selected.is_some() && active.is_none()`) is true.
+        session.world_open(canvas).unwrap();
+        assert!(session.worlds.is_opening_canvas());
+
+        let mut app = PhotocraftApp::new(session, crate::Services::default());
+        app.ui.world.open = true;
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+
+        let mut out_opening = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(0.0), ..Default::default() }, |ui| show(&mut app, ui));
+        out_opening.textures_delta.clear();
+        assert!(
+            crate::komaphone_workspace::control_rect(&ctx, "world.empty.gallery").is_none(),
+            "WSCF-02: opening canvas in flight must NOT flash empty_canvas_card ('world.empty.gallery')"
+        );
+        fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(needle),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+        assert!(
+            out_opening.shapes.iter().any(|cs| has_text(&cs.shape, "Opening canvas")),
+            "WSCF-02: opening canvas in flight must show calm 'Opening canvas…' indicator"
+        );
+
+        // Now attach an active canvas on a fresh egui::Context and verify floating HUD pills
+        // render at full alpha (no fade-in wash-out) on Frame 0!
+        let owner = app.session.worlds.local_account.as_ref().unwrap().profile;
+        let world = std::sync::Arc::new(scene::shared::WorldState::new(canvas, owner, "Canvas B".into()).unwrap());
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                owner,
+                name: "Canvas B".into(),
+                initial_name: "Canvas B".into(),
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: std::sync::Arc::clone(&world),
+            display: world,
+            pending: 0,
+            viewer: photocraft_engine::worlds::Viewer {
+                camera: scene::coordinates::home(canvas),
+                bookmarks: vec![],
+                review: None,
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+            notice: None,
+        });
+        app.ui.world.sidebar_collapsed = true;
+        let fresh_ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&fresh_ctx, crate::theme::ThemeKind::Pro);
+        let tokens = Tokens::get(&fresh_ctx);
+        // Frame 0 sizes newly spawned floating areas; Frame 1 at +16 ms (well inside egui's 83 ms
+        // default Area fade_in window) must already paint at full opaque `tokens.card` (`alpha == 255`).
+        let mut out_sizing = fresh_ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(1.0), ..Default::default() }, |ui| show(&mut app, ui));
+        out_sizing.textures_delta.clear();
+        let mut out_frame1 = fresh_ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(1.016), ..Default::default() }, |ui| show(&mut app, ui));
+        out_frame1.textures_delta.clear();
+
+        // Find the bottom floating undo/zoom/layer pill rect and reopen-dock handle and verify
+        // their `tokens.card` fills render at full opacity (`a() == 255`), never faded by `.fade_in(true)`.
+        let undo_rect = crate::komaphone_workspace::control_rect(&fresh_ctx, "komaphone.world.undo").expect("floating undo control");
+        let reopen_rect = crate::komaphone_workspace::control_rect(&fresh_ctx, "world.sidebar.toggle").expect("reopen dock handle");
+        fn collect_rect_fills_covering(shape: &egui::Shape, target: Rect, fills: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Rect(r) if r.rect.intersects(target) && r.fill.a() > 0 => fills.push(r.fill),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_rect_fills_covering(s, target, fills)),
+                _ => {}
+            }
+        }
+        let mut pill_fills = Vec::new();
+        let mut handle_fills = Vec::new();
+        for cs in &out_frame1.shapes {
+            collect_rect_fills_covering(&cs.shape, undo_rect, &mut pill_fills);
+            collect_rect_fills_covering(&cs.shape, reopen_rect, &mut handle_fills);
+        }
+        assert!(
+            pill_fills.contains(&tokens.card),
+            "WSCF-02: floating HUD pill must render at full opaque tokens.card ({:?}) at +16ms (no fade-in), got {pill_fills:?}",
+            tokens.card
+        );
+        assert!(
+            handle_fills.contains(&tokens.card),
+            "WSCF-02: reopen dock handle must render at full opaque tokens.card ({:?}) at +16ms (no fade-in), got {handle_fills:?}",
+            tokens.card
+        );
     }
 }

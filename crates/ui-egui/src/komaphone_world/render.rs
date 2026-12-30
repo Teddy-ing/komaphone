@@ -601,8 +601,15 @@ pub(super) fn paint(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &V
     presentation.overlay_composited_in_canvas = false;
     let result = paint_inner(app, ui, rect, view, &mut presentation);
     presentation.render_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let tokens = Tokens::get(ui.ctx());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+    let has_texture = match &result {
+        Ok(Some(_)) => true,
+        Ok(None) => presentation.texture.is_some(),
+        Err(_) => presentation.can_render_current && presentation.texture.is_some(),
+    };
+    let backdrop = if has_texture { egui::Color32::WHITE } else { tokens.canvas };
+    painter.rect_filled(rect, 0.0, backdrop);
     match result {
         Ok(Some(texture)) => {
             presentation.texture = Some(texture);
@@ -1026,6 +1033,18 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         ) {
             Ok(tex) => {
                 p.stats = gpu.stats.clone();
+                if gpu.is_holding_cold_open() {
+                    p.cpu_initial_hold_active = true;
+                    let gpu_budget_throttled = gpu.has_throttled_gpu_work();
+                    let hold_or_retry_deadline = min_opt_duration(gpu.initial_hold_remaining(), mgr.next_retry_backoff_remaining());
+                    drain_and_surface_failed_tiles(app, mgr);
+                    match decide_refining_repaint(p.stats.is_refining, p.stats.anim_pending_tiles, animated, gpu_budget_throttled, hold_or_retry_deadline) {
+                        RefiningRepaint::Immediate => ui.ctx().request_repaint(),
+                        RefiningRepaint::After(dur) => ui.ctx().request_repaint_after(dur),
+                        RefiningRepaint::None => {}
+                    }
+                    return Ok(None);
+                }
                 Some(tex)
             }
             Err(err) => {
@@ -2552,5 +2571,62 @@ mod b8_render_tests {
             wakeups.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "WorldTileManager::set_wakeup must notify UI directly when background workers complete tiles"
         );
+    }
+
+    #[test]
+    fn wscf02_paint_uses_theme_canvas_backdrop_when_ok_none_without_retained_texture() {
+        let (canvas, profile, scope) = test_scope();
+        let world = Arc::new(WorldState::new(canvas, profile, "WSCF02-Backdrop".into()).unwrap());
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.activation = scope.activation;
+        app.session.worlds.account = Some(scope.account.clone());
+        app.session.worlds.active = Some(photocraft_engine::worlds::Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                name: "WSCF02-Backdrop".into(),
+                initial_name: "WSCF02-Backdrop".into(),
+                owner: profile,
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: Arc::clone(&world),
+            display: Arc::clone(&world),
+            viewer: photocraft_engine::worlds::Viewer { camera: coordinates::home(canvas), active_layer: 0, hidden_layers: 0, bookmarks: vec![], review: None },
+            pending: 0,
+            notice: None,
+        });
+        // Leave `app.world_render` without a prepared renderer or retained texture so `paint_inner`
+        // returns `Ok(None)` with `presentation.texture.is_none()`.
+        app.world_render.activation = scope.activation;
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+        let expected_canvas = Tokens::get(&ctx).canvas;
+        assert_ne!(expected_canvas, egui::Color32::WHITE, "Pro theme tokens.canvas must not be pure white");
+
+        let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 256.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            paint(&mut app, ui, rect, &view, false);
+        });
+        out.textures_delta.clear();
+        assert!(app.world_render.texture.is_none());
+
+        fn collect_full_rect_fills(shape: &egui::Shape, rect: Rect, fills: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Rect(r) if (r.rect.width() - rect.width()).abs() < 1.0 && (r.rect.height() - rect.height()).abs() < 1.0 => {
+                    fills.push(r.fill);
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_full_rect_fills(s, rect, fills)),
+                _ => {}
+            }
+        }
+        let mut fills = Vec::new();
+        for cs in &out.shapes {
+            collect_full_rect_fills(&cs.shape, rect, &mut fills);
+        }
+        assert!(fills.contains(&expected_canvas), "WSCF-02: Ok(None) with no retained texture must fill with tokens.canvas, got {fills:?}");
+        assert!(!fills.contains(&egui::Color32::WHITE), "WSCF-02: Ok(None) with no retained texture must NOT flash blinding Color32::WHITE, got {fills:?}");
     }
 }

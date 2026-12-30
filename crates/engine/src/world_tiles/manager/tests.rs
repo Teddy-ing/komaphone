@@ -1385,6 +1385,8 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
     let view94 = Viewport { camera: photocraft_scene::coordinates::target(cid(), center, 0, 1.0).unwrap(), width: 512, height: 256 };
     let vis94 = vec![TileKey::new(94, 0, 0).unwrap(), TileKey::new(94, 1, 0).unwrap()];
     let empty_set = BTreeSet::new();
+    // LS-02: while visible tiles are still missing (`missing_visible_count > 0`), OverviewPin jobs
+    // MUST NOT be enqueued to race visible tile rebuilds on worker threads.
     mgr.schedule_view_layers(&ScheduleViewRequest {
         view: &view94,
         target_lod: 94,
@@ -1396,6 +1398,11 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
         stale_same_lod: &empty_set,
         allow_prefetch: true,
     });
+    let queued_while_missing: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(
+        queued_while_missing.iter().all(|k| k.tile.lod == 94),
+        "LS-02: OverviewPin jobs must not race active visible tile rebuilds; queued={queued_while_missing:?}"
+    );
 
     let overview_keys = mgr.overview_tiles_for_layers(0xFF);
     for l in 0..LAYER_COUNT as u8 {
@@ -1404,6 +1411,20 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
             "conservative overview cap must prioritize LOD 97 root for layer {l}"
         );
     }
+
+    // Once visible tiles are satisfied (`missing_visible_count == 0`), OverviewPin jobs enqueue!
+    let vis94_sat: BTreeSet<LayerTileKey> = vis94.iter().flat_map(|&t| (0..LAYER_COUNT as u8).map(move |l| LayerTileKey::new(t, l))).collect();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view94,
+        target_lod: 94,
+        active_layer: 0,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis94,
+        gpu_satisfied: &vis94_sat,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
 
     // 2. EW-10: When populated offscreen siblings exist (`(94,0,1)` and `(94,1,1)` are populated
     //    outside `vis94`), `delta = 1..=2` ancestors (`LOD 95`/`96`) MUST NOT be unconditionally
@@ -1435,13 +1456,14 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
     let center_quad = photocraft_scene::Point { x: photocraft_scene::Wide(256_i128 * unit), y: photocraft_scene::Wide(256_i128 * unit) };
     let view94_quad = Viewport { camera: photocraft_scene::coordinates::target(cid(), center_quad, 0, 1.0).unwrap(), width: 512, height: 512 };
     let vis94_quad = vec![TileKey::new(94, 0, 0).unwrap(), TileKey::new(94, 1, 0).unwrap(), TileKey::new(94, 0, 1).unwrap(), TileKey::new(94, 1, 1).unwrap()];
+    let vis94_quad_sat: BTreeSet<LayerTileKey> = vis94_quad.iter().flat_map(|&t| (0..LAYER_COUNT as u8).map(move |l| LayerTileKey::new(t, l))).collect();
     mgr_desk.schedule_view_layers(&ScheduleViewRequest {
         view: &view94_quad,
         target_lod: 94,
         active_layer: 0,
         visible_layer_mask: 0xFF,
         visible_tiles: &vis94_quad,
-        gpu_satisfied: &empty_set,
+        gpu_satisfied: &vis94_quad_sat,
         missing_no_fallback: &[],
         stale_same_lod: &empty_set,
         allow_prefetch: true,
@@ -1481,7 +1503,7 @@ fn overview_tiles_prioritize_coarsest_lod97_and_defer_dyadic_ancestors_to_gpu_mi
         active_layer: 0,
         visible_layer_mask: 0x01,
         visible_tiles: &vis94_quad,
-        gpu_satisfied: &empty_set,
+        gpu_satisfied: &vis94_quad_sat,
         missing_no_fallback: &[],
         stale_same_lod: &empty_set,
         allow_prefetch: true,
@@ -2243,4 +2265,213 @@ fn ew24_05_pool_exhausted_fastpath_and_indexed_enqueue_batch() {
     assert!(lru_mgr.get_any_layer_tile(ka).is_some(), "recently touched ka must survive LRU eviction");
     assert!(lru_mgr.get_any_layer_tile(kb).is_none(), "least recently used kb must evict first");
     assert!(lru_mgr.get_any_layer_tile(kc).is_some());
+}
+
+#[test]
+fn ls01_find_fallback_candidate_prefers_valid_full_finer_children_over_coarse_overview_pin() {
+    let mut world = WorldState::new(cid(), owner(0), "LS01-FallbackOrder".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(95_001, 0, 0, 0, vec![[-10.0, -10.0], [120.0, 120.0]], [0.1, 0.8, 0.2, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let target = TileKey::new(90, 0, 0).unwrap();
+    let target_l0 = LayerTileKey::new(target, 0);
+    let overview_pin = fallback_quads(target, 94, 4)[0].0;
+    let fill_rgba = |px: [u8; 4]| {
+        let mut buf = vec![0u8; TILE_RGBA_BYTES];
+        for p in buf.as_chunks_mut::<4>().0 {
+            *p = px;
+        }
+        Arc::new(buf)
+    };
+    let red_overview = fill_rgba([220, 20, 20, 255]);
+    let green_child1 = fill_rgba([20, 210, 40, 255]);
+    let blue_child2 = fill_rgba([30, 80, 230, 255]);
+
+    // 1. Seed ONLY the valid lod+4 OverviewPin -> coarse fallback synthesizes AND marks
+    //    `provisional_live_tiles` so GPU's resident-slot guard protects a sharp GPU CompleteMip.
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ls01.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    let seq = mgr.layer_edit_seq(0);
+    mgr.insert_layer_tile(
+        LayerTileKey::new(overview_pin, 0),
+        CachedLayerTile { rgba8: Some(Arc::clone(&red_overview)), validated_seq: seq, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
+    );
+    let cand_coarse = mgr.find_fallback_candidate(target_l0).expect("must find lod+4 OverviewPin");
+    assert_eq!(cand_coarse.lod, 94);
+    let live1 = make_brush_stroke_on_layer(95_002, 0, 0, 0, vec![[4.0, 4.0], [10.0, 10.0]], [0.9, 0.9, 0.1, 1.0]);
+    let prev1 = SharedStroke { stroke: live1.clone(), device: dev(0), provenance: None, visible: true, created_revision: 10, changed_revision: 10 };
+    let _ = mgr.render_live_layer_tiles_nonblocking(0, &[(target, 0, false, None)], live1.id, 0, std::slice::from_ref(&prev1), &mut |_| Ok(None)).unwrap();
+    assert!(mgr.is_live_layer_tile_provisional(target_l0), "LS-01: coarse lod+4 synthesized fallback must activate provisional_live_tiles guard");
+
+    // 2. Add valid full `lod - 2` children alongside the valid `lod + 4` OverviewPin:
+    //    `find_fallback_candidate` MUST prefer sharp `lod - 2` children over `lod + 4`!
+    for (child, _, _) in fallback_quads(target, 88, 64) {
+        mgr.insert_layer_tile(
+            LayerTileKey::new(child, 0),
+            CachedLayerTile { rgba8: Some(Arc::clone(&blue_child2)), validated_seq: seq, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
+        );
+    }
+    let cand_l2 = mgr.find_fallback_candidate(target_l0).expect("must find lod-2 children");
+    assert_eq!(cand_l2.lod, 88, "LS-01: valid full lod-2 children must beat valid lod+4 OverviewPin");
+    let synth_l2 = mgr.synthesize_layer_fallback_rgba8(target_l0).expect("synthesized lod-2");
+    let far_off = (200 * TILE_PHYSICAL as usize + 200) * 4;
+    assert_eq!(&synth_l2[far_off..far_off + 4], &[30, 80, 230, 255], "lod-2 blue pixels must be chosen over lod+4 red");
+    let _ = mgr.render_live_layer_tiles_nonblocking(0, &[(target, 0, false, None)], live1.id, 0, std::slice::from_ref(&prev1), &mut |_| Ok(None)).unwrap();
+    assert!(!mgr.is_live_layer_tile_provisional(target_l0), "LS-01: sharp full lod-2 synthesized base must clear provisional_live_tiles");
+
+    // 3. Add valid full `lod - 1` children: `lod - 1` MUST beat both `lod - 2` and `lod + 4`!
+    for (child, _, _) in fallback_quads(target, 89, 16) {
+        mgr.insert_layer_tile(
+            LayerTileKey::new(child, 0),
+            CachedLayerTile { rgba8: Some(Arc::clone(&green_child1)), validated_seq: seq, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
+        );
+    }
+    let cand_l1 = mgr.find_fallback_candidate(target_l0).expect("must find lod-1 children");
+    assert_eq!(cand_l1.lod, 89, "LS-01: valid full lod-1 children must beat lod-2 and lod+4 OverviewPin");
+    let synth_l1 = mgr.synthesize_layer_fallback_rgba8(target_l0).expect("synthesized lod-1");
+    assert_eq!(&synth_l1[far_off..far_off + 4], &[20, 210, 40, 255], "lod-1 green pixels must be chosen");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ls02_overview_pin_jobs_wait_until_visible_tiles_complete() {
+    let mut world = WorldState::new(cid(), owner(0), "LS02-OverviewGate".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(95_101, 0, 0, 0, vec![[10.0, 10.0], [180.0, 180.0]], [0.2, 0.4, 0.9, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, compose_errors);
+    mgr.scope_gen = scope_gen;
+    mgr.view_gen = view_gen;
+    mgr.scope = Some(ScopeKey::new(1, "https://ls02-gate.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+    mgr.scene = Some(Arc::clone(&idx));
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let vis_tile = TileKey::new(90, 0, 0).unwrap();
+    let vis_key = LayerTileKey::new(vis_tile, 0);
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 90,
+        active_layer: 0,
+        visible_layer_mask: 0x01,
+        visible_tiles: &[vis_tile],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
+    let queued_missing: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(queued_missing.contains(&vis_key), "missing visible tile must be enqueued");
+    assert!(
+        queued_missing.iter().all(|k| k.tile.lod == 90),
+        "LS-02: OverviewPin (lod > target_lod) must NOT enqueue while missing_visible_count > 0; queued={queued_missing:?}"
+    );
+
+    // Once the visible tile is cached/valid (`missing_visible_count == 0`), OverviewPin jobs enqueue!
+    let seq = mgr.layer_edit_seq(0);
+    mgr.insert_layer_tile(
+        vis_key,
+        CachedLayerTile { rgba8: Some(Arc::new(vec![10u8; TILE_RGBA_BYTES])), validated_seq: seq, pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
+    );
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 90,
+        active_layer: 0,
+        visible_layer_mask: 0x01,
+        visible_tiles: &[vis_tile],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: true,
+    });
+    let queued_idle: BTreeSet<LayerTileKey> = mgr.pool.pending_tiles_for_static().into_iter().map(|(k, _)| k).collect();
+    assert!(queued_idle.iter().any(|k| k.tile.lod > 90), "once missing_visible_count == 0, OverviewPin jobs must enqueue; queued={queued_idle:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu05_desktop_staging_ring_and_combined_pool_set_active_and_enqueue_batch() {
+    // 1. Desktop & conservative staging rings must hold a full max_uploads_per_frame burst without splitting.
+    const ALIGNED_ROW_BYTES: usize = ((TILE_PHYSICAL as usize) * 4).next_multiple_of(256);
+    const STAGING_TILE_BYTES: usize = ALIGNED_ROW_BYTES * (TILE_PHYSICAL as usize);
+    let desktop = TileBudget::desktop();
+    let conservative = TileBudget::conservative();
+    assert!(
+        (desktop.staging_ring_bytes as usize) / STAGING_TILE_BYTES >= desktop.max_uploads_per_frame,
+        "GPU-05: desktop staging ring ({} slots) must cover max_uploads_per_frame ({})",
+        (desktop.staging_ring_bytes as usize) / STAGING_TILE_BYTES,
+        desktop.max_uploads_per_frame
+    );
+    assert!(
+        (conservative.staging_ring_bytes as usize) / STAGING_TILE_BYTES >= conservative.max_uploads_per_frame,
+        "conservative staging ring must cover max_uploads_per_frame"
+    );
+
+    // 2. Combined `set_active_and_enqueue_batch` preserves active-set cancellation (queued + inflight)
+    //    and job deduplication/priority-upgrade semantics under one SharedState lock.
+    let mut world = WorldState::new(cid(), owner(0), "GPU05-Pool".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke(95_201, 0, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.9, 0.1, 0.1, 1.0]));
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), view_gen, media, None, 0, compose_errors);
+
+    let k_keep = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let k_drop = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
+    let k_sat = LayerTileKey::new(TileKey::new(94, 2, 0).unwrap(), 0);
+    let k_new = LayerTileKey::new(TileKey::new(94, 3, 0).unwrap(), 0);
+
+    let mut dl = DirtyLog::default();
+    let seq1 = dl.push_rect(k_keep.tile.logical_rect());
+    pool.sync_layer_dirty_log(0, &dl, None);
+
+    let mk_job = |key: LayerTileKey, prio: pool::JobPriority| pool::TileJob {
+        priority: prio,
+        key,
+        scope_gen: 1,
+        view_gen: 1,
+        validated_seq: seq1,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer,
+    };
+    let inflight_drop_cancel = Arc::new(AtomicBool::new(false));
+    let inflight_sat_cancel = Arc::new(AtomicBool::new(false));
+    let inflight_keep_cancel = Arc::new(AtomicBool::new(false));
+    pool.insert_inflight_cancel_for_test(k_drop, seq1, false, Arc::clone(&inflight_drop_cancel));
+    pool.insert_inflight_cancel_for_test(k_sat, seq1, false, Arc::clone(&inflight_sat_cancel));
+    pool.insert_inflight_cancel_for_test(k_keep, seq1, false, Arc::clone(&inflight_keep_cancel));
+
+    // Seed initial active set with k_keep and k_drop queued.
+    pool.set_active_and_enqueue_batch(
+        BTreeSet::from([k_keep, k_drop, k_sat]),
+        &BTreeSet::new(),
+        vec![mk_job(k_keep, pool::JobPriority::Prefetch(4)), mk_job(k_drop, pool::JobPriority::VisibleActiveLayer(1))],
+    );
+    assert_eq!(pool.pending_tiles_for_static().len(), 2);
+
+    // Combined call drops k_drop (inactive), cancels k_sat (gpu_satisfied), keeps k_keep (upgrading
+    // priority in-place), and adds k_new (deduplicating duplicate k_new entries).
+    let added = pool.set_active_and_enqueue_batch(
+        BTreeSet::from([k_keep, k_new]),
+        &BTreeSet::from([k_sat]),
+        vec![
+            mk_job(k_keep, pool::JobPriority::VisibleActiveLayer(0)),
+            mk_job(k_new, pool::JobPriority::VisibleOtherLayer(1)),
+            mk_job(k_new, pool::JobPriority::VisibleActiveLayer(0)),
+        ],
+    );
+    assert_eq!(added, 1, "only k_new is newly added; k_keep and second k_new upgrade in-place");
+    assert!(inflight_drop_cancel.load(Ordering::Relaxed), "inactive inflight job must be cancelled");
+    assert!(inflight_sat_cancel.load(Ordering::Relaxed), "gpu_satisfied inflight job must be cancelled");
+    assert!(!inflight_keep_cancel.load(Ordering::Relaxed), "active non-satisfied inflight job must remain uncancelled");
+    let pending: BTreeSet<(LayerTileKey, u64)> = pool.pending_tiles_for_static().into_iter().collect();
+    assert_eq!(pending, BTreeSet::from([(k_keep, seq1), (k_new, seq1)]));
 }

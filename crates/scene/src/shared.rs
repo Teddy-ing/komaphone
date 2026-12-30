@@ -933,8 +933,9 @@ impl WorldState {
     }
     /// Pure read-only count of accepted revisions strictly after `reviewed_revision` without
     /// allocating or clamping to `MAX_EVENT_PAGE`, and without mutating `reviewed_revision`.
-    /// When `include_own` is `false`, excludes retained events authored by `viewer` while
-    /// preserving any pre-checkpoint gap (`base_revision.saturating_sub(reviewed_revision)`).
+    /// When `include_own` is `false`, excludes retained events authored by `viewer` and bounds
+    /// any pre-checkpoint gap (`effective_base.saturating_sub(reviewed_revision)`) by the total
+    /// non-viewer pre-checkpoint operations recorded in `sequences`/`device_authors`.
     pub fn unseen_change_count(&self, reviewed_revision: u64, viewer: OwnerId, include_own: bool) -> u64 {
         if reviewed_revision >= self.revision {
             return 0;
@@ -943,7 +944,21 @@ impl WorldState {
             return self.revision.saturating_sub(reviewed_revision);
         }
         let effective_base = self.base_revision.max(self.revision.saturating_sub(self.events.len() as u64));
-        let pre_checkpoint = effective_base.saturating_sub(reviewed_revision);
+        let pre_gap = effective_base.saturating_sub(reviewed_revision);
+        let pre_checkpoint = if pre_gap == 0 {
+            0
+        } else {
+            let total_seq = self.sequences.values().fold(0u64, |acc, &seq| acc.saturating_add(seq));
+            if total_seq == self.revision {
+                let total_other =
+                    self.sequences.iter().filter(|(dev, _)| self.device_authors.get(dev) != Some(&viewer)).fold(0u64, |acc, (_, &seq)| acc.saturating_add(seq));
+                let post_other = self.events.iter().filter(|event| event.op.author != viewer).count() as u64;
+                let pre_other = total_other.saturating_sub(post_other);
+                pre_gap.min(pre_other)
+            } else {
+                pre_gap
+            }
+        };
         let scan_after = reviewed_revision.max(effective_base);
         let start = usize::try_from(scan_after.saturating_sub(self.base_revision)).unwrap_or(self.events.len());
         let retained = self.events.get(start..).unwrap_or(&[]).iter().filter(|event| event.op.author != viewer).count() as u64;
@@ -1379,11 +1394,62 @@ mod unseen_change_count_tests {
         // Apply 1 local edit (rev 5) and 1 remote edit (rev 6) after checkpoint.
         from_ckpt.apply(&stroke_op(canvas, me, my_dev, 3, 5, 14, 14)).unwrap();
         from_ckpt.apply(&stroke_op(canvas, peer, peer_dev, 3, 6, 15, 15)).unwrap();
-        // reviewed_revision = 1 -> pre-checkpoint gap (4 - 1 = 3) + 1 remote post-checkpoint = 4.
-        assert_eq!(from_ckpt.unseen_change_count(1, me, false), 4);
+        // reviewed_revision = 1 -> pre-checkpoint gap is 3 (revs 2..=4), clamped by pre_other = 2
+        // (only revs 3 and 4 are remote; rev 2 was own undo) + 1 remote post-checkpoint (rev 6) = 3.
+        assert_eq!(from_ckpt.unseen_change_count(1, me, false), 3);
         assert_eq!(from_ckpt.unseen_change_count(1, me, true), 5);
+        // reviewed_revision = 3 -> pre-checkpoint gap is 1 (rev 4), clamped by pre_other = 2 -> 1 + 1 = 2.
+        assert_eq!(from_ckpt.unseen_change_count(3, me, false), 2);
         // reviewed_revision = 4 -> 0 pre-checkpoint gap + 1 remote post-checkpoint = 1.
         assert_eq!(from_ckpt.unseen_change_count(4, me, false), 1);
         assert_eq!(from_ckpt.unseen_change_count(4, me, true), 2);
+    }
+
+    #[test]
+    fn wscf01_solo_checkpoint_yields_zero_unseen_changes_for_author() {
+        let canvas = CanvasId::new(&id32(0x21)).unwrap();
+        let me = OwnerId::new(&id32(0x22)).unwrap();
+        let peer = OwnerId::new(&id32(0x23)).unwrap();
+        let my_dev = DeviceId::new(&id32(0x24)).unwrap();
+
+        let mut world = WorldState::new(canvas, me, "SoloCheckpoint".into()).unwrap();
+        let count = 1024u64;
+        for rev in 1..=count {
+            let op_id = OpId::new(&format!("{rev:032x}")).unwrap();
+            let stroke_id = StrokeId::new(&format!("{:032x}", rev + 10_000)).unwrap();
+            let stroke = Stroke {
+                id: stroke_id,
+                canvas,
+                owner: me,
+                revision: 0,
+                layer: 0,
+                anchor: RegionKey::default(),
+                width: 4.0,
+                color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                erase: false,
+                points: vec![[0.0, 0.0], [10.0, 10.0]],
+                brush: None,
+                samples: None,
+                preserve_alpha: false,
+            };
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp { id: op_id, canvas, author: me, device: my_dev, sequence: rev, authority_epoch: 1, action: Edit::AddStroke { stroke } },
+                })
+                .unwrap();
+        }
+        let mut from_ckpt = WorldState::from_checkpoint(world.to_checkpoint()).unwrap();
+        assert_eq!(from_ckpt.base_revision(), count);
+        assert_eq!(from_ckpt.unseen_change_count(0, me, false), 0, "solo checkpoint must yield 0 new for author");
+        assert_eq!(from_ckpt.unseen_change_count(500, me, false), 0, "partial solo reviewed_revision must yield 0 new");
+        assert_eq!(from_ckpt.unseen_change_count(0, me, true), count, "include_own=true must still return full revision count");
+        assert_eq!(from_ckpt.unseen_change_count(0, peer, false), count, "peer must see all 1024 author ops");
+
+        // Additional own op after checkpoint must still yield 0 new for author.
+        let next_rev = count + 1;
+        from_ckpt.apply(&stroke_op(canvas, me, my_dev, next_rev, next_rev, 0xfe, 0xfe)).unwrap();
+        assert_eq!(from_ckpt.unseen_change_count(0, me, false), 0, "post-checkpoint own edit must keep 0 new");
+        assert_eq!(from_ckpt.unseen_change_count(0, me, true), next_rev);
     }
 }

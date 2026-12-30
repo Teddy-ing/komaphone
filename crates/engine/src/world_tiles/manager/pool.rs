@@ -353,9 +353,8 @@ impl WorkerPool {
         sync_retry_timers_flag(&guard, &self.has_retry_timers);
     }
 
-    pub(super) fn set_active_tiles(&self, active: BTreeSet<LayerTileKey>, gpu_satisfied: &BTreeSet<LayerTileKey>) {
-        let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let SharedState { pending, active_tiles, active_jobs, inflight_cancels, retry_ready_at, .. } = &mut *guard;
+    fn set_active_tiles_locked(guard: &mut SharedState, active: BTreeSet<LayerTileKey>, gpu_satisfied: &BTreeSet<LayerTileKey>) {
+        let SharedState { pending, active_tiles, active_jobs, inflight_cancels, retry_ready_at, .. } = guard;
         *active_tiles = active;
         pending.retain(|j| {
             let keep = match j.kind {
@@ -374,8 +373,39 @@ impl WorkerPool {
                 cancel.store(true, Ordering::Relaxed);
             }
         }
-        rebuild_pending_indices(&mut guard);
+        rebuild_pending_indices(guard);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_active_tiles(&self, active: BTreeSet<LayerTileKey>, gpu_satisfied: &BTreeSet<LayerTileKey>) {
+        let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::set_active_tiles_locked(&mut guard, active, gpu_satisfied);
         sync_retry_timers_flag(&guard, &self.has_retry_timers);
+    }
+
+    /// Update the active tile set, cancel obsolete queued/inflight static jobs, and enqueue
+    /// `jobs` under a single `SharedState` mutex acquisition (`GPU-05`).
+    pub(super) fn set_active_and_enqueue_batch(&self, active: BTreeSet<LayerTileKey>, gpu_satisfied: &BTreeSet<LayerTileKey>, jobs: Vec<TileJob>) -> usize {
+        let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::set_active_tiles_locked(&mut guard, active, gpu_satisfied);
+        let mut added = 0usize;
+        if !jobs.is_empty() {
+            let mut static_queued = guard.pending_static_idx.len();
+            let mut dyn_queued = guard.pending_dynamic_idx.len();
+            for job in jobs {
+                if Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
+                    added = added.saturating_add(1);
+                }
+            }
+        }
+        sync_retry_timers_flag(&guard, &self.has_retry_timers);
+        drop(guard);
+        if added == 1 {
+            self.state.1.notify_one();
+        } else if added > 1 {
+            self.state.1.notify_all();
+        }
+        added
     }
 
     #[cfg(test)]

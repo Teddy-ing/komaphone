@@ -805,6 +805,7 @@ fn check_fresher_fallback_lod(
     any_strictly_fresher && any_resident
 }
 
+#[allow(clippy::too_many_arguments)]
 fn has_fresher_layer_fallback_inner(
     mgr: &WorldTileManager,
     atlas: &PerLayerTileAtlas,
@@ -812,6 +813,7 @@ fn has_fresher_layer_fallback_inner(
     target: TileKey,
     scope_gen: u64,
     stale_seq: u64,
+    include_coarse_ancestors: bool,
     #[cfg(test)] query_count: &mut usize,
 ) -> bool {
     let mut target_populated: Option<bool> = None;
@@ -853,24 +855,26 @@ fn has_fresher_layer_fallback_inner(
             return true;
         }
     }
-    for step in 1u8..=4u8 {
-        let Some(parent_lod) = target.lod.checked_add(step).filter(|&l| l <= MAX_TILE_LOD) else {
-            break;
-        };
-        if check_fresher_fallback_lod(
-            mgr,
-            atlas,
-            layer_id,
-            target,
-            scope_gen,
-            stale_seq,
-            parent_lod,
-            4,
-            false,
-            #[cfg(test)]
-            query_count,
-        ) {
-            return true;
+    if include_coarse_ancestors {
+        for step in 1u8..=4u8 {
+            let Some(parent_lod) = target.lod.checked_add(step).filter(|&l| l <= MAX_TILE_LOD) else {
+                break;
+            };
+            if check_fresher_fallback_lod(
+                mgr,
+                atlas,
+                layer_id,
+                target,
+                scope_gen,
+                stale_seq,
+                parent_lod,
+                4,
+                false,
+                #[cfg(test)]
+                query_count,
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -893,6 +897,33 @@ pub(super) fn has_fresher_layer_fallback(
         target,
         scope_gen,
         stale_seq,
+        true,
+        #[cfg(test)]
+        &mut ignored_queries,
+    )
+}
+
+/// Strictly-finer (`child_lod < target.lod`) freshness check used to prevent coarse ancestors
+/// (`parent_lod > target.lod`, e.g. `+4` OverviewPins) from preempting a sharp same-LOD
+/// non-provisional `dkey` or continuously-held stationary `skey` (`LS-02`).
+pub(super) fn has_fresher_finer_layer_fallback(
+    mgr: &WorldTileManager,
+    atlas: &PerLayerTileAtlas,
+    layer_id: u8,
+    target: TileKey,
+    scope_gen: u64,
+    stale_seq: u64,
+) -> bool {
+    #[cfg(test)]
+    let mut ignored_queries = 0usize;
+    has_fresher_layer_fallback_inner(
+        mgr,
+        atlas,
+        layer_id,
+        target,
+        scope_gen,
+        stale_seq,
+        false,
         #[cfg(test)]
         &mut ignored_queries,
     )
@@ -908,7 +939,7 @@ pub(super) fn has_fresher_layer_fallback_counted(
     stale_seq: u64,
     query_count: &mut usize,
 ) -> bool {
-    has_fresher_layer_fallback_inner(mgr, atlas, layer_id, target, scope_gen, stale_seq, query_count)
+    has_fresher_layer_fallback_inner(mgr, atlas, layer_id, target, scope_gen, stale_seq, true, query_count)
 }
 
 /// Return `true` when `ancestor` is within `1..=MAX_AUTHORITATIVE_MIP_DEPTH` exact dyadic steps
