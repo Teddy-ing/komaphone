@@ -84,6 +84,12 @@ impl WorldRenderer {
 
     /// Incrementally advance or rewind this renderer to `target_rev` relative to `canonical`.
     pub fn step_review_to(&mut self, canonical: &WorldState, target_rev: u64) -> Result<SceneDirtyDelta> {
+        if canonical.canvas != self.index.world().canvas || target_rev > canonical.revision {
+            return Err(error("Invalid incremental review target"));
+        }
+        if target_rev == self.index.world().revision {
+            return Ok(SceneDirtyDelta::default());
+        }
         Arc::make_mut(&mut self.index).step_review_to(canonical, target_rev)
     }
 
