@@ -358,7 +358,7 @@ fn worker_enqueue_coalesces_duplicate_static_jobs_and_throttles_disk_prune() {
         validated_seq: seq,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     };
     pool.enqueue(make_job(seq10));
     pool.enqueue(make_job(seq11));
@@ -626,6 +626,7 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion_and_isolate_ot
         view_gen: Arc::clone(&view_gen),
         media,
         patches,
+        checkpoints: Arc::new(std::sync::Mutex::new(BakedCheckpointStore::new(16 * 1024 * 1024, 1))),
         disk_dir: None,
         disk_max_bytes: 0,
         compose_errors,
@@ -652,7 +653,7 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion_and_isolate_ot
         validated_seq: seq1,
         scene: Arc::clone(&idx1),
         cancel: Arc::clone(&cancel_seq1),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     });
     assert!(pool.wait_for_test_hold_before_publish(k0, seq1, std::time::Duration::from_secs(3)));
 
@@ -686,7 +687,7 @@ fn rapid_consecutive_strokes_do_not_starve_static_tile_completion_and_isolate_ot
     assert!(pool.should_accept_completed(&done1, 1, &dl0));
     assert!(!pool.should_accept_completed(&done1, 2, &dl0));
 
-    pool.schedule_followup_static_tile(k0, done1.priority, 1, 1, seq3, idx3);
+    pool.schedule_followup_static_tile(k0, done1.priority, (1, 1), seq3, idx3, false);
     let mut got_seq3 = None;
     let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline3 {
@@ -733,6 +734,7 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
         view_gen: Arc::clone(&view_gen),
         media,
         patches,
+        checkpoints: Arc::new(std::sync::Mutex::new(BakedCheckpointStore::new(16 * 1024 * 1024, 1))),
         disk_dir: None,
         disk_max_bytes: 0,
         compose_errors: Arc::clone(&compose_errors),
@@ -756,7 +758,7 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
         validated_seq: seq1b,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     });
     let mut recovered = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -782,7 +784,7 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
         validated_seq: seq1b,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     });
     let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline2 {
@@ -803,7 +805,7 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
         validated_seq: seq1b,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     });
     assert_eq!(pool.pending_count(), 0);
 
@@ -818,7 +820,7 @@ fn compose_error_retries_bounded_and_recovers_cleanly() {
         validated_seq: seq2,
         scene: idx,
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     });
     let mut healed = false;
     let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -979,7 +981,7 @@ fn followup_static_tile_requires_active_tile_and_checks_7_tier_priority_order() 
     let seq = mgr.layer_dirty_logs[0].push_rect(offscreen.tile.logical_rect());
     mgr.pool.sync_layer_dirty_log(0, &mgr.layer_dirty_logs[0], Some(&[offscreen.tile.logical_rect()]));
     mgr.pool.set_active_tiles(BTreeSet::new(), &BTreeSet::new());
-    mgr.pool.schedule_followup_static_tile(offscreen, pool::JobPriority::Prefetch(3), mgr.scope_gen(), 1, seq, idx);
+    mgr.pool.schedule_followup_static_tile(offscreen, pool::JobPriority::Prefetch(3), (mgr.scope_gen(), 1), seq, idx, false);
     assert_eq!(mgr.stats().pending_jobs, 0, "followup for off-screen inactive tile must not enqueue");
 }
 
@@ -1179,7 +1181,7 @@ fn gpu_satisfied_cancels_queued_cold_coarse_and_inflight_static_layer_jobs() {
         validated_seq: 1,
         scene: Arc::clone(&idx),
         cancel: Arc::clone(&cold_cancel),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     });
     let inflight_sat_static = Arc::new(AtomicBool::new(false));
     let inflight_sat_dynamic = Arc::new(AtomicBool::new(false));
@@ -1667,7 +1669,7 @@ fn ew03_set_active_tiles_cancels_offscreen_inflight_drops_stale_cold_coarse_and_
                 validated_seq: 1,
                 scene: Arc::clone(&idx),
                 cancel,
-                kind: pool::JobKind::StaticLayer,
+                kind: pool::JobKind::StaticLayer { is_review: false },
             });
         }
 
@@ -1697,6 +1699,7 @@ fn ew03_set_active_tiles_cancels_offscreen_inflight_drops_stale_cold_coarse_and_
             view_gen: Arc::clone(&view_gen),
             media,
             patches,
+            checkpoints: Arc::new(std::sync::Mutex::new(BakedCheckpointStore::new(16 * 1024 * 1024, 1))),
             disk_dir: Some(tmp.path().to_path_buf()),
             disk_max_bytes: 1024 * 1024,
             compose_errors,
@@ -1717,7 +1720,7 @@ fn ew03_set_active_tiles_cancels_offscreen_inflight_drops_stale_cold_coarse_and_
             validated_seq: 1,
             scene: Arc::clone(&idx),
             cancel: Arc::new(AtomicBool::new(false)),
-            kind: pool::JobKind::StaticLayer,
+            kind: pool::JobKind::StaticLayer { is_review: false },
         });
         // Enqueue current ColdCoarse with view_gen=2 (in active_tiles) -> must complete!
         pool.enqueue(pool::TileJob {
@@ -1728,7 +1731,7 @@ fn ew03_set_active_tiles_cancels_offscreen_inflight_drops_stale_cold_coarse_and_
             validated_seq: 1,
             scene: Arc::clone(&idx),
             cancel: Arc::new(AtomicBool::new(false)),
-            kind: pool::JobKind::StaticLayer,
+            kind: pool::JobKind::StaticLayer { is_review: false },
         });
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1764,7 +1767,7 @@ fn ew03_set_active_tiles_cancels_offscreen_inflight_drops_stale_cold_coarse_and_
             validated_seq: 1,
             scene: Arc::clone(&idx),
             cancel: Arc::new(AtomicBool::new(false)),
-            kind: pool::JobKind::StaticLayer,
+            kind: pool::JobKind::StaticLayer { is_review: false },
         });
         assert!(pool.wait_for_test_hold_before_publish(k_cancel_disk, 1, std::time::Duration::from_secs(3)));
         // Remove k_cancel_disk from active_tiles while held -> cancels in-flight token!
@@ -1929,7 +1932,7 @@ fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
         validated_seq,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     };
     let near_low_seq = mk_job(pool::JobPriority::VisibleOtherLayer(0), 2, 1);
     let far_high_seq = mk_job(pool::JobPriority::VisibleOtherLayer(5), 3, 20);
@@ -2232,7 +2235,7 @@ fn ew24_05_pool_exhausted_fastpath_and_indexed_enqueue_batch() {
         validated_seq: seq,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     };
     let added = pool.enqueue_batch(vec![
         mk_static(k0, seq1, pool::JobPriority::Prefetch(5)),
@@ -2440,7 +2443,7 @@ fn gpu05_desktop_staging_ring_and_combined_pool_set_active_and_enqueue_batch() {
         validated_seq: seq1,
         scene: Arc::clone(&idx),
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: pool::JobKind::StaticLayer,
+        kind: pool::JobKind::StaticLayer { is_review: false },
     };
     let inflight_drop_cancel = Arc::new(AtomicBool::new(false));
     let inflight_sat_cancel = Arc::new(AtomicBool::new(false));
@@ -2474,4 +2477,275 @@ fn gpu05_desktop_staging_ring_and_combined_pool_set_active_and_enqueue_batch() {
     assert!(!inflight_keep_cancel.load(Ordering::Relaxed), "active non-satisfied inflight job must remain uncancelled");
     let pending: BTreeSet<(LayerTileKey, u64)> = pool.pending_tiles_for_static().into_iter().collect();
     assert_eq!(pending, BTreeSet::from([(k_keep, seq1), (k_new, seq1)]));
+}
+
+#[test]
+fn trl_chk_manager_scope_purge_clears_checkpoints_and_dab_cache() {
+    use super::super::compose::{BakedLayerCheckpoint, CHECKPOINT_RGBA16_BYTES, CHECKPOINT_RGBA16_LEN, SlotKind};
+
+    let mut world = WorldState::new(cid(), owner(0), "ScopePurgeChk".into()).unwrap();
+    for i in 1..=65u128 {
+        let x = 20.0 + ((i % 12) as f64) * 14.0;
+        let y = 20.0 + ((i / 12) as f64) * 14.0;
+        append_stroke(&mut world, 0, make_brush_stroke(i, 0, 0, vec![[x, y], [x + 30.0, y + 18.0]], [0.85, 0.25, 0.2, 0.8]));
+    }
+    // Add one heavy (>48 pt) stroke so global StrokeDabCache populates during render.
+    let mut heavy_pts = Vec::with_capacity(64);
+    for p in 0..64usize {
+        heavy_pts.push([15.0 + (p as f64) * 2.5, 40.0 + ((p % 7) as f64) * 5.0]);
+    }
+    append_stroke(&mut world, 0, make_brush_stroke(999, 0, 0, heavy_pts, [0.1, 0.4, 0.9, 1.0]));
+
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    let canvas_a = cid();
+    let canvas_b = CanvasId::new(&hex(2)).unwrap();
+    let scope_live_a = ScopeKey::new(1, "https://chk-scope.invalid", owner(0).as_str(), dev(0).as_str(), canvas_a, None);
+    mgr.set_scope(scope_live_a, Arc::clone(&idx));
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let lkey = LayerTileKey::new(tile, 0);
+    let rendered = mgr.render_static_layer_tile_blocking(lkey, 0, &mut |_| Ok(None)).unwrap();
+    assert!(rendered.rgba8.is_some());
+
+    let st_live = mgr.checkpoint_stats();
+    assert!(st_live.resident_rungs >= 1, "66-stroke tile must populate milestone rung: {st_live:?}");
+    assert_eq!(st_live.used_bytes, st_live.resident_rungs * CHECKPOINT_RGBA16_BYTES);
+    assert!(crate::world_brush::stroke_dab_cache_stats().entries >= 1, "heavy stroke must populate global dab cache");
+
+    // Stale scope_gen lookup/insert must be strictly rejected (`HIC-07`).
+    let stale_sg = mgr.scope_gen().wrapping_add(999);
+    {
+        let mut store = mgr.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(store.lookup(stale_sg, lkey, SlotKind::Milestone(50)).is_none());
+        let dummy = BakedLayerCheckpoint { cutoff_rev: 50, prefix_len: 50, prefix_fingerprint: [7u8; 32], rgba16: Arc::new(vec![0u16; CHECKPOINT_RGBA16_LEN]) };
+        assert!(!store.insert(stale_sg, lkey, SlotKind::Milestone(50), dummy));
+    }
+
+    // Switching Live -> Review purges checkpoints + dab cache cleanly.
+    let scope_review_a = ScopeKey::new(1, "https://chk-scope.invalid", owner(0).as_str(), dev(0).as_str(), canvas_a, Some(world.revision));
+    mgr.set_scope(scope_review_a, Arc::clone(&idx));
+    let st_after_review_switch = mgr.checkpoint_stats();
+    assert_eq!(st_after_review_switch.used_bytes, 0);
+    assert_eq!(st_after_review_switch.resident_rungs, 0);
+    assert_eq!(st_after_review_switch.resident_review_heads, 0);
+    assert_eq!(crate::world_brush::stroke_dab_cache_stats().entries, 0, "scope switch must clear global dab cache");
+
+    // Populate a review_head, then switch Canvas A -> Canvas B -> verify 0 retained checkpoints.
+    mgr.render_static_layer_tile_blocking(lkey, 0, &mut |_| Ok(None)).unwrap();
+    let st_in_review = mgr.checkpoint_stats();
+    assert!(st_in_review.resident_review_heads >= 1);
+    assert!(st_in_review.used_bytes > 0);
+
+    let world_b = WorldState::new(canvas_b, owner(0), "CanvasB".into()).unwrap();
+    let idx_b = Arc::new(WorldSceneIndex::new(&world_b).unwrap());
+    let scope_b = ScopeKey::new(1, "https://chk-scope.invalid", owner(0).as_str(), dev(0).as_str(), canvas_b, None);
+    mgr.set_scope(scope_b, idx_b);
+    let st_after_canvas_b = mgr.checkpoint_stats();
+    assert_eq!(st_after_canvas_b.used_bytes, 0);
+    assert_eq!(st_after_canvas_b.resident_rungs, 0);
+    assert_eq!(st_after_canvas_b.resident_review_heads, 0);
+
+    // Explicit `purge_scope()` also resets cleanly.
+    mgr.purge_scope();
+    let st_purged = mgr.checkpoint_stats();
+    assert_eq!(st_purged.used_bytes, 0);
+    assert_eq!(st_purged.resident_rungs, 0);
+    assert_eq!(st_purged.resident_review_heads, 0);
+}
+
+#[test]
+fn trl_chk_checkpoint_store_enforces_strict_lru_budget_cap() {
+    use super::super::compose::{BakedLayerCheckpoint, CHECKPOINT_RGBA16_BYTES, CHECKPOINT_RGBA16_LEN, SlotKind};
+
+    let cap = 2 * CHECKPOINT_RGBA16_BYTES;
+    let mut store = BakedCheckpointStore::new(cap, 42);
+    let mk_ckpt = |rev: u64, tag: u8| BakedLayerCheckpoint {
+        cutoff_rev: rev,
+        prefix_len: 50,
+        prefix_fingerprint: [tag; 32],
+        rgba16: Arc::new(vec![u16::from(tag); CHECKPOINT_RGBA16_LEN]),
+    };
+    let k1 = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let k2 = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
+    let k3 = LayerTileKey::new(TileKey::new(94, 2, 0).unwrap(), 0);
+    let k4 = LayerTileKey::new(TileKey::new(94, 3, 0).unwrap(), 0);
+
+    assert!(store.insert(42, k1, SlotKind::Milestone(50), mk_ckpt(50, 1)));
+    assert!(store.insert(42, k2, SlotKind::Milestone(50), mk_ckpt(50, 2)));
+    assert_eq!(store.stats().used_bytes, cap);
+    assert_eq!(store.stats().evictions, 0);
+
+    // Touch k1 so k2 becomes the LRU victim.
+    assert!(store.lookup(42, k1, SlotKind::Milestone(50)).is_some());
+    assert!(store.insert(42, k3, SlotKind::ReviewHead, mk_ckpt(60, 3)));
+    let st1 = store.stats();
+    assert_eq!(st1.used_bytes, cap, "budget cap must never be exceeded");
+    assert_eq!(st1.evictions, 1);
+    assert!(store.stack(42, k2).is_none(), "LRU k2 must be evicted");
+    assert!(store.stack(42, k1).is_some(), "MRU k1 must survive");
+    assert!(store.stack(42, k3).is_some(), "newly inserted k3 must be resident");
+
+    // Insert k4 -> evicts k1 (now oldest), keeping k3 and k4 within exact 2-slot cap.
+    assert!(store.insert(42, k4, SlotKind::Milestone(50), mk_ckpt(50, 4)));
+    let st2 = store.stats();
+    assert!(st2.used_bytes <= cap);
+    assert_eq!(st2.evictions, 2);
+    assert!(store.stack(42, k1).is_none());
+    assert!(store.stack(42, k3).is_some());
+    assert!(store.stack(42, k4).is_some());
+
+    // Zero-budget store rejects inserts without panicking.
+    let mut zero_store = BakedCheckpointStore::new(0, 7);
+    assert!(!zero_store.insert(7, k1, SlotKind::Milestone(50), mk_ckpt(50, 1)));
+    assert_eq!(zero_store.stats().used_bytes, 0);
+
+    // Also verify end-to-end WorldTileManager obeys custom `TileBudget::checkpoint_cache_bytes`.
+    let mut world = WorldState::new(cid(), owner(0), "LruManager".into()).unwrap();
+    for t in 0..4i128 {
+        let bx = (t as f64) * 256.0 + 32.0;
+        for i in 0..55u128 {
+            let sid = (t as u128) * 100 + i + 1;
+            append_stroke(
+                &mut world,
+                0,
+                make_brush_stroke(sid, 0, 0, vec![[bx + (i % 8) as f64 * 8.0, 32.0 + (i / 8) as f64 * 8.0], [bx + 120.0, 96.0]], [0.3, 0.6, 0.9, 0.9]),
+            );
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let capped_budget = TileBudget { checkpoint_cache_bytes: 2 * CHECKPOINT_RGBA16_BYTES, ..TileBudget::conservative() };
+    let mut mgr = WorldTileManager::new(capped_budget, None);
+    mgr.set_scope(ScopeKey::new(1, "https://lru-cap.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), idx);
+    for t in 0..4i128 {
+        let k = LayerTileKey::new(TileKey::new(94, t, 0).unwrap(), 0);
+        mgr.render_static_layer_tile_blocking(k, 0, &mut |_| Ok(None)).unwrap();
+        assert!(
+            mgr.checkpoint_stats().used_bytes <= 2 * CHECKPOINT_RGBA16_BYTES,
+            "checkpoint memory {} exceeded cap {} after tile {t}",
+            mgr.checkpoint_stats().used_bytes,
+            2 * CHECKPOINT_RGBA16_BYTES
+        );
+    }
+    assert!(mgr.checkpoint_stats().evictions >= 2, "4 heavy tiles under 2-slot cap must evict >= 2 checkpoints");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rev01_manager_review_mode_bypasses_disk_writes_and_hits_review_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut canonical = WorldState::new(cid(), owner(0), "ReviewDiskBypass".into()).unwrap();
+    for i in 1..=120u128 {
+        let x = 24.0 + ((i % 10) as f64) * 16.0;
+        let y = 24.0 + ((i / 10) as f64) * 12.0;
+        append_stroke(&mut canonical, 0, make_brush_stroke(i, 0, 0, vec![[x, y], [x + 28.0, y + 14.0]], [0.15 + ((i % 5) as f32) * 0.15, 0.35, 0.85, 0.8]));
+    }
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), Some(tmp.path().to_path_buf()));
+    let mut rev_idx = WorldSceneIndex::new(&canonical.replay_to(0).unwrap()).unwrap();
+    let review_scope = ScopeKey::new(1, "https://review-disk.invalid", owner(0).as_str(), dev(0).as_str(), cid(), Some(canonical.revision));
+    mgr.set_scope(review_scope, Arc::new(rev_idx.clone()));
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let lkey = LayerTileKey::new(tile, 0);
+
+    // 1. Blocking Review stepping `rev 1 -> 80`: hits review_head, promotes milestone 50, writes 0 .ktile files!
+    for rev in 1..=80u64 {
+        let delta = rev_idx.step_review_to(&canonical, rev).unwrap();
+        mgr.update_scene(Arc::new(rev_idx.clone()), &delta);
+        let tile_res = mgr.render_static_layer_tile_blocking(lkey, 0, &mut |_| Ok(None)).unwrap();
+        assert!(tile_res.rgba8.is_some());
+    }
+    let st_block = mgr.checkpoint_stats();
+    assert_eq!(st_block.review_head_hits, 79, "revs 2..=80 must all hit review_head");
+    assert!(st_block.resident_review_heads >= 1);
+    assert!(st_block.resident_rungs >= 1, "passing 50 items during Review must promote milestone rung");
+    assert_eq!(st_block.review_disk_writes_skipped, 80);
+    assert_eq!(mgr.stats().disk_writes, 0);
+
+    // 2. Async WorkerPool Review stepping `rev 81 -> 120`: still hits review_head and writes 0 .ktile files!
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let empty_set = BTreeSet::new();
+    for rev in [90u64, 105, 120] {
+        let delta = rev_idx.step_review_to(&canonical, rev).unwrap();
+        mgr.update_scene(Arc::new(rev_idx.clone()), &delta);
+        mgr.schedule_view_layers(&ScheduleViewRequest {
+            view: &view,
+            target_lod: 94,
+            active_layer: 0,
+            visible_layer_mask: 0x01,
+            visible_tiles: &[tile],
+            gpu_satisfied: &empty_set,
+            missing_no_fallback: &[lkey],
+            stale_same_lod: &empty_set,
+            allow_prefetch: false,
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let _ = mgr.poll_completed();
+            if mgr.has_valid_layer_tile(lkey) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(mgr.has_valid_layer_tile(lkey), "async review tile at rev {rev} must settle");
+    }
+
+    let st_async = mgr.checkpoint_stats();
+    assert!(st_async.review_head_hits >= 82, "async worker pool Review steps must hit review_head: {st_async:?}");
+    assert!(st_async.review_disk_writes_skipped >= 83, "async worker pool Review steps must record skipped disk writes: {st_async:?}");
+    let ktile_files: Vec<_> =
+        std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ktile")).collect();
+    assert!(ktile_files.is_empty(), "Review mode must write ZERO .ktile files to disk (found {ktile_files:?})");
+
+    // 3. Switch back to Live scope on the SAME disk dir -> .ktile file IS written in Live mode!
+    let live_scope = ScopeKey::new(1, "https://review-disk.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None);
+    let live_idx = Arc::new(WorldSceneIndex::new(&canonical).unwrap());
+    mgr.set_scope(live_scope, live_idx);
+    mgr.render_static_layer_tile_blocking(lkey, 0, &mut |_| Ok(None)).unwrap();
+    assert_eq!(mgr.stats().disk_writes, 1, "Live mode must continue writing KLTIL01 disk cache");
+    let live_ktiles: Vec<_> =
+        std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ktile")).collect();
+    assert_eq!(live_ktiles.len(), 1);
+}
+
+#[test]
+fn cow_event_log_forked_handoff_validation_uses_iter_events_after() {
+    let mut world = WorldState::new(cid(), owner(0), "ForkedCowEvents".into()).unwrap();
+    let s0 = make_brush_stroke(1, 0, 0, vec![[10.0, 10.0], [40.0, 40.0]], [0.9, 0.1, 0.1, 1.0]);
+    append_stroke(&mut world, 0, s0);
+
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://fork-cow.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
+
+    let key = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let buf = Arc::new(vec![128u8; TILE_RGBA_BYTES]);
+
+    // Chain 3 owned local strokes while cloning `world` between EVERY append so `CowEventLog`
+    // seals separate single-event chunks (forcing cross-chunk iteration in `has_unowned_layer_tile_changes_after`).
+    let mut forks = Vec::new();
+    for i in 2..=4u128 {
+        let s = make_brush_stroke(i, 0, 0, vec![[20.0 + (i as f64) * 5.0, 20.0], [60.0, 60.0]], [0.2, 0.7, 0.3, 1.0]);
+        let sid = s.id;
+        let seq = mgr.layer_edit_seq(0);
+        mgr.record_live_layer_handoff(key, sid, seq, Arc::clone(&buf));
+        forks.push(world.clone());
+        let op = append_stroke(&mut world, 0, s);
+        let delta = idx.apply_accepted(&op).unwrap();
+        mgr.update_scene(Arc::new(idx.clone()), &delta);
+    }
+    // Verify `events_after(1, 3)` would have short-read at chunk boundary while `iter_events_after` sees all 3!
+    assert_eq!(world.events_after(1, 3).unwrap().len(), 1, "forked CowEventLog must seal single-event chunks");
+    assert_eq!(world.iter_events_after(1, 3).unwrap().len(), 3, "iter_events_after must cross sealed chunks");
+    assert!(mgr.get_exact_live_layer_handoff(key).is_some(), "live handoff chain must remain valid across forked multi-chunk CowEventLog");
+
+    // Append an unowned peer stroke across another fork boundary -> handoff must invalidate!
+    forks.push(world.clone());
+    let peer = make_brush_stroke(99, 1, 0, vec![[25.0, 25.0], [55.0, 55.0]], [0.1, 0.1, 0.9, 1.0]);
+    let peer_op = append_stroke(&mut world, 1, peer);
+    let peer_delta = idx.apply_accepted(&peer_op).unwrap();
+    mgr.update_scene(Arc::new(idx), &peer_delta);
+    assert!(mgr.get_exact_live_layer_handoff(key).is_none(), "unowned peer stroke across fork boundary must invalidate handoff");
+    drop(forks);
 }

@@ -15,11 +15,10 @@ use photocraft_scene::spatial::{
 };
 use photocraft_scene::{CanvasId, LAYER_COUNT, StrokeId, Viewport};
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::compose::compose_world_layer_tile_with_query;
 use super::compose::{
-    DecodedPatchAsset, GrayFrame, LayerTileComposeParams, LayerTileComposeResult, LiveBlendPreview, RgbaFrame, compose_world_layer_tile,
-    composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8, composite_previews_onto_layer_rgba8, decode_patch_asset_png,
+    BakedCheckpointStats, BakedCheckpointStore, DecodedPatchAsset, GrayFrame, LayerTileCheckpointCtx, LayerTileComposeParams, LayerTileComposeResult,
+    LiveBlendPreview, RgbaFrame, compose_world_layer_tile_with_checkpoints, composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8,
+    composite_previews_onto_layer_rgba8, decode_patch_asset_png,
 };
 use super::index::{SceneObject, WorldSceneIndex};
 use super::{LayerTileKey, SceneDirtyDelta};
@@ -73,6 +72,7 @@ pub struct TileBudget {
     pub max_uploads_per_frame: usize,
     pub staging_ring_bytes: u64,
     pub cpu_cache_bytes: usize,
+    pub checkpoint_cache_bytes: usize,
     pub dynamic_tile_cache_bytes: usize,
     pub live_handoff_bytes: usize,
     pub decoded_media_bytes: usize,
@@ -92,6 +92,7 @@ impl TileBudget {
             max_uploads_per_frame: 32,
             staging_ring_bytes: 12 * 1024 * 1024,
             cpu_cache_bytes: 256 * 1024 * 1024,
+            checkpoint_cache_bytes: 48 * 1024 * 1024,
             dynamic_tile_cache_bytes: 16 * 1024 * 1024,
             live_handoff_bytes: 16 * 1024 * 1024,
             decoded_media_bytes: 32 * 1024 * 1024,
@@ -111,6 +112,7 @@ impl TileBudget {
             max_uploads_per_frame: 12,
             staging_ring_bytes: 4 * 1024 * 1024,
             cpu_cache_bytes: 96 * 1024 * 1024,
+            checkpoint_cache_bytes: 16 * 1024 * 1024,
             dynamic_tile_cache_bytes: 12 * 1024 * 1024,
             live_handoff_bytes: 8 * 1024 * 1024,
             decoded_media_bytes: 16 * 1024 * 1024,
@@ -440,7 +442,7 @@ fn world_head_op_id(world: &WorldState, rev: u64) -> Option<OpId> {
     if rev == 0 {
         return None;
     }
-    world.events_after(rev - 1, 1).ok()?.first().map(|ev| ev.op.id)
+    world.event_at(rev).map(|ev| ev.op.id)
 }
 
 struct FallbackCandidate {
@@ -536,6 +538,7 @@ pub struct WorldTileManager {
     failed_decode_lru: VecDeque<AssetHash>,
     compose_errors: Arc<AtomicU64>,
     static_baked_by_layer: Arc<[AtomicU64; LAYER_COUNT]>,
+    checkpoints: Arc<std::sync::Mutex<BakedCheckpointStore>>,
     #[cfg(not(target_arch = "wasm32"))]
     pool: pool::WorkerPool,
     #[cfg(target_arch = "wasm32")]
@@ -547,10 +550,12 @@ pub struct WorldTileManager {
 
 impl WorldTileManager {
     pub fn new(budget: TileBudget, disk_cache_dir: Option<std::path::PathBuf>) -> Self {
-        let scope_gen = Arc::new(AtomicU64::new(NEXT_SCOPE_GEN.fetch_add(1, Ordering::AcqRel)));
+        let initial_sg = NEXT_SCOPE_GEN.fetch_add(1, Ordering::AcqRel);
+        let scope_gen = Arc::new(AtomicU64::new(initial_sg));
         let view_gen = Arc::new(AtomicU64::new(1));
         let compose_errors = Arc::new(AtomicU64::new(0));
         let static_baked_by_layer = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let checkpoints = Arc::new(std::sync::Mutex::new(BakedCheckpointStore::new(budget.checkpoint_cache_bytes, initial_sg)));
         #[cfg(not(target_arch = "wasm32"))]
         let pool = {
             let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(budget.decoded_media_bytes)));
@@ -561,6 +566,7 @@ impl WorldTileManager {
                 view_gen: Arc::clone(&view_gen),
                 media,
                 patches,
+                checkpoints: Arc::clone(&checkpoints),
                 disk_dir: disk_cache_dir,
                 disk_max_bytes: budget.disk_cache_bytes,
                 compose_errors: Arc::clone(&compose_errors),
@@ -614,6 +620,7 @@ impl WorldTileManager {
             failed_decode_lru: VecDeque::new(),
             compose_errors,
             static_baked_by_layer,
+            checkpoints,
             #[cfg(not(target_arch = "wasm32"))]
             pool,
             #[cfg(target_arch = "wasm32")]
@@ -1060,6 +1067,16 @@ impl WorldTileManager {
         }
     }
 
+    /// Read-only snapshot of `TRL-CHK` / `REV-01` baked history checkpoint cache occupancy and stats.
+    pub fn checkpoint_stats(&self) -> BakedCheckpointStats {
+        self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats()
+    }
+
+    #[inline]
+    fn is_review_scope(&self) -> bool {
+        self.scope.as_ref().is_some_and(|s| s.review_end.is_some())
+    }
+
     /// Hard purge on account, activation, canvas, or live-vs-review mode change.
     /// Retains decoded content-addressed `media_store` and `patch_store` ONLY when `(activation,
     /// account_hash, canvas)` match identically and only `review_end` toggled (Live <-> Review).
@@ -1083,9 +1100,12 @@ impl WorldTileManager {
     }
 
     fn purge_scope_inner(&mut self, clear_asset_stores: bool) {
-        self.scope_gen.store(NEXT_SCOPE_GEN.fetch_add(1, Ordering::AcqRel), Ordering::Release);
+        let new_sg = NEXT_SCOPE_GEN.fetch_add(1, Ordering::AcqRel);
+        self.scope_gen.store(new_sg, Ordering::Release);
         self.view_gen.fetch_add(1, Ordering::AcqRel);
         self.dynamic_req_gen = self.dynamic_req_gen.saturating_add(1);
+        self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset_scope(new_sg);
+        crate::world_brush::clear_stroke_dab_cache();
         for dl in &mut self.layer_dirty_logs {
             dl.reset();
         }
@@ -1236,7 +1256,7 @@ impl WorldTileManager {
         if delta_revs > MAX_EVENT_PAGE as u64 {
             return true;
         }
-        let Ok(events) = world.events_after(base_world_rev, delta_revs as usize) else {
+        let Ok(events) = world.iter_events_after(base_world_rev, delta_revs as usize) else {
             return true;
         };
         if (events.len() as u64) != delta_revs {
@@ -2182,7 +2202,13 @@ impl WorldTileManager {
                     allow_parallel_brush: false,
                     cancel: None,
                 };
-                match compose_world_layer_tile(&params, &mut |frame| Ok(self.media_wasm.get(&frame.hash))) {
+                let query = scene.query_tile_layer(key.tile, key.layer);
+                match compose_world_layer_tile_with_checkpoints(
+                    &params,
+                    &query,
+                    Some(LayerTileCheckpointCtx { store: &self.checkpoints, is_review: false }),
+                    &mut |frame| Ok(self.media_wasm.get(&frame.hash)),
+                ) {
                     Ok(composed) => {
                         self.record_dynamic_layer_tile(key, dynamic_sig, composed.rgba8.map(Arc::new), composed.pending_assets.len());
                         done += 1;
@@ -2245,7 +2271,14 @@ impl WorldTileManager {
                 {
                     let cur_seq = self.layer_edit_seq(done.key.layer);
                     if !self.pool.is_tile_compose_exhausted(done.key, cur_seq) {
-                        self.pool.schedule_followup_static_tile(done.key, done.priority, cur_sg, self.view_gen.load(Ordering::Acquire), cur_seq, scene);
+                        self.pool.schedule_followup_static_tile(
+                            done.key,
+                            done.priority,
+                            (cur_sg, self.view_gen.load(Ordering::Acquire)),
+                            cur_seq,
+                            scene,
+                            self.is_review_scope(),
+                        );
                     }
                 }
             }
@@ -2564,7 +2597,7 @@ impl WorldTileManager {
             validated_seq: self.layer_edit_seq(key.layer),
             scene: Arc::clone(scene),
             cancel: Arc::new(AtomicBool::new(false)),
-            kind: pool::JobKind::StaticLayer,
+            kind: pool::JobKind::StaticLayer { is_review: self.is_review_scope() },
         }
     }
 
@@ -2892,7 +2925,14 @@ impl WorldTileManager {
                         allow_parallel_brush: false,
                         cancel: None,
                     };
-                    match compose_world_layer_tile(&params, &mut |frame| Ok(self.media_wasm.get(&frame.hash))) {
+                    let query = scene.query_tile_layer(lkey.tile, lkey.layer);
+                    let is_review = self.is_review_scope();
+                    match compose_world_layer_tile_with_checkpoints(
+                        &params,
+                        &query,
+                        Some(LayerTileCheckpointCtx { store: &self.checkpoints, is_review }),
+                        &mut |frame| Ok(self.media_wasm.get(&frame.hash)),
+                    ) {
                         Ok(composed) => {
                             if let Some(counter) = self.static_baked_by_layer.get(usize::from(layer)) {
                                 counter.fetch_add(1, Ordering::Relaxed);
@@ -2950,9 +2990,10 @@ impl WorldTileManager {
             return Ok(empty);
         }
 
+        let is_review = self.is_review_scope();
+        let query = scene.query_tile_layer(key.tile, key.layer);
         #[cfg(not(target_arch = "wasm32"))]
-        let precomputed_query_hash = if elapsed_ms == 0 {
-            let query = scene.query_tile_layer(key.tile, key.layer);
+        let disk_content_hash = if elapsed_ms == 0 && !is_review && self.pool.disk_dir().is_some() {
             let h = scene.layer_tile_content_hash(key, &query);
             if let Some(dir) = self.pool.disk_dir()
                 && let Some(rgba8) = pool::read_disk_tile(dir, &h)
@@ -2962,7 +3003,7 @@ impl WorldTileManager {
                 self.insert_layer_tile(key, cached.clone());
                 return Ok(cached);
             }
-            Some((query, h))
+            Some(h)
         } else {
             None
         };
@@ -2988,22 +3029,21 @@ impl WorldTileManager {
             allow_parallel_brush: true,
             cancel: None,
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let composed = match &precomputed_query_hash {
-            Some((query, _)) => compose_world_layer_tile_with_query(&params, query, resolve_media)?,
-            None => compose_world_layer_tile(&params, resolve_media)?,
-        };
-        #[cfg(target_arch = "wasm32")]
-        let composed = compose_world_layer_tile(&params, resolve_media)?;
+        let composed =
+            compose_world_layer_tile_with_checkpoints(&params, &query, Some(LayerTileCheckpointCtx { store: &self.checkpoints, is_review }), resolve_media)?;
         if let Some(counter) = self.static_baked_by_layer.get(l) {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if composed.pending_assets.is_empty()
-            && let (Some(bytes), Some((_, h)), Some(dir)) = (composed.rgba8.as_deref(), precomputed_query_hash.as_ref(), self.pool.disk_dir())
+            && let Some(bytes) = composed.rgba8.as_deref()
         {
-            pool::write_disk_tile(dir, h, bytes, self.pool.disk_max_bytes(), Some(self.pool.prune_state()));
-            self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
+            if is_review {
+                self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_review_disk_write_skipped(sg);
+            } else if let (Some(h), Some(dir)) = (disk_content_hash.as_ref(), self.pool.disk_dir()) {
+                pool::write_disk_tile(dir, h, bytes, self.pool.disk_max_bytes(), Some(self.pool.prune_state()));
+                self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
+            }
         }
         let cached = CachedLayerTile {
             rgba8: composed.rgba8.map(Arc::new),

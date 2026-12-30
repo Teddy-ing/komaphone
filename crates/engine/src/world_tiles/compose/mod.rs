@@ -2,8 +2,8 @@
 //! CPU oracle compositor, Safe-GPU bottom-to-top W3C premultiplied layer stacker, and
 //! isolated transparent-layer live overlay compositors.
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
 use photocraft_scene::shared::{LayerBlendMode, MediaId, PatchId, SharedStroke};
@@ -24,18 +24,24 @@ pub(super) fn err(msg: impl Into<String>) -> EngineError {
     EngineError::Other(msg.into())
 }
 
+mod checkpoint;
 mod decoder;
 mod live;
 mod render;
 #[cfg(test)]
 mod tests;
 
+pub use checkpoint::{
+    BakedCheckpointStats, BakedCheckpointStore, BakedLayerCheckpoint, CHECKPOINT_MIN_ITEMS, CHECKPOINT_RGBA16_BYTES, CHECKPOINT_RGBA16_LEN, CHECKPOINT_STRIDE,
+    MAX_RUNGS_PER_TILE, SlotKind, TileCheckpointStack, pack_f32_to_rgba16, unpack_rgba16_to_f32,
+};
 pub use decoder::{DecodedPatchAsset, GrayFrame, PatchAssetResolver, RgbaFrame, decode_patch_asset_png, decode_patch_gray8_png, decode_patch_rgba8_png};
 pub use live::{
     composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8, composite_live_brush_onto_layer_rgba8, composite_previews_onto_layer_rgba8,
 };
 pub use render::blend_layer_pixel_over;
 
+use checkpoint::{compute_prefix_fingerprint, item_max_rev, max_static_checkpointable_len, plan_snapshot_targets};
 use live::{is_layer_tile_all_aliased, is_tile_all_aliased};
 use render::{ItemRunCtx, blend_layer_over, composite_live_blend_in_tile, run_plan_items};
 
@@ -182,12 +188,31 @@ pub fn compose_world_layer_tile(
     compose_world_layer_tile_with_query(params, &query, resolve_media)
 }
 
+/// Optional baked history checkpoint store & mode passed into [`compose_world_layer_tile_with_checkpoints`].
+#[derive(Clone, Copy)]
+pub struct LayerTileCheckpointCtx<'a> {
+    pub store: &'a Mutex<BakedCheckpointStore>,
+    pub is_review: bool,
+}
+
 /// Compose one isolated `260×260` per-layer tile reusing a caller-precomputed [`LayerTileQuery`]
 /// for `(params.key.tile, params.key.layer)` so callers that already queried the spatial index
 /// (e.g. for content hashing / disk cache lookup) avoid repeating the exact same spatial query.
 pub fn compose_world_layer_tile_with_query(
     params: &LayerTileComposeParams<'_>,
     query: &LayerTileQuery,
+    resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
+) -> Result<LayerTileComposeResult> {
+    compose_world_layer_tile_with_checkpoints(params, query, None, resolve_media)
+}
+
+/// Compose one isolated `260×260` per-layer tile reusing a caller-precomputed [`LayerTileQuery`]
+/// and an optional [`BakedCheckpointStore`] for `TRL-CHK` milestone rungs and `REV-01` incremental
+/// Review forward stamping.
+pub fn compose_world_layer_tile_with_checkpoints(
+    params: &LayerTileComposeParams<'_>,
+    query: &LayerTileQuery,
+    checkpoints: Option<LayerTileCheckpointCtx<'_>>,
     resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
 ) -> Result<LayerTileComposeResult> {
     if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -203,13 +228,87 @@ pub fn compose_world_layer_tile_with_query(
     let tile_rect = params.key.tile.physical_rect();
     let plan = build_single_layer_plan(params, query, tile_rect)?;
     if plan.items.is_empty() && !plan.has_live_blend {
+        if let Some(ckpt_ctx) = checkpoints
+            && ckpt_ctx.is_review
+        {
+            ckpt_ctx.store.lock().unwrap_or_else(PoisonError::into_inner).remove_review_head(params.scope_gen, params.key);
+        }
         return Ok(LayerTileComposeResult { rgba8: None, pending_assets: BTreeSet::new(), rendered_objects: 0, cancelled: false, used_stale_base: false });
+    }
+
+    let target_rev = params.index.world().revision;
+    let static_len = if checkpoints.is_some() { max_static_checkpointable_len(params.index, &plan.items, params.live_brush.map(|(id, _)| id)) } else { 0 };
+    let mut prefix_max_revs = Vec::new();
+    if checkpoints.is_some() && static_len > 0 {
+        prefix_max_revs.reserve(static_len);
+        let mut running_max = 0u64;
+        for (ckey, item) in plan.items.iter().take(static_len) {
+            running_max = running_max.max(item_max_rev(*ckey, item));
+            prefix_max_revs.push(running_max);
+        }
     }
 
     let mut scratch = vec![[0.0f32; 4]; TILE_PIXELS];
     let mut pending_assets = BTreeSet::new();
     let mut rendered_objects = 0usize;
     let mut brush_work = 0u64;
+    let mut start_idx = 0usize;
+    let mut matched_checkpoint = false;
+    let mut can_store_checkpoints = false;
+    let mut scope_active = false;
+
+    if let Some(ckpt_ctx) = checkpoints {
+        let candidate_info =
+            ckpt_ctx.store.lock().unwrap_or_else(PoisonError::into_inner).candidate_descriptors(params.scope_gen, params.key, ckpt_ctx.is_review, target_rev);
+        if let Some((can_store, candidates)) = candidate_info {
+            scope_active = true;
+            can_store_checkpoints = can_store;
+            for cand in candidates {
+                if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(cancelled_layer_result());
+                }
+                let prefix_len = plan.items.partition_point(|(ckey, _)| ckey.created_rev <= cand.cutoff_rev);
+                if prefix_len == 0 || prefix_len != cand.prefix_len || prefix_len > static_len {
+                    continue;
+                }
+                if prefix_max_revs.get(prefix_len - 1).is_none_or(|&max_r| max_r > cand.cutoff_rev) {
+                    continue;
+                }
+                if prefix_len < plan.items.len() && plan.items.get(prefix_len).is_none_or(|(next_k, _)| cand.cutoff_rev >= next_k.created_rev) {
+                    continue;
+                }
+                let Some(prefix_slice) = plan.items.get(..prefix_len) else {
+                    continue;
+                };
+                let fp = compute_prefix_fingerprint(params.index, params.key, prefix_slice, cand.cutoff_rev);
+                if fp != cand.prefix_fingerprint {
+                    continue;
+                }
+                let fetched =
+                    ckpt_ctx.store.lock().unwrap_or_else(PoisonError::into_inner).fetch_verified(params.scope_gen, params.key, cand.slot, cand.cutoff_rev, fp);
+                if let Some((rgba16, prefix_rendered)) = fetched {
+                    unpack_rgba16_to_f32(&rgba16, &mut scratch);
+                    start_idx = prefix_len;
+                    rendered_objects = prefix_rendered;
+                    matched_checkpoint = true;
+                    break;
+                }
+            }
+            if !matched_checkpoint && (ckpt_ctx.is_review || plan.items.len() >= CHECKPOINT_MIN_ITEMS) {
+                ckpt_ctx.store.lock().unwrap_or_else(PoisonError::into_inner).record_miss(params.scope_gen);
+            }
+        }
+    }
+
+    let targets = if let Some(ckpt_ctx) = checkpoints
+        && scope_active
+        && can_store_checkpoints
+    {
+        plan_snapshot_targets(&plan.items, static_len, &prefix_max_revs, start_idx, matched_checkpoint, ckpt_ctx.is_review, target_rev)
+    } else {
+        Vec::new()
+    };
+
     let run_ctx = ItemRunCtx {
         index: params.index,
         tile: params.key.tile,
@@ -220,10 +319,78 @@ pub fn compose_world_layer_tile_with_query(
         allow_parallel_brush: params.allow_parallel_brush,
         cancel: params.cancel,
     };
-    let ok = run_plan_items(&run_ctx, &plan.items, &mut scratch, &mut pending_assets, &mut rendered_objects, &mut brush_work, resolve_media)?;
-    if !ok || params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+
+    let mut pending_snapshots: Vec<(SlotKind, BakedLayerCheckpoint, usize)> = Vec::with_capacity(targets.len());
+    let mut cursor = start_idx;
+    let mut t_idx = 0usize;
+    while t_idx < targets.len() {
+        let Some(bp) = targets.get(t_idx).map(|t| t.prefix_len) else {
+            break;
+        };
+        if bp > cursor {
+            let Some(seg) = plan.items.get(cursor..bp) else {
+                return Err(err("Checkpoint plan segment out of bounds"));
+            };
+            let ok = run_plan_items(&run_ctx, seg, &mut scratch, &mut pending_assets, &mut rendered_objects, &mut brush_work, resolve_media)?;
+            if !ok || params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Ok(cancelled_layer_result());
+            }
+            cursor = bp;
+        }
+        let mut group_end = t_idx + 1;
+        while targets.get(group_end).is_some_and(|t| t.prefix_len == bp) {
+            group_end += 1;
+        }
+        if pending_assets.is_empty() && !params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let rgba16 = Arc::new(pack_f32_to_rgba16(&scratch));
+            let Some(prefix_slice) = plan.items.get(..bp) else {
+                return Err(err("Checkpoint prefix slice out of bounds"));
+            };
+            let mut cached_fp: Option<(u64, [u8; 32])> = None;
+            for target in targets.get(t_idx..group_end).unwrap_or(&[]) {
+                let fp = match cached_fp {
+                    Some((rev, fp)) if rev == target.cutoff_rev => fp,
+                    _ => {
+                        let computed = compute_prefix_fingerprint(params.index, params.key, prefix_slice, target.cutoff_rev);
+                        cached_fp = Some((target.cutoff_rev, computed));
+                        computed
+                    }
+                };
+                pending_snapshots.push((
+                    target.slot,
+                    BakedLayerCheckpoint { cutoff_rev: target.cutoff_rev, prefix_len: bp, prefix_fingerprint: fp, rgba16: Arc::clone(&rgba16) },
+                    rendered_objects,
+                ));
+            }
+        }
+        t_idx = group_end;
+    }
+
+    if cursor < plan.items.len() {
+        let Some(tail) = plan.items.get(cursor..) else {
+            return Err(err("Checkpoint tail slice out of bounds"));
+        };
+        let ok = run_plan_items(&run_ctx, tail, &mut scratch, &mut pending_assets, &mut rendered_objects, &mut brush_work, resolve_media)?;
+        if !ok || params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(cancelled_layer_result());
+        }
+    }
+
+    if params.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(cancelled_layer_result());
     }
+
+    if let Some(ckpt_ctx) = checkpoints
+        && scope_active
+    {
+        let tail_replayed = plan.items.len().saturating_sub(start_idx);
+        let mut store = ckpt_ctx.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.record_tail_replayed(params.scope_gen, tail_replayed);
+        for (slot, ckpt, rendered) in pending_snapshots {
+            store.insert_with_rendered_objects(params.scope_gen, params.key, slot, ckpt, rendered);
+        }
+    }
+
     if let Some(live) = params.live_blend
         && plan.has_live_blend
     {
