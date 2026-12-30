@@ -1374,3 +1374,164 @@ fn cow_event_log_forked_is_undo_or_visibility_edit_crosses_chunk_boundaries() {
         "is_undo_or_visibility_edit must scan across fork-sealed CowEventLog chunks via iter_events_after"
     );
 }
+
+#[test]
+fn skip24_02_gpu_ring_overlapping_semitransparent_survives_layer_seq_bump_without_double_draw_or_uuid_inversion() {
+    use photocraft_engine::paint::presets;
+    use photocraft_engine::world_brush::to_stroke_brush;
+    use photocraft_engine::world_tiles::{ScopeKey, TileBudget, WorldTileManager};
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let canvas = CanvasId::new(&hex(101)).unwrap();
+    let author = OwnerId::new(&hex(102)).unwrap();
+    let device = DeviceId::new(&hex(103)).unwrap();
+    let mut world = WorldState::new(canvas, author, "RingNoDoubleDraw".into()).unwrap();
+
+    let all = presets::builtin();
+    let mut b = presets::find(&all, "Hard Round").unwrap().brush.clone();
+    b.size = 32.0;
+    b.opacity = 0.5;
+    let sb_semi = to_stroke_brush(&b, 1.0, false).unwrap();
+    let mut b_opaque = b.clone();
+    b_opaque.opacity = 1.0;
+    let sb_opaque = to_stroke_brush(&b_opaque, 1.0, false).unwrap();
+    let mk_with_id = |id_hex: &str, sb: &photocraft_engine::scene::brush::StrokeBrush, color: [f32; 4], pts: Vec<[f64; 2]>| Stroke {
+        id: StrokeId::new(id_hex).unwrap(),
+        canvas,
+        owner: author,
+        revision: 0,
+        anchor: RegionKey::default(),
+        points: pts,
+        width: 32.0,
+        color: Srgba { rgba: color },
+        erase: false,
+        preserve_alpha: false,
+        brush: Some(Box::new(sb.clone())),
+        samples: None,
+        layer: 0,
+    };
+
+    // Seed an initial background stroke far from center on tile (0, 0) so static tile (0, 0) is populated & cached.
+    let bg_ev = AcceptedOp {
+        revision: 1,
+        op: WorldOp {
+            id: OpId::new(&hex(10101)).unwrap(),
+            canvas,
+            author,
+            device,
+            sequence: 1,
+            authority_epoch: 1,
+            action: Edit::AddStroke { stroke: mk_with_id(&hex(10101), &sb_opaque, [0.2, 0.8, 0.2, 1.0], vec![[90.0, 90.0], [100.0, 90.0]]) },
+        },
+    };
+    world.apply(&bg_ev).unwrap();
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://ring-nodbl.invalid", author.as_str(), device.as_str(), canvas, None), Arc::clone(renderer.index()));
+
+    let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let target_lod = gpu.target_lod(&view, 1.0).unwrap();
+    let center_tile = TileKey::new(target_lod, 0, 0).unwrap();
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Settle initial static tile (0, 0) into CPU & GPU caches.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    assert!(mgr.has_valid_layer_tile(LayerTileKey::new(center_tile, 0)));
+
+    // Semi-transparent retained red A (UUID `ff..ff`) + semi-transparent active blue B (UUID `11..11`)
+    // overlapping at center `(0, 0)` with monotonic `created_revision` (A = 3 < B = 4, despite A.id > B.id).
+    let stroke_a = mk_with_id(&"ff".repeat(16), &sb_semi, [1.0, 0.0, 0.0, 1.0], vec![[-40.0, 0.0], [40.0, 0.0]]);
+    let stroke_b = mk_with_id(&"11".repeat(16), &sb_semi, [0.0, 0.0, 1.0, 1.0], vec![[0.0, -40.0], [0.0, 40.0]]);
+    let previews = vec![
+        SharedStroke { stroke: stroke_a.clone(), device, provenance: None, visible: true, created_revision: 3, changed_revision: 3 },
+        SharedStroke { stroke: stroke_b.clone(), device, provenance: None, visible: true, created_revision: 4, changed_revision: 4 },
+    ];
+    let mut ltb_a = LiveTileBrush::new(&stroke_a, target_lod).unwrap();
+    let mut ltb_b = LiveTileBrush::new(&stroke_b, target_lod).unwrap();
+
+    // Frame 1: composite A + B onto valid static tile (0, 0).
+    let mut ring: Vec<&mut LiveTileBrush> = vec![&mut ltb_b, &mut ltb_a];
+    gpu.present_interactive_layers_with_ring(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &previews,
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut ring,
+        &mut resolve,
+    )
+    .unwrap();
+    let frame1_center = readback(&gpu)[128 * 256 + 128];
+    // Over white paper: red@0.5 -> (255,128,128); then blue@0.5 over that -> (~128, ~64, ~191) (B > R!).
+    // If UUID inverted order (red over blue), R would exceed B instead!
+    assert!(
+        frame1_center[2] > frame1_center[0] + 30 && frame1_center[0] > 80 && frame1_center[0] < 170,
+        "expected single-pass blue@0.5 over red@0.5 over white (B > R, R ~128), got {frame1_center:?}"
+    );
+    assert!(
+        mgr.get_exact_live_layer_handoff(LayerTileKey::new(center_tile, 0)).is_none(),
+        "multi-brush composite must NOT pollute live_handoff with a single-stroke entry"
+    );
+
+    // Bump `layer_seq` on tile (0, 0) via an unrelated peer stroke at corner `(95, 95)` while A & B
+    // are still unabsorbed previews (invalidating static `S0` on tile (0, 0)!).
+    let bump_ev = AcceptedOp {
+        revision: 2,
+        op: WorldOp {
+            id: OpId::new(&hex(10102)).unwrap(),
+            canvas,
+            author,
+            device,
+            sequence: 2,
+            authority_epoch: 1,
+            action: Edit::AddStroke { stroke: mk_with_id(&hex(10102), &sb_opaque, [0.2, 0.8, 0.2, 1.0], vec![[95.0, 95.0], [105.0, 95.0]]) },
+        },
+    };
+    world.apply(&bump_ev).unwrap();
+    let dirty = renderer.apply_accepted(&bump_ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &dirty);
+    assert!(!mgr.has_valid_layer_tile(LayerTileKey::new(center_tile, 0)));
+
+    // Frame 2: re-present A + B immediately after `layer_seq` bump (stale static base, no double-draw!).
+    let mut ring2: Vec<&mut LiveTileBrush> = vec![&mut ltb_b, &mut ltb_a];
+    gpu.present_interactive_layers_with_ring(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &previews,
+            live_tile_brush: None,
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut ring2,
+        &mut resolve,
+    )
+    .unwrap();
+    let frame2_center = readback(&gpu)[128 * 256 + 128];
+    let max_diff = (0..4).map(|c| frame1_center[c].abs_diff(frame2_center[c])).max().unwrap_or(0);
+    assert!(max_diff <= 1, "layer_seq bump must NOT double-draw overlapping A + B (frame1={frame1_center:?}, frame2={frame2_center:?}, diff={max_diff})");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}

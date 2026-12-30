@@ -1360,6 +1360,11 @@ pub(super) fn collect_previews(
         }
         previews.push(retained.stroke.clone());
     }
+    // Assign strictly monotonic `created_revision` above `rendered_world.revision + 1` in
+    // chronological draw order (`retained_visual_drafts` oldest -> newest, then active `draft`)
+    // so overlapping multi-brush composites never invert z-order by random `StrokeId` UUID.
+    let local_rev_base = rendered_world.map_or(0, |w| w.revision).saturating_add(1);
+    let retained_len = app.ui.world.retained_visual_drafts.len() as u64;
     if let Some(draft) = &app.ui.world.draft
         && app.session.worlds.active_account() == Some(&draft.account)
         && draft.stroke.viewport.camera.canvas == view.camera.canvas
@@ -1384,18 +1389,19 @@ pub(super) fn collect_previews(
             local_brush_drafts.push(LocalBrushDraftSpec { id: draft.id, layer: draft.layer, drawing: draft.drawing, stroke: draft_stroke.clone() });
         }
         if seen_ids.insert(draft.id) {
+            let rev = local_rev_base.saturating_add(1).saturating_add(retained_len);
             previews.push(SharedStroke {
                 stroke: draft_stroke,
                 device: draft.account.device,
                 provenance: None,
                 visible: true,
-                created_revision: 0,
-                changed_revision: 0,
+                created_revision: rev,
+                changed_revision: rev,
             });
         }
     }
     let mut retained_brush_specs: Vec<LocalBrushDraftSpec> = Vec::new();
-    for entry in &app.ui.world.retained_visual_drafts {
+    for (idx, entry) in app.ui.world.retained_visual_drafts.iter().enumerate() {
         let draft = &entry.draft;
         if app.session.worlds.active_account() != Some(&draft.account) || draft.stroke.viewport.camera.canvas != view.camera.canvas || is_rendered(&draft.id) {
             continue;
@@ -1420,13 +1426,14 @@ pub(super) fn collect_previews(
             retained_brush_specs.push(LocalBrushDraftSpec { id: draft.id, layer: draft.layer, drawing: false, stroke: draft_stroke.clone() });
         }
         if seen_ids.insert(draft.id) {
+            let rev = local_rev_base.saturating_add(1).saturating_add(idx as u64);
             previews.push(SharedStroke {
                 stroke: draft_stroke,
                 device: draft.account.device,
                 provenance: None,
                 visible: true,
-                created_revision: 0,
-                changed_revision: 0,
+                created_revision: rev,
+                changed_revision: rev,
             });
         }
     }
@@ -1767,12 +1774,8 @@ fn collect_cpu_local_brush_tile(
         }
         res.rgba8 = current;
         res.rendered_objects = rendered;
-        let handoff = if mgr.has_valid_layer_tile(lkey) {
-            active_previews.iter().rev().find_map(|p| matching.iter().find(|m| m.id == p.stroke.id).map(|m| m.id))
-        } else {
-            None
-        };
-        (Some(res), handoff)
+        // Do not record a single-stroke `live_handoff` entry for a multi-stroke composite.
+        (Some(res), None)
     };
     if let Some(res) = composed {
         acc.pending_assets = acc.pending_assets.saturating_add(res.pending_assets.len());
@@ -3241,5 +3244,149 @@ mod b8_render_tests {
         let delta = preparation::compute_diverged_dirty_delta(&old_div, &new_div);
         assert_eq!(delta.full_layers, 0, "mismatched fork-sealed chunks must return targeted dirty rects, not full_all_layers");
         assert!(delta.affects_layer(0) && !delta.affects_layer(1));
+    }
+
+    #[test]
+    fn skip24_02_collect_previews_monotonic_z_order_keeps_active_over_retained_even_when_active_uuid_is_smaller() {
+        let (canvas, profile, scope) = test_scope();
+        let all = photocraft_paint::presets::builtin();
+        let mut b = photocraft_paint::presets::find(&all, "Hard Round").unwrap().brush.clone();
+        b.size = 32.0;
+        let sb = photocraft_engine::world_brush::to_stroke_brush(&b, 1.0, false).unwrap();
+
+        let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        let mut world = WorldState::new(canvas, profile, "MonotonicZOrder".into()).unwrap();
+        // Advance world revision to 5 so we also prove preview revisions exceed `world.revision + 1`.
+        for rev in 1u64..=5 {
+            world
+                .apply(&scene::shared::AcceptedOp {
+                    revision: rev,
+                    op: scene::shared::WorldOp {
+                        id: scene::shared::OpId::new(&format!("{rev:032x}")).unwrap(),
+                        canvas,
+                        author: profile,
+                        device: scope.account.device,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: Edit::Rename { expected_revision: rev - 1, name: format!("Rev {rev}") },
+                    },
+                })
+                .unwrap();
+        }
+        let world_arc = Arc::new(world);
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.activation = scope.activation;
+        app.session.worlds.account = Some(scope.account.clone());
+
+        let mk_draft = |id_hex: &str, color: [f32; 4], pts: Vec<[f64; 2]>, drawing: bool| -> Box<super::super::Draft> {
+            Box::new(super::super::Draft {
+                id: scene::StrokeId::new(id_hex).unwrap(),
+                account: scope.account.clone(),
+                stroke: crate::komaphone_stroke_draft::DraftStroke {
+                    viewport: view.clone(),
+                    anchor: scene::RegionKey::default(),
+                    points: pts,
+                    width: 32.0,
+                    color: Srgba { rgba: color },
+                    erase: false,
+                    warning: None,
+                },
+                brush: Some(Box::new(sb.clone())),
+                preview_brush: None,
+                samples: Vec::new(),
+                layer: 0,
+                preserve_alpha: false,
+                start_time: 0.0,
+                last_screen: [0.0, 0.0],
+                last_tick_time: 0.0,
+                drawing,
+                submitted: !drawing,
+            })
+        };
+
+        // Older retained red stroke A has a LARGER UUID (`ff...ff`) than newer active blue stroke B (`11...11`).
+        let id_retained = "ff".repeat(16);
+        let id_active = "11".repeat(16);
+        let retained_a = mk_draft(&id_retained, [0.95, 0.05, 0.05, 1.0], vec![[-40.0, 0.0], [40.0, 0.0]], false);
+        let active_b = mk_draft(&id_active, [0.05, 0.15, 0.95, 1.0], vec![[0.0, -40.0], [0.0, 40.0]], true);
+        let sid_a = retained_a.id;
+        let sid_b = active_b.id;
+        assert!(sid_a > sid_b, "fixture must put larger UUID on older retained stroke");
+
+        app.ui.world.retained_visual_drafts.push(super::super::RetainedVisualDraft { scope_gen: 1, draft: retained_a, retained_at: web_time::Instant::now() });
+        app.ui.world.draft = Some(active_b);
+
+        let (previews, local_specs) = collect_previews(&app, &view, false, Some(&world_arc));
+        let prev_a = previews.iter().find(|p| p.stroke.id == sid_a).expect("retained preview A");
+        let prev_b = previews.iter().find(|p| p.stroke.id == sid_b).expect("active preview B");
+        assert!(
+            prev_a.created_revision > world_arc.revision.saturating_add(1),
+            "retained preview created_revision ({}) must exceed preview_base_rev ({})",
+            prev_a.created_revision,
+            world_arc.revision + 1
+        );
+        assert!(
+            prev_b.created_revision > prev_a.created_revision,
+            "active draft ({}) must have strictly higher created_revision than retained draft ({}) even when active.id < retained.id",
+            prev_b.created_revision,
+            prev_a.created_revision
+        );
+        assert_eq!(local_specs.len(), 2);
+        assert_eq!(local_specs[0].id, sid_b);
+        assert_eq!(local_specs[1].id, sid_a);
+
+        // Verify CPU fallback multi-brush compositing using these exact `collect_previews` outputs
+        // composites newer active blue `B` ON TOP OF older retained red `A`, and leaves `live_handoff` clean.
+        let renderer = WorldRenderer::new(&world_arc).unwrap();
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let sk = ScopeKey::new(1, &scope.account.endpoint, profile.as_str(), scope.account.device.as_str(), canvas, None);
+        mgr.set_scope(sk, Arc::clone(renderer.index()));
+        let target_lod = select_target_lod(&view, 1.0, mgr.budget().max_visible_tiles, None).unwrap();
+        let mut ltb_a = LiveTileBrush::new(&prev_a.stroke, target_lod).unwrap();
+        let mut ltb_b = LiveTileBrush::new(&prev_b.stroke, target_lod).unwrap();
+        let mut ring_refs: Vec<&mut LiveTileBrush> = vec![&mut ltb_b, &mut ltb_a];
+        let visible = visible_tiles(&view, target_lod, mgr.budget().max_visible_tiles).unwrap();
+        let dynamic_items = crate::komaphone_world_gpu::collect_dynamic_items(&mgr, &view, &previews, 0).unwrap();
+        let local_meta = vec![
+            CpuLocalBrushMeta { idx: 0, id: sid_b, layer: 0, noop_on_empty: false },
+            CpuLocalBrushMeta { idx: 1, id: sid_a, layer: 0, noop_on_empty: false },
+        ];
+        let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+        let scope_gen = mgr.scope_gen();
+        let mut dst = Vec::new();
+        let mut acc = CpuFallbackAccum::default();
+        collect_cpu_layer_quads(
+            &mut mgr,
+            0,
+            &visible,
+            scope_gen,
+            0,
+            [0.0, 0.0, 1.0, 1.0],
+            &dynamic_items,
+            &previews,
+            &local_meta,
+            false,
+            &mut ring_refs,
+            None,
+            &mut resolve,
+            &mut dst,
+            &mut acc,
+        )
+        .unwrap();
+
+        // Tile (0, 0) origin is world (0, 0); physical pixel (TILE_APRON, TILE_APRON) is the exact overlap center (0, 0)!
+        let center_tile = TileKey::new(target_lod, 0, 0).unwrap();
+        let center_rect = center_tile.logical_rect();
+        let center_quad = dst.iter().find(|(r, _, _)| *r == center_rect).expect("center tile quad");
+        let side = scene::spatial::TILE_PHYSICAL as usize;
+        let apron = scene::spatial::TILE_APRON as usize;
+        let off = (apron * side + apron) * 4;
+        let px = &center_quad.2[off..off + 4];
+        assert!(px[2] > 200 && px[0] < 40 && px[3] > 200, "active blue B must composite ON TOP of retained red A despite B.id < A.id, got {px:?}");
+        assert!(
+            mgr.get_exact_live_layer_handoff(LayerTileKey::new(center_tile, 0)).is_none(),
+            "multi-brush CPU composite must not write a single-stroke live_handoff entry"
+        );
     }
 }

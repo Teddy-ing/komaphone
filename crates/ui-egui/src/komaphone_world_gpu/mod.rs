@@ -2401,11 +2401,10 @@ impl WorldGpu {
             composed.rgba8 = current;
             composed.rendered_objects = rendered;
             let any_erase = matching.iter().filter_map(|&i| ctx.local_brushes.get(i)).any(|b| b.is_erase);
-            let handoff_sid = if mgr.has_valid_layer_tile(lkey) {
-                active_previews.iter().rev().find_map(|p| ctx.local_brushes.iter().find(|lb| lb.id == p.stroke.id).map(|lb| lb.id))
-            } else {
-                None
-            };
+            // Do not record a single-stroke `live_handoff` entry for a multi-stroke composite:
+            // `live_handoff` tracks per-stroke causal ownership, so recording `A + B` under one ID
+            // would corrupt `get_exact_live_layer_handoff` and double-composite after a `layer_seq`
+            // bump while earlier strokes remain unabsorbed previews.
             self.finish_local_brush_tile(
                 mgr,
                 &ctx,
@@ -2414,7 +2413,7 @@ impl WorldGpu {
                 bg_sig,
                 has_anim,
                 any_erase,
-                handoff_sid,
+                None,
                 composed,
                 uploads,
                 active_async_set,
