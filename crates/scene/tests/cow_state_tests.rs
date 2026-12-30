@@ -271,6 +271,59 @@ fn cow_map_index_missing_key_panics_like_btree_map() {
 }
 
 #[test]
+fn cow_map_iter_mut_and_values_mut_preserve_lazy_cow_isolation() {
+    // Empty map iter_mut / values_mut.
+    let mut empty: CowMap<u32, String> = CowMap::new();
+    assert_eq!(empty.iter_mut().len(), 0);
+    assert!(empty.iter_mut().next().is_none());
+    assert_eq!(empty.values_mut().len(), 0);
+    assert!(empty.values_mut().next().is_none());
+
+    // Multi-level tree (2000 entries): values_mut().next() only isolates the visited first value
+    // while keeping unvisited entries structurally shared with existing clones.
+    let mut map: CowMap<u32, String> = (0..2000u32).map(|i| (i, format!("v-{i}"))).collect();
+    let snapshot = map.clone();
+    let unvisited_arc = Arc::clone(snapshot.get_arc(&1999).unwrap());
+    let first_arc_before = Arc::clone(snapshot.get_arc(&0).unwrap());
+
+    if let Some(first) = map.values_mut().next() {
+        first.push_str("-edited");
+    }
+    assert_eq!(map[&0], "v-0-edited");
+    assert_eq!(snapshot[&0], "v-0");
+    assert!(!Arc::ptr_eq(map.get_arc(&0).unwrap(), &first_arc_before));
+    assert!(Arc::ptr_eq(map.get_arc(&1999).unwrap(), &unvisited_arc), "unvisited entry must remain structurally shared");
+
+    // Full iter_mut + (&mut map) traversal visits all 2000 keys in strict sorted order and keeps snapshot isolated.
+    let mut seen_keys = Vec::with_capacity(2000);
+    let mut it = map.iter_mut();
+    assert_eq!(it.len(), 2000);
+    for (k, v) in &mut it {
+        seen_keys.push(*k);
+        v.push_str("+all");
+    }
+    assert_eq!(it.len(), 0);
+    assert_eq!(seen_keys, (0..2000u32).collect::<Vec<_>>());
+    assert_eq!(map[&0], "v-0-edited+all");
+    assert_eq!(map[&1999], "v-1999+all");
+    assert_eq!(snapshot[&0], "v-0");
+    assert_eq!(snapshot[&1999], "v-1999");
+
+    // ValuesMut full traversal + ExactSizeIterator.
+    let mut vm = map.values_mut();
+    assert_eq!(vm.len(), 2000);
+    let mut count = 0usize;
+    for v in &mut vm {
+        v.push('!');
+        count += 1;
+    }
+    assert_eq!(count, 2000);
+    assert_eq!(vm.len(), 0);
+    assert_eq!(map[&42], "v-42+all!");
+    assert_eq!(snapshot[&42], "v-42");
+}
+
+#[test]
 fn cow_event_log_multichunk_fork_sealing_and_serde_parity() {
     let c = canvas_id(10);
     let a = owner_id(11);

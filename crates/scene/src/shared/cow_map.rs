@@ -330,6 +330,20 @@ impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
     }
 }
 
+impl<K: Clone, V: Clone> CowMap<K, V> {
+    /// Returns a lazy copy-on-write mutable iterator over `(&K, &mut V)` in strictly ascending
+    /// key order. Nodes and values are cloned via `Arc::make_mut` only as visited, keeping
+    /// unvisited subtrees and entries structurally shared with existing clones.
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        IterMut::new(self)
+    }
+
+    /// Returns a lazy copy-on-write mutable iterator over `&mut V` in strictly ascending key order.
+    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        ValuesMut(self.iter_mut())
+    }
+}
+
 type SplitResult<K, V> = Option<(K, Arc<Node<K, V>>)>;
 
 fn insert_node<K: Ord + Clone, V>(node: &mut Arc<Node<K, V>>, key: K, value: Arc<V>) -> (Option<Arc<V>>, SplitResult<K, V>) {
@@ -989,6 +1003,117 @@ impl<'a, K, V> IntoIterator for &'a CowMap<K, V> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+type LeafMutIter<'a, K, V> = std::iter::Zip<std::slice::Iter<'a, K>, std::slice::IterMut<'a, Arc<V>>>;
+
+enum MutFrame<'a, K, V> {
+    Internal(std::slice::IterMut<'a, Arc<Node<K, V>>>),
+    Leaf(LeafMutIter<'a, K, V>),
+}
+
+/// Lazy copy-on-write mutable iterator over `(&K, &mut V)` entries of a [`CowMap`] in sorted order.
+pub struct IterMut<'a, K, V> {
+    stack: Vec<MutFrame<'a, K, V>>,
+    remaining: usize,
+}
+
+impl<'a, K: Clone, V: Clone> IterMut<'a, K, V> {
+    fn new(map: &'a mut CowMap<K, V>) -> Self {
+        let mut iter = Self { stack: Vec::new(), remaining: map.len };
+        if let Some(root) = map.root.as_mut() {
+            iter.push_node(root);
+        }
+        iter
+    }
+
+    fn push_node(&mut self, mut node: &'a mut Arc<Node<K, V>>) {
+        loop {
+            match Arc::make_mut(node) {
+                Node::Leaf { keys, values } => {
+                    self.stack.push(MutFrame::Leaf(keys.iter().zip(values.iter_mut())));
+                    return;
+                }
+                Node::Internal { children, .. } => {
+                    let mut it = children.iter_mut();
+                    let Some(first) = it.next() else {
+                        return;
+                    };
+                    self.stack.push(MutFrame::Internal(it));
+                    node = first;
+                }
+            }
+        }
+    }
+}
+
+impl<'a, K: Clone, V: Clone> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.stack.last_mut()? {
+                MutFrame::Leaf(leaf) => {
+                    if let Some((k, v)) = leaf.next() {
+                        self.remaining = self.remaining.saturating_sub(1);
+                        return Some((k, Arc::make_mut(v)));
+                    }
+                    self.stack.pop();
+                }
+                MutFrame::Internal(children) => {
+                    if let Some(child) = children.next() {
+                        self.push_node(child);
+                    } else {
+                        self.stack.pop();
+                    }
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<K: Clone, V: Clone> ExactSizeIterator for IterMut<'_, K, V> {
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl<K: Clone, V: Clone> FusedIterator for IterMut<'_, K, V> {}
+
+/// Lazy copy-on-write mutable iterator over `&mut V` values of a [`CowMap`] in sorted key order.
+pub struct ValuesMut<'a, K, V>(IterMut<'a, K, V>);
+
+impl<'a, K: Clone, V: Clone> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(_, v)| v)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K: Clone, V: Clone> ExactSizeIterator for ValuesMut<'_, K, V> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<K: Clone, V: Clone> FusedIterator for ValuesMut<'_, K, V> {}
+
+impl<'a, K: Clone, V: Clone> IntoIterator for &'a mut CowMap<K, V> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 
