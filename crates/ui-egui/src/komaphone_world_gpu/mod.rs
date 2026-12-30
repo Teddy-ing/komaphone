@@ -52,6 +52,10 @@ mod run1_mip_tests;
 mod run1_parity_tests;
 #[cfg(test)]
 mod run1_shader_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run2_bench;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run2_parity_tests;
 mod shader;
 #[cfg(test)]
 pub(crate) mod tests;
