@@ -604,7 +604,7 @@ fn live_brush_on_resident_gpu_slot_with_cold_cpu_base_never_uploads_pure_white()
 
 #[test]
 fn overview_pyramid_gpu_slots_survive_lru_pressure_desktop_and_conservative() {
-    assert_eq!(OVERVIEW_PIN_CAP_DESKTOP, 96);
+    assert_eq!(OVERVIEW_PIN_CAP_DESKTOP, 128);
     assert_eq!(OVERVIEW_PIN_CAP_CONSERVATIVE, 16);
 
     for (conservative, expected_cap) in [(false, OVERVIEW_PIN_CAP_DESKTOP), (true, OVERVIEW_PIN_CAP_CONSERVATIVE)] {
@@ -5555,5 +5555,606 @@ fn gpu01_rapid_406x_to_4x_depth0_zoom_out_shows_pinned_overview_without_white_cu
         let px = settled_4x[qy * 256 + qx];
         assert!(px[0] > 200 && px[1] < 50 && px[2] < 50, "settled 4x view must be crisp red at ({qx},{qy}): {px:?}");
     }
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn gpu_aud_01_review_to_live_same_canvas_holds_previous_framebuffer_on_gpu_and_cpu() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(11001)).unwrap();
+    let author = OwnerId::new(&hex(11002)).unwrap();
+    let device = DeviceId::new(&hex(11003)).unwrap();
+    let mut world = WorldState::new(cid, author, "GPU-AUD-01".into()).unwrap();
+    let red = make_brush_stroke(cid, author, 11004, vec![[-160.0, 0.0], [160.0, 0.0]], 300.0, [0.92, 0.10, 0.10, 1.0]);
+    let _ = apply_op(&mut world, author, device, 11005, Edit::AddStroke { stroke: red });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    let live_scope = ScopeKey::new(1, "https://gpu-aud-01.invalid", author.as_str(), device.as_str(), cid, None);
+    let review_scope = ScopeKey::new(1, "https://gpu-aud-01.invalid", author.as_str(), device.as_str(), cid, Some(world.revision));
+    mgr.set_scope(live_scope.clone(), Arc::clone(renderer.index()));
+
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    let view = Viewport { camera: coordinates::home(cid), width: 256, height: 256 };
+
+    // 1. Settle Live -> enter Review -> settle Review so Review framebuffer shows solid red artwork.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+
+    mgr.set_scope(review_scope, Arc::clone(renderer.index()));
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, true).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.stats.is_refining);
+    let before_exit = readback(&gpu)[128 * 256 + 128];
+    assert!(before_exit[0] > 200 && before_exit[1] < 60 && before_exit[2] < 60, "Review center must be red before exit: {before_exit:?}");
+
+    // 2. Exit review (`Review -> Live` same canvas scope_gen bump, empty post-reset atlas slots):
+    //    Frame 0 MUST hold the previous red framebuffer (ZERO solid-white flash!) with post-scope hold active.
+    mgr.set_scope(live_scope.clone(), Arc::clone(renderer.index()));
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.is_holding_cold_open(), "GPU-AUD-01: Review -> Live Frame 0 must arm post-scope hold");
+    assert!(gpu.initial_hold_remaining().is_some());
+    assert!(gpu.stats.is_refining);
+    let frame0_center = readback(&gpu)[128 * 256 + 128];
+    assert!(
+        frame0_center[0] > 200 && frame0_center[1] < 60 && frame0_center[2] < 60,
+        "GPU-AUD-01: Frame 0 after Exit review flashed solid white instead of holding framebuffer: {frame0_center:?}"
+    );
+
+    // 3. Once post-reset tiles upload, hold releases cleanly.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!gpu.is_holding_cold_open(), "GPU-AUD-01: post-scope hold must release once tiles settle");
+    assert!(gpu.initial_hold_remaining().is_none());
+
+    // 4. Verify bounded 450 ms expiration also releases cleanly on another Review -> Live transition.
+    mgr.set_scope(ScopeKey::new(1, "https://gpu-aud-01.invalid", author.as_str(), device.as_str(), cid, Some(world.revision)), Arc::clone(renderer.index()));
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, true).unwrap();
+    mgr.set_scope(live_scope, Arc::clone(renderer.index()));
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(gpu.is_holding_cold_open());
+    gpu.expire_initial_hold_for_test();
+    gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    assert!(!gpu.is_holding_cold_open(), "GPU-AUD-01: expired 450 ms hold must release cleanly");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+
+    // 5. CpuTilePresenter same-canvas Review -> Live transition also holds previous framebuffer on Frame 0!
+    let ctx = egui::Context::default();
+    let mut cpu = CpuTilePresenter::default();
+    let canvas_scope = mgr.canvas_scope_id();
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let mut red_tile = vec![0u8; (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize];
+    for px in red_tile.as_chunks_mut::<4>().0 {
+        *px = [230, 20, 20, 255];
+    }
+    let u0 = photocraft_engine::scene::spatial::TILE_APRON as f32 / TILE_PHYSICAL as f32;
+    let u1 = (photocraft_engine::scene::spatial::TILE_APRON + photocraft_engine::scene::spatial::TILE_LOGICAL) as f32 / TILE_PHYSICAL as f32;
+    let mut red_quads: [Vec<CpuLayerQuad<'_>>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
+    red_quads[0].push((tile.logical_rect(), [u0, u0, u1, u1], red_tile.as_slice()));
+    let empty_quads: [Vec<CpuLayerQuad<'_>>; LAYER_COUNT] = std::array::from_fn(|_| Vec::new());
+
+    cpu.sync_scope(10, canvas_scope);
+    let _ = cpu
+        .present_layers_for_review(
+            &ctx,
+            CpuPresentParams {
+                view: &view,
+                density: 1.0,
+                scope_gen: 10,
+                incomplete: false,
+                retain_stale_for_review: true,
+                stack: &stack,
+                layer_quads: &red_quads,
+                overlay: None,
+            },
+        )
+        .unwrap();
+    cpu.finish_initial_hold();
+    let rgba_before = cpu.last_rgba8_for_test();
+    assert!(rgba_before.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 50 && p[2] < 50), "CPU Review frame must show red");
+
+    // Exit Review -> Live on same canvas with 0 quads & incomplete == true: must hold red frame, NOT clear to white!
+    cpu.sync_scope(11, canvas_scope);
+    let _ = cpu
+        .present_layers_for_review(
+            &ctx,
+            CpuPresentParams {
+                view: &view,
+                density: 1.0,
+                scope_gen: 11,
+                incomplete: true,
+                retain_stale_for_review: false,
+                stack: &stack,
+                layer_quads: &empty_quads,
+                overlay: None,
+            },
+        )
+        .unwrap();
+    cpu.finish_initial_hold();
+    assert!(cpu.is_holding_post_scope(), "CpuTilePresenter must arm post-scope hold on Review -> Live");
+    assert_eq!(cpu.held_review_frames(), 1);
+    assert!(cpu.initial_hold_remaining().is_some(), "finish_initial_hold must preserve active post-scope hold timer");
+    assert_eq!(cpu.last_rgba8_for_test(), rgba_before, "CpuTilePresenter must not wipe accum to white during post-scope hold");
+
+    // Expiring hold releases cleanly.
+    cpu.expire_initial_hold_for_test();
+    let _ = cpu
+        .present_layers_for_review(
+            &ctx,
+            CpuPresentParams {
+                view: &view,
+                density: 1.0,
+                scope_gen: 11,
+                incomplete: true,
+                retain_stale_for_review: false,
+                stack: &stack,
+                layer_quads: &empty_quads,
+                overlay: None,
+            },
+        )
+        .unwrap();
+    assert!(!cpu.is_holding_post_scope(), "expired CPU post-scope hold must release cleanly");
+}
+
+#[test]
+fn perf08_dyadic_ancestor_short_circuits_when_target_lod_has_no_resident_slots() {
+    let cid = CanvasId::new(&hex(11021)).unwrap();
+    let author = OwnerId::new(&hex(11022)).unwrap();
+    let device = DeviceId::new(&hex(11023)).unwrap();
+    let mut world = WorldState::new(cid, author, "PERF-08-Atlas".into()).unwrap();
+    let s0 = make_brush_stroke(cid, author, 11024, vec![[10.0, 10.0], [40.0, 40.0]], 16.0, [0.8, 0.2, 0.2, 1.0]);
+    let _ = apply_op(&mut world, author, device, 11025, Edit::AddStroke { stroke: s0 });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf08-gpu.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let sg = mgr.scope_gen();
+    let mut atlas = PerLayerTileAtlas::new(AtlasConfig::desktop(4096, 256), sg);
+    atlas.begin_frame(1);
+
+    // Ancestor at depth-1 dyadic LOD 86 above target_lod 84 with 1 visible child and 15 empty off-screen children.
+    let ancestor = TileKey::new(86, 50_000, 50_000).unwrap();
+    let first_child = ancestor.dyadic_children().unwrap()[0].dyadic_children().unwrap()[0];
+    assert_eq!(first_child.lod, 84);
+    let visible_set = BTreeSet::from([first_child]);
+
+    // With 0 resident slots on (layer 0, lod 84), MUST short-circuit returning false immediately
+    // with ZERO spatial index empty-tile queries!
+    let q_before = mgr.tile_content_memo_spatial_queries();
+    assert!(!atlas.has_resident_layer_lod(sg, 0, 84));
+    assert!(
+        !fallback::dyadic_ancestor_fully_covered_in_atlas(&mgr, &atlas, sg, 0, ancestor, 84, &visible_set),
+        "PERF-08: must short-circuit false when target_lod has zero resident slots on layer"
+    );
+    assert_eq!(
+        mgr.tile_content_memo_spatial_queries(),
+        q_before,
+        "PERF-08: short-circuit must perform zero spatial index empty-tile queries when target_lod has no resident slots"
+    );
+
+    // Once a slot at (layer 0, lod 84) IS resident in atlas, full coverage check proceeds and succeeds.
+    let _ = atlas.allocate(
+        SlotAllocRequest {
+            key: LayerTileSlotKey { layer_id: 0, tile: first_child, dynamic: false },
+            kind: LayerSlotKind::Static,
+            origin: SlotOrigin::CpuStatic,
+            validated_seq: mgr.layer_edit_seq(0),
+            scope_gen: sg,
+            frame: 1,
+            hidden_layers_mask: 0,
+        },
+        true,
+    );
+    assert!(atlas.has_resident_layer_lod(sg, 0, 84));
+    assert!(
+        fallback::dyadic_ancestor_fully_covered_in_atlas(&mgr, &atlas, sg, 0, ancestor, 84, &visible_set),
+        "when target_lod has resident slots, ancestor with visible+empty descendants must resolve covered"
+    );
+    assert!(mgr.tile_content_memo_spatial_queries() > q_before);
+}
+
+#[test]
+fn perf09a_batched_parallel_multi_tiles_matches_sequential_bit_exact_and_z_order() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(11031)).unwrap();
+    let author = OwnerId::new(&hex(11032)).unwrap();
+    let device = DeviceId::new(&hex(11033)).unwrap();
+    let mut world = WorldState::new(cid, author, "PERF-09A".into()).unwrap();
+    // Base committed light-gray stroke spanning all 4 tiles around origin.
+    let base_s = make_brush_stroke(cid, author, 11034, vec![[-200.0, -200.0], [200.0, 200.0]], 260.0, [0.7, 0.7, 0.7, 1.0]);
+    let _ = apply_op(&mut world, author, device, 11035, Edit::AddStroke { stroke: base_s });
+    let renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf09a.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let view = Viewport { camera: coordinates::home(cid), width: 512, height: 512 };
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // Settle base tiles so all 4 tiles around origin have deterministic static bases.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Create 2 overlapping semi-transparent ring strokes spanning >= 4 tiles (x in [-180..180], y in [-180..180]):
+    // stroke A (red, earlier rev=2) then stroke B (blue, later rev=3) -> blue must composite ON TOP of red!
+    let stroke_a =
+        make_brush_stroke(cid, author, 11036, vec![[-180.0, -140.0], [180.0, -140.0], [180.0, 140.0], [-180.0, 140.0]], 90.0, [0.95, 0.10, 0.10, 0.70]);
+    let stroke_b =
+        make_brush_stroke(cid, author, 11037, vec![[-180.0, 140.0], [180.0, -140.0], [-180.0, -140.0], [180.0, 140.0]], 90.0, [0.10, 0.20, 0.95, 0.70]);
+    let preview_a = SharedStroke { stroke: stroke_a.clone(), device, visible: true, created_revision: 2, changed_revision: 2, provenance: None };
+    let preview_b = SharedStroke { stroke: stroke_b.clone(), device, visible: true, created_revision: 3, changed_revision: 3, provenance: None };
+    let previews = vec![preview_b.clone(), preview_a.clone()]; // intentionally reversed to test chronological sort!
+
+    let lod = gpu.target_lod(&view, 1.0).unwrap();
+    let mut ring_a = LiveTileBrush::new(&stroke_a, lod).unwrap();
+    let mut ring_b = LiveTileBrush::new(&stroke_b, lod).unwrap();
+
+    // Present via batched/parallel `present_interactive_layers_with_ring`.
+    gpu.present_interactive_layers_with_ring(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &previews,
+            live_tile_brush: Some(&mut ring_a),
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut [&mut ring_b],
+        &mut resolve,
+    )
+    .unwrap();
+    let parallel_img = readback(&gpu);
+
+    // Compare 0-LSB bit-identical against sequential per-tile composition uploaded to a fresh GPU.
+    let mut gpu_seq = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let mut mgr_seq = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr_seq.set_scope(ScopeKey::new(1, "https://perf09a-seq.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    for _ in 0..80 {
+        gpu_seq.present_interactive(&mut mgr_seq, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu_seq.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let vis = visible_tiles(&view, lod, gpu_seq.budget().max_visible_tiles).unwrap();
+    assert!(vis.len() >= 4, "expected >= 4 overlapping tiles, got {}", vis.len());
+    // Compute exact sequential oracle on each tile and verify against dynamic slots uploaded by parallel path!
+    let mut checked_tiles = 0usize;
+    for &tile in &vis {
+        let lkey = LayerTileKey::new(tile, 0);
+        let Some(base_cpu) = mgr.get_valid_layer_tile(lkey) else { continue };
+        let base_rgba = base_cpu.rgba8.as_deref().map(Vec::as_slice);
+        let step1 = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+            lkey,
+            &stroke_a,
+            ring_a.get_prepared_tile(tile).map(|(_, r)| (stroke_a.id, r)),
+            base_rgba,
+            false,
+        )
+        .unwrap();
+        let step2 = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+            lkey,
+            &stroke_b,
+            ring_b.get_prepared_tile(tile).map(|(_, r)| (stroke_b.id, r)),
+            step1.as_deref(),
+            false,
+        )
+        .unwrap();
+        if let Some(expected_rgba) = step2 {
+            // Upload sequential tile into gpu_seq's static slot to render exact reference image.
+            let skey = LayerTileSlotKey { layer_id: 0, tile, dynamic: false };
+            if let Some((slot, _)) = gpu_seq.atlas.peek_slot(skey) {
+                gpu_seq.upload_pending_tiles(&[PendingUpload { slot, rgba8: Arc::new(expected_rgba) }]).unwrap();
+                checked_tiles += 1;
+            }
+        }
+    }
+    assert!(checked_tiles >= 4, "expected >= 4 overlapping multi-ring tiles verified, got {checked_tiles}");
+    // Re-composite gpu_seq with the exact sequential tiles and verify 0-LSB bit-identical output!
+    gpu_seq.last_rendered_clean_static = false;
+    gpu_seq.present_interactive(&mut mgr_seq, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    let seq_img = readback(&gpu_seq);
+    assert_eq!(parallel_img, seq_img, "PERF-09A: parallel multi_tiles compositing must be 0-LSB bit-identical to sequential");
+    // Monotonic z-order check at center (256, 256) where both strokes intersect: blue (stroke B) sits on top of red (stroke A).
+    let center = parallel_img[256 * 512 + 256];
+    assert!(center[2] > center[0], "PERF-09A: later blue stroke B must composite over earlier red stroke A, got {center:?}");
+    assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
+}
+
+#[test]
+fn perf10_undo_clears_dynamic_slots_only_on_affected_layer() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+
+    let cid = CanvasId::new(&hex(11041)).unwrap();
+    let author = OwnerId::new(&hex(11042)).unwrap();
+    let device = DeviceId::new(&hex(11043)).unwrap();
+    let mut world = WorldState::new(cid, author, "PERF-10-GPU".into()).unwrap();
+    let s0 = make_brush_stroke(cid, author, 11044, vec![[10.0, 10.0], [80.0, 80.0]], 20.0, [0.9, 0.2, 0.2, 1.0]);
+    let s0_id = s0.id;
+    let _ = apply_op(&mut world, author, device, 11045, Edit::AddStroke { stroke: s0 });
+    let mut s1 = make_brush_stroke(cid, author, 11046, vec![[10.0, 10.0], [80.0, 80.0]], 20.0, [0.2, 0.9, 0.2, 1.0]);
+    s1.layer = 1;
+    let _ = apply_op(&mut world, author, device, 11047, Edit::AddStroke { stroke: s1 });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf10-gpu.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let sg = mgr.scope_gen();
+    gpu.reset_scope_if_changed(sg, mgr.canvas_scope_id());
+    gpu.sync_layer_edit_seqs_and_undo(&mgr, false);
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let d0 = LayerTileSlotKey { layer_id: 0, tile, dynamic: true };
+    let d1 = LayerTileSlotKey { layer_id: 1, tile, dynamic: true };
+    for (layer_id, key) in [(0u8, d0), (1u8, d1)] {
+        let _ = gpu
+            .allocate_slot(SlotAllocRequest {
+                key,
+                kind: LayerSlotKind::Dynamic,
+                origin: SlotOrigin::Dynamic,
+                validated_seq: mgr.layer_edit_seq(layer_id),
+                scope_gen: sg,
+                frame: 1,
+                hidden_layers_mask: 0,
+            })
+            .unwrap()
+            .unwrap();
+        gpu.record_live_blend_handoff(LayerTileKey::new(tile, layer_id), mgr.layer_edit_seq(layer_id));
+    }
+
+    // Undo (hide) stroke on Layer 0 ONLY -> clears dynamic slot & blend handoff on Layer 0, preserves Layer 1!
+    let ev = apply_op(&mut world, author, device, 11048, Edit::SetStrokeVisible { stroke: s0_id, visible: false });
+    let delta = renderer.apply_accepted(&ev).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &delta);
+    assert!(gpu.sync_layer_edit_seqs_and_undo(&mgr, false));
+
+    assert!(gpu.atlas.peek_slot(d0).is_none(), "PERF-10: Undo on Layer 0 must clear Layer 0 dynamic slot");
+    assert!(gpu.atlas.peek_slot(d1).is_some(), "PERF-10: Undo on Layer 0 must keep Layer 1 dynamic slot resident");
+    assert!(!gpu.live_blend_handoff.contains_key(&LayerTileKey::new(tile, 0)));
+    assert!(gpu.live_blend_handoff.contains_key(&LayerTileKey::new(tile, 1)));
+
+    // HIC-14 defense-in-depth: out-of-range layer IDs in live_blend_handoff / atlas must not panic on shift!
+    gpu.record_live_blend_handoff(LayerTileKey::new(tile, 8), 1);
+    gpu.clear_live_blend_handoff_for_layers(u8::MAX);
+    gpu.clear_dynamic_slots_for_layers(u8::MAX);
+    assert!(gpu.live_blend_handoff.contains_key(&LayerTileKey::new(tile, 8)));
+}
+
+#[test]
+fn perf09a_multi_tiles_distinct_tile_sids_preserve_per_tile_handoff_exclusion_without_double_compositing() {
+    let _lock = photocraft_testkit::gpu_lock();
+    let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+    let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+
+    let cid = CanvasId::new(&hex(11051)).unwrap();
+    let author = OwnerId::new(&hex(11052)).unwrap();
+    let device = DeviceId::new(&hex(11053)).unwrap();
+    let mut world = WorldState::new(cid, author, "PERF-09A-Handoff".into()).unwrap();
+    // Base committed light-gray stroke spanning Tile 1 (-1, 0) and Tile 2 (0, 0).
+    let base_s = make_brush_stroke(cid, author, 11054, vec![[-220.0, 128.0], [220.0, 128.0]], 180.0, [0.70, 0.70, 0.70, 1.0]);
+    let _ = apply_op(&mut world, author, device, 11055, Edit::AddStroke { stroke: base_s });
+    let mut renderer = WorldRenderer::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf09a-handoff.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    let view = Viewport { camera: coordinates::home(cid), width: 512, height: 512 };
+    let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+
+    // 1. Settle base static tiles at seq = 1.
+    for _ in 0..80 {
+        gpu.present_interactive(&mut mgr, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let lod = gpu.target_lod(&view, 1.0).unwrap();
+    let vis = visible_tiles(&view, lod, gpu.budget().max_visible_tiles).unwrap();
+    let tile_1 = TileKey::new(lod, 0, 0).unwrap();
+    let tile_2 = TileKey::new(lod, -1, 0).unwrap();
+    let pos_1 = vis.iter().position(|&t| t == tile_1).expect("tile_1 visible");
+    let pos_2 = vis.iter().position(|&t| t == tile_2).expect("tile_2 visible");
+    assert!(pos_1 < pos_2, "test expects tile_1 ({tile_1:?}) before tile_2 ({tile_2:?}) in visible_tiles");
+
+    let lkey1 = LayerTileKey::new(tile_1, 0);
+    let lkey2 = LayerTileKey::new(tile_2, 0);
+    let base_tile1_rgba = mgr.get_valid_layer_tile(lkey1).unwrap().rgba8.unwrap();
+    let base_tile2_rgba = mgr.get_valid_layer_tile(lkey2).unwrap().rgba8.unwrap();
+
+    // 2. Commit stroke X on Tile 2 (-1, 0) only (bumping layer_edit_seq -> 2 and marking Tile 2's static CPU tile stale).
+    let stroke_x = make_brush_stroke(cid, author, 11056, vec![[-210.0, 200.0], [-150.0, 200.0]], 36.0, [0.10, 0.85, 0.15, 1.0]);
+    let stroke_x_id = stroke_x.id;
+    let ev_x = apply_op(&mut world, author, device, 11057, Edit::AddStroke { stroke: stroke_x.clone() });
+    let dirty_x = renderer.apply_accepted(&ev_x).unwrap();
+    mgr.update_scene(Arc::clone(renderer.index()), &dirty_x);
+    let seq_after_x = mgr.layer_edit_seq(0);
+    assert!(mgr.get_valid_layer_tile(lkey2).is_none(), "Tile 2 static CPU tile must be stale after commit X");
+
+    // 3. Three rapid unabsorbed semi-transparent strokes:
+    //    - A (rev 3, yellow 45% opacity): Tile 1 (0, 0) ONLY -> Tile 1 has [A, B], tile_sid = A
+    //    - B (rev 4, red 45% opacity): spans Tile 1 and Tile 2
+    //    - C (rev 5, blue 45% opacity): Tile 2 (-1, 0) ONLY -> Tile 2 has [B, C], tile_sid = B
+    let mut stroke_a = make_brush_stroke(cid, author, 11058, vec![[60.0, 128.0], [200.0, 128.0]], 48.0, [0.95, 0.85, 0.10, 1.0]);
+    let mut stroke_b = make_brush_stroke(cid, author, 11059, vec![[-160.0, 128.0], [160.0, 128.0]], 48.0, [0.95, 0.10, 0.10, 1.0]);
+    let mut stroke_c = make_brush_stroke(cid, author, 11060, vec![[-200.0, 128.0], [-80.0, 128.0]], 48.0, [0.10, 0.20, 0.95, 1.0]);
+    for s in [&mut stroke_a, &mut stroke_b, &mut stroke_c] {
+        if let Some(sb) = s.brush.as_deref_mut() {
+            sb.opacity = 0.45;
+        }
+    }
+
+    let mut ring_a = LiveTileBrush::new(&stroke_a, lod).unwrap();
+    let mut ring_b = LiveTileBrush::new(&stroke_b, lod).unwrap();
+    let mut ring_c = LiveTileBrush::new(&stroke_c, lod).unwrap();
+
+    // 4. Seed Tile 2 with a realistic chained single-brush `live_handoff`:
+    //    first X (`pre_last = base + X`), then single-brush B (`last_stroke = B`, `rgba8 = base + X + B`).
+    let tile2_with_x =
+        photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(lkey2, &stroke_x, None, Some(base_tile2_rgba.as_slice()), false)
+            .unwrap()
+            .unwrap();
+    let tile2_with_x_and_b = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+        lkey2,
+        &stroke_b,
+        ring_b.get_prepared_tile(tile_2).map(|(_, r)| (stroke_b.id, r)),
+        Some(tile2_with_x.as_slice()),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    mgr.record_live_layer_handoff(lkey2, stroke_x_id, seq_after_x, Arc::new(tile2_with_x.clone()));
+    mgr.record_live_layer_handoff(lkey2, stroke_b.id, seq_after_x, Arc::new(tile2_with_x_and_b.clone()));
+
+    // 5. Present all 3 overlapping unabsorbed strokes via `present_interactive_layers_with_ring`:
+    //    Tile 1 resolves [A, B] (tile_sid = A) and Tile 2 resolves [B, C] (tile_sid = B).
+    let preview_a = SharedStroke { stroke: stroke_a.clone(), device, visible: true, created_revision: 3, changed_revision: 3, provenance: None };
+    let preview_b = SharedStroke { stroke: stroke_b.clone(), device, visible: true, created_revision: 4, changed_revision: 4, provenance: None };
+    let preview_c = SharedStroke { stroke: stroke_c.clone(), device, visible: true, created_revision: 5, changed_revision: 5, provenance: None };
+    let previews = vec![preview_a, preview_b, preview_c];
+    let stack = LayerStackSpec::from_world(&world, 0, None, None);
+
+    gpu.present_interactive_layers_with_ring(
+        &mut mgr,
+        InteractivePresentParams {
+            view: &view,
+            density: 1.0,
+            elapsed_ms: 0,
+            stack: &stack,
+            active_layer: 0,
+            previews: &previews,
+            live_tile_brush: Some(&mut ring_a),
+            live_blend: None,
+            overlay: None,
+            retain_stale_for_review: false,
+        },
+        &mut [&mut ring_b, &mut ring_c],
+        &mut resolve,
+    )
+    .unwrap();
+    let actual_img = readback(&gpu);
+
+    // 6. Compute exact single-composited oracle for Tile 1 (`base + A + B`) and Tile 2 (`base + X + B + C`),
+    //    plus the buggy double-composited oracle (`base + X + B + B + C`) to prove zero double-compositing of B!
+    let tile1_expected = {
+        let step1 = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+            lkey1,
+            &stroke_a,
+            ring_a.get_prepared_tile(tile_1).map(|(_, r)| (stroke_a.id, r)),
+            Some(base_tile1_rgba.as_slice()),
+            false,
+        )
+        .unwrap();
+        photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+            lkey1,
+            &stroke_b,
+            ring_b.get_prepared_tile(tile_1).map(|(_, r)| (stroke_b.id, r)),
+            step1.as_deref(),
+            false,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let tile2_expected = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+        lkey2,
+        &stroke_c,
+        ring_c.get_prepared_tile(tile_2).map(|(_, r)| (stroke_c.id, r)),
+        Some(tile2_with_x_and_b.as_slice()),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let tile2_double_b = {
+        let double_b = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+            lkey2,
+            &stroke_b,
+            ring_b.get_prepared_tile(tile_2).map(|(_, r)| (stroke_b.id, r)),
+            Some(tile2_with_x_and_b.as_slice()),
+            false,
+        )
+        .unwrap();
+        photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+            lkey2,
+            &stroke_c,
+            ring_c.get_prepared_tile(tile_2).map(|(_, r)| (stroke_c.id, r)),
+            double_b.as_deref(),
+            false,
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    // Render reference image using exact oracle tiles on a clean GPU.
+    let mut gpu_ref = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    let mut mgr_ref = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr_ref.set_scope(ScopeKey::new(1, "https://perf09a-handoff-ref.invalid", author.as_str(), device.as_str(), cid, None), Arc::clone(renderer.index()));
+    for _ in 0..80 {
+        gpu_ref.present_interactive(&mut mgr_ref, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+        if !gpu_ref.stats.is_refining {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let s1 = gpu_ref.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: tile_1, dynamic: false }).expect("ref slot1").0;
+    let s2 = gpu_ref.atlas.peek_slot(LayerTileSlotKey { layer_id: 0, tile: tile_2, dynamic: false }).expect("ref slot2").0;
+    gpu_ref
+        .upload_pending_tiles(&[
+            PendingUpload { slot: s1, rgba8: Arc::new(tile1_expected) },
+            PendingUpload { slot: s2, rgba8: Arc::new(tile2_expected.clone()) },
+        ])
+        .unwrap();
+    gpu_ref.last_rendered_clean_static = false;
+    gpu_ref.present_interactive(&mut mgr_ref, &view, 1.0, 0, &[], None, &mut resolve, false).unwrap();
+    let expected_img = readback(&gpu_ref);
+
+    assert_eq!(actual_img, expected_img, "PERF-09A: multi_tiles grouped by tile_sid must match single-composited oracle bit-for-bit");
+
+    // Sanity check that Tile 2 (-1, 0) at world (x=-24, y=128) (local x=232, where B covers without C)
+    // distinctly separates single-B from double-B.
+    let apron = photocraft_engine::scene::spatial::TILE_APRON as usize;
+    let phys_w = TILE_PHYSICAL as usize;
+    let off = ((apron + 128) * phys_w + (apron + 232)) * 4;
+    let expected_g = tile2_expected[off + 1];
+    let double_b_g = tile2_double_b[off + 1];
+    assert!(expected_g.abs_diff(double_b_g) >= 20, "test fixture must distinguish single-B (g={expected_g}) from double-B (g={double_b_g})");
+    let screen_px = actual_img[(256 + 128) * 512 + 232];
+    assert!(
+        screen_px[1].abs_diff(expected_g) <= 1 && screen_px[1].abs_diff(double_b_g) >= 18,
+        "PERF-09A: Tile 2 must NOT double-composite B (got {screen_px:?}, single-B g={expected_g}, double-B g={double_b_g})"
+    );
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }

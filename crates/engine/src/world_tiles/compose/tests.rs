@@ -1426,3 +1426,39 @@ fn rev01_incremental_review_monotonic_stepping_undo_and_backward_scrub() {
     let st_scrub = store.lock().unwrap().stats();
     assert!(st_scrub.milestone_hits > milestone_hits_before_scrub, "backward scrub must hit promoted historical milestone rung: {st_scrub:?}");
 }
+
+#[test]
+fn perf02_legacy_huge_capsule_respects_cooperative_cancel() {
+    use super::render::compute_legacy_stroke_coverage;
+    use photocraft_scene::{RegionKey, Srgba, Stroke, StrokeId};
+
+    let canvas = cid();
+    let auth = owner(0);
+    // Anchor at depth 0, width = 100.0; at tile LOD 78 (16 octaves deeper than depth 0 LOD 94),
+    // stroke width in tile pixels is 100 * 2^16 = 6.55e6 > 2048.0 -> hits `raster_huge_capsule`!
+    // Place stroke edge right across tile (78, 0, 0) so corner fast-paths do not short-circuit.
+    let stroke = Stroke {
+        id: StrokeId::new(&"a".repeat(32)).unwrap(),
+        canvas,
+        owner: auth,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: vec![[50.0, 0.0], [50.0, 200.0]],
+        width: 100.0,
+        color: Srgba { rgba: [0.9, 0.2, 0.1, 1.0] },
+        erase: false,
+        preserve_alpha: false,
+        brush: None,
+        samples: None,
+        layer: 0,
+    };
+    let deep_tile = TileKey::new(78, 0, 0).unwrap();
+
+    let uncancelled = AtomicBool::new(false);
+    let cov = compute_legacy_stroke_coverage(&stroke, deep_tile, Some(&uncancelled)).unwrap();
+    assert!(cov.is_some(), "uncancelled huge legacy capsule must produce coverage");
+
+    let cancelled = AtomicBool::new(true);
+    let aborted = compute_legacy_stroke_coverage(&stroke, deep_tile, Some(&cancelled)).unwrap();
+    assert!(aborted.is_none(), "cancelled huge legacy capsule must abort early returning None");
+}

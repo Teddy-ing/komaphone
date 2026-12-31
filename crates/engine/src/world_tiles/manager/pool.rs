@@ -12,6 +12,18 @@ const KIND_STATIC_LAYER: u8 = 0;
 const KIND_DYNAMIC_LAYER: u8 = 1;
 pub(super) const MAX_STATIC_COMPOSE_RETRIES: u8 = 2;
 const MAX_PERSISTENT_ERRORS: usize = 256;
+pub(super) const DISK_PRUNE_WRITE_CADENCE: u32 = 256;
+pub(super) const DISK_PRUNE_TIME_CADENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[inline]
+pub(super) fn is_background_priority(priority: JobPriority) -> bool {
+    matches!(priority, JobPriority::OverviewPin(_) | JobPriority::Prefetch(_))
+}
+
+#[inline]
+pub(super) fn max_background_workers_for_threads(threads: usize) -> usize {
+    if threads <= 2 { 1 } else { 2 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum JobPriority {
@@ -80,6 +92,13 @@ struct ComposeFailureEntry {
 
 type ActiveJobKey = (LayerTileKey, u64, u8, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Ignored,
+    Added,
+    PromotedToForeground,
+}
+
 struct SharedState {
     pending: Vec<TileJob>,
     /// O(log N) indices mapping each queued `LayerTileKey` to its exact slot in `pending` (`EW24-05`).
@@ -90,6 +109,11 @@ struct SharedState {
     active_dynamic_tiles: BTreeSet<LayerTileKey>,
     active_jobs: BTreeSet<ActiveJobKey>,
     inflight_cancels: BTreeMap<ActiveJobKey, Arc<AtomicBool>>,
+    inflight_background: usize,
+    #[cfg(test)]
+    max_observed_inflight_background: usize,
+    #[cfg(test)]
+    test_background_gate: Arc<(Mutex<bool>, Condvar)>,
     latest_dynamic_gen: BTreeMap<LayerTileKey, u64>,
     latest_static_seq: BTreeMap<LayerTileKey, u64>,
     cpu_validated_seqs: BTreeMap<LayerTileKey, u64>,
@@ -183,19 +207,29 @@ fn job_key(j: &TileJob) -> ActiveJobKey {
 struct ActiveJobGuard {
     state: Arc<(Mutex<SharedState>, Condvar)>,
     key: ActiveJobKey,
+    is_background: bool,
 }
 
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
-        let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.inflight_cancels.remove(&self.key);
-        let idx_opt = match self.key.2 {
-            KIND_STATIC_LAYER => guard.pending_static_idx.get(&self.key.0).copied(),
-            _ => guard.pending_dynamic_idx.get(&self.key.0).copied(),
+        let notify_bg = {
+            let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.inflight_cancels.remove(&self.key);
+            if self.is_background {
+                guard.inflight_background = guard.inflight_background.saturating_sub(1);
+            }
+            let idx_opt = match self.key.2 {
+                KIND_STATIC_LAYER => guard.pending_static_idx.get(&self.key.0).copied(),
+                _ => guard.pending_dynamic_idx.get(&self.key.0).copied(),
+            };
+            let still_pending = idx_opt.and_then(|i| guard.pending.get(i)).is_some_and(|j| job_key(j) == self.key);
+            if !still_pending {
+                guard.active_jobs.remove(&self.key);
+            }
+            self.is_background && !guard.pending.is_empty()
         };
-        let still_pending = idx_opt.and_then(|i| guard.pending.get(i)).is_some_and(|j| job_key(j) == self.key);
-        if !still_pending {
-            guard.active_jobs.remove(&self.key);
+        if notify_bg {
+            self.state.1.notify_one();
         }
     }
 }
@@ -209,6 +243,8 @@ struct WorkerCtx {
     checkpoints: Arc<Mutex<BakedCheckpointStore>>,
     disk_dir: Option<PathBuf>,
     disk_max_bytes: u64,
+    run_startup_prune: bool,
+    max_background_workers: usize,
     prune_state: Arc<Mutex<DiskPruneState>>,
     compose_errors: Arc<AtomicU64>,
     static_baked_by_layer: Arc<[AtomicU64; LAYER_COUNT]>,
@@ -248,20 +284,10 @@ impl WorkerPool {
     pub(super) fn start(cfg: WorkerPoolConfig) -> Self {
         let WorkerPoolConfig { threads, scope_gen, view_gen, media, patches, checkpoints, disk_dir, disk_max_bytes, compose_errors, static_baked_by_layer } =
             cfg;
-        let mut init_prune_runs = 0u64;
-        if let Some(dir) = disk_dir.as_deref()
-            && disk_max_bytes > 0
-            && dir.exists()
-        {
-            prune_disk_dir_if_needed(dir, disk_max_bytes);
-            init_prune_runs = 1;
-        }
-        let prune_state = Arc::new(Mutex::new(DiskPruneState {
-            writes_since_prune: 0,
-            last_prune: Some(std::time::Instant::now()),
-            dirty: false,
-            prune_runs: init_prune_runs,
-        }));
+        let worker_count = threads.max(1);
+        let max_background_workers = max_background_workers_for_threads(worker_count);
+        let prune_state =
+            Arc::new(Mutex::new(DiskPruneState { writes_since_prune: 0, last_prune: Some(std::time::Instant::now()), dirty: false, prune_runs: 0 }));
         let last_error_warn = Arc::new(Mutex::new(None));
         let has_exhausted_failures = Arc::new(AtomicBool::new(false));
         let has_retry_timers = Arc::new(AtomicBool::new(false));
@@ -275,6 +301,11 @@ impl WorkerPool {
                 active_dynamic_tiles: BTreeSet::new(),
                 active_jobs: BTreeSet::new(),
                 inflight_cancels: BTreeMap::new(),
+                inflight_background: 0,
+                #[cfg(test)]
+                max_observed_inflight_background: 0,
+                #[cfg(test)]
+                test_background_gate: Arc::new((Mutex::new(false), Condvar::new())),
                 latest_dynamic_gen: BTreeMap::new(),
                 latest_static_seq: BTreeMap::new(),
                 cpu_validated_seqs: BTreeMap::new(),
@@ -294,8 +325,8 @@ impl WorkerPool {
             Condvar::new(),
         ));
         let wakeup = photocraft_room_client::WakeupNotifier::default();
-        let mut handles = Vec::with_capacity(threads);
-        for i in 0..threads.max(1) {
+        let mut handles = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
             let ctx = WorkerCtx {
                 state: Arc::clone(&state),
                 scope_gen: Arc::clone(&scope_gen),
@@ -305,6 +336,8 @@ impl WorkerPool {
                 checkpoints: Arc::clone(&checkpoints),
                 disk_dir: disk_dir.clone(),
                 disk_max_bytes,
+                run_startup_prune: i == 0 && disk_dir.is_some() && disk_max_bytes > 0,
+                max_background_workers,
                 prune_state: Arc::clone(&prune_state),
                 compose_errors: Arc::clone(&compose_errors),
                 static_baked_by_layer: Arc::clone(&static_baked_by_layer),
@@ -395,20 +428,28 @@ impl WorkerPool {
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::set_active_tiles_locked(&mut guard, active, gpu_satisfied);
         let mut added = 0usize;
+        let mut wake_count = 0usize;
         if !jobs.is_empty() {
             let mut static_queued = guard.pending_static_idx.len();
             let mut dyn_queued = guard.pending_dynamic_idx.len();
             for job in jobs {
-                if Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
-                    added = added.saturating_add(1);
+                match Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
+                    EnqueueOutcome::Added => {
+                        added = added.saturating_add(1);
+                        wake_count = wake_count.saturating_add(1);
+                    }
+                    EnqueueOutcome::PromotedToForeground => {
+                        wake_count = wake_count.saturating_add(1);
+                    }
+                    EnqueueOutcome::Ignored => {}
                 }
             }
         }
         sync_retry_timers_flag(&guard, &self.has_retry_timers);
         drop(guard);
-        if added == 1 {
+        if wake_count == 1 {
             self.state.1.notify_one();
-        } else if added > 1 {
+        } else if wake_count > 1 {
             self.state.1.notify_all();
         }
         added
@@ -551,27 +592,27 @@ impl WorkerPool {
         guard.cpu_validated_seqs.remove(&key);
     }
 
-    fn enqueue_locked(guard: &mut SharedState, job: TileJob, static_queued: &mut usize, dyn_queued: &mut usize) -> bool {
+    fn enqueue_locked(guard: &mut SharedState, job: TileJob, static_queued: &mut usize, dyn_queued: &mut usize) -> EnqueueOutcome {
         let l = usize::from(job.key.layer);
         if l >= LAYER_COUNT {
-            return false;
+            return EnqueueOutcome::Ignored;
         }
         match &job.kind {
             JobKind::StaticLayer { .. } => {
                 if guard.cpu_validated_seqs.get(&job.key).is_some_and(|&s| s >= job.validated_seq) {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 if guard.layer_dirty_logs.get(l).is_none_or(|dl| !dl.is_tile_valid(job.key.tile, job.validated_seq)) {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 if guard.latest_static_seq.get(&job.key).is_some_and(|&s| s > job.validated_seq) {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 if let Some(failure) = guard.compose_failures.get(&job.key)
                     && failure.validated_seq >= job.validated_seq
                     && (failure.exhausted || guard.active_jobs.contains(&(job.key, failure.validated_seq, KIND_STATIC_LAYER, 0)))
                 {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 let key = (job.key, job.validated_seq, KIND_STATIC_LAYER, 0);
                 if guard.active_jobs.contains(&key) {
@@ -579,9 +620,13 @@ impl WorkerPool {
                         && let Some(existing) = guard.pending.get_mut(idx)
                         && existing.validated_seq == job.validated_seq
                     {
+                        let old_priority = existing.priority;
                         existing.priority = existing.priority.min(job.priority);
+                        if is_background_priority(old_priority) && !is_background_priority(existing.priority) {
+                            return EnqueueOutcome::PromotedToForeground;
+                        }
                     }
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 // Coalesce/replace any queued older `StaticLayer` for the exact same `(tile, layer)` in O(log N).
                 let lkey = job.key;
@@ -622,13 +667,13 @@ impl WorkerPool {
                     }
                 }
                 if *static_queued >= MAX_QUEUED_JOBS {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 guard.latest_static_seq.insert(lkey, new_seq);
                 guard.active_jobs.insert(key);
                 pending_push(guard, job);
                 *static_queued = static_queued.saturating_add(1);
-                true
+                EnqueueOutcome::Added
             }
             JobKind::DynamicLayer { dynamic_sig, request_gen, .. } => {
                 let sig = *dynamic_sig;
@@ -636,7 +681,7 @@ impl WorkerPool {
                 let lkey = job.key;
                 let key = (lkey, job.validated_seq, KIND_DYNAMIC_LAYER, sig);
                 if guard.active_jobs.contains(&key) {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 if let Some(&old_idx) = guard.pending_dynamic_idx.get(&lkey)
                     && let Some(old) = pending_swap_remove(guard, old_idx)
@@ -647,13 +692,13 @@ impl WorkerPool {
                     *dyn_queued = dyn_queued.saturating_sub(1);
                 }
                 if *dyn_queued >= MAX_QUEUED_DYNAMIC_JOBS {
-                    return false;
+                    return EnqueueOutcome::Ignored;
                 }
                 guard.latest_dynamic_gen.insert(lkey, rgen);
                 guard.active_jobs.insert(key);
                 pending_push(guard, job);
                 *dyn_queued = dyn_queued.saturating_add(1);
-                true
+                EnqueueOutcome::Added
             }
         }
     }
@@ -665,9 +710,10 @@ impl WorkerPool {
         let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut static_queued = guard.pending_static_idx.len();
         let mut dyn_queued = guard.pending_dynamic_idx.len();
-        let added = Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued);
+        let outcome = Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued);
         sync_retry_timers_flag(&guard, &self.has_retry_timers);
-        if added {
+        drop(guard);
+        if !matches!(outcome, EnqueueOutcome::Ignored) {
             self.state.1.notify_one();
         }
     }
@@ -680,15 +726,24 @@ impl WorkerPool {
         let mut static_queued = guard.pending_static_idx.len();
         let mut dyn_queued = guard.pending_dynamic_idx.len();
         let mut added = 0usize;
+        let mut wake_count = 0usize;
         for job in jobs {
-            if Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
-                added = added.saturating_add(1);
+            match Self::enqueue_locked(&mut guard, job, &mut static_queued, &mut dyn_queued) {
+                EnqueueOutcome::Added => {
+                    added = added.saturating_add(1);
+                    wake_count = wake_count.saturating_add(1);
+                }
+                EnqueueOutcome::PromotedToForeground => {
+                    wake_count = wake_count.saturating_add(1);
+                }
+                EnqueueOutcome::Ignored => {}
             }
         }
         sync_retry_timers_flag(&guard, &self.has_retry_timers);
-        if added == 1 {
+        drop(guard);
+        if wake_count == 1 {
             self.state.1.notify_one();
-        } else if added > 1 {
+        } else if wake_count > 1 {
             self.state.1.notify_all();
         }
         added
@@ -822,6 +877,9 @@ impl WorkerPool {
                 active_dynamic_tiles: BTreeSet::new(),
                 active_jobs: BTreeSet::new(),
                 inflight_cancels: BTreeMap::new(),
+                inflight_background: 0,
+                max_observed_inflight_background: 0,
+                test_background_gate: Arc::new((Mutex::new(false), Condvar::new())),
                 latest_dynamic_gen: BTreeMap::new(),
                 latest_static_seq: BTreeMap::new(),
                 cpu_validated_seqs: BTreeMap::new(),
@@ -857,6 +915,33 @@ impl WorkerPool {
     pub(super) fn pending_tiles_for_static(&self) -> Vec<(LayerTileKey, u64)> {
         let guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer { .. })).map(|j| (j.key, j.validated_seq)).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_static_pop_order(&self) -> Vec<(LayerTileKey, JobPriority)> {
+        let guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut jobs: Vec<&TileJob> = guard.pending.iter().filter(|j| matches!(j.kind, JobKind::StaticLayer { .. })).collect();
+        jobs.sort_by_key(|j| job_pop_key(j));
+        jobs.into_iter().map(|j| (j.key, j.priority)).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_background_gate(&self, hold: bool) {
+        let gate = Arc::clone(&self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test_background_gate);
+        let mut blocked = gate.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *blocked = hold;
+        drop(blocked);
+        gate.1.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(super) fn inflight_background_count(&self) -> usize {
+        self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).inflight_background
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_observed_inflight_background(&self) -> usize {
+        self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).max_observed_inflight_background
     }
 
     #[cfg(test)]
@@ -905,6 +990,29 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let bg_gate = {
+            let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            for job in guard.pending.drain(..) {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            guard.pending_static_idx.clear();
+            guard.pending_dynamic_idx.clear();
+            for cancel in guard.inflight_cancels.values() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.state.1.notify_all();
+            Arc::clone(&guard.test_background_gate)
+        };
+        #[cfg(test)]
+        {
+            let mut blocked = bg_gate.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *blocked = false;
+            drop(blocked);
+            bg_gate.1.notify_all();
+        }
+        #[cfg(not(test))]
         {
             let mut guard = self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.closed = true;
@@ -988,8 +1096,18 @@ fn record_compose_error(
 }
 
 fn worker_loop(ctx: WorkerCtx) {
+    if ctx.run_startup_prune
+        && let Some(dir) = ctx.disk_dir.as_deref()
+        && ctx.disk_max_bytes > 0
+        && dir.exists()
+    {
+        prune_disk_dir_if_needed(dir, ctx.disk_max_bytes);
+        let mut st = ctx.prune_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.last_prune = Some(std::time::Instant::now());
+        st.prune_runs = st.prune_runs.saturating_add(1);
+    }
     loop {
-        let (job, key) = {
+        let (job, key, is_background) = {
             let mut guard = ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let idx = loop {
                 if guard.closed {
@@ -1000,11 +1118,15 @@ fn worker_loop(ctx: WorkerCtx) {
                     continue;
                 }
                 let now = std::time::Instant::now();
+                let allow_background = guard.inflight_background < ctx.max_background_workers;
                 let best_idx = guard
                     .pending
                     .iter()
                     .enumerate()
                     .filter(|(_, j)| {
+                        if !allow_background && is_background_priority(j.priority) {
+                            return false;
+                        }
                         !matches!(j.kind, JobKind::StaticLayer { .. }) || guard.retry_ready_at.get(&(j.key, j.validated_seq)).is_none_or(|&t| t <= now)
                     })
                     .min_by_key(|(_, j)| job_pop_key(j))
@@ -1012,23 +1134,49 @@ fn worker_loop(ctx: WorkerCtx) {
                 if let Some(i) = best_idx {
                     break i;
                 }
-                let next_ready = guard.pending.iter().filter_map(|j| guard.retry_ready_at.get(&(j.key, j.validated_seq)).copied()).min().unwrap_or(now);
-                let wait_dur = next_ready.saturating_duration_since(now).max(std::time::Duration::from_millis(1));
-                let (g, _) = ctx.state.1.wait_timeout(guard, wait_dur).unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = g;
+                let next_ready = guard
+                    .pending
+                    .iter()
+                    .filter(|j| allow_background || !is_background_priority(j.priority))
+                    .filter_map(|j| guard.retry_ready_at.get(&(j.key, j.validated_seq)).copied())
+                    .min();
+                if let Some(next_ready) = next_ready {
+                    let wait_dur = next_ready.saturating_duration_since(now).max(std::time::Duration::from_millis(1));
+                    let (g, _) = ctx.state.1.wait_timeout(guard, wait_dur).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = g;
+                } else {
+                    guard = ctx.state.1.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
             };
             let Some(job) = pending_swap_remove(&mut guard, idx) else {
                 continue;
             };
             let key = job_key(&job);
+            let is_background = is_background_priority(job.priority);
+            if is_background {
+                guard.inflight_background = guard.inflight_background.saturating_add(1);
+                #[cfg(test)]
+                {
+                    guard.max_observed_inflight_background = guard.max_observed_inflight_background.max(guard.inflight_background);
+                }
+            }
             if matches!(job.kind, JobKind::StaticLayer { .. }) {
                 guard.retry_ready_at.remove(&(job.key, job.validated_seq));
                 sync_retry_timers_flag(&guard, &ctx.has_retry_timers);
             }
             guard.inflight_cancels.insert(key, Arc::clone(&job.cancel));
-            (job, key)
+            (job, key, is_background)
         };
-        let _active_guard = ActiveJobGuard { state: Arc::clone(&ctx.state), key };
+        let _active_guard = ActiveJobGuard { state: Arc::clone(&ctx.state), key, is_background };
+
+        #[cfg(test)]
+        if is_background {
+            let gate = Arc::clone(&ctx.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test_background_gate);
+            let mut blocked = gate.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while *blocked {
+                blocked = gate.1.wait(blocked).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
 
         if job.cancel.load(Ordering::Relaxed) || ctx.scope_gen.load(Ordering::Acquire) != job.scope_gen {
             continue;
@@ -1175,9 +1323,8 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob, is_review: bool) {
     if job.cancel.load(Ordering::Relaxed) {
         return;
     }
-    let content_hash = (!is_review && ctx.disk_dir.is_some()).then(|| job.scene.layer_tile_content_hash(job.key, &query));
+    let content_hash = ctx.disk_dir.is_some().then(|| job.scene.layer_tile_content_hash(job.key, &query));
     if !inject_fail
-        && !is_review
         && !job.cancel.load(Ordering::Relaxed)
         && let (Some(dir), Some(hash)) = (ctx.disk_dir.as_deref(), content_hash.as_ref())
         && let Some(rgba8) = read_disk_tile(dir, hash)
@@ -1229,10 +1376,13 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob, is_review: bool) {
         allow_parallel_brush: false,
         cancel: Some(&job.cancel),
     };
+    let use_checkpoints =
+        is_review || matches!(job.priority, JobPriority::AnimatedMedia(_) | JobPriority::VisibleActiveLayer(_) | JobPriority::VisibleOtherLayer(_));
+    let checkpoint_ctx = use_checkpoints.then_some(LayerTileCheckpointCtx { store: &ctx.checkpoints, is_review });
     let compose_res = if inject_fail {
         Err(super::err("synthetic static compose failure"))
     } else {
-        compose_world_layer_tile_with_checkpoints(&params, &query, Some(LayerTileCheckpointCtx { store: &ctx.checkpoints, is_review }), &mut |frame| {
+        compose_world_layer_tile_with_checkpoints(&params, &query, checkpoint_ctx, &mut |frame| {
             let store = ctx.media.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Ok(store.get(&frame.hash))
         })
@@ -1268,7 +1418,9 @@ fn run_static_layer_job(ctx: &WorkerCtx, job: &TileJob, is_review: bool) {
         }
         !is_static_job_near_current(&guard, job.key, job.validated_seq)
     };
+    let should_persist_disk = !matches!(job.priority, JobPriority::Prefetch(_) | JobPriority::ColdCoarse(_) | JobPriority::DeferredCoarse(_));
     if write_disk
+        && should_persist_disk
         && !job.cancel.load(Ordering::Relaxed)
         && composed.pending_assets.is_empty()
         && let Some(bytes) = composed.rgba8.as_deref()
@@ -1472,8 +1624,8 @@ pub(super) fn write_disk_tile(dir: &Path, hash: &[u8; 32], rgba8: &[u8], max_byt
             let mut st = ps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.writes_since_prune = st.writes_since_prune.saturating_add(1);
             st.dirty = true;
-            let elapsed = st.last_prune.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
-            if st.writes_since_prune >= 32 || elapsed {
+            let elapsed = st.last_prune.is_none_or(|t| t.elapsed() >= DISK_PRUNE_TIME_CADENCE);
+            if st.writes_since_prune >= DISK_PRUNE_WRITE_CADENCE || elapsed {
                 st.writes_since_prune = 0;
                 st.last_prune = Some(std::time::Instant::now());
                 st.dirty = false;

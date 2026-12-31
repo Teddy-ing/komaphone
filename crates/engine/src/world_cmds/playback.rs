@@ -149,6 +149,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             let value = review(s, |state, revision| state.begin(revision).map_err(error))?;
             if let Some(active) = s.worlds.active.as_ref()
                 && !active.canonical.has_full_history()
+                && active.viewer.review.as_ref().and_then(|r| r.interval.as_ref()).is_some_and(|iv| iv.total_revisions() > 0)
             {
                 let canvas = active.info.canvas;
                 let _ = s.world_ensure_full_history(canvas);

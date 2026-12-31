@@ -808,6 +808,13 @@ pub(super) fn run(app: &mut PhotocraftApp, id: &str, params: Value) -> bool {
     if matches!(id, "komaphone.world.open" | "komaphone.world.create") {
         layers_panel::flush_pending_layer_edits_now(app);
     }
+    if let Some(reason) = app.session.disabled_reason_with(id, &params) {
+        if id == "komaphone.world.delete" {
+            app.ui.world.last_deleted_name = None;
+        }
+        app.ui.world.message = Some(reason);
+        return false;
+    }
     match app.run(id, params) {
         Ok(_) => {
             app.ui.world.message = None;
@@ -820,7 +827,9 @@ pub(super) fn run(app: &mut PhotocraftApp, id: &str, params: Value) -> bool {
             if id == "komaphone.world.delete" {
                 app.ui.world.last_deleted_name = None;
             }
-            app.ui.world.message = Some(error);
+            let prefix = format!("command `{id}` is not available right now: ");
+            let clean = error.strip_prefix(&prefix).unwrap_or(&error).to_owned();
+            app.ui.world.message = Some(clean);
             false
         }
     }
@@ -1319,7 +1328,11 @@ fn sync_copy_to_local_state(app: &mut PhotocraftApp) {
 fn sync_review_history_backfill(app: &mut PhotocraftApp) {
     let review_history_needed = app.session.worlds.active.as_ref().and_then(|active| {
         let interval = active.viewer.review.as_ref()?.interval.as_ref()?;
-        (!active.canonical.has_full_history()).then_some((app.session.worlds.activation, active.info.canvas, interval.end_inclusive))
+        (interval.total_revisions() > 0 && !active.canonical.has_full_history()).then_some((
+            app.session.worlds.activation,
+            active.info.canvas,
+            interval.end_inclusive,
+        ))
     });
     if let Some(key @ (_, canvas, _)) = review_history_needed {
         if app.ui.world.history_backfill_key != Some(key) && !app.session.worlds.worker_stopped() {
@@ -1328,8 +1341,9 @@ fn sync_review_history_backfill(app: &mut PhotocraftApp) {
                 app.ui.world.message = Some(error.to_string());
             }
         }
-    } else if app.session.worlds.active.as_ref().is_none_or(|a| a.canonical.has_full_history() || a.viewer.review.as_ref().is_none_or(|r| r.interval.is_none()))
-    {
+    } else if app.session.worlds.active.as_ref().is_none_or(|a| {
+        a.canonical.has_full_history() || a.viewer.review.as_ref().is_none_or(|r| r.interval.as_ref().is_none_or(|iv| iv.total_revisions() == 0))
+    }) {
         app.ui.world.history_backfill_key = None;
     }
 }
@@ -2959,5 +2973,104 @@ mod tests {
             assert!(max_observed_jump <= max_expected_step_revs);
             assert!(prev_pos > 0);
         }
+    }
+
+    #[test]
+    fn rsup09_world_run_strips_machine_command_id_from_disabled_redo_toast() {
+        use photocraft_engine::worlds::{Account, Canvas, Viewer};
+        use scene::shared::DeviceId;
+
+        let root = tempfile::tempdir().unwrap();
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let dev = DeviceId::new(&"2".repeat(32)).unwrap();
+        let cid = CanvasId::new(&"3".repeat(32)).unwrap();
+        let world = std::sync::Arc::new(scene::shared::WorldState::new(cid, owner, "RSUP09".into()).unwrap());
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.enable_worlds(root.path().join("rsup09.db"), Default::default()).unwrap();
+        app.session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: owner, device: dev });
+        app.session.worlds.active = Some(Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas: cid,
+                owner,
+                name: world.name.clone(),
+                initial_name: world.name.clone(),
+                revision: 0,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: world.clone(),
+            display: world,
+            pending: 0,
+            viewer: Viewer { camera: scene::coordinates::home(cid), bookmarks: vec![], review: None, active_layer: 0, hidden_layers: 0 },
+            notice: None,
+        });
+
+        assert!(!run(&mut app, "komaphone.world.redo", json!({})));
+        let msg = app.ui.world.message.as_deref().expect("disabled redo must set toast message");
+        assert_eq!(msg, "Nothing on this device is ready to redo");
+        assert!(!msg.contains("komaphone.world.redo"), "toast must not leak machine command ID: {msg}");
+        assert!(!msg.contains('`'), "toast must not contain backticks: {msg}");
+
+        // Direct engine dispatch for CLI/MCP/automation keeps EngineError::Disabled intact.
+        let raw_err = app.session.execute("komaphone.world.redo", json!({})).unwrap_err().to_string();
+        assert!(raw_err.contains("komaphone.world.redo"), "EngineError::Disabled must remain unchanged for CLI/MCP: {raw_err}");
+    }
+
+    #[test]
+    fn rsup03_sync_review_history_backfill_skips_empty_zero_of_zero_interval() {
+        use photocraft_engine::worlds::{Account, Canvas, Viewer};
+        use scene::shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, review::ReviewState};
+
+        let root = tempfile::tempdir().unwrap();
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let dev = DeviceId::new(&"2".repeat(32)).unwrap();
+        let cid = CanvasId::new(&"3".repeat(32)).unwrap();
+        let mut full = scene::shared::WorldState::new(cid, owner, "RSUP03-UI".into()).unwrap();
+        full.apply(&AcceptedOp {
+            revision: 1,
+            op: WorldOp {
+                id: OpId::new(&"4".repeat(32)).unwrap(),
+                canvas: cid,
+                author: owner,
+                device: dev,
+                sequence: 1,
+                authority_epoch: 1,
+                action: Edit::Rename { expected_revision: 0, name: "Renamed".into() },
+            },
+        })
+        .unwrap();
+        let ckpt = std::sync::Arc::new(scene::shared::WorldState::from_checkpoint(full.to_checkpoint()).unwrap());
+        assert!(!ckpt.has_full_history());
+
+        let mut rev = ReviewState::first_visit(cid, owner, 1).unwrap();
+        rev.begin(1).unwrap();
+        assert_eq!(rev.interval.as_ref().unwrap().total_revisions(), 0);
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.enable_worlds(root.path().join("rsup03_ui.db"), Default::default()).unwrap();
+        app.session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: owner, device: dev });
+        app.session.worlds.active = Some(Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas: cid,
+                owner,
+                name: ckpt.name.clone(),
+                initial_name: ckpt.name.clone(),
+                revision: ckpt.revision,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: ckpt.clone(),
+            display: ckpt,
+            pending: 0,
+            viewer: Viewer { camera: scene::coordinates::home(cid), bookmarks: vec![], review: Some(rev), active_layer: 0, hidden_layers: 0 },
+            notice: None,
+        });
+
+        sync_review_history_backfill(&mut app);
+        assert!(app.ui.world.history_backfill_key.is_none(), "0/0 interval must not arm history backfill key");
+        assert!(!app.session.worlds.world_history_loading(cid), "0/0 interval must trigger 0 history backfill requests");
     }
 }

@@ -1,7 +1,7 @@
 //! Bounded per-layer CPU tile cache, scope-isolated per-layer lazy dirty-rect validation,
 //! optional non-authoritative `KLTIL01\0` per-layer disk cache, TRL-09-A GPU mip-aware
 //! scheduler, isolated live-layer overlay handoffs, and cooperative-cancel worker pool.
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
@@ -34,9 +34,10 @@ const MAX_QUEUED_DYNAMIC_JOBS: usize = 64;
 const MAX_COARSE_PREFETCH_TILES: usize = 16;
 const OVERVIEW_TILE_CAP_DESKTOP: usize = 16;
 const OVERVIEW_TILE_CAP_CONSERVATIVE: usize = 6;
-const OVERVIEW_PIN_CAP_DESKTOP: usize = 96;
+const OVERVIEW_PIN_CAP_DESKTOP: usize = 128;
 const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 12;
 const MAX_EMPTY_META_ENTRIES: usize = 4096;
+const MAX_TILE_CONTENT_MEMO_ENTRIES: usize = 8192;
 const MAX_LIVE_BLEND_HANDOFF_TILES: usize = 64;
 const MAX_FAILED_DECODE_HASHES: usize = 512;
 const MAX_CHAINED_HANDOFF_STROKES: usize = 64;
@@ -87,7 +88,7 @@ impl TileBudget {
         Self {
             gpu_layers: 1024,
             max_visible_tiles: MAX_VISIBLE_TILES_DESKTOP,
-            reserved_fallback_slots: 96,
+            reserved_fallback_slots: 128,
             reserved_dynamic_slots: 48,
             max_uploads_per_frame: 32,
             staging_ring_bytes: 12 * 1024 * 1024,
@@ -489,6 +490,13 @@ fn tile_radial_dist2(tile: TileKey, center: (i128, i128)) -> u128 {
     dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
 }
 
+#[derive(Default)]
+struct TileContentMemo {
+    scope_gen: u64,
+    entries: HashMap<LayerTileKey, (u64, bool)>,
+    spatial_queries: u64,
+}
+
 /// Manages per-layer world-space LOD tiles across scope boundaries, per-layer dirty-rect edits,
 /// background workers, hidden-first CPU LRU cache, async dynamic layer cache, isolated live
 /// brush/blend/fill handoffs, and optional `KLTIL01\0` per-layer disk cache.
@@ -504,11 +512,14 @@ pub struct WorldTileManager {
     active_layer: u8,
     layer_dirty_logs: [DirtyLog; LAYER_COUNT],
     cpu_cache: BTreeMap<LayerTileKey, CachedLayerTile>,
+    cpu_pixel_keys: BTreeSet<LayerTileKey>,
+    cpu_empty_lru: BTreeMap<(u64, LayerTileKey), ()>,
     cpu_layer_lod_counts: BTreeMap<(u8, u8), usize>,
     cpu_lru_clock: u64,
     cpu_pixel_tiles: usize,
     cpu_empty_tiles: usize,
     cpu_bytes: usize,
+    tile_content_memo: std::sync::Mutex<TileContentMemo>,
     current_target_lod: Option<u8>,
     current_visible_tiles: BTreeSet<TileKey>,
     current_prefetch_tiles: BTreeSet<TileKey>,
@@ -587,11 +598,14 @@ impl WorldTileManager {
             active_layer: 0,
             layer_dirty_logs: std::array::from_fn(|_| DirtyLog::default()),
             cpu_cache: BTreeMap::new(),
+            cpu_pixel_keys: BTreeSet::new(),
+            cpu_empty_lru: BTreeMap::new(),
             cpu_layer_lod_counts: BTreeMap::new(),
             cpu_lru_clock: 0,
             cpu_pixel_tiles: 0,
             cpu_empty_tiles: 0,
             cpu_bytes: 0,
+            tile_content_memo: std::sync::Mutex::new(TileContentMemo { scope_gen: initial_sg, ..Default::default() }),
             current_target_lod: None,
             current_visible_tiles: BTreeSet::new(),
             current_prefetch_tiles: BTreeSet::new(),
@@ -1126,11 +1140,18 @@ impl WorldTileManager {
         self.scope = None;
         self.scene = None;
         self.cpu_cache.clear();
+        self.cpu_pixel_keys.clear();
+        self.cpu_empty_lru.clear();
         self.cpu_layer_lod_counts.clear();
         self.cpu_lru_clock = 0;
         self.cpu_pixel_tiles = 0;
         self.cpu_empty_tiles = 0;
         self.cpu_bytes = 0;
+        {
+            let mut memo = self.tile_content_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            memo.entries.clear();
+            memo.scope_gen = new_sg;
+        }
         self.current_target_lod = None;
         self.current_visible_tiles.clear();
         self.current_prefetch_tiles.clear();
@@ -1481,9 +1502,11 @@ impl WorldTileManager {
             if let Some(old) = self.cpu_cache.remove(&key) {
                 self.dec_cpu_lod_count(key);
                 if old.rgba8.is_some() {
+                    self.cpu_pixel_keys.remove(&key);
                     self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
                     self.cpu_pixel_tiles = self.cpu_pixel_tiles.saturating_sub(1);
                 } else {
+                    self.cpu_empty_lru.remove(&(old.lru_tick, key));
                     self.cpu_empty_tiles = self.cpu_empty_tiles.saturating_sub(1);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1504,6 +1527,41 @@ impl WorldTileManager {
     /// Return bitmask of layers with indexed content intersecting `tile.physical_rect()`.
     pub fn tile_populated_layer_mask(&self, tile: TileKey) -> u8 {
         self.scene.as_ref().map_or(0, |s| s.tile_populated_layer_mask(tile))
+    }
+
+    fn memoized_layer_tile_has_content(&self, scene: &WorldSceneIndex, key: LayerTileKey) -> bool {
+        let sg = self.scope_gen.load(Ordering::Acquire);
+        let lseq = self.layer_edit_seq(key.layer);
+        {
+            let mut memo = self.tile_content_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if memo.scope_gen != sg {
+                memo.entries.clear();
+                memo.scope_gen = sg;
+            }
+            if let Some(&(cached_seq, has_content)) = memo.entries.get(&key)
+                && cached_seq == lseq
+            {
+                return has_content;
+            }
+        }
+        let has_content = scene.layer_tile_has_content(key);
+        let mut memo = self.tile_content_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.spatial_queries = memo.spatial_queries.saturating_add(1);
+        if memo.scope_gen == sg {
+            if memo.entries.len() >= MAX_TILE_CONTENT_MEMO_ENTRIES && !memo.entries.contains_key(&key) {
+                memo.entries.retain(|k, (seq, _)| *seq == self.layer_edit_seq(k.layer));
+                if memo.entries.len() >= MAX_TILE_CONTENT_MEMO_ENTRIES {
+                    memo.entries.clear();
+                }
+            }
+            memo.entries.insert(key, (lseq, has_content));
+        }
+        has_content
+    }
+
+    /// Diagnostic counter of spatial index queries executed on tile-content memo misses.
+    pub fn tile_content_memo_spatial_queries(&self) -> u64 {
+        self.tile_content_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spatial_queries
     }
 
     /// Return `true` iff `key` is guaranteed transparent empty at the current scene state
@@ -1530,7 +1588,7 @@ impl WorldTileManager {
                 return false;
             }
         }
-        !scene.layer_tile_has_content(key)
+        !self.memoized_layer_tile_has_content(scene, key)
     }
 
     /// Return `true` iff `key` is ready on CPU (either verified empty or valid cached tile).
@@ -1559,6 +1617,8 @@ impl WorldTileManager {
         self.cpu_lru_clock = self.cpu_lru_clock.saturating_add(1);
         let tick = self.cpu_lru_clock;
         let entry = self.cpu_cache.get_mut(&key)?;
+        let old_tick = entry.lru_tick;
+        let is_empty = entry.rgba8.is_none();
         if entry.validated_seq < cur_seq {
             entry.validated_seq = cur_seq;
             self.stats.preserved_tiles_validated = self.stats.preserved_tiles_validated.saturating_add(1);
@@ -1566,7 +1626,12 @@ impl WorldTileManager {
             self.pool.set_cpu_validated_seq(key, cur_seq);
         }
         entry.lru_tick = tick;
-        Some(entry.clone())
+        let cloned = entry.clone();
+        if is_empty {
+            self.cpu_empty_lru.remove(&(old_tick, key));
+            self.cpu_empty_lru.insert((tick, key), ());
+        }
+        Some(cloned)
     }
 
     /// Return any cached tile for `key` regardless of `validated_seq` (used strictly for
@@ -1585,13 +1650,16 @@ impl WorldTileManager {
     /// 6. Current-view visible non-overview tiles on active layer
     /// 7. Pinned overview tiles (last resort)
     fn pick_cpu_eviction_key(&self) -> Option<LayerTileKey> {
-        if self.cpu_pixel_tiles == 0 {
+        if self.cpu_pixel_keys.is_empty() {
             return None;
         }
         let hidden = self.hidden_layers;
         let active = self.active_layer;
         let mut best: Option<(u8, u64, LayerTileKey)> = None;
-        for (&k, entry) in &self.cpu_cache {
+        for &k in &self.cpu_pixel_keys {
+            let Some(entry) = self.cpu_cache.get(&k) else {
+                continue;
+            };
             if entry.rgba8.is_none() {
                 continue;
             }
@@ -1648,26 +1716,32 @@ impl WorldTileManager {
             self.live_blend_handoff.remove(&key);
         }
 
-        let prev_has_pixels = self.cpu_cache.get(&key).map(|e| e.rgba8.is_some());
-        match (prev_has_pixels, has_pixels) {
-            (Some(true), true) => {}
-            (Some(true), false) => {
+        let prev_info = self.cpu_cache.get(&key).map(|e| (e.rgba8.is_some(), e.lru_tick));
+        match (prev_info, has_pixels) {
+            (Some((true, _)), true) => {}
+            (Some((true, _)), false) => {
+                self.cpu_pixel_keys.remove(&key);
                 self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
                 self.cpu_pixel_tiles = self.cpu_pixel_tiles.saturating_sub(1);
                 self.evict_empty_meta_if_full();
                 self.cpu_empty_tiles = self.cpu_empty_tiles.saturating_add(1);
             }
-            (Some(false), true) => {
+            (Some((false, old_tick)), true) => {
+                self.cpu_empty_lru.remove(&(old_tick, key));
                 self.cpu_empty_tiles = self.cpu_empty_tiles.saturating_sub(1);
                 self.evict_cpu_bytes_for_one();
                 self.cpu_bytes = self.cpu_bytes.saturating_add(TILE_RGBA_BYTES);
                 self.cpu_pixel_tiles = self.cpu_pixel_tiles.saturating_add(1);
+                self.cpu_pixel_keys.insert(key);
             }
-            (Some(false), false) => {}
+            (Some((false, old_tick)), false) => {
+                self.cpu_empty_lru.remove(&(old_tick, key));
+            }
             (None, true) => {
                 self.evict_cpu_bytes_for_one();
                 self.cpu_bytes = self.cpu_bytes.saturating_add(TILE_RGBA_BYTES);
                 self.cpu_pixel_tiles = self.cpu_pixel_tiles.saturating_add(1);
+                self.cpu_pixel_keys.insert(key);
             }
             (None, false) => {
                 self.evict_empty_meta_if_full();
@@ -1677,7 +1751,11 @@ impl WorldTileManager {
 
         let seq = entry.validated_seq;
         self.cpu_lru_clock = self.cpu_lru_clock.saturating_add(1);
-        entry.lru_tick = self.cpu_lru_clock;
+        let new_tick = self.cpu_lru_clock;
+        entry.lru_tick = new_tick;
+        if !has_pixels {
+            self.cpu_empty_lru.insert((new_tick, key), ());
+        }
         if self.cpu_cache.insert(key, entry).is_none() {
             self.inc_cpu_lod_count(key);
         }
@@ -1698,9 +1776,11 @@ impl WorldTileManager {
             if let Some(removed) = self.cpu_cache.remove(&oldest) {
                 self.dec_cpu_lod_count(oldest);
                 if removed.rgba8.is_some() {
+                    self.cpu_pixel_keys.remove(&oldest);
                     self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
                     self.cpu_pixel_tiles = self.cpu_pixel_tiles.saturating_sub(1);
                 } else {
+                    self.cpu_empty_lru.remove(&(removed.lru_tick, oldest));
                     self.cpu_empty_tiles = self.cpu_empty_tiles.saturating_sub(1);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1711,12 +1791,18 @@ impl WorldTileManager {
 
     fn evict_empty_meta_if_full(&mut self) {
         while self.cpu_empty_tiles >= MAX_EMPTY_META_ENTRIES {
-            let Some(oldest) = self.cpu_cache.iter().filter(|(_, e)| e.rgba8.is_none()).min_by_key(|(_, e)| e.lru_tick).map(|(&k, _)| k) else {
+            let Some(((_, oldest), _)) = self.cpu_empty_lru.pop_first() else {
                 break;
             };
-            if self.cpu_cache.remove(&oldest).is_some() {
+            if let Some(removed) = self.cpu_cache.remove(&oldest) {
                 self.dec_cpu_lod_count(oldest);
-                self.cpu_empty_tiles = self.cpu_empty_tiles.saturating_sub(1);
+                if removed.rgba8.is_some() {
+                    self.cpu_pixel_keys.remove(&oldest);
+                    self.cpu_bytes = self.cpu_bytes.saturating_sub(TILE_RGBA_BYTES);
+                    self.cpu_pixel_tiles = self.cpu_pixel_tiles.saturating_sub(1);
+                } else {
+                    self.cpu_empty_tiles = self.cpu_empty_tiles.saturating_sub(1);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 self.pool.remove_cpu_validated_seq(oldest);
             }
@@ -2425,14 +2511,14 @@ impl WorldTileManager {
                 {
                     *query_count = query_count.saturating_add(1);
                 }
-                scene.layer_tile_has_content(key)
+                self.memoized_layer_tile_has_content(scene, key)
             }
         } else {
             #[cfg(test)]
             {
                 *query_count = query_count.saturating_add(1);
             }
-            scene.layer_tile_has_content(key)
+            self.memoized_layer_tile_has_content(scene, key)
         };
         content_cache.insert(key, has);
         has
@@ -2703,6 +2789,12 @@ impl WorldTileManager {
 
         // Tile-major ordering across visible tiles ensures all layers for center tiles complete
         // together before outer edge tiles and prevents `MAX_QUEUED_JOBS` from starving upper layers.
+        // Only elevate `active_layer` across ALL visible tiles when an active live edit is in
+        // progress; while idle/browsing/panning, keep unified tile-major priority across layers
+        // (active layer first within each tile via `plan.ordered_layers`) so lower layers never
+        // starve behind off-center active-layer ink tiles (`GPU-AUD-03A`).
+        let prioritize_active_across_tiles = !self.active_stroke_tiles.is_empty()
+            || self.active_local_stroke.is_some_and(|(layer, sid)| layer == self.active_layer && !scene.world().strokes.contains_key(&sid));
         let mut missing_visible_count = 0usize;
         let mut active_rank = 0u128;
         let mut other_rank = 0u128;
@@ -2724,7 +2816,11 @@ impl WorldTileManager {
                     continue;
                 }
                 missing_visible_count += 1;
-                let priority = if layer == self.active_layer {
+                let priority = if !prioritize_active_across_tiles {
+                    let r = other_rank;
+                    other_rank += 1;
+                    pool::JobPriority::VisibleOtherLayer(r)
+                } else if layer == self.active_layer {
                     let r = active_rank;
                     active_rank += 1;
                     pool::JobPriority::VisibleActiveLayer(r)
@@ -2993,7 +3089,7 @@ impl WorldTileManager {
         let is_review = self.is_review_scope();
         let query = scene.query_tile_layer(key.tile, key.layer);
         #[cfg(not(target_arch = "wasm32"))]
-        let disk_content_hash = if elapsed_ms == 0 && !is_review && self.pool.disk_dir().is_some() {
+        let disk_content_hash = if elapsed_ms == 0 && self.pool.disk_dir().is_some() {
             let h = scene.layer_tile_content_hash(key, &query);
             if let Some(dir) = self.pool.disk_dir()
                 && let Some(rgba8) = pool::read_disk_tile(dir, &h)

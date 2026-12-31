@@ -284,6 +284,27 @@ fn prepare_incremental(request: &Request, cached: &mut Option<(Key, WorldRendere
                     return (Ok(prev_renderer.clone()), dirty);
                 }
             }
+            // RSUP-07: Exiting Review at identical head revision reuses the cached WorldRenderer
+            // without a full WorldRenderer::new rebuild (ScopeKey review_end isolation remains intact
+            // because install_with_dirty still triggers set_scope when review_end changes).
+            (Revision::Review { position, .. }, Revision::Live { display, pending, .. })
+                if request.source.revision == *display
+                    && *position == *display
+                    && same_history_prefix(prev_renderer.world(), &request.source, *display, *pending) =>
+            {
+                *prev_key = request.key.clone();
+                return (Ok(prev_renderer.clone()), SceneDirtyDelta::full_all_layers());
+            }
+            // RSUP-07: Entering Review at identical head revision likewise reuses the cached Live WorldRenderer.
+            (Revision::Live { display, pending, .. }, Revision::Review { end, position })
+                if *position <= *end
+                    && *end <= request.source.revision
+                    && *position == *display
+                    && same_history_prefix(prev_renderer.world(), &request.source, *position, *pending) =>
+            {
+                *prev_key = request.key.clone();
+                return (Ok(prev_renderer.clone()), SceneDirtyDelta::full_all_layers());
+            }
             _ => {}
         }
     }
@@ -483,6 +504,9 @@ fn prepare(request: &Request) -> Result<WorldRenderer, String> {
         Revision::Review { end, position } => {
             if position > end || end > request.source.revision {
                 return Err("Invalid fixed review projection".into());
+            }
+            if position == request.source.revision {
+                return WorldRenderer::new(&request.source).map_err(|e| e.to_string());
             }
             let scene = request.source.replay_to(position).map_err(|e| e.to_string())?;
             WorldRenderer::new(&scene).map_err(|e| e.to_string())

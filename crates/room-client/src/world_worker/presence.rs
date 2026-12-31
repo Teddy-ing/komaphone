@@ -113,15 +113,22 @@ impl Coordinator {
                 peer.preview.clear();
             }
         }
+        let prev_empty_same_scope = self.presence.ws_cached_peers.as_ref().is_some_and(|(cc, ce, cached)| *cc == canvas && *ce == epoch && cached.is_empty());
         self.presence.ws_cached_peers = Some((canvas, epoch, peers.clone()));
         self.presence.retry_after = None;
         self.presence.failures = 0;
-        if let Some(seq) = self.presence.ws_peers_seq.take() {
+        let pending_seq = self.presence.ws_peers_seq.take();
+        if let Some(seq) = pending_seq {
             self.outbound.push_back(Event::Response { sequence: seq, response: Response::Peers { peers: peers.clone() } });
         }
         // Server-pushed WS CanvasPresence broadcasts always emit sequence 0 so they cannot be
         // dropped by Session's bounded evicted_presence_seq watermark.
-        self.outbound.push_back(Event::Response { sequence: 0, response: Response::Peers { peers } });
+        // Suppress redundant empty -> empty broadcasts on the same (canvas, epoch) when no
+        // explicit Action::Peers request is waiting so idle solo canvases avoid 750 ms UI wakeups;
+        // non-empty peer lists still emit every frame so remote peer TTL refreshes stay intact.
+        if pending_seq.is_some() || !prev_empty_same_scope || !peers.is_empty() {
+            self.outbound.push_back(Event::Response { sequence: 0, response: Response::Peers { peers } });
+        }
     }
     pub(super) fn presence_enqueue(&mut self, sequence: u64, action: Action) {
         let canvas = match &action {

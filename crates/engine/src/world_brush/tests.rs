@@ -1547,3 +1547,129 @@ fn skip24_01_rects_intersect_handles_empty_sentinel_and_non_finite_safely() {
     }
     assert_eq!(cache.stats().hits, 2);
 }
+
+#[test]
+fn perf01_small_stroke_fast_bypass_and_concurrent_inflight_dedup() {
+    use super::dab_cache::{ResolvedStrokeDabs, guaranteed_small_stroke, resolve_stroke_dabs_with_hook};
+    use photocraft_scene::spatial::TileKey;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let (canvas, owner, _) = test_ids();
+    let tile_a = TileKey::new(94, 0, 0).unwrap();
+    let tile_b = TileKey::new(94, 1, 0).unwrap();
+
+    // 1. Short small-arc stroke bypasses hashing & cache mutex completely (0 misses, 0 inserts, 0-LSB identical).
+    let mut small_b = BrushSettings { size: 20.0, hardness: 0.7, spacing: 0.25, opacity: 0.9, flow: 0.8, seed: 11, ..Default::default() };
+    small_b.pressure_size = true;
+    small_b.smoothing.enabled = false;
+    let small_sb = to_stroke_brush(&small_b, 1.0, false).unwrap();
+    let small_stroke = Stroke {
+        id: make_stroke_id_u64(0x901),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: (0..12).map(|i| [10.0 + i as f64 * 8.0, 20.0 + (i as f64 * 0.4).sin() * 4.0]).collect(),
+        width: 20.0,
+        color: Srgba { rgba: [0.3, 0.5, 0.7, 1.0] },
+        erase: false,
+        brush: Some(Box::new(small_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    assert!(guaranteed_small_stroke(&small_stroke, &small_sb));
+    let small_cache = StrokeDabCache::new();
+    let mut w_cached = 0u64;
+    let mut w_uncached = 0u64;
+    let r_cached =
+        rasterize_world_stroke_in_tile_with_dab_cache(&small_stroke, tile_a, &mut w_cached, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&small_cache)).unwrap();
+    let r_uncached = rasterize_world_stroke_in_tile_with_dab_cache(&small_stroke, tile_a, &mut w_uncached, MAX_BRUSH_WORK_SAMPLES, false, None, None).unwrap();
+    assert_bit_exact_rasters("perf01_small_bypass", &r_cached, &r_uncached);
+    assert_eq!(w_cached, w_uncached);
+    let sst = small_cache.stats();
+    assert_eq!((sst.bypassed_small, sst.misses, sst.hits, sst.inserts, sst.entries), (1, 0, 0, 0, 0));
+
+    // 2. 2-point long straight line generating >= 128 dabs is NOT bypassed and still caches + hits.
+    let mut dense_b = BrushSettings { size: 20.0, hardness: 0.8, spacing: 0.05, opacity: 0.9, flow: 0.8, seed: 12, ..Default::default() };
+    dense_b.smoothing.enabled = false;
+    let dense_sb = to_stroke_brush(&dense_b, 1.0, false).unwrap();
+    let two_pt_long = Stroke {
+        id: make_stroke_id_u64(0x902),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: vec![[0.0, 20.0], [400.0, 20.0]],
+        width: 20.0,
+        color: Srgba { rgba: [0.8, 0.2, 0.1, 1.0] },
+        erase: false,
+        brush: Some(Box::new(dense_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    };
+    assert!(!guaranteed_small_stroke(&two_pt_long, &dense_sb));
+    let long_cache = StrokeDabCache::new();
+    let mut w1 = 0u64;
+    let mut w2 = 0u64;
+    let _ = rasterize_world_stroke_in_tile_with_dab_cache(&two_pt_long, tile_a, &mut w1, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&long_cache)).unwrap();
+    let _ = rasterize_world_stroke_in_tile_with_dab_cache(&two_pt_long, tile_b, &mut w2, MAX_BRUSH_WORK_SAMPLES, false, None, Some(&long_cache)).unwrap();
+    let lst = long_cache.stats();
+    assert_eq!((lst.entries, lst.misses, lst.hits, lst.inserts, lst.bypassed_small), (1, 1, 1, 1, 0));
+
+    // 3. 6 concurrent threads resolving the same heavy stroke run DabGenerator exactly ONCE (no thundering herd).
+    let heavy_stroke = Arc::new(Stroke {
+        id: make_stroke_id_u64(0x903),
+        canvas,
+        owner,
+        revision: 1,
+        anchor: RegionKey::default(),
+        points: (0..260).map(|i| [10.0 + i as f64 * 2.0, 30.0 + (i as f64 * 0.2).cos() * 15.0]).collect(),
+        width: 20.0,
+        color: Srgba { rgba: [0.2, 0.6, 0.3, 1.0] },
+        erase: false,
+        brush: Some(Box::new(dense_sb.clone())),
+        samples: None,
+        layer: 0,
+        preserve_alpha: false,
+    });
+    let shared_cache = Arc::new(StrokeDabCache::new());
+    let start_barrier = Arc::new(Barrier::new(6));
+    let generator_runs = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let stroke = Arc::clone(&heavy_stroke);
+        let brush = dense_sb.clone();
+        let cache = Arc::clone(&shared_cache);
+        let barrier = Arc::clone(&start_barrier);
+        let runs = Arc::clone(&generator_runs);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut counted = false;
+            let resolved = resolve_stroke_dabs_with_hook(&stroke, &brush, Some(&cache), None, |_| {
+                if !counted {
+                    counted = true;
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    // Hold leader briefly so all 5 sibling threads collide on `in_flight`.
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+            match resolved {
+                Some(ResolvedStrokeDabs::Cached(arc)) => arc,
+                _ => panic!("expected Cached result from concurrent dedup"),
+            }
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(generator_runs.load(Ordering::SeqCst), 1, "6 concurrent threads must invoke DabGenerator only once");
+    for res in &results[1..] {
+        assert!(Arc::ptr_eq(&results[0], res), "all 6 threads must share the exact same Arc<CachedStrokeDabs>");
+    }
+    let cst = shared_cache.stats();
+    assert_eq!((cst.entries, cst.misses, cst.hits, cst.inserts), (1, 1, 5, 1));
+}

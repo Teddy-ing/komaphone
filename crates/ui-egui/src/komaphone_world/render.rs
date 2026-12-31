@@ -251,6 +251,7 @@ pub struct Presentation {
     pub preparing: bool,
     preparing_since: Option<web_time::Instant>,
     cpu_initial_hold_active: bool,
+    initial_hold_since: Option<web_time::Instant>,
     pub(crate) can_render_current: bool,
     pub rendered_revision: Option<u64>,
     pub stats: crate::komaphone_world_gpu::Stats,
@@ -459,9 +460,17 @@ impl Presentation {
         }
     }
 
+    fn has_retained_same_scope_texture(&self) -> bool {
+        self.texture.is_some() && self.texture_scope.as_ref().is_some_and(|ts| self.key.as_ref().is_some_and(|k| k.scope == *ts))
+    }
+
     pub(crate) fn shows_preparing_overlay(&self) -> bool {
+        let has_retained = self.has_retained_same_scope_texture();
         if self.cpu_initial_hold_active {
-            return true;
+            if !has_retained {
+                return true;
+            }
+            return self.initial_hold_since.is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(300));
         }
         if !self.preparing {
             return false;
@@ -470,7 +479,18 @@ impl Presentation {
         if self.can_render_current && self.key.as_ref().is_some_and(|k| matches!(k.revision, Revision::Live { .. })) {
             return false;
         }
-        !self.can_render_current || self.preparing_since.is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(300))
+        // RSUP-07: apply the 300 ms grace delay whenever a valid same-scope retained texture is
+        // already onscreen (matching S-02a) so fast Review <-> Live transitions never flash a pill.
+        let has_visual = self.can_render_current || has_retained;
+        !has_visual || self.preparing_since.is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(300))
+    }
+
+    pub(crate) fn preparing_overlay_message(&self) -> &'static str {
+        if self.has_retained_same_scope_texture() && self.key.as_ref().is_some_and(|k| matches!(k.revision, Revision::Live { .. })) {
+            "Returning to current canvas…"
+        } else {
+            "Preparing the selected canvas revision…"
+        }
     }
 
     #[cfg(test)]
@@ -592,8 +612,9 @@ impl Presentation {
                     && !effective_dirty.is_empty()
                     && let Some(gpu) = self.gpu.as_mut()
                 {
-                    gpu.clear_live_blend_handoff();
-                    gpu.clear_all_dynamic_slots();
+                    let dirty_mask = effective_dirty.rects.iter().fold(effective_dirty.full_layers, |m, r| m | r.layer_mask);
+                    gpu.clear_live_blend_handoff_for_layers(dirty_mask);
+                    gpu.clear_dynamic_slots_for_layers(dirty_mask);
                 }
             } else {
                 self.pending_dirty = None;
@@ -793,7 +814,7 @@ fn paint_overlays(app: &mut PhotocraftApp, ui: &egui::Ui, painter: &egui::Painte
     }
     let show_preparing = presentation.shows_preparing_overlay();
     if show_preparing || presentation.stats.pending_assets > 0 {
-        let message = if show_preparing { "Preparing the selected canvas revision…" } else { "Loading shared media…" };
+        let message = if show_preparing { presentation.preparing_overlay_message() } else { "Loading shared media…" };
         let backing = paint_status_overlay_pill(painter, rect, &tokens, message);
         app.world_probe.obscured(backing);
     }
@@ -860,6 +881,7 @@ fn reset_scope_presentation(blender_active: &mut bool, p: &mut Presentation) {
     p.rendered_revision = None;
     p.preparing_since = None;
     p.cpu_initial_hold_active = false;
+    p.initial_hold_since = None;
     p.can_render_current = false;
     p.pending_dirty = None;
     p.stats = Default::default();
@@ -914,9 +936,9 @@ fn ensure_worker_wakeup(p: &mut Presentation, ctx: &egui::Context) -> Result<(),
 }
 
 fn schedule_review_preparing_deadline(p: &Presentation, ctx: &egui::Context, key: &Key) {
-    if p.preparing
-        && p.can_render_current
-        && matches!(key.revision, Revision::Review { .. })
+    let needs_grace_timer = p.preparing
+        && ((p.can_render_current && matches!(key.revision, Revision::Review { .. })) || (!p.can_render_current && p.has_retained_same_scope_texture()));
+    if needs_grace_timer
         && let Some(since) = p.preparing_since
         && let Some(remaining) = std::time::Duration::from_millis(300).checked_sub(since.elapsed())
         && !remaining.is_zero()
@@ -998,7 +1020,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         reset_scope_presentation(&mut app.ui.world.blender_active, p);
     }
     ensure_worker_wakeup(p, ui.ctx())?;
-    if cursor.is_some() && !active.canonical.has_full_history() {
+    if cursor.is_some() && !active.canonical.has_full_history() && interval.is_some_and(|iv| iv.total_revisions() > 0) {
         // Wait for `world_ensure_full_history` to load/backfill events `1..=base_revision` instead
         // of queuing a `replay_to` job that would fail with a checkpoint error.
         // Completion wakes the UI through `WorldWorker`'s wakeup callback.
@@ -1158,6 +1180,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
                 p.stats = gpu.stats.clone();
                 if gpu.is_holding_cold_open() {
                     p.cpu_initial_hold_active = true;
+                    p.initial_hold_since.get_or_insert_with(web_time::Instant::now);
                     let gpu_budget_throttled = gpu.has_throttled_gpu_work();
                     let hold_or_retry_deadline = min_opt_duration(gpu.initial_hold_remaining(), mgr.next_retry_backoff_remaining());
                     drain_and_surface_failed_tiles(app, mgr);
@@ -1184,6 +1207,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
     };
     let texture = if let Some(tex) = gpu_texture {
         p.cpu_initial_hold_active = false;
+        p.initial_hold_since = None;
         tex
     } else {
         if let Some(fault) = mid_frame_fault {
@@ -1222,10 +1246,12 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         )? {
             Some(tex) => {
                 p.cpu_initial_hold_active = false;
+                p.initial_hold_since = None;
                 tex
             }
             None => {
                 p.cpu_initial_hold_active = true;
+                p.initial_hold_since.get_or_insert_with(web_time::Instant::now);
                 #[cfg(target_arch = "wasm32")]
                 ui.ctx().request_repaint();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1266,7 +1292,11 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         crate::world_probe::rendered(app, ui, rect, view, &previews);
     }
     let gpu_budget_throttled = p.gpu.as_ref().is_some_and(|gpu| gpu.has_throttled_gpu_work());
-    let hold_deadline = min_opt_duration(p.gpu.as_ref().and_then(|gpu| gpu.review_hold_remaining()), p.cpu_presenter.review_hold_remaining());
+    let cpu_hold_deadline = min_opt_duration(
+        p.cpu_presenter.review_hold_remaining(),
+        p.cpu_presenter.is_holding_post_scope().then(|| p.cpu_presenter.initial_hold_remaining()).flatten(),
+    );
+    let hold_deadline = min_opt_duration(p.gpu.as_ref().and_then(|gpu| gpu.review_hold_remaining()), cpu_hold_deadline);
     let hold_or_retry_deadline = min_opt_duration(hold_deadline, mgr.next_retry_backoff_remaining());
     match decide_refining_repaint(p.stats.is_refining, p.stats.anim_pending_tiles, animated, gpu_budget_throttled, hold_or_retry_deadline) {
         RefiningRepaint::Immediate => ui.ctx().request_repaint(),
@@ -2114,7 +2144,7 @@ fn present_cpu_fallback_with_ring(
         anim_pending_tiles: anim_pending,
         pending_assets,
         target_lod,
-        is_refining: pending > 0 || (retain_stale_for_review && incomplete),
+        is_refining: pending > 0 || ((retain_stale_for_review || presenter.is_holding_post_scope()) && incomplete),
         layer_passes,
         ..Default::default()
     };
@@ -3388,5 +3418,54 @@ mod b8_render_tests {
             mgr.get_exact_live_layer_handoff(LayerTileKey::new(center_tile, 0)).is_none(),
             "multi-brush CPU composite must not write a single-stroke live_handoff entry"
         );
+    }
+
+    #[test]
+    fn rsup07_preparing_overlay_applies_300ms_grace_with_retained_same_scope_texture_and_live_copy() {
+        let (_, _, scope) = test_scope();
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("rsup07-retained", egui::ColorImage::filled([4, 4], egui::Color32::from_rgb(80, 120, 200)), Default::default());
+        let live_key = Key { scope: scope.clone(), revision: Revision::Live { canonical: 10, display: 10, pending: 0 } };
+        let review_key = Key { scope: scope.clone(), revision: Revision::Review { end: 10, position: 10 } };
+
+        // 1. Frame 0 during Review -> Live transition with valid same-scope retained texture: suppressed (< 300 ms).
+        let mut p = Presentation {
+            key: Some(live_key.clone()),
+            texture: Some(tex.id()),
+            texture_scope: Some(scope.clone()),
+            can_render_current: false,
+            preparing: true,
+            preparing_since: Some(web_time::Instant::now()),
+            ..Default::default()
+        };
+        assert!(!p.shows_preparing_overlay(), "Frame 0 with valid same-scope retained texture must not flash Preparing pill");
+
+        // 2. Past 300 ms on Live transition: shows pill with accurate Live copy.
+        p.preparing_since = Some(web_time::Instant::now() - std::time::Duration::from_millis(350));
+        assert!(p.shows_preparing_overlay(), "Live transition past 300 ms should display overlay");
+        assert_eq!(p.preparing_overlay_message(), "Returning to current canvas…");
+
+        // 3. Same 300 ms grace on Review transition, with Review copy once >= 300 ms.
+        p.key = Some(review_key);
+        p.preparing_since = Some(web_time::Instant::now());
+        assert!(!p.shows_preparing_overlay(), "Frame 0 Review transition with retained same-scope texture must suppress pill");
+        p.preparing_since = Some(web_time::Instant::now() - std::time::Duration::from_millis(350));
+        assert!(p.shows_preparing_overlay(), "Review transition past 300 ms should display overlay");
+        assert_eq!(p.preparing_overlay_message(), "Preparing the selected canvas revision…");
+
+        // 4. Post-scope GPU/CPU hold (GPU-AUD-01) with valid same-scope retained texture also uses 300 ms grace;
+        //    cold open with no texture still shows immediately.
+        p.key = Some(live_key);
+        p.preparing = false;
+        p.cpu_initial_hold_active = true;
+        p.initial_hold_since = Some(web_time::Instant::now());
+        assert!(!p.shows_preparing_overlay(), "post-scope hold < 300 ms with retained texture must not flash pill");
+        p.initial_hold_since = Some(web_time::Instant::now() - std::time::Duration::from_millis(350));
+        assert!(p.shows_preparing_overlay(), "post-scope hold >= 300 ms with retained texture should show pill");
+        assert_eq!(p.preparing_overlay_message(), "Returning to current canvas…");
+
+        p.texture = None;
+        p.initial_hold_since = Some(web_time::Instant::now());
+        assert!(p.shows_preparing_overlay(), "cold open without retained texture must still show immediately");
     }
 }

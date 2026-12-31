@@ -1003,3 +1003,41 @@ fn trl07_update_layer_and_reorder_layers_emit_empty_dirty_delta() {
     // Also verify diverged delta calculation emits empty delta for UpdateLayer / ReorderLayers.
     assert!(compute_diverged_dirty_delta(&base, &updated_arc).is_empty());
 }
+
+#[test]
+fn rsup07_review_live_head_transitions_reuse_world_renderer_without_rebuild_and_preserve_scope_isolation() {
+    let source = world(1);
+    let live_key = key(&source, 1);
+    let mut review_head_key = live_key.clone();
+    review_head_key.revision = Revision::Review { end: source.revision, position: source.revision };
+
+    let mut cached: Option<(Key, WorldRenderer)> = None;
+    let (r_live_0, _) = prepare_incremental(&Request { key: live_key.clone(), source: Arc::clone(&source) }, &mut cached);
+    let r_live_0 = r_live_0.unwrap();
+
+    // Live -> Review at identical head revision reuses exact WorldRenderer / Arc<WorldSceneIndex>.
+    let (r_rev_head, delta_lr) = prepare_incremental(&Request { key: review_head_key.clone(), source: Arc::clone(&source) }, &mut cached);
+    let r_rev_head = r_rev_head.unwrap();
+    assert!(Arc::ptr_eq(r_live_0.index(), r_rev_head.index()), "Live -> Review at identical head must reuse cached WorldRenderer without WorldRenderer::new");
+    assert_eq!(delta_lr, SceneDirtyDelta::full_all_layers());
+
+    // Review -> Live at identical head revision also reuses exact WorldRenderer / Arc<WorldSceneIndex>.
+    let (r_live_1, delta_rl) = prepare_incremental(&Request { key: live_key.clone(), source: Arc::clone(&source) }, &mut cached);
+    let r_live_1 = r_live_1.unwrap();
+    assert!(Arc::ptr_eq(r_rev_head.index(), r_live_1.index()), "Review -> Live at identical head must reuse cached WorldRenderer without WorldRenderer::new");
+    assert_eq!(delta_rl, SceneDirtyDelta::full_all_layers());
+
+    // Installing Review -> Live STILL bumps WorldTileManager scope_gen (ScopeKey review_end isolation intact).
+    let mut p = super::super::Presentation {
+        tile_manager: Some(photocraft_engine::world_tiles::manager::WorldTileManager::new(
+            photocraft_engine::world_tiles::manager::TileBudget::conservative(),
+            None,
+        )),
+        ..Default::default()
+    };
+    p.install_with_dirty(r_rev_head, review_head_key, SceneDirtyDelta::full_all_layers());
+    let gen_review = p.tile_manager_scope_gen();
+    p.install_with_dirty(r_live_1, live_key, SceneDirtyDelta::full_all_layers());
+    let gen_live = p.tile_manager_scope_gen();
+    assert!(gen_live > gen_review, "Review -> Live install must still bump WorldTileManager scope_gen to preserve review_end isolation");
+}

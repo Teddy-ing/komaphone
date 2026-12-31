@@ -271,7 +271,7 @@ struct GalleryHeaderActions {
 fn canvas_gallery_modal(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let tokens = Tokens::get(ctx);
     let content = ctx.content_rect();
-    let modal_w = (content.width() - 48.0).clamp(280.0, 760.0);
+    let modal_w = (content.width() - 48.0).clamp(280.0, 784.0);
     let max_body_h = (content.height() - 190.0).clamp(160.0, 540.0);
     let idle = !app.ui.world.has_stranded_draft();
     let is_local = app.session.worlds.is_local();
@@ -1000,7 +1000,7 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::
         tokens,
     );
 
-    let footer_rect = Rect::from_min_max(pos2(card_rect.left() + 8.0, thumb_band.bottom() + 6.0), pos2(card_rect.right() - 8.0, card_rect.bottom() - 6.0));
+    let footer_rect = Rect::from_min_max(pos2(card_rect.left() + 6.0, thumb_band.bottom() + 6.0), pos2(card_rect.right() - 6.0, card_rect.bottom() - 6.0));
     let mut footer_ui = ui.new_child(UiBuilder::new().max_rect(footer_rect).layout(Layout::top_down(Align::Min)));
     footer_ui.set_clip_rect(footer_ui.clip_rect().intersect(footer_rect));
     footer_ui.spacing_mut().item_spacing.y = 2.0;
@@ -1012,7 +1012,7 @@ fn draw_canvas_card(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene::
     let row_w = footer_ui.available_width().max(1.0);
     let row_h = token_galley.size().y.max(13.0);
     let (meta_rect, _) = footer_ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
-    let gap = 6.0;
+    let gap = 4.0;
     let owner_max_w = (meta_rect.width() - token_w - gap).max(0.0);
     if owner_max_w >= 12.0 {
         let owner_galley = crate::tab_strip::elided(&footer_ui, &snap.left_meta, meta_font, meta_color, owner_max_w);
@@ -1396,45 +1396,58 @@ mod tests {
         app.ui.world.open = true;
         app.ui.world.canvas_gallery_open = true;
 
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        let ctx = egui::Context::default();
-        PhotocraftApp::setup_context(&ctx, app.ui.theme);
-        let mut last_out = None;
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
-            out.textures_delta.clear();
-            last_out = Some(out);
-        }
-        let out = last_out.expect("modal rendered");
-
-        // Verify both 5-digit revision tokens render verbatim and unclipped inside the 154 px card footers.
-        let mut found_15264 = false;
-        let mut found_11681 = false;
-        fn scan(clip: Rect, shape: &egui::Shape, f1: &mut bool, f2: &mut bool) {
-            match shape {
-                egui::Shape::Text(t) => {
-                    let txt = t.galley.text();
-                    let r = Rect::from_min_size(t.pos, t.galley.size());
-                    if txt == "rev 15264" && r.left() >= clip.left() - 1.0 && r.right() <= clip.right() + 1.0 {
-                        *f1 = true;
-                    }
-                    if txt == "rev 11681" && r.left() >= clip.left() - 1.0 && r.right() <= clip.right() + 1.0 {
-                        *f2 = true;
-                    }
-                }
-                egui::Shape::Vec(v) => v.iter().for_each(|s| scan(clip, s, f1, f2)),
-                _ => {}
+        for screen_size in [vec2(1280.0, 720.0), vec2(1920.0, 1080.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, screen_size);
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, app.ui.theme);
+            let mut last_out = None;
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+                out.textures_delta.clear();
+                last_out = Some(out);
             }
-        }
-        for cs in &out.shapes {
-            scan(cs.clip_rect, &cs.shape, &mut found_15264, &mut found_11681);
-        }
-        assert!(found_15264, "card footer must render 'rev 15264' unclipped inside ~154 px footer");
-        assert!(found_11681, "card footer must render 'rev 11681' unclipped inside ~154 px footer");
+            let out = last_out.expect("modal rendered");
 
-        // Thumbnail dimensions and 4-column card layout remain unchanged.
-        let t1 = crate::komaphone_workspace::control_rect(&ctx, &format!("world.thumbnail.{}", c1.canvas.as_str())).unwrap();
-        assert!((144.0..=160.0).contains(&t1.width()) && (90.0..=100.0).contains(&t1.height()));
+            // Verify both 5-digit revision tokens AND verbatim 'Owner: You · synced' render unclipped inside card footers.
+            let mut found_15264 = false;
+            let mut found_11681 = false;
+            let mut owner_synced_count = 0usize;
+            let mut found_clipped_owner = false;
+            fn scan(clip: Rect, shape: &egui::Shape, f1: &mut bool, f2: &mut bool, owner_count: &mut usize, clipped: &mut bool) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        let r = Rect::from_min_size(t.pos, t.galley.size());
+                        let unclipped = r.left() >= clip.left() - 1.0 && r.right() <= clip.right() + 1.0;
+                        if txt == "rev 15264" && unclipped {
+                            *f1 = true;
+                        }
+                        if txt == "rev 11681" && unclipped {
+                            *f2 = true;
+                        }
+                        if txt == "Owner: You · synced" && unclipped {
+                            *owner_count += 1;
+                        }
+                        if txt.starts_with("Owner: You · sync") && txt != "Owner: You · synced" {
+                            *clipped = true;
+                        }
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| scan(clip, s, f1, f2, owner_count, clipped)),
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                scan(cs.clip_rect, &cs.shape, &mut found_15264, &mut found_11681, &mut owner_synced_count, &mut found_clipped_owner);
+            }
+            assert!(found_15264, "card footer must render 'rev 15264' unclipped at {screen_size:?}");
+            assert!(found_11681, "card footer must render 'rev 11681' unclipped at {screen_size:?}");
+            assert_eq!(owner_synced_count, 2, "both cards must render verbatim 'Owner: You · synced' unclipped at {screen_size:?}");
+            assert!(!found_clipped_owner, "footer must not elide 'Owner: You · synced' on 5-digit rev cards at {screen_size:?}");
+
+            // Thumbnail dimensions and 4-column card layout remain unchanged.
+            let t1 = crate::komaphone_workspace::control_rect(&ctx, &format!("world.thumbnail.{}", c1.canvas.as_str())).unwrap();
+            assert!((144.0..=160.0).contains(&t1.width()) && (90.0..=100.0).contains(&t1.height()));
+        }
     }
 
     #[test]

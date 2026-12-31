@@ -975,11 +975,14 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     let base_revision = active.canonical.base_revision();
     let loading_history = !has_full_history && app.session.worlds.world_history_loading(canvas_id);
     let unseen = active.canonical.unseen_change_count(review.reviewed_revision, review.viewer, app.ui.world.highlights.include_own);
-    let _ = available;
+    let caught_up = review.reviewed_revision >= available;
     ui.add(egui::Label::new(format!("First-visit baseline: revision {}", review.baseline_revision)).wrap());
+    ui.add(egui::Label::new(format!("Last reviewed: revision {} (current: {available})", review.reviewed_revision)).wrap());
     ui.add(egui::Label::new(format!("{unseen} changes since your last review")).wrap());
     if let Some(interval) = review.interval {
-        if !has_full_history {
+        let total = interval.total_revisions();
+        let has_range = total > 0;
+        if has_range && !has_full_history {
             if loading_history {
                 forget_rects(ui.ctx(), ["world.review.loadHistory"]);
                 ui.horizontal(|ui| {
@@ -1000,29 +1003,28 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         } else {
             forget_rects(ui.ctx(), ["world.review.loadHistory"]);
         }
-        // Keep slider + numeric value box inside the narrow right dock without clipping on the right.
-        let total = interval.total_revisions();
-        let remaining = interval.remaining_revisions();
-        let max_speed = scene::shared::review::max_speed_for_revisions(total).max(interval.speed).min(scene::shared::review::MAX_PLAYBACK_SPEED);
-        let slider_w = (ui.available_width() - 68.0).clamp(56.0, 142.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = slider_w;
-            let speed_label = ui.label("Playback speed");
-            let mut speed = interval.speed.clamp(scene::shared::review::MIN_PLAYBACK_SPEED, max_speed);
-            let response = ui
-                .add_enabled(
-                    has_full_history,
-                    egui::Slider::new(&mut speed, scene::shared::review::MIN_PLAYBACK_SPEED..=max_speed)
-                        .logarithmic(true)
-                        .custom_formatter(|v, _| super::hud::format_speed(v))
-                        .custom_parser(|s| s.trim().trim_end_matches(['x', 'X']).parse::<f64>().ok()),
-                )
-                .labelled_by(speed_label.id);
-            remember(ui, "world.review.speed", &response);
-            if response.changed() {
-                run(app, "komaphone.world.review.control", json!({"state":if interval.playing{"play"}else{"pause"},"speed":speed}));
-            }
-            if total > 0 {
+        if has_range {
+            // Keep slider + numeric value box inside the narrow right dock without clipping on the right.
+            let remaining = interval.remaining_revisions();
+            let max_speed = scene::shared::review::max_speed_for_revisions(total).max(interval.speed).min(scene::shared::review::MAX_PLAYBACK_SPEED);
+            let slider_w = (ui.available_width() - 68.0).clamp(56.0, 142.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = slider_w;
+                let speed_label = ui.label("Playback speed");
+                let mut speed = interval.speed.clamp(scene::shared::review::MIN_PLAYBACK_SPEED, max_speed);
+                let response = ui
+                    .add_enabled(
+                        has_full_history,
+                        egui::Slider::new(&mut speed, scene::shared::review::MIN_PLAYBACK_SPEED..=max_speed)
+                            .logarithmic(true)
+                            .custom_formatter(|v, _| super::hud::format_speed(v))
+                            .custom_parser(|s| s.trim().trim_end_matches(['x', 'X']).parse::<f64>().ok()),
+                    )
+                    .labelled_by(speed_label.id);
+                remember(ui, "world.review.speed", &response);
+                if response.changed() {
+                    run(app, "komaphone.world.review.control", json!({"state":if interval.playing{"play"}else{"pause"},"speed":speed}));
+                }
                 let total_secs = scene::shared::review::estimated_duration_secs(total, interval.speed);
                 let rem_secs = scene::shared::review::estimated_duration_secs(remaining, interval.speed);
                 let total_label = super::hud::format_duration_short(total_secs);
@@ -1033,16 +1035,20 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                     format!("~{total_label} total · max {}", super::hud::format_speed(max_speed))
                 };
                 ui.add(egui::Label::new(egui::RichText::new(hint).small()).wrap());
-            }
-            let rev_label = ui.label("Revision");
-            let mut position = interval.position;
-            let response =
-                ui.add_enabled(has_full_history, egui::Slider::new(&mut position, interval.start_exclusive..=interval.end_inclusive)).labelled_by(rev_label.id);
-            remember(ui, "world.review.scrub", &response);
-            if response.changed() {
-                run(app, "komaphone.world.review.scrub", json!({"revision":position}));
-            }
-        });
+                let rev_label = ui.label("Revision");
+                let mut position = interval.position;
+                let response = ui
+                    .add_enabled(has_full_history, egui::Slider::new(&mut position, interval.start_exclusive..=interval.end_inclusive))
+                    .labelled_by(rev_label.id);
+                remember(ui, "world.review.scrub", &response);
+                if response.changed() {
+                    run(app, "komaphone.world.review.scrub", json!({"revision":position}));
+                }
+            });
+        } else {
+            forget_rects(ui.ctx(), ["world.review.speed", "world.review.scrub"]);
+            ui.add(egui::Label::new(egui::RichText::new("No changes in this review range (0/0). Exit review to resume drawing.").small()).wrap());
+        }
         ui.horizontal_wrapped(|ui| {
             button(
                 app,
@@ -1050,7 +1056,7 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
                 if interval.playing { "Pause" } else { "Play" },
                 "komaphone.world.review.control",
                 json!({"state":if interval.playing{"pause"}else{"play"}}),
-                idle && has_full_history,
+                idle && has_full_history && has_range,
             );
             button(app, ui, "Exit review", "komaphone.world.review.control", json!({"state":"cancel"}), idle);
         });
@@ -1058,8 +1064,11 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
         ui.small("New changes arriving during playback stay unseen. Drawing resumes after you exit review.");
         super::review::show(app, ui, &interval);
     } else {
-        forget_rects(ui.ctx(), ["world.review.loadHistory"]);
-        button(app, ui, "Review changes", "komaphone.world.review.begin", json!({}), idle);
+        forget_rects(ui.ctx(), ["world.review.loadHistory", "world.review.speed", "world.review.scrub"]);
+        button(app, ui, "Review changes", "komaphone.world.review.begin", json!({}), idle && !caught_up);
+        if caught_up {
+            ui.add(egui::Label::new(egui::RichText::new("You're caught up — no new changes since your last review.").small()).wrap());
+        }
     }
 }
 
@@ -1498,5 +1507,143 @@ mod tests {
         assert_eq!(people[person_index(&people, profile).unwrap()].display_name, "Updated name");
         assert_eq!(person_index(&people, scene::OwnerId::new(&format!("{:032x}", 1001)).unwrap()), None);
         assert_eq!(directory_index(999, None), 999);
+    }
+
+    #[test]
+    fn rsup03_caught_up_review_disables_begin_and_empty_interval_hides_degenerate_sliders() {
+        use photocraft_engine::worlds::{Account, Canvas, Viewer};
+        use scene::shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, review::ReviewState};
+        use std::sync::Arc;
+
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let dev = DeviceId::new(&"2".repeat(32)).unwrap();
+        let canvas = scene::CanvasId::new(&"3".repeat(32)).unwrap();
+        let mut world = scene::shared::WorldState::new(canvas, owner, "RSUP03".into()).unwrap();
+        world
+            .apply(&AcceptedOp {
+                revision: 1,
+                op: WorldOp {
+                    id: OpId::new(&"4".repeat(32)).unwrap(),
+                    canvas,
+                    author: owner,
+                    device: dev,
+                    sequence: 1,
+                    authority_epoch: 1,
+                    action: Edit::Rename { expected_revision: 0, name: "RSUP03 Renamed".into() },
+                },
+            })
+            .unwrap();
+        let world_arc = Arc::new(world);
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: owner, device: dev });
+        app.ui.world.open = true;
+
+        let make_canvas = |rev_state: ReviewState| Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                owner,
+                name: world_arc.name.clone(),
+                initial_name: world_arc.name.clone(),
+                revision: world_arc.revision,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: Arc::clone(&world_arc),
+            display: Arc::clone(&world_arc),
+            pending: 0,
+            viewer: Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: Some(rev_state), active_layer: 0, hidden_layers: 0 },
+            notice: None,
+        };
+
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+
+        // 1. Caught-up (reviewed_revision == head == 1): displays reviewed_revision, shows caught-up copy, disables Review changes.
+        let caught_up = ReviewState::first_visit(canvas, owner, 1).unwrap();
+        app.session.worlds.active = Some(make_canvas(caught_up));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            super::review(&mut app, ui, true);
+        });
+        out.textures_delta.clear();
+        let texts = collect_texts(&out.shapes);
+        assert!(texts.iter().any(|t| t.contains("Last reviewed: revision 1")), "must display reviewed_revision: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("caught up")), "must display caught-up message: {texts:?}");
+        assert!(app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.is_none());
+
+        // Clicking the disabled Review changes button must NOT enter a 0/0 interval.
+        let btn_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.begin").expect("review begin button rect");
+        let mut click_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(btn_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: btn_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: btn_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| super::review(&mut app, ui, true),
+        );
+        click_out.textures_delta.clear();
+        assert!(app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.is_none(), "caught-up button must remain disabled");
+
+        // 2. Defensively handle an active 0/0 interval: no degenerate speed/scrub sliders, clear empty-range notice.
+        let mut empty_iv = ReviewState::first_visit(canvas, owner, 1).unwrap();
+        empty_iv.begin(1).unwrap();
+        app.session.worlds.active = Some(make_canvas(empty_iv));
+        let mut out_empty = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            super::review(&mut app, ui, true);
+        });
+        out_empty.textures_delta.clear();
+        let texts_empty = collect_texts(&out_empty.shapes);
+        assert!(texts_empty.iter().any(|t| t.contains("No changes in this review range")), "0/0 interval must render empty-range notice: {texts_empty:?}");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.scrub").is_none(), "0/0 interval must not render degenerate scrub slider");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.speed").is_none(), "0/0 interval must not render speed slider");
+
+        // 3. Unreviewed canvas (reviewed_revision == 0 < head == 1): no caught-up message and normal review sliders work.
+        let mut unreviewed = ReviewState::first_visit(canvas, owner, 0).unwrap();
+        app.session.worlds.active = Some(make_canvas(unreviewed.clone()));
+        let mut out_unrev = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            super::review(&mut app, ui, true);
+        });
+        out_unrev.textures_delta.clear();
+        let texts_unrev = collect_texts(&out_unrev.shapes);
+        assert!(!texts_unrev.iter().any(|t| t.contains("caught up")), "unreviewed canvas must not show caught-up message");
+        unreviewed.begin(1).unwrap();
+        app.session.worlds.active = Some(make_canvas(unreviewed));
+        let mut out_active = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            super::review(&mut app, ui, true);
+        });
+        out_active.textures_delta.clear();
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.scrub").is_some(), "unreviewed active review must render scrub slider");
+        assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.speed").is_some(), "unreviewed active review must render speed slider");
     }
 }

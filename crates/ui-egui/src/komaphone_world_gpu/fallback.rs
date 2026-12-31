@@ -1103,6 +1103,11 @@ pub(super) fn dyadic_ancestor_fully_covered_in_atlas(
     if steps == 0 || steps > MAX_AUTHORITATIVE_MIP_DEPTH {
         return false;
     }
+    // PERF-08: short-circuit before walking descendants or querying the spatial index when
+    // `target_lod` has zero resident slots on `layer_id` (off-screen deep-zoom frames).
+    if !atlas.has_resident_layer_lod(scope_gen, layer_id, target_lod) {
+        return false;
+    }
     let mut cur = vec![ancestor];
     for _ in 0..steps {
         let mut next = Vec::with_capacity(cur.len().saturating_mul(4));

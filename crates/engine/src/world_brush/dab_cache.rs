@@ -11,13 +11,15 @@ use super::convert::to_generator_settings;
 use super::rasterize::{generate_capped_dabs_with_hook, stroke_points_in_brush_space};
 use super::{TIP_EDGE_PX, TIP_SHAPE};
 use photocraft_paint::{Dab, dynamics::DabGenerator, grid_center};
-use photocraft_scene::brush::{BrushDynamic, BrushTip, StrokeBrush};
+use photocraft_scene::brush::{BrushControl, BrushDynamic, BrushTip, MAX_BRUSH_SIZE, StrokeBrush};
 use photocraft_scene::{Stroke, StrokeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
-    Arc, Mutex, OnceLock, PoisonError,
+    Arc, Condvar, Mutex, OnceLock, PoisonError,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 /// Number of dabs grouped into each brush-space chunk AABB.
 pub const DAB_CHUNK: usize = 64;
@@ -87,13 +89,103 @@ struct CacheSlot {
     last_used: u64,
 }
 
+#[derive(Clone)]
+enum InFlightOutcome {
+    Pending,
+    Ready(Arc<CachedStrokeDabs>),
+    SmallBypass,
+    Aborted,
+}
+
+struct InFlightSlot {
+    outcome: Mutex<InFlightOutcome>,
+    cvar: Condvar,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self { outcome: Mutex::new(InFlightOutcome::Pending), cvar: Condvar::new() }
+    }
+
+    fn finish(&self, result: InFlightOutcome) {
+        let mut guard = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = result;
+        self.cvar.notify_all();
+    }
+
+    fn wait(&self, cancel: Option<&AtomicBool>) -> Option<InFlightOutcome> {
+        let mut guard = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !matches!(*guard, InFlightOutcome::Pending) {
+                return Some(guard.clone());
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if cancel.is_some() {
+                    let (next_guard, _) = self.cvar.wait_timeout(guard, Duration::from_millis(2)).unwrap_or_else(PoisonError::into_inner);
+                    guard = next_guard;
+                } else {
+                    guard = self.cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                // Single-threaded WASM cannot have a concurrent leader thread; fail safe.
+                return Some(InFlightOutcome::Aborted);
+            }
+        }
+    }
+}
+
+enum ClaimResult {
+    Hit(Arc<CachedStrokeDabs>),
+    Wait(Arc<InFlightSlot>),
+    Leader { slot: Arc<InFlightSlot>, clear_gen: u64 },
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a StrokeDabCache,
+    key: StrokeDabCacheKey,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn complete_ready(mut self, value: Arc<CachedStrokeDabs>, clear_gen: u64) -> Arc<CachedStrokeDabs> {
+        self.completed = true;
+        let stored = self.cache.finish_leader_ready(self.key, &self.slot, value, clear_gen);
+        self.slot.finish(InFlightOutcome::Ready(Arc::clone(&stored)));
+        stored
+    }
+
+    fn complete_small_bypass(mut self) {
+        self.completed = true;
+        self.cache.remove_in_flight(&self.key, &self.slot);
+        self.slot.finish(InFlightOutcome::SmallBypass);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cache.remove_in_flight(&self.key, &self.slot);
+            self.slot.finish(InFlightOutcome::Aborted);
+        }
+    }
+}
+
 struct LruState {
     max_bytes: usize,
     max_entries: usize,
     used_bytes: usize,
     tick: u64,
+    clear_gen: u64,
     entries: HashMap<StrokeDabCacheKey, CacheSlot>,
     lru_order: BTreeMap<u64, StrokeDabCacheKey>,
+    in_flight: HashMap<StrokeDabCacheKey, Arc<InFlightSlot>>,
     hits: u64,
     misses: u64,
     inserts: u64,
@@ -107,8 +199,10 @@ impl LruState {
             max_entries,
             used_bytes: 0,
             tick: 0,
+            clear_gen: 0,
             entries: HashMap::new(),
             lru_order: BTreeMap::new(),
+            in_flight: HashMap::new(),
             hits: 0,
             misses: 0,
             inserts: 0,
@@ -146,6 +240,7 @@ impl StrokeDabCache {
         state.entries.clear();
         state.lru_order.clear();
         state.used_bytes = 0;
+        state.clear_gen = state.clear_gen.saturating_add(1);
     }
 
     /// Read current occupancy and hit/miss/eviction counters.
@@ -164,6 +259,7 @@ impl StrokeDabCache {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self, key: &StrokeDabCacheKey) -> Option<Arc<CachedStrokeDabs>> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
@@ -182,11 +278,55 @@ impl StrokeDabCache {
         None
     }
 
-    pub(super) fn insert(&self, key: StrokeDabCacheKey, value: Arc<CachedStrokeDabs>) -> Arc<CachedStrokeDabs> {
+    fn claim_or_get(&self, key: StrokeDabCacheKey) -> ClaimResult {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        if let Some(slot) = state.entries.get_mut(&key) {
+            let old_tick = slot.last_used;
+            state.tick = state.tick.saturating_add(1);
+            let new_tick = state.tick;
+            slot.last_used = new_tick;
+            let value = Arc::clone(&slot.value);
+            state.lru_order.remove(&old_tick);
+            state.lru_order.insert(new_tick, key);
+            state.hits = state.hits.saturating_add(1);
+            return ClaimResult::Hit(value);
+        }
+        if let Some(in_flight) = state.in_flight.get(&key) {
+            return ClaimResult::Wait(Arc::clone(in_flight));
+        }
+        state.misses = state.misses.saturating_add(1);
+        let slot = Arc::new(InFlightSlot::new());
+        state.in_flight.insert(key, Arc::clone(&slot));
+        ClaimResult::Leader { slot, clear_gen: state.clear_gen }
+    }
+
+    fn record_dedup_hit(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.hits = guard.hits.saturating_add(1);
+    }
+
+    fn remove_in_flight(&self, key: &StrokeDabCacheKey, slot: &Arc<InFlightSlot>) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.in_flight.get(key).is_some_and(|existing| Arc::ptr_eq(existing, slot)) {
+            guard.in_flight.remove(key);
+        }
+    }
+
+    fn finish_leader_ready(
+        &self,
+        key: StrokeDabCacheKey,
+        in_flight_slot: &Arc<InFlightSlot>,
+        value: Arc<CachedStrokeDabs>,
+        clear_gen: u64,
+    ) -> Arc<CachedStrokeDabs> {
         let bytes = value.approx_bytes();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
-        if state.max_entries == 0 || bytes > state.max_bytes {
+        if state.in_flight.get(&key).is_some_and(|existing| Arc::ptr_eq(existing, in_flight_slot)) {
+            state.in_flight.remove(&key);
+        }
+        if state.clear_gen != clear_gen || state.max_entries == 0 || bytes > state.max_bytes {
             return value;
         }
         if let Some(slot) = state.entries.get_mut(&key) {
@@ -252,6 +392,102 @@ pub(super) enum ResolvedStrokeDabs {
 #[inline]
 pub(super) fn should_cache_stroke(point_count: usize, dab_count: usize) -> bool {
     point_count >= STROKE_DAB_CACHE_MIN_POINTS || dab_count >= STROKE_DAB_CACHE_MIN_DABS
+}
+
+/// O(points) conservative upper-bound pre-check proving `stroke.points.len() < STROKE_DAB_CACHE_MIN_POINTS`
+/// AND generated primary `dabs.len() < STROKE_DAB_CACHE_MIN_DABS` before BLAKE3 hashing or locking.
+///
+/// Fails safe (returns `false`) on airbrush build-up, speed-spaced strokes, pixel-grid stepping
+/// with smoothing, or any non-finite inputs so cache-eligible strokes (including 2-point long
+/// straight lines generating >= 128 dabs) always enter the cache identically.
+pub(super) fn guaranteed_small_stroke(stroke: &Stroke, brush: &StrokeBrush) -> bool {
+    let n = stroke.points.len();
+    if n >= STROKE_DAB_CACHE_MIN_POINTS {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    if brush.build_up || !brush.spacing_enabled {
+        return false;
+    }
+    let size = if brush.authored_size.is_finite() { brush.authored_size.clamp(0.5, MAX_BRUSH_SIZE) } else { 0.5 };
+    let spacing = if brush.spacing.is_finite() { brush.spacing.max(0.01) } else { return false };
+    let pixel_grid = brush.aliased && size * spacing <= 1.0;
+    if pixel_grid && brush.smoothing.is_some() {
+        return false;
+    }
+    if !stroke.width.is_finite() || stroke.width <= 0.0 {
+        return false;
+    }
+    let brush_per_local = f64::from(brush.authored_size) / stroke.width;
+    if !brush_per_local.is_finite() || brush_per_local <= 0.0 {
+        return false;
+    }
+
+    let Some(first) = stroke.points.first() else {
+        return true;
+    };
+    if !first[0].is_finite() || !first[1].is_finite() {
+        return false;
+    }
+    let mut total_len_local = 0.0_f64;
+    for pair in stroke.points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if !b[0].is_finite() || !b[1].is_finite() {
+            return false;
+        }
+        let seg = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if !seg.is_finite() {
+            return false;
+        }
+        total_len_local += seg;
+    }
+    let total_len_brush = total_len_local * brush_per_local;
+    if !total_len_brush.is_finite() {
+        return false;
+    }
+
+    // Lower bound on `DabBuilder::step_len` across all input and smoothed/interpolated points.
+    let min_pressure_factor = || -> f32 {
+        if let Some(pose) = &brush.pose
+            && pose.override_pressure
+        {
+            return if pose.pressure.is_finite() { pose.pressure.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        let Some(samples) = &stroke.samples else {
+            return 1.0;
+        };
+        let mut min_p = 1.0_f32;
+        for idx in 0..n {
+            let p = samples.get(idx).map_or(1.0, |s| if s.pressure.is_finite() { s.pressure.clamp(0.0, 1.0) } else { 0.0 });
+            min_p = min_p.min(p);
+        }
+        min_p
+    };
+    let size_factor = if let Some(sd) = &brush.shape_dynamics
+        && sd.size.control != BrushControl::Off
+    {
+        let min = if sd.size.minimum.is_finite() { sd.size.minimum.clamp(0.0, 1.0) } else { 0.0 };
+        if sd.size.control == BrushControl::PenPressure && sd.size.curve.is_none() { min + (1.0 - min) * min_pressure_factor() } else { min }
+    } else if brush.pressure_size {
+        min_pressure_factor()
+    } else {
+        1.0
+    };
+    let min_diam = (size * size_factor).max(1.0);
+    let min_step = f64::from(min_diam * spacing).max(0.5);
+    if !min_step.is_finite() || min_step <= 0.0 {
+        return false;
+    }
+
+    let steps_f = (total_len_brush / min_step).ceil() + 3.0 + if pixel_grid { (n.saturating_sub(1) * 6) as f64 } else { 0.0 };
+    if !steps_f.is_finite() || steps_f >= STROKE_DAB_CACHE_MIN_DABS as f64 {
+        return false;
+    }
+    let max_dabs_per_step = brush.scattering.as_ref().map_or(1_u64, |sc| u64::from(sc.count.clamp(1, 16)));
+    let max_dabs = (steps_f as u64).saturating_mul(max_dabs_per_step);
+    max_dabs < STROKE_DAB_CACHE_MIN_DABS as u64
 }
 
 /// Test whether two `[min_x, min_y, max_x, max_y]` brush-space AABBs intersect.
@@ -611,39 +847,70 @@ pub(super) fn resolve_stroke_dabs_with_hook(
     brush: &StrokeBrush,
     cache: Option<&StrokeDabCache>,
     cancel: Option<&AtomicBool>,
-    on_chunk: impl FnMut(usize),
+    mut on_chunk: impl FnMut(usize),
 ) -> Option<ResolvedStrokeDabs> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return None;
     }
-    let Some(cache) = cache else {
+    let generate_direct = |on_chunk: &mut dyn FnMut(usize)| -> Option<(Vec<Dab>, Vec<Dab>, usize)> {
         let settings = to_generator_settings(stroke, brush);
         let smoothing_zoom = brush.smoothing.as_ref().map_or(1.0, |sm| sm.zoom);
         let mut generator = DabGenerator::new(&settings, smoothing_zoom);
         let points = stroke_points_in_brush_space(stroke, brush);
+        let point_count = points.len();
         let (dabs, duals) = generate_capped_dabs_with_hook(&mut generator, &points, cancel, on_chunk)?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        Some((dabs, duals, point_count))
+    };
+    let Some(cache) = cache else {
+        let (dabs, duals, _) = generate_direct(&mut on_chunk)?;
         return Some(ResolvedStrokeDabs::Direct { dabs, duals });
     };
 
-    let key = stroke_dab_cache_key(stroke, brush);
-    if let Some(cached) = cache.get(&key) {
-        return Some(ResolvedStrokeDabs::Cached(cached));
+    // Fast small-stroke bypass before BLAKE3 hashing and before acquiring the cache mutex.
+    if guaranteed_small_stroke(stroke, brush) {
+        let (dabs, duals, point_count) = generate_direct(&mut on_chunk)?;
+        debug_assert!(!should_cache_stroke(point_count, dabs.len()));
+        cache.record_bypassed_small();
+        return Some(ResolvedStrokeDabs::Direct { dabs, duals });
     }
 
-    let settings = to_generator_settings(stroke, brush);
-    let smoothing_zoom = brush.smoothing.as_ref().map_or(1.0, |sm| sm.zoom);
-    let mut generator = DabGenerator::new(&settings, smoothing_zoom);
-    let points = stroke_points_in_brush_space(stroke, brush);
-    let (dabs, duals) = generate_capped_dabs_with_hook(&mut generator, &points, cancel, on_chunk)?;
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return None;
-    }
-    if should_cache_stroke(points.len(), dabs.len()) {
-        let built = Arc::new(build_cached_stroke_dabs(brush, dabs, duals));
-        let stored = cache.insert(key, built);
-        Some(ResolvedStrokeDabs::Cached(stored))
-    } else {
-        cache.record_bypassed_small();
-        Some(ResolvedStrokeDabs::Direct { dabs, duals })
+    let key = stroke_dab_cache_key(stroke, brush);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        match cache.claim_or_get(key) {
+            ClaimResult::Hit(cached) => return Some(ResolvedStrokeDabs::Cached(cached)),
+            ClaimResult::Wait(slot) => match slot.wait(cancel)? {
+                InFlightOutcome::Ready(cached) => {
+                    cache.record_dedup_hit();
+                    return Some(ResolvedStrokeDabs::Cached(cached));
+                }
+                InFlightOutcome::SmallBypass => {
+                    let (dabs, duals, _) = generate_direct(&mut on_chunk)?;
+                    cache.record_bypassed_small();
+                    return Some(ResolvedStrokeDabs::Direct { dabs, duals });
+                }
+                InFlightOutcome::Aborted | InFlightOutcome::Pending => continue,
+            },
+            ClaimResult::Leader { slot, clear_gen } => {
+                let guard = InFlightGuard { cache, key, slot, completed: false };
+                let Some((dabs, duals, point_count)) = generate_direct(&mut on_chunk) else {
+                    // Dropping `guard` removes `in_flight` and wakes waiters with `Aborted`.
+                    return None;
+                };
+                if should_cache_stroke(point_count, dabs.len()) {
+                    let built = Arc::new(build_cached_stroke_dabs(brush, dabs, duals));
+                    let stored = guard.complete_ready(built, clear_gen);
+                    return Some(ResolvedStrokeDabs::Cached(stored));
+                }
+                guard.complete_small_bypass();
+                cache.record_bypassed_small();
+                return Some(ResolvedStrokeDabs::Direct { dabs, duals });
+            }
+        }
     }
 }

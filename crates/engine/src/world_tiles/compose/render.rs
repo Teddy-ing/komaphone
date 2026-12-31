@@ -125,7 +125,7 @@ fn composite_stroke_in_tile(
             composite_brush_onto_layer(&raster, layer, TILE_PHYSICAL, stroke.preserve_alpha, |_| {});
             *rendered_objects = rendered_objects.saturating_add(1);
         }
-    } else if rasterize_legacy_stroke_in_tile(stroke, tile, layer)? {
+    } else if rasterize_legacy_stroke_in_tile(stroke, tile, cancel, layer)? {
         *rendered_objects = rendered_objects.saturating_add(1);
     }
     Ok(())
@@ -524,8 +524,8 @@ pub(super) fn composite_live_blend_in_tile(live: &LiveBlendPreview<'_>, tile: Ti
 
 /// Exact tile-space antialiased round-capsule rasterizer for legacy (`brush: None`) strokes.
 /// Handles both normal scale and `10^24×` deep-zoom ancestor strokes cleanly in `106`-bit `Double`.
-pub(super) fn compute_legacy_stroke_coverage(stroke: &Stroke, tile: TileKey) -> Result<Option<Vec<f32>>> {
-    if stroke.points.is_empty() {
+pub(super) fn compute_legacy_stroke_coverage(stroke: &Stroke, tile: TileKey, cancel: Option<&AtomicBool>) -> Result<Option<Vec<f32>>> {
+    if stroke.points.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(None);
     }
     let (ox, oy, pt) = tile_origin_ticks(tile);
@@ -550,12 +550,21 @@ pub(super) fn compute_legacy_stroke_coverage(stroke: &Stroke, tile: TileKey) -> 
         let radius = Double::integer(anchor_unit).mul(Double::scalar(stroke.width * 0.5)).div(pt_d);
         if worlds.len() == 1 {
             if let Some(&w0) = worlds.first() {
-                touched |= raster_huge_capsule(w0, w0, ox, oy, pt_d, radius, &mut cov);
+                let Some(seg_touched) = raster_huge_capsule(w0, w0, ox, oy, pt_d, radius, cancel, &mut cov) else {
+                    return Ok(None);
+                };
+                touched |= seg_touched;
             }
         } else {
             for pair in worlds.windows(2) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(None);
+                }
                 if let [a, b] = pair {
-                    touched |= raster_huge_capsule(*a, *b, ox, oy, pt_d, radius, &mut cov);
+                    let Some(seg_touched) = raster_huge_capsule(*a, *b, ox, oy, pt_d, radius, cancel, &mut cov) else {
+                        return Ok(None);
+                    };
+                    touched |= seg_touched;
                 }
             }
         }
@@ -569,7 +578,10 @@ pub(super) fn compute_legacy_stroke_coverage(stroke: &Stroke, tile: TileKey) -> 
                 touched |= raster_capsule_f64(p, p, outer, sub_scale, &mut cov);
             }
         } else {
-            for pair in pts.windows(2) {
+            for (seg_idx, pair) in pts.windows(2).enumerate() {
+                if (seg_idx & 15) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(None);
+                }
                 if let [a, b] = pair {
                     touched |= raster_capsule_f64(*a, *b, outer, sub_scale, &mut cov);
                 }
@@ -577,11 +589,14 @@ pub(super) fn compute_legacy_stroke_coverage(stroke: &Stroke, tile: TileKey) -> 
         }
     }
 
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(None);
+    }
     Ok(touched.then_some(cov))
 }
 
-pub(super) fn rasterize_legacy_stroke_in_tile(stroke: &Stroke, tile: TileKey, layer: &mut [[f32; 4]]) -> Result<bool> {
-    let Some(cov) = compute_legacy_stroke_coverage(stroke, tile)? else {
+pub(super) fn rasterize_legacy_stroke_in_tile(stroke: &Stroke, tile: TileKey, cancel: Option<&AtomicBool>, layer: &mut [[f32; 4]]) -> Result<bool> {
+    let Some(cov) = compute_legacy_stroke_coverage(stroke, tile, cancel)? else {
         return Ok(false);
     };
     let color = stroke.color.rgba;
@@ -664,7 +679,21 @@ fn raster_capsule_f64(a: [f64; 2], b: [f64; 2], outer: f64, sub_scale: f64, cov:
 }
 
 /// Exact `106`-bit `Double` capsule distance against a `260×260` tile for huge ancestor strokes.
-fn raster_huge_capsule(wa: photocraft_scene::Point, wb: photocraft_scene::Point, ox: i128, oy: i128, pt_d: Double, radius: Double, cov: &mut [f32]) -> bool {
+/// Returns `None` if cooperative `cancel` fires mid-rasterization.
+#[allow(clippy::too_many_arguments)]
+fn raster_huge_capsule(
+    wa: photocraft_scene::Point,
+    wb: photocraft_scene::Point,
+    ox: i128,
+    oy: i128,
+    pt_d: Double,
+    radius: Double,
+    cancel: Option<&AtomicBool>,
+    cov: &mut [f32],
+) -> Option<bool> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
     let ax = Double::integer(wa.x.0 - ox).div(pt_d);
     let ay = Double::integer(wa.y.0 - oy).div(pt_d);
     let bx = Double::integer(wb.x.0 - ox).div(pt_d);
@@ -699,16 +728,19 @@ fn raster_huge_capsule(wa: photocraft_scene::Point, wb: photocraft_scene::Point,
     let min_c = c0.min(c1).min(c2).min(c3);
     if max_c <= r_val - 1.0 {
         cov.fill(1.0);
-        return true;
+        return Some(true);
     }
     let tile_diag = s * std::f64::consts::SQRT_2;
     if min_c >= r_val + tile_diag + 2.0 {
-        return false;
+        return Some(false);
     }
 
     let outer = r_val + 0.5;
     let mut touched = false;
     for py in 0..SIDE {
+        if (py & 7) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         let y = py as f64 + 0.5;
         let row = py * SIDE;
         for px in 0..SIDE {
@@ -725,7 +757,7 @@ fn raster_huge_capsule(wa: photocraft_scene::Point, wb: photocraft_scene::Point,
             }
         }
     }
-    touched
+    Some(touched)
 }
 
 fn composite_media_in_tile(

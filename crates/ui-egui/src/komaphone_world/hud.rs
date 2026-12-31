@@ -1897,8 +1897,11 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
     let loading_history = !has_full_history && app.session.worlds.active.as_ref().is_some_and(|a| app.session.worlds.world_history_loading(a.info.canvas));
     let review_color = if theme::contrast_ratio(tokens.text, tokens.card) >= 4.5 { tokens.text } else { tokens.accent_text };
     let review_label = ui.add(egui::Label::new(RichText::new("Review").strong().size(11.5).color(review_color)).selectable(false));
+    let done = interval.position.saturating_sub(interval.start_exclusive);
+    let total = interval.total_revisions();
+    let has_range = total > 0;
     let can_ctl = visual_idle && app.session.is_enabled("komaphone.world.review.control");
-    let can_step = can_ctl && has_full_history;
+    let can_step = can_ctl && has_full_history && has_range;
     let play_resp = paint_icon_button(
         ui,
         vec2(24.0, 24.0),
@@ -1907,7 +1910,9 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
         ButtonState { selected: false, enabled: can_step },
         tokens,
     );
-    let play_tip = if !has_full_history {
+    let play_tip = if !has_range {
+        "No changes in this review range"
+    } else if !has_full_history {
         if loading_history { "Loading earlier history for review…" } else { "Load earlier history in the World panel to play back" }
     } else if interval.playing {
         "Pause review playback"
@@ -1921,25 +1926,34 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
         run(app, "komaphone.world.review.control", json!({"state": if interval.playing { "pause" } else { "play" }}));
     }
 
-    let mut pos = interval.position;
-    let scrub_resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().slider_width = 96.0;
-            ui.add_enabled(visual_idle && has_full_history, egui::Slider::new(&mut pos, interval.start_exclusive..=interval.end_inclusive).show_value(false))
+    if has_range {
+        let mut pos = interval.position;
+        let scrub_resp = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = 96.0;
+                ui.add_enabled(
+                    visual_idle && has_full_history,
+                    egui::Slider::new(&mut pos, interval.start_exclusive..=interval.end_inclusive).show_value(false),
+                )
                 .labelled_by(review_label.id)
                 .on_hover_text(if has_full_history { "Scrub review playback" } else { play_tip })
-        })
-        .inner;
-    remember(ui, "world.transport.scrub", &scrub_resp);
-    if !dock_visible {
-        remember(ui, "world.review.scrub", &scrub_resp);
-    }
-    if scrub_resp.changed() && idle && has_full_history {
-        run(app, "komaphone.world.review.scrub", json!({"revision": pos}));
+            })
+            .inner;
+        remember(ui, "world.transport.scrub", &scrub_resp);
+        if !dock_visible {
+            remember(ui, "world.review.scrub", &scrub_resp);
+        }
+        if scrub_resp.changed() && idle && has_full_history {
+            run(app, "komaphone.world.review.scrub", json!({"revision": pos}));
+        }
+    } else {
+        forget_rect(ui.ctx(), "world.transport.scrub");
+        if !dock_visible {
+            forget_rect(ui.ctx(), "world.review.scrub");
+        }
+        ui.add(egui::Label::new(RichText::new("No changes in range").size(10.5).color(tokens.text_dim)).selectable(false));
     }
 
-    let done = interval.position.saturating_sub(interval.start_exclusive);
-    let total = interval.end_inclusive.saturating_sub(interval.start_exclusive);
     ui.add(egui::Label::new(RichText::new(format!("{done}/{total}")).font(theme::mono(10.5)).color(tokens.text_dim)).selectable(false));
 
     let speed_popup_id = Id::unique(HUD_REVIEW_SPEED_POPUP_ID);

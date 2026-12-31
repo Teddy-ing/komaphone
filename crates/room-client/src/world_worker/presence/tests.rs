@@ -476,3 +476,60 @@ fn ws_idle_heartbeat_preserves_active_layer_and_save_view_broadcasts_immediately
     );
     assert!(matches!(job.action, Action::PresenceUpdate { active_layer: 7, .. }));
 }
+
+#[test]
+fn perf12_ws_presence_suppresses_redundant_empty_echoes_but_preserves_transitions_and_ttl() {
+    let (_root, mut state, canvas) = fixture();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.ws = Some(super::super::WsSlot::TestSubscribed { canvas, epoch: 1, sent });
+
+    let peer_events = |outbound: &std::collections::VecDeque<Event>| -> Vec<(u64, usize)> {
+        outbound
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Response { sequence, response: Response::Peers { peers } } => Some((*sequence, peers.len())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Initial empty WS broadcast on (canvas, epoch) emits once to establish empty state.
+    state.outbound.clear();
+    state.ws_presence_received(canvas, vec![]);
+    assert_eq!(peer_events(&state.outbound), vec![(0, 0)]);
+
+    // 2. Repeated empty WS presence echoes on the same (canvas, epoch) with no pending ws_peers_seq emit 0 events.
+    state.outbound.clear();
+    state.ws_presence_received(canvas, vec![]);
+    state.ws_presence_received(canvas, vec![]);
+    assert!(peer_events(&state.outbound).is_empty(), "redundant empty -> empty echoes must not emit Response::Peers");
+
+    // 3. Explicit pending ws_peers_seq still delivers even when empty -> empty.
+    state.presence.ws_peers_seq = Some(88);
+    state.ws_presence_received(canvas, vec![]);
+    assert_eq!(peer_events(&state.outbound), vec![(88, 0), (0, 0)]);
+
+    // 4. Non-empty stationary peers MUST still emit on every broadcast so remote peer TTL never expires.
+    let peer = wire::Peer {
+        profile: state.access.as_ref().unwrap().scope.profile,
+        device: photocraft_scene::shared::DeviceId::new(&"f".repeat(32)).unwrap(),
+        camera: photocraft_scene::coordinates::home(canvas),
+        preview: vec![],
+        cursor: None,
+        stroke: None,
+        expires_at_ms: 5000,
+        active_layer: 0,
+    };
+    state.outbound.clear();
+    state.ws_presence_received(canvas, vec![peer.clone()]);
+    state.ws_presence_received(canvas, vec![peer]);
+    assert_eq!(peer_events(&state.outbound), vec![(0, 1), (0, 1)], "non-empty peers must emit every broadcast for TTL refresh");
+
+    // 5. Transition non-empty -> empty MUST emit immediately, then subsequent empty echoes suppress again.
+    state.outbound.clear();
+    state.ws_presence_received(canvas, vec![]);
+    assert_eq!(peer_events(&state.outbound), vec![(0, 0)], "non-empty -> empty transition must emit immediately");
+    state.outbound.clear();
+    state.ws_presence_received(canvas, vec![]);
+    assert!(peer_events(&state.outbound).is_empty(), "subsequent empty echo after transition must suppress");
+}

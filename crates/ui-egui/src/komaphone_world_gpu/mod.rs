@@ -241,6 +241,7 @@ pub struct WorldGpu {
     pub(super) initial_hold_started: Option<web_time::Instant>,
     pub(super) has_presented_canvas: bool,
     pub(super) holding_cold_open: bool,
+    pub(super) scope_transition_hold_armed: bool,
     #[cfg(test)]
     pub(super) last_frame_queue_submits: usize,
     pub(super) last_layer_edit_seqs: [u64; LAYER_COUNT],
@@ -276,13 +277,25 @@ impl WorldGpu {
         self.live_blend_handoff.clear();
     }
 
+    pub(crate) fn clear_live_blend_handoff_for_layers(&mut self, layer_mask: u8) {
+        if layer_mask == 0 {
+            return;
+        }
+        self.live_blend_handoff.retain(|k, _| 1u8.checked_shl(u32::from(k.layer)).is_none_or(|bit| (layer_mask & bit) == 0));
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_provisional_dynamic_slots(&mut self) {
         self.atlas.clear_provisional_dynamic_slots();
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_all_dynamic_slots(&mut self) {
         self.atlas.clear_all_dynamic_slots();
+    }
+
+    pub(crate) fn clear_dynamic_slots_for_layers(&mut self, layer_mask: u8) {
+        self.atlas.clear_dynamic_slots_for_layers(layer_mask);
     }
 
     #[inline]
@@ -356,6 +369,7 @@ impl WorldGpu {
         self.initial_hold_started = None;
         self.has_presented_canvas = false;
         self.holding_cold_open = false;
+        self.scope_transition_hold_armed = false;
         self.last_layer_edit_seqs = [0; LAYER_COUNT];
         self.last_world_rev = 0;
         self.last_visible_objects = 0;
@@ -385,11 +399,18 @@ impl WorldGpu {
         self.last_lod = None;
         self.last_zoom_sample = None;
         self.rapid_zoom_prefetch_frames = 0;
-        if !same_canvas_scope {
+        if same_canvas_scope {
+            // GPU-AUD-01: arm bounded post-scope framebuffer hold for same-canvas transitions
+            // (e.g. Exit review: Review -> Live) so Frame 0 does not clear accum_a to solid white.
+            self.scope_transition_hold_armed = self.has_presented_canvas;
+            self.initial_hold_started = None;
+            self.holding_cold_open = false;
+        } else {
             self.last_presented_view = None;
             self.initial_hold_started = None;
             self.has_presented_canvas = false;
             self.holding_cold_open = false;
+            self.scope_transition_hold_armed = false;
         }
         self.last_density_bits = 0;
         self.last_patch_assets_gen = 0;
@@ -786,6 +807,7 @@ impl WorldGpu {
             self.held_review_frames = 0;
             self.review_hold_started = None;
             self.holding_cold_open = false;
+            self.scope_transition_hold_armed = false;
             self.initial_hold_started = None;
             self.has_presented_canvas = true;
             let id = self.targets.as_ref().and_then(|t| t.present_texture_id(self.last_active_is_b)).ok_or("Missing GPU output target")?;
@@ -959,6 +981,12 @@ impl WorldGpu {
             }
             false
         };
+        let can_hold_post_scope = if self.scope_transition_hold_armed && !retain_stale_for_review && incomplete && view_and_target_match {
+            let started = *self.initial_hold_started.get_or_insert_with(web_time::Instant::now);
+            started.elapsed() < GPU_INITIAL_HOLD_MAX
+        } else {
+            false
+        };
         let cold_initial_open = !self.has_presented_canvas && !retain_stale_for_review;
         let can_hold_cold_open = if cold_initial_open && incomplete {
             let started = *self.initial_hold_started.get_or_insert_with(web_time::Instant::now);
@@ -970,12 +998,20 @@ impl WorldGpu {
         let (id, layer_passes) = if can_hold_review {
             self.last_rendered_clean_static = false;
             self.holding_cold_open = false;
+            self.scope_transition_hold_armed = false;
+            self.hold_review_frame_and_run_mips(inline_uploads, &state.mip_dispatches)?
+        } else if can_hold_post_scope {
+            // GPU-AUD-01: keep the retained same-canvas framebuffer intact while post-scope Live
+            // tiles upload (bounded by GPU_INITIAL_HOLD_MAX) instead of clearing accum_a to white.
+            self.last_rendered_clean_static = false;
+            self.holding_cold_open = true;
             self.hold_review_frame_and_run_mips(inline_uploads, &state.mip_dispatches)?
         } else {
             self.held_review_frames = 0;
             if !retain_stale_for_review || !incomplete || !view_and_target_match {
                 self.review_hold_started = None;
             }
+            self.scope_transition_hold_armed = false;
             self.holding_cold_open = can_hold_cold_open;
             if !can_hold_cold_open {
                 self.has_presented_canvas = true;
@@ -1287,15 +1323,16 @@ impl WorldGpu {
 
     fn sync_layer_edit_seqs_and_undo(&mut self, mgr: &WorldTileManager, retain_stale_for_review: bool) -> bool {
         let mut cur_layer_seqs = [0u64; LAYER_COUNT];
-        let mut any_layer_seq_changed = false;
+        let mut changed_layer_mask = 0u8;
         let uninitialized = self.last_layer_edit_seqs == [0; LAYER_COUNT];
         for (l, slot) in cur_layer_seqs.iter_mut().enumerate() {
             let seq = mgr.layer_edit_seq(l as u8);
             *slot = seq;
             if self.last_layer_edit_seqs.get(l).is_some_and(|&prev| prev != 0 && prev != seq) {
-                any_layer_seq_changed = true;
+                changed_layer_mask |= 1u8 << l;
             }
         }
+        let any_layer_seq_changed = changed_layer_mask != 0;
         if let Some(scene) = mgr.scene() {
             let world = scene.world();
             if any_layer_seq_changed || uninitialized || world.revision != self.last_world_rev {
@@ -1305,8 +1342,9 @@ impl WorldGpu {
                     && any_layer_seq_changed
                     && is_undo_or_visibility_edit(world, self.last_world_rev, self.last_visible_objects, self.last_total_objects, vis_count, total_count)
                 {
-                    self.clear_live_blend_handoff();
-                    self.clear_all_dynamic_slots();
+                    // PERF-10: scope Undo/hide dynamic-slot clearing to affected layers only.
+                    self.clear_live_blend_handoff_for_layers(changed_layer_mask);
+                    self.clear_dynamic_slots_for_layers(changed_layer_mask);
                 }
                 self.last_world_rev = world.revision;
                 self.last_visible_objects = vis_count;
@@ -2347,83 +2385,136 @@ impl WorldGpu {
             }
         }
 
-        // Multi-ring-brush overlapping tiles: fetch isolated base once, then composite every
-        // unrendered intersecting preview in chronological order using each ring slot's pre-computed
-        // `RasterizedBrushStroke` without re-rasterizing or dropping to async dynamic rebuilds.
-        for (d, matching) in multi_tiles {
-            let tile = d.tile;
-            let dyn_sig = d.dyn_sig;
-            let bg_sig = d.bg_sig;
-            let has_anim = d.has_anim;
-            let phys = tile.physical_rect();
-            let lkey = LayerTileKey::new(tile, ctx.layer_id);
-            let mut active_previews: Vec<&SharedStroke> = ctx
-                .previews
-                .iter()
-                .filter(|p| {
-                    p.visible
-                        && p.stroke.layer == ctx.layer_id
-                        && !mgr.scene().is_some_and(|s| s.world().strokes.contains_key(&p.stroke.id))
-                        && stroke_world_rect(&p.stroke).is_ok_and(|r| r.intersects(&phys))
-                })
-                .collect();
-            active_previews.sort_unstable_by_key(|p| (p.created_revision, p.device, p.stroke.id));
-            let base_stroke_id = active_previews
-                .iter()
-                .find_map(|p| ctx.local_brushes.iter().find(|lb| lb.id == p.stroke.id).map(|lb| lb.id))
-                .or_else(|| matching.first().and_then(|&i| ctx.local_brushes.get(i)).map(|lb| lb.id));
-            let Some(base_sid) = base_stroke_id else {
-                continue;
-            };
-            let base_batch = mgr
-                .render_live_layer_tiles_nonblocking(ctx.layer_id, &[(tile, bg_sig, has_anim, None)], base_sid, ctx.elapsed_ms, &[], resolve_media)
-                .map_err(|e| e.to_string())?;
-            let Some((_, mut composed)) = base_batch.into_iter().next() else {
-                continue;
-            };
-            let all_aliased = are_preview_refs_aliased(&active_previews);
-            let mut current = composed.rgba8;
-            let mut rendered = 0usize;
-            for shared in &active_previews {
-                let live_raster = ctx
-                    .local_brushes
-                    .iter()
-                    .find(|lb| lb.id == shared.stroke.id)
-                    .and_then(|lb| lb.brush)
-                    .and_then(|lb| lb.get_prepared_tile(tile))
-                    .map(|(_, r)| (shared.stroke.id, r));
-                current = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
-                    lkey,
-                    &shared.stroke,
-                    live_raster,
-                    current.as_deref(),
-                    all_aliased,
-                )
-                .map_err(|e| e.to_string())?;
-                rendered = rendered.saturating_add(1);
+        // Multi-ring-brush overlapping tiles (`PERF-09A`): group by per-tile earliest `tile_sid`
+        // (matching `single_groups` above) so each `render_live_layer_tiles_nonblocking` batch
+        // preserves exact per-tile `live_handoff` exclusion while staying batched in the common
+        // 2-stroke overlap case, then collect all `(PreparedMultiTile, LayerTileComposeResult)`
+        // work items across groups and run one Rayon `into_par_iter()` across all tiles on native.
+        if !multi_tiles.is_empty() {
+            type LiveStrokeRaster<'a> = (StrokeId, &'a photocraft_engine::world_brush::RasterizedBrushStroke);
+            type LiveBaseTileRequest<'a> = (TileKey, u64, bool, Option<LiveStrokeRaster<'a>>);
+            struct PreparedMultiTile<'a> {
+                desc: DirtyLocalTile,
+                any_erase: bool,
+                all_aliased: bool,
+                previews_and_rasters: Vec<(&'a SharedStroke, Option<LiveStrokeRaster<'a>>)>,
             }
-            composed.rgba8 = current;
-            composed.rendered_objects = rendered;
-            let any_erase = matching.iter().filter_map(|&i| ctx.local_brushes.get(i)).any(|b| b.is_erase);
-            // Do not record a single-stroke `live_handoff` entry for a multi-stroke composite:
-            // `live_handoff` tracks per-stroke causal ownership, so recording `A + B` under one ID
-            // would corrupt `get_exact_live_layer_handoff` and double-composite after a `layer_seq`
-            // bump while earlier strokes remain unabsorbed previews.
-            self.finish_local_brush_tile(
-                mgr,
-                &ctx,
-                tile,
-                dyn_sig,
-                bg_sig,
-                has_anim,
-                any_erase,
-                None,
-                composed,
-                uploads,
-                active_async_set,
-                async_jobs_to_schedule,
-                &mut counts,
-            )?;
+            let mut multi_groups: Vec<(StrokeId, Vec<LiveBaseTileRequest<'_>>, Vec<PreparedMultiTile<'_>>)> = Vec::new();
+
+            for (d, matching) in multi_tiles {
+                let tile = d.tile;
+                let phys = tile.physical_rect();
+                let mut active_previews: Vec<&SharedStroke> = ctx
+                    .previews
+                    .iter()
+                    .filter(|p| {
+                        p.visible
+                            && p.stroke.layer == ctx.layer_id
+                            && !mgr.scene().is_some_and(|s| s.world().strokes.contains_key(&p.stroke.id))
+                            && stroke_world_rect(&p.stroke).is_ok_and(|r| r.intersects(&phys))
+                    })
+                    .collect();
+                active_previews.sort_unstable_by_key(|p| (p.created_revision, p.device, p.stroke.id));
+                let tile_sid = active_previews
+                    .iter()
+                    .find_map(|p| ctx.local_brushes.iter().find(|lb| lb.id == p.stroke.id).map(|lb| lb.id))
+                    .or_else(|| matching.first().and_then(|&i| ctx.local_brushes.get(i)).map(|lb| lb.id));
+                let Some(sid) = tile_sid else {
+                    continue;
+                };
+                let all_aliased = are_preview_refs_aliased(&active_previews);
+                let any_erase = matching.iter().filter_map(|&i| ctx.local_brushes.get(i)).any(|b| b.is_erase);
+                let previews_and_rasters = active_previews
+                    .into_iter()
+                    .map(|shared| {
+                        let live_raster = ctx
+                            .local_brushes
+                            .iter()
+                            .find(|lb| lb.id == shared.stroke.id)
+                            .and_then(|lb| lb.brush)
+                            .and_then(|lb| lb.get_prepared_tile(tile))
+                            .map(|(_, r)| (shared.stroke.id, r));
+                        (shared, live_raster)
+                    })
+                    .collect();
+                let base_req = (tile, d.bg_sig, d.has_anim, None);
+                let prepared = PreparedMultiTile { desc: d, any_erase, all_aliased, previews_and_rasters };
+                if let Some((_, base_reqs, items)) = multi_groups.iter_mut().find(|(group_sid, _, _)| *group_sid == sid) {
+                    base_reqs.push(base_req);
+                    items.push(prepared);
+                } else {
+                    multi_groups.push((sid, vec![base_req], vec![prepared]));
+                }
+            }
+
+            let total_multi: usize = multi_groups.iter().map(|(_, _, items)| items.len()).sum();
+            let mut work_items: Vec<(PreparedMultiTile<'_>, photocraft_engine::world_tiles::LayerTileComposeResult)> = Vec::with_capacity(total_multi);
+            for (group_sid, base_requests, prepared_items) in multi_groups {
+                if base_requests.is_empty() {
+                    continue;
+                }
+                let base_batch = mgr
+                    .render_live_layer_tiles_nonblocking(ctx.layer_id, &base_requests, group_sid, ctx.elapsed_ms, &[], resolve_media)
+                    .map_err(|e| e.to_string())?;
+                work_items.extend(prepared_items.into_iter().zip(base_batch.into_iter().map(|(_, composed)| composed)));
+            }
+
+            if !work_items.is_empty() {
+                let layer_id = ctx.layer_id;
+                let composite_item =
+                    |(item, mut composed): (PreparedMultiTile<'_>, photocraft_engine::world_tiles::LayerTileComposeResult)| -> Result<(DirtyLocalTile, bool, photocraft_engine::world_tiles::LayerTileComposeResult)> {
+                        let lkey = LayerTileKey::new(item.desc.tile, layer_id);
+                        let mut current = composed.rgba8;
+                        let mut rendered = 0usize;
+                        for &(shared, live_raster) in &item.previews_and_rasters {
+                            current = photocraft_engine::world_tiles::compose::composite_live_brush_onto_layer_rgba8(
+                                lkey,
+                                &shared.stroke,
+                                live_raster,
+                                current.as_deref(),
+                                item.all_aliased,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            rendered = rendered.saturating_add(1);
+                        }
+                        composed.rgba8 = current;
+                        composed.rendered_objects = rendered;
+                        Ok((item.desc, item.any_erase, composed))
+                    };
+                #[cfg(not(target_arch = "wasm32"))]
+                let composited: Vec<Result<(DirtyLocalTile, bool, photocraft_engine::world_tiles::LayerTileComposeResult)>> = if work_items.len() >= 2 {
+                    use rayon::prelude::*;
+                    work_items.into_par_iter().map(composite_item).collect()
+                } else {
+                    work_items.into_iter().map(composite_item).collect()
+                };
+                #[cfg(target_arch = "wasm32")]
+                let composited: Vec<Result<(DirtyLocalTile, bool, photocraft_engine::world_tiles::LayerTileComposeResult)>> =
+                    work_items.into_iter().map(composite_item).collect();
+
+                for res in composited {
+                    let (d, any_erase, composed) = res?;
+                    // Do not record a single-stroke `live_handoff` entry for a multi-stroke composite:
+                    // `live_handoff` tracks per-stroke causal ownership, so recording `A + B` under one ID
+                    // would corrupt `get_exact_live_layer_handoff` and double-composite after a `layer_seq`
+                    // bump while earlier strokes remain unabsorbed previews.
+                    self.finish_local_brush_tile(
+                        mgr,
+                        &ctx,
+                        d.tile,
+                        d.dyn_sig,
+                        d.bg_sig,
+                        d.has_anim,
+                        any_erase,
+                        None,
+                        composed,
+                        uploads,
+                        active_async_set,
+                        async_jobs_to_schedule,
+                        &mut counts,
+                    )?;
+                }
+            }
         }
         Ok(counts)
     }

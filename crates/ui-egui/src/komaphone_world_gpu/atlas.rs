@@ -24,10 +24,10 @@ pub(crate) const DESKTOP_MAX_PAGES: u32 = 16;
 pub(crate) const CONSERVATIVE_INITIAL_PAGES: u32 = 2;
 pub(crate) const CONSERVATIVE_MAX_PAGES: u32 = 4;
 
-pub(crate) const OVERVIEW_PIN_CAP_DESKTOP: usize = 96;
+pub(crate) const OVERVIEW_PIN_CAP_DESKTOP: usize = 128;
 pub(crate) const OVERVIEW_PIN_CAP_CONSERVATIVE: usize = 16;
 
-const RESERVED_FALLBACK_DESKTOP: usize = 96;
+const RESERVED_FALLBACK_DESKTOP: usize = 128;
 const RESERVED_DYNAMIC_DESKTOP: usize = 48;
 const RESERVED_FALLBACK_CONSERVATIVE: usize = 24;
 const RESERVED_DYNAMIC_CONSERVATIVE: usize = 16;
@@ -586,11 +586,20 @@ impl PerLayerTileAtlas {
 
     /// Evict ALL `dynamic: true` slots (both provisional and non-provisional) on undo/hide or
     /// non-monotonic revision barriers so cleared tiles never resurrect prior artwork.
+    #[cfg(test)]
     pub fn clear_all_dynamic_slots(&mut self) {
+        self.clear_dynamic_slots_for_layers(u8::MAX);
+    }
+
+    pub fn clear_dynamic_slots_for_layers(&mut self, layer_mask: u8) {
+        if layer_mask == 0 {
+            return;
+        }
         let mut removed: Vec<(u32, LayerSlotMeta)> = Vec::new();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(meta) = *slot
                 && meta.key.dynamic
+                && 1u8.checked_shl(u32::from(meta.key.layer_id)).is_some_and(|bit| (layer_mask & bit) != 0)
             {
                 self.lookup.remove(&meta.key);
                 *slot = None;

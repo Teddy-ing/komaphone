@@ -232,6 +232,8 @@ pub struct CpuTilePresenter {
     held_review_frames: u32,
     initial_hold_started: Option<web_time::Instant>,
     has_presented_canvas: bool,
+    scope_transition_hold_armed: bool,
+    holding_post_scope: bool,
     #[cfg(test)]
     composite_count: u64,
     #[cfg(test)]
@@ -312,11 +314,17 @@ impl CpuTilePresenter {
         self.review_hold_started = None;
         self.held_review_frames = 0;
         self.last_review_seqs = [0; LAYER_COUNT];
-        if !same_canvas_scope {
+        if same_canvas_scope {
+            self.scope_transition_hold_armed = self.has_presented_canvas && self.texture.is_some();
+            self.initial_hold_started = None;
+            self.holding_post_scope = false;
+        } else {
             self.last_size = None;
             self.last_presented_view = None;
             self.initial_hold_started = None;
             self.has_presented_canvas = false;
+            self.scope_transition_hold_armed = false;
+            self.holding_post_scope = false;
         }
     }
 
@@ -351,7 +359,13 @@ impl CpuTilePresenter {
 
     pub(crate) fn finish_initial_hold(&mut self) {
         self.has_presented_canvas = true;
-        self.initial_hold_started = None;
+        if !self.holding_post_scope {
+            self.initial_hold_started = None;
+        }
+    }
+
+    pub(crate) fn is_holding_post_scope(&self) -> bool {
+        self.holding_post_scope
     }
 
     /// Remaining wall-clock duration on an active review-hold window, if any (`EW24-04`).
@@ -378,6 +392,8 @@ impl CpuTilePresenter {
         self.held_review_frames = 0;
         self.initial_hold_started = None;
         self.has_presented_canvas = false;
+        self.scope_transition_hold_armed = false;
+        self.holding_post_scope = false;
     }
 
     fn fill_tx_lut(&mut self, q: &ProjectedCpuQuad<'_>) {
@@ -611,6 +627,8 @@ impl CpuTilePresenter {
         let h = ((f64::from(view.height) * f64::from(params.density)).ceil() as usize).clamp(1, 2048);
         let view_and_size_match = self.last_size == Some([w, h]) && self.last_presented_view.as_ref() == Some(view);
         if params.retain_stale_for_review && params.incomplete && view_and_size_match && self.texture.is_some() {
+            self.scope_transition_hold_armed = false;
+            self.holding_post_scope = false;
             let started = *self.review_hold_started.get_or_insert_with(web_time::Instant::now);
             if started.elapsed() < REVIEW_HOLD_MAX {
                 self.held_review_frames = self.held_review_frames.saturating_add(1);
@@ -618,10 +636,31 @@ impl CpuTilePresenter {
                     return Ok(tex.id());
                 }
             }
-        } else if !params.retain_stale_for_review || !params.incomplete || !view_and_size_match {
-            self.review_hold_started = None;
+        } else if !params.retain_stale_for_review && self.scope_transition_hold_armed && params.incomplete && view_and_size_match && self.texture.is_some() {
+            // GPU-AUD-01: hold the retained same-canvas framebuffer on Review -> Live scope
+            // transitions instead of clearing `accum` to solid white with 0 quads on Frame 0.
+            let started = *self.initial_hold_started.get_or_insert_with(web_time::Instant::now);
+            if started.elapsed() < CPU_INITIAL_HOLD_MAX {
+                self.holding_post_scope = true;
+                self.held_review_frames = self.held_review_frames.saturating_add(1);
+                if let Some(tex) = self.texture.as_ref() {
+                    return Ok(tex.id());
+                }
+            }
+            self.scope_transition_hold_armed = false;
+            self.holding_post_scope = false;
+            self.initial_hold_started = None;
+        } else {
+            if !params.retain_stale_for_review || !params.incomplete || !view_and_size_match {
+                self.review_hold_started = None;
+            }
+            self.scope_transition_hold_armed = false;
+            self.holding_post_scope = false;
+            self.initial_hold_started = None;
         }
         self.held_review_frames = 0;
+        self.holding_post_scope = false;
+        self.has_presented_canvas = true;
         self.settled_key = None;
         self.last_size = Some([w, h]);
         self.last_presented_view = Some(view.clone());

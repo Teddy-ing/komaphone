@@ -71,6 +71,24 @@ fn opened(s: &Session) -> std::result::Result<(), String> {
     }
     Ok(())
 }
+fn eval_history_target(world: &WorldState, target: Option<Target>, redo: bool) -> std::result::Result<(), String> {
+    let Some(target) = target else {
+        return Err(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }.into());
+    };
+    if world.layers.get(usize::from(target.layer())).is_some_and(|layer| layer.locked) {
+        return Err("Layer is locked — unlock it to undo or redo edits on this layer".into());
+    }
+    Ok(())
+}
+fn locked_layers_mask(world: &WorldState) -> u8 {
+    let mut mask = 0u8;
+    for (idx, layer) in world.layers.iter().enumerate() {
+        if layer.locked && idx < 8 {
+            mask |= 1u8 << idx;
+        }
+    }
+    mask
+}
 fn can_history(s: &Session, redo: bool) -> std::result::Result<(), String> {
     opened(s)?;
     let active = s.worlds.active.as_ref().ok_or_else(|| "Open a canvas first".to_owned())?;
@@ -78,13 +96,26 @@ fn can_history(s: &Session, redo: bool) -> std::result::Result<(), String> {
         return Err("Exit catch-up playback before editing the current canvas".into());
     }
     let account = s.worlds.active_account().ok_or_else(|| "Connect your profile first".to_owned())?;
-    let Some(target) = history_target(&active.display, account.profile, account.device, redo) else {
-        return Err(if redo { "Nothing on this device is ready to redo" } else { "Nothing on this device is ready to undo" }.into());
+    let key = crate::worlds::HistoryAvailabilityKey {
+        canvas: active.info.canvas,
+        epoch: active.info.epoch,
+        revision: active.display.revision,
+        layers_revision: active.display.layers_revision,
+        base_revision: active.display.base_revision(),
+        pending: active.pending,
+        strokes_len: active.display.strokes.len(),
+        media_len: active.display.media.len(),
+        patches_len: active.display.patches.len(),
+        last_op_id: active.display.event_at(active.display.revision).map(|ev| ev.op.id),
+        locked_layers_mask: locked_layers_mask(&active.display),
+        profile: account.profile,
+        device: account.device,
     };
-    if active.display.layers.get(usize::from(target.layer())).is_some_and(|layer| layer.locked) {
-        return Err("Layer is locked — unlock it to undo or redo edits on this layer".into());
-    }
-    Ok(())
+    let (undo_res, redo_res) = s.worlds.cached_history_availability(key, || {
+        let (undo_target, redo_target) = history_both_targets(&active.display, account.profile, account.device);
+        (eval_history_target(&active.display, undo_target, false), eval_history_target(&active.display, redo_target, true))
+    });
+    if redo { redo_res } else { undo_res }
 }
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
     can_history(s, false)
@@ -251,7 +282,7 @@ struct Presence {
     active_layer: Option<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Stroke(StrokeId, u8),
     Media(MediaId, u8),
@@ -264,28 +295,49 @@ impl Target {
         }
     }
 }
+/// Single zero-allocation pass computing both the device-local undo target and redo target.
+/// Tie-breaking uses `>=` in exact `(strokes, media, patches)` order to match `Iterator::max_by_key`.
+fn history_both_targets(world: &WorldState, profile: OwnerId, device: DeviceId) -> (Option<Target>, Option<Target>) {
+    let mut latest_created = 0u64;
+    let mut best_undo: Option<(u64, Target)> = None;
+    let mut best_redo: Option<(u64, Target)> = None;
+
+    let mut consider = |target: Target, visible: bool, created: u64, changed: u64| {
+        if created > latest_created {
+            latest_created = created;
+        }
+        if visible {
+            if best_undo.is_none_or(|(best_rev, _)| changed >= best_rev) {
+                best_undo = Some((changed, target));
+            }
+        } else if best_redo.is_none_or(|(best_rev, _)| changed >= best_rev) {
+            best_redo = Some((changed, target));
+        }
+    };
+
+    for s in world.strokes.values() {
+        if s.device == device && s.stroke.owner == profile {
+            consider(Target::Stroke(s.stroke.id, s.stroke.layer), s.visible, s.created_revision, s.changed_revision);
+        }
+    }
+    for m in world.media.values() {
+        if m.device == device && m.media.owner == profile {
+            consider(Target::Media(m.media.id, m.media.layer), m.visible, m.created_revision, m.changed_revision);
+        }
+    }
+    for p in world.patches.values() {
+        if p.device == device && p.patch.owner == profile {
+            consider(Target::Patch(p.patch.id, p.patch.layer), p.visible, p.created_revision, p.changed_revision);
+        }
+    }
+
+    let undo = best_undo.map(|(_, t)| t);
+    let redo = best_redo.and_then(|(changed, t)| (changed > latest_created).then_some(t));
+    (undo, redo)
+}
 fn history_target(world: &WorldState, profile: OwnerId, device: DeviceId, redo: bool) -> Option<Target> {
-    let strokes = world
-        .strokes
-        .values()
-        .filter(|s| s.device == device && s.stroke.owner == profile)
-        .map(|s| (Target::Stroke(s.stroke.id, s.stroke.layer), s.visible, s.created_revision, s.changed_revision));
-    let media = world
-        .media
-        .values()
-        .filter(|m| m.device == device && m.media.owner == profile)
-        .map(|m| (Target::Media(m.media.id, m.media.layer), m.visible, m.created_revision, m.changed_revision));
-    let patches = world
-        .patches
-        .values()
-        .filter(|p| p.device == device && p.patch.owner == profile)
-        .map(|p| (Target::Patch(p.patch.id, p.patch.layer), p.visible, p.created_revision, p.changed_revision));
-    let own: Vec<_> = strokes.chain(media).chain(patches).collect();
-    let latest_created = own.iter().map(|(_, _, created, _)| *created).max().unwrap_or(0);
-    own.into_iter()
-        .filter(|(_, visible, _, changed)| *visible != redo && (!redo || *changed > latest_created))
-        .max_by_key(|(_, _, _, changed)| *changed)
-        .map(|(target, _, _, _)| target)
+    let (undo_target, redo_target) = history_both_targets(world, profile, device);
+    if redo { redo_target } else { undo_target }
 }
 fn undo_redo(s: &mut Session, p: &Value, redo: bool) -> Result<Value> {
     empty(p)?;

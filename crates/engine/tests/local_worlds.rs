@@ -245,7 +245,11 @@ fn local_canvas_offline_full_e2e_lifecycle() {
     exec(&mut cold, "komaphone.world.mode", json!({"mode": "local"}));
     until(&mut cold, Duration::from_secs(5), |s| s.worlds.items.iter().any(|i| i.canvas == canvas_id));
     assert!(!cold.worlds.items.iter().any(|i| i.canvas == restored_id));
-    let cached_thumb = cold.world_thumbnail(canvas_id).unwrap().expect("thumb.bin must hit synchronously after cold restart");
+    // PERF-05: disk cache lookup runs asynchronously on the thumbnail worker (no UI-thread disk I/O),
+    // returning None on the initial cold call and delivering the persisted thumb.bin upon poll.
+    assert!(cold.world_thumbnail(canvas_id).unwrap().is_none(), "cold world_thumbnail must not block synchronously on disk I/O");
+    until(&mut cold, Duration::from_secs(5), |s| s.world_thumbnail(canvas_id).ok().flatten().is_some_and(|t| t.revision > 0));
+    let cached_thumb = cold.world_thumbnail(canvas_id).unwrap().expect("persisted thumb.bin must load asynchronously after cold restart");
     assert!(cached_thumb.revision > 0);
 }
 
@@ -705,7 +709,7 @@ fn local_thumbnails_persist_per_canvas_without_256_eviction_and_reload_cold() {
         });
     }
 
-    // All 36 `thumb.bin` files exist simultaneously on disk (zero eviction) and reload synchronously on cold start.
+    // All 36 `thumb.bin` files exist simultaneously on disk (zero eviction) and reload asynchronously on cold start (PERF-05).
     drop(session);
     let mut cold = Session::new();
     cold.enable_local_worlds(local_dir.clone()).unwrap();
@@ -713,7 +717,9 @@ fn local_thumbnails_persist_per_canvas_without_256_eviction_and_reload_cold() {
     until(&mut cold, Duration::from_secs(5), |s| s.worlds.items.len() == 36);
     for &cid in &ids {
         assert!(local_world::thumb_path(&local_dir, cid).is_file());
-        let hit = cold.world_thumbnail(cid).unwrap().expect("cold local thumb.bin must hit synchronously");
+        assert!(cold.world_thumbnail(cid).unwrap().is_none(), "cold local thumb.bin must not block UI thread synchronously");
+        until(&mut cold, Duration::from_secs(5), |s| s.world_thumbnail(cid).ok().flatten().is_some_and(|t| t.revision == 1));
+        let hit = cold.world_thumbnail(cid).unwrap().expect("cold local thumb.bin must hit asynchronously from disk");
         assert_eq!(hit.revision, 1);
     }
 }

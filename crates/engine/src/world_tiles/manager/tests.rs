@@ -1981,15 +1981,15 @@ fn ew07_job_pop_key_spatial_rank_and_tile_major_scheduling_under_saturation() {
 
 #[test]
 fn ew23_03_overview_pin_cap_is_64_and_sorts_radially_from_center() {
-    // 1. Desktop overview pin cap aligns with atlas.rs (96 under SKIP-02) without collapsing to 12.
+    // 1. Desktop overview pin cap aligns with atlas.rs (128 = 16x8 layers under GPU-AUD-03A) without collapsing to 12.
     let desktop_budget = TileBudget::desktop();
     assert_eq!(desktop_budget.gpu_layers, 1024);
     assert_eq!(desktop_budget.cpu_cache_bytes, 256 * 1024 * 1024);
-    assert_eq!(desktop_budget.reserved_fallback_slots, 96);
+    assert_eq!(desktop_budget.reserved_fallback_slots, 128);
     assert_eq!(desktop_budget.max_uploads_per_frame, 32);
     assert!(desktop_budget.reserved_fallback_slots >= OVERVIEW_PIN_CAP_DESKTOP);
     let desktop = WorldTileManager::new(desktop_budget, None);
-    assert_eq!(desktop.overview_pin_cap(), 96, "desktop overview_pin_cap must be 96 (matching reserved_fallback_slots=96)");
+    assert_eq!(desktop.overview_pin_cap(), 128, "desktop overview_pin_cap must be 128 (matching reserved_fallback_slots=128)");
     let conservative = WorldTileManager::new(TileBudget::conservative(), None);
     assert_eq!(conservative.overview_pin_cap(), OVERVIEW_PIN_CAP_CONSERVATIVE);
 
@@ -2748,4 +2748,733 @@ fn cow_event_log_forked_handoff_validation_uses_iter_events_after() {
     mgr.update_scene(Arc::new(idx), &peer_delta);
     assert!(mgr.get_exact_live_layer_handoff(key).is_none(), "unowned peer stroke across fork boundary must invalidate handoff");
     drop(forks);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_aud_02a_review_reads_ktile_disk_cache_while_skipping_review_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut canonical = WorldState::new(cid(), owner(0), "ReviewDiskRead".into()).unwrap();
+    append_stroke(&mut canonical, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[20.0, 20.0], [100.0, 100.0]], [0.8, 0.2, 0.2, 1.0]));
+    append_stroke(&mut canonical, 0, make_brush_stroke_on_layer(2, 0, 1, 0, vec![[30.0, 30.0], [110.0, 90.0]], [0.2, 0.8, 0.2, 1.0]));
+
+    let tile = TileKey::new(94, 0, 0).unwrap();
+    let k0 = LayerTileKey::new(tile, 0);
+    let k1 = LayerTileKey::new(tile, 1);
+
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), Some(tmp.path().to_path_buf()));
+    let live_scope = ScopeKey::new(1, "https://gpu-aud-02a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None);
+    let live_idx = Arc::new(WorldSceneIndex::new(&canonical).unwrap());
+    mgr.set_scope(live_scope, Arc::clone(&live_idx));
+
+    // Populate .ktile disk cache in Live mode for both k0 and k1.
+    assert!(mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap().rgba8.is_some());
+    assert!(mgr.render_static_layer_tile_blocking(k1, 0, &mut |_| Ok(None)).unwrap().rgba8.is_some());
+    assert_eq!(mgr.stats().disk_writes, 2);
+
+    // Enter Review scope at live head: blocking load on k0 MUST hit .ktile disk cache without baking!
+    let review_scope = ScopeKey::new(1, "https://gpu-aud-02a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), Some(canonical.revision));
+    mgr.set_scope(review_scope, Arc::clone(&live_idx));
+    let baked_before = mgr.stats().static_tiles_baked_total;
+    let hits_before = mgr.stats().disk_hits;
+    assert!(mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap().rgba8.is_some());
+    assert_eq!(mgr.stats().disk_hits, hits_before + 1, "blocking Review load must read content-addressed .ktile cache");
+    assert_eq!(mgr.stats().static_tiles_baked_total, baked_before, "blocking Review disk hit must not rebake from scratch");
+
+    // Async WorkerPool Review load on k1 MUST ALSO hit .ktile disk cache without baking!
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 256, height: 256 };
+    let empty_set = BTreeSet::new();
+    mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 1,
+        visible_layer_mask: 0x02,
+        visible_tiles: &[tile],
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let _ = mgr.poll_completed();
+        if mgr.has_valid_layer_tile(k1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(mgr.has_valid_layer_tile(k1));
+    assert_eq!(mgr.stats().disk_hits, hits_before + 2, "async WorkerPool Review load must hit .ktile disk cache");
+    assert_eq!(mgr.stats().static_tiles_baked_total, baked_before, "async Review disk hit must not rebake from scratch");
+
+    // Review miss (different historical content not on disk) MUST still skip disk writes (REV-01)!
+    let mut rev1 = canonical.clone();
+    append_stroke(&mut rev1, 0, make_brush_stroke_on_layer(3, 0, 0, 0, vec![[50.0, 50.0], [150.0, 50.0]], [0.1, 0.1, 0.9, 1.0]));
+    let miss_scope = ScopeKey::new(1, "https://gpu-aud-02a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), Some(rev1.revision));
+    mgr.set_scope(miss_scope, Arc::new(WorldSceneIndex::new(&rev1).unwrap()));
+    let ktile_count_before =
+        std::fs::read_dir(tmp.path()).unwrap().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ktile")).count();
+    let _ = mgr.render_static_layer_tile_blocking(k0, 0, &mut |_| Ok(None)).unwrap();
+    let ktile_count_after = std::fs::read_dir(tmp.path()).unwrap().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ktile")).count();
+    assert_eq!(ktile_count_after, ktile_count_before, "Review miss must write zero new .ktile files");
+    assert_eq!(mgr.checkpoint_stats().review_disk_writes_skipped, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_aud_03a_idle_uses_tile_major_priority_live_edit_prioritizes_active_and_pin_cap_128() {
+    let mut world = WorldState::new(cid(), owner(0), "GPU-AUD-03A".into()).unwrap();
+    let vis_tiles = vec![TileKey::new(94, 0, 0).unwrap(), TileKey::new(94, 1, 0).unwrap(), TileKey::new(94, 0, 1).unwrap(), TileKey::new(94, 1, 1).unwrap()];
+    let mut sid = 1u128;
+    for &t in &vis_tiles {
+        let bx = (t.tx as f64) * 256.0 + 40.0;
+        let by = (t.ty as f64) * 256.0 + 40.0;
+        for l in 0..LAYER_COUNT as u8 {
+            append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, l, 0, vec![[bx, by], [bx + 60.0, by + 30.0]], [0.4, 0.5, 0.7, 1.0]));
+            sid += 1;
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+
+    let make_paused_mgr = |idx: &Arc<WorldSceneIndex>| {
+        let scope_gen = Arc::new(AtomicU64::new(1));
+        let view_gen = Arc::new(AtomicU64::new(1));
+        let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+        let compose_errors = Arc::new(AtomicU64::new(0));
+        let paused_pool = pool::WorkerPool::paused_for_test(Arc::clone(&scope_gen), Arc::clone(&view_gen), media, None, 0, compose_errors);
+        let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+        mgr.pool = paused_pool;
+        mgr.scope_gen = scope_gen;
+        mgr.view_gen = view_gen;
+        mgr.scope = Some(ScopeKey::new(1, "https://gpu-aud-03a.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None));
+        mgr.scene = Some(Arc::clone(idx));
+        mgr
+    };
+
+    let view = Viewport { camera: photocraft_scene::coordinates::home(cid()), width: 512, height: 512 };
+    let empty_set = BTreeSet::new();
+
+    // 1. Idle/browsing across 8 populated layers with active_layer = 7:
+    //    tile 0 across ALL 8 layers MUST pop ahead of tile 1 on layer 7 (preventing layer 6 wash starvation).
+    let mut idle_mgr = make_paused_mgr(&idx);
+    idle_mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 7,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis_tiles,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let idle_order = idle_mgr.pool.pending_static_pop_order();
+    assert_eq!(idle_order.len(), vis_tiles.len() * LAYER_COUNT);
+    assert_eq!(idle_order[0].0, LayerTileKey::new(vis_tiles[0], 7), "active layer still goes first within tile 0");
+    let first_8_tiles: Vec<TileKey> = idle_order.iter().take(LAYER_COUNT).map(|(k, _)| k.tile).collect();
+    assert!(first_8_tiles.iter().all(|&t| t == vis_tiles[0]), "idle browsing must pop all 8 layers of tile 0 before tile 1 on active_layer: {idle_order:?}");
+
+    // 2. Active live editing on layer 7: active_layer pops across all 4 visible tiles ahead of other layers!
+    let mut edit_mgr = make_paused_mgr(&idx);
+    edit_mgr.set_active_stroke_tiles(BTreeSet::from([LayerTileKey::new(vis_tiles[0], 7)]));
+    edit_mgr.schedule_view_layers(&ScheduleViewRequest {
+        view: &view,
+        target_lod: 94,
+        active_layer: 7,
+        visible_layer_mask: 0xFF,
+        visible_tiles: &vis_tiles,
+        gpu_satisfied: &empty_set,
+        missing_no_fallback: &[],
+        stale_same_lod: &empty_set,
+        allow_prefetch: false,
+    });
+    let edit_order = edit_mgr.pool.pending_static_pop_order();
+    let first_4_layers: Vec<u8> = edit_order.iter().take(vis_tiles.len()).map(|(k, _)| k.layer).collect();
+    assert!(first_4_layers.iter().all(|&l| l == 7), "active live edit must prioritize active_layer across visible tiles: {first_4_layers:?}");
+
+    // 3. Desktop overview pin cap accommodates 16 tiles * 8 layers = 128 without truncating layer 6/7.
+    let mut wide = WorldState::new(cid(), owner(0), "PinCap128".into()).unwrap();
+    let span94 = tile_span(94) as f64;
+    let unit0 = photocraft_scene::coordinates::local_unit(0).unwrap() as f64;
+    let tile_px = span94 / unit0;
+    let mut spatial_16 = BTreeSet::new();
+    let mut s2 = 1000u128;
+    for ty in 0..4i128 {
+        for tx in 0..4i128 {
+            let t = TileKey::new(94, tx, ty).unwrap();
+            spatial_16.insert(t);
+            let cx = (tx as f64 + 0.5) * tile_px;
+            let cy = (ty as f64 + 0.5) * tile_px;
+            for l in 0..LAYER_COUNT as u8 {
+                append_stroke(&mut wide, 0, make_brush_stroke_on_layer(s2, 0, l, 0, vec![[cx - 10.0, cy], [cx + 10.0, cy]], [0.5, 0.2, 0.8, 1.0]));
+                s2 += 1;
+            }
+        }
+    }
+    let mut cap_mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    cap_mgr
+        .set_scope(ScopeKey::new(1, "https://pin128.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(WorldSceneIndex::new(&wide).unwrap()));
+    cap_mgr.overview_tiles = spatial_16;
+    cap_mgr.overview_tiles_gen = 1;
+    let pinned = cap_mgr.overview_tiles_for_layers(0xFF);
+    assert_eq!(pinned.len(), 128, "desktop overview pin cap must hold all 16 * 8 = 128 layer-tiles");
+    for l in 0..LAYER_COUNT as u8 {
+        assert_eq!(pinned.iter().filter(|k| k.layer == l).count(), 16, "layer {l} must not be truncated");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn perf02_worker_pool_caps_background_concurrency_and_converges_cleanly() {
+    let mut world = WorldState::new(cid(), owner(0), "Perf02BgCap".into()).unwrap();
+    for tx in 0..10i128 {
+        let bx = (tx as f64) * 256.0 + 30.0;
+        append_stroke(&mut world, 0, make_brush_stroke_on_layer(1 + tx as u128, 0, 0, 0, vec![[bx, 30.0], [bx + 40.0, 60.0]], [0.7, 0.3, 0.2, 1.0]));
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut budget = TileBudget::desktop();
+    budget.worker_threads = 6;
+    let mut mgr = WorldTileManager::new(budget, None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf02.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    mgr.pool.set_test_background_gate(true);
+
+    let sg = mgr.scope_gen();
+    let seq = mgr.layer_edit_seq(0);
+    let bg_keys: Vec<LayerTileKey> = (0..8i128).map(|tx| LayerTileKey::new(TileKey::new(94, tx, 0).unwrap(), 0)).collect();
+    let vis_key = LayerTileKey::new(TileKey::new(94, 9, 0).unwrap(), 0);
+    let mut active: BTreeSet<LayerTileKey> = bg_keys.iter().copied().collect();
+    active.insert(vis_key);
+    let bg_jobs: Vec<pool::TileJob> = bg_keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| pool::TileJob {
+            priority: if i % 2 == 0 { pool::JobPriority::OverviewPin(i as u128) } else { pool::JobPriority::Prefetch(i as u128) },
+            key: k,
+            scope_gen: sg,
+            view_gen: 1,
+            validated_seq: seq,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer { is_review: false },
+        })
+        .collect();
+    mgr.pool.set_active_and_enqueue_batch(active, &BTreeSet::new(), bg_jobs);
+
+    let expected_cap = pool::max_background_workers_for_threads(6);
+    let gate_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mgr.pool.inflight_background_count() < expected_cap && std::time::Instant::now() < gate_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(mgr.pool.inflight_background_count(), expected_cap, "background workers must fill up to the cap");
+    // Give the remaining foreground workers a brief window to inspect the queue and confirm they stay capped.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    assert_eq!(mgr.pool.max_observed_inflight_background(), expected_cap, "background concurrency must not exceed cap while foreground workers are idle");
+
+    // Enqueue a visible tile while the 2 background workers remain deterministically blocked on the gate.
+    mgr.pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: vis_key,
+        scope_gen: sg,
+        view_gen: 1,
+        validated_seq: seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer { is_review: false },
+    });
+    let vis_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !mgr.has_valid_layer_tile(vis_key) && std::time::Instant::now() < vis_deadline {
+        let _ = mgr.poll_completed();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(mgr.has_valid_layer_tile(vis_key), "visible tile must complete while background workers remain gated");
+    assert_eq!(mgr.pool.inflight_background_count(), expected_cap, "background workers must still be gated in-flight");
+    assert!(bg_keys.iter().all(|&k| !mgr.has_valid_layer_tile(k)), "no gated background job should have completed yet");
+
+    // Release the background gate and verify clean convergence to 0 pending without ever exceeding the cap.
+    mgr.pool.set_test_background_gate(false);
+    let conv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < conv_deadline {
+        let _ = mgr.poll_completed();
+        if mgr.stats().pending_jobs == 0 && bg_keys.iter().all(|&k| mgr.has_valid_layer_tile(k)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(mgr.stats().pending_jobs, 0, "background jobs must converge cleanly to 0 pending");
+    assert!(bg_keys.iter().all(|&k| mgr.has_valid_layer_tile(k)), "all background tiles must finish");
+    assert!(
+        mgr.pool.max_observed_inflight_background() <= expected_cap,
+        "concurrent tier 5-6 background workers exceeded cap: {}",
+        mgr.pool.max_observed_inflight_background()
+    );
+    assert!(mgr.pool.max_observed_inflight_background() >= 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn perf02_promoting_queued_background_job_to_foreground_wakes_idle_worker() {
+    let mut world = WorldState::new(cid(), owner(0), "Perf02PromoteWake".into()).unwrap();
+    for tx in 0..5i128 {
+        let bx = (tx as f64) * 256.0 + 30.0;
+        append_stroke(&mut world, 0, make_brush_stroke_on_layer(1 + tx as u128, 0, 0, 0, vec![[bx, 30.0], [bx + 40.0, 60.0]], [0.3, 0.5, 0.8, 1.0]));
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut budget = TileBudget::desktop();
+    budget.worker_threads = 6;
+    let mut mgr = WorldTileManager::new(budget, None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf02-promote.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+    mgr.pool.set_test_background_gate(true);
+
+    let sg = mgr.scope_gen();
+    let seq = mgr.layer_edit_seq(0);
+    let bg_keys: Vec<LayerTileKey> = (0..5i128).map(|tx| LayerTileKey::new(TileKey::new(94, tx, 0).unwrap(), 0)).collect();
+    let active: BTreeSet<LayerTileKey> = bg_keys.iter().copied().collect();
+    let bg_jobs: Vec<pool::TileJob> = bg_keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| pool::TileJob {
+            priority: if i % 2 == 0 { pool::JobPriority::Prefetch(i as u128) } else { pool::JobPriority::OverviewPin(i as u128) },
+            key: k,
+            scope_gen: sg,
+            view_gen: 1,
+            validated_seq: seq,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer { is_review: false },
+        })
+        .collect();
+    mgr.pool.set_active_and_enqueue_batch(active.clone(), &BTreeSet::new(), bg_jobs);
+
+    let expected_cap = pool::max_background_workers_for_threads(6);
+    let gate_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mgr.pool.inflight_background_count() < expected_cap && std::time::Instant::now() < gate_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(mgr.pool.inflight_background_count(), expected_cap);
+    // Let the remaining idle foreground workers observe the background-only queue and go to sleep on the condvar.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let queued: Vec<LayerTileKey> = mgr.pool.pending_static_pop_order().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(queued.len(), 3, "three background jobs must remain queued while two are gated in-flight");
+    let promote_single = queued[0];
+    let promote_batch_a = queued[1];
+    let promote_batch_b = queued[2];
+
+    // 1. Promote a single queued background job via set_active_and_enqueue_batch (added == 0, wake_count == 1).
+    let added_single = mgr.pool.set_active_and_enqueue_batch(
+        active.clone(),
+        &BTreeSet::new(),
+        vec![pool::TileJob {
+            priority: pool::JobPriority::VisibleActiveLayer(0),
+            key: promote_single,
+            scope_gen: sg,
+            view_gen: 1,
+            validated_seq: seq,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer { is_review: false },
+        }],
+    );
+    assert_eq!(added_single, 0, "promoting an already-queued job must not inflate added count");
+
+    let promote_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !mgr.has_valid_layer_tile(promote_single) && std::time::Instant::now() < promote_deadline {
+        let _ = mgr.poll_completed();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        mgr.has_valid_layer_tile(promote_single),
+        "promoted background job must immediately wake an idle foreground worker while background workers remain gated"
+    );
+
+    // 2. Promote the other two queued background jobs via enqueue() and enqueue_batch() while background workers stay gated.
+    mgr.pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::ColdCoarse(0),
+        key: promote_batch_a,
+        scope_gen: sg,
+        view_gen: 1,
+        validated_seq: seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer { is_review: false },
+    });
+    let added_batch = mgr.pool.enqueue_batch(vec![pool::TileJob {
+        priority: pool::JobPriority::VisibleOtherLayer(0),
+        key: promote_batch_b,
+        scope_gen: sg,
+        view_gen: 1,
+        validated_seq: seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer { is_review: false },
+    }]);
+    assert_eq!(added_batch, 0);
+
+    let batch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !(mgr.has_valid_layer_tile(promote_batch_a) && mgr.has_valid_layer_tile(promote_batch_b)) && std::time::Instant::now() < batch_deadline {
+        let _ = mgr.poll_completed();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(mgr.has_valid_layer_tile(promote_batch_a), "enqueue() promotion must wake an idle foreground worker");
+    assert!(mgr.has_valid_layer_tile(promote_batch_b), "enqueue_batch() promotion must wake an idle foreground worker");
+    assert_eq!(mgr.pool.inflight_background_count(), expected_cap, "background workers must still be gated in-flight");
+
+    mgr.pool.set_test_background_gate(false);
+    let conv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < conv_deadline {
+        let _ = mgr.poll_completed();
+        if mgr.stats().pending_jobs == 0 && bg_keys.iter().all(|&k| mgr.has_valid_layer_tile(k)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(mgr.stats().pending_jobs, 0);
+    assert!(bg_keys.iter().all(|&k| mgr.has_valid_layer_tile(k)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn perf03_skips_disk_writes_for_transient_priorities_and_raises_prune_cadence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = WorldState::new(cid(), owner(0), "Perf03Disk".into()).unwrap();
+    for tx in 0..5i128 {
+        let bx = (tx as f64) * 256.0 + 30.0;
+        append_stroke(&mut world, 0, make_brush_stroke_on_layer(1 + tx as u128, 0, 0, 0, vec![[bx, 30.0], [bx + 60.0, 60.0]], [0.2, 0.7, 0.4, 1.0]));
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), Some(tmp.path().to_path_buf()));
+    mgr.set_scope(ScopeKey::new(1, "https://perf03.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+
+    let sg = mgr.scope_gen();
+    let seq = mgr.layer_edit_seq(0);
+    let transient = [
+        (LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0), pool::JobPriority::Prefetch(0)),
+        (LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0), pool::JobPriority::ColdCoarse(0)),
+        (LayerTileKey::new(TileKey::new(94, 2, 0).unwrap(), 0), pool::JobPriority::DeferredCoarse(0)),
+    ];
+    let settled = [
+        (LayerTileKey::new(TileKey::new(94, 3, 0).unwrap(), 0), pool::JobPriority::VisibleActiveLayer(0)),
+        (LayerTileKey::new(TileKey::new(94, 4, 0).unwrap(), 0), pool::JobPriority::OverviewPin(0)),
+    ];
+    let all_keys: BTreeSet<LayerTileKey> = transient.iter().chain(settled.iter()).map(|(k, _)| *k).collect();
+    let mk_job = |k: LayerTileKey, p: pool::JobPriority| pool::TileJob {
+        priority: p,
+        key: k,
+        scope_gen: sg,
+        view_gen: 1,
+        validated_seq: seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer { is_review: false },
+    };
+
+    // Transient Prefetch / ColdCoarse / DeferredCoarse jobs must NOT write .ktile files.
+    mgr.pool.set_active_and_enqueue_batch(all_keys.clone(), &BTreeSet::new(), transient.iter().map(|&(k, p)| mk_job(k, p)).collect());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let _ = mgr.poll_completed();
+        if transient.iter().all(|(k, _)| mgr.has_valid_layer_tile(*k)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let count_ktiles = || std::fs::read_dir(tmp.path()).unwrap().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ktile")).count();
+    assert_eq!(count_ktiles(), 0, "Prefetch/ColdCoarse/DeferredCoarse bakes must not write .ktile files");
+
+    // Settled VisibleActiveLayer and OverviewPin Live bakes MUST persist .ktile files.
+    mgr.pool.set_active_and_enqueue_batch(all_keys, &BTreeSet::new(), settled.iter().map(|&(k, p)| mk_job(k, p)).collect());
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 {
+        let _ = mgr.poll_completed();
+        if settled.iter().all(|(k, _)| mgr.has_valid_layer_tile(*k)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(count_ktiles(), 2, "VisibleActiveLayer and OverviewPin Live bakes must persist .ktile files");
+
+    // Raised DiskPruneState cadence: 40 writes (< 256) do NOT trigger a prune; reaching 256 DOES trigger prune.
+    let prune_dir = tempfile::tempdir().unwrap();
+    let prune_state =
+        std::sync::Mutex::new(pool::DiskPruneState { writes_since_prune: 0, last_prune: Some(std::time::Instant::now()), dirty: false, prune_runs: 0 });
+    let dummy = vec![128u8; TILE_RGBA_BYTES];
+    for i in 0..40u32 {
+        let mut h = [0u8; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        pool::write_disk_tile(prune_dir.path(), &h, &dummy, 16 * 1024 * 1024, Some(&prune_state));
+    }
+    assert_eq!(prune_state.lock().unwrap().prune_runs, 0, "40 writes (< 256, < 60s) must not run NTFS prune");
+    for i in 40..pool::DISK_PRUNE_WRITE_CADENCE {
+        let mut h = [0u8; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        pool::write_disk_tile(prune_dir.path(), &h, &dummy, 16 * 1024 * 1024, Some(&prune_state));
+    }
+    assert_eq!(prune_state.lock().unwrap().prune_runs, 1, "reaching DISK_PRUNE_WRITE_CADENCE must trigger prune");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn perf06a_startup_disk_prune_runs_asynchronously_on_worker_and_enforces_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Seed 20 oversized .ktile files (~200 KiB) against a strict 32 KiB disk cap.
+    for i in 0..20u32 {
+        std::fs::write(tmp.path().join(format!("{i:064x}.ktile")), vec![0xABu8; 10 * 1024]).unwrap();
+    }
+    let scope_gen = Arc::new(AtomicU64::new(1));
+    let view_gen = Arc::new(AtomicU64::new(1));
+    let media = Arc::new(std::sync::Mutex::new(DecodedMediaStore::new(1024 * 1024)));
+    let patches = Arc::new(std::sync::Mutex::new(DecodedPatchStore::new(1024 * 1024)));
+    let checkpoints = Arc::new(std::sync::Mutex::new(BakedCheckpointStore::new(1024 * 1024, 1)));
+    let compose_errors = Arc::new(AtomicU64::new(0));
+    let baked = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+
+    let pool = pool::WorkerPool::start(pool::WorkerPoolConfig {
+        threads: 2,
+        scope_gen,
+        view_gen,
+        media,
+        patches,
+        checkpoints,
+        disk_dir: Some(tmp.path().to_path_buf()),
+        disk_max_bytes: 32 * 1024,
+        compose_errors,
+        static_baked_by_layer: baked,
+    });
+    // Wait for worker 0's asynchronous startup prune to finish and enforce disk_max_bytes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if pool.prune_state().lock().unwrap().prune_runs >= 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(pool.prune_state().lock().unwrap().prune_runs >= 1, "background startup prune must execute on worker thread");
+    let remaining_bytes: u64 = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ktile"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .sum();
+    assert!(remaining_bytes <= 32 * 1024, "background startup prune must enforce disk_max_bytes, got {remaining_bytes}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn perf04_live_transient_jobs_skip_checkpoint_creation_while_visible_and_review_create_rungs() {
+    let mut world = WorldState::new(cid(), owner(0), "Perf04CheckpointGate".into()).unwrap();
+    // Place 65 strokes (> CHECKPOINT_MIN_ITEMS = 50) in tile (94, 0, 0) and tile (94, 1, 0).
+    for tile_x in 0..2i128 {
+        let bx = (tile_x as f64) * 256.0 + 20.0;
+        for i in 0..65u128 {
+            let sid = (tile_x as u128 + 1) * 1000 + i;
+            let x = bx + ((i % 10) as f64) * 12.0;
+            let y = 20.0 + ((i / 10) as f64) * 12.0;
+            append_stroke(&mut world, 0, make_brush_stroke_on_layer(sid, 0, 0, 0, vec![[x, y], [x + 15.0, y + 10.0]], [0.3, 0.4, 0.8, 1.0]));
+        }
+    }
+    let idx = Arc::new(WorldSceneIndex::new(&world).unwrap());
+    let mut mgr = WorldTileManager::new(TileBudget::desktop(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf04.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::clone(&idx));
+
+    let k_transient = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+    let k_visible = LayerTileKey::new(TileKey::new(94, 1, 0).unwrap(), 0);
+    let sg = mgr.scope_gen();
+    let seq = mgr.layer_edit_seq(0);
+
+    // 1. Live Prefetch job creates 0 checkpoint rungs.
+    mgr.pool.set_active_and_enqueue_batch(
+        BTreeSet::from([k_transient, k_visible]),
+        &BTreeSet::new(),
+        vec![pool::TileJob {
+            priority: pool::JobPriority::Prefetch(0),
+            key: k_transient,
+            scope_gen: sg,
+            view_gen: 1,
+            validated_seq: seq,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer { is_review: false },
+        }],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let _ = mgr.poll_completed();
+        if mgr.has_valid_layer_tile(k_transient) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(mgr.has_valid_layer_tile(k_transient));
+    assert_eq!(mgr.checkpoint_stats().resident_rungs, 0, "live Prefetch job must create 0 TRL-CHK checkpoints");
+
+    // 2. Live VisibleActiveLayer job DOES create checkpoint rungs!
+    mgr.pool.enqueue(pool::TileJob {
+        priority: pool::JobPriority::VisibleActiveLayer(0),
+        key: k_visible,
+        scope_gen: sg,
+        view_gen: 1,
+        validated_seq: seq,
+        scene: Arc::clone(&idx),
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: pool::JobKind::StaticLayer { is_review: false },
+    });
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 {
+        let _ = mgr.poll_completed();
+        if mgr.has_valid_layer_tile(k_visible) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(mgr.has_valid_layer_tile(k_visible));
+    assert!(mgr.checkpoint_stats().resident_rungs >= 1, "live VisibleActiveLayer job must create TRL-CHK milestone checkpoint");
+
+    // 3. Review Prefetch/ColdCoarse job still creates checkpoints (is_review == true).
+    let review_scope = ScopeKey::new(1, "https://perf04.invalid", owner(0).as_str(), dev(0).as_str(), cid(), Some(world.revision));
+    mgr.set_scope(review_scope, Arc::clone(&idx));
+    let sg_rev = mgr.scope_gen();
+    let seq_rev = mgr.layer_edit_seq(0);
+    mgr.pool.set_active_and_enqueue_batch(
+        BTreeSet::from([k_transient]),
+        &BTreeSet::new(),
+        vec![pool::TileJob {
+            priority: pool::JobPriority::ColdCoarse(0),
+            key: k_transient,
+            scope_gen: sg_rev,
+            view_gen: 1,
+            validated_seq: seq_rev,
+            scene: Arc::clone(&idx),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kind: pool::JobKind::StaticLayer { is_review: true },
+        }],
+    );
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline3 {
+        let _ = mgr.poll_completed();
+        if mgr.has_valid_layer_tile(k_transient) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(mgr.checkpoint_stats().resident_rungs >= 1, "Review mode must keep TRL-CHK checkpoint creation active");
+}
+
+#[test]
+fn perf07a_empty_meta_lru_and_pixel_only_eviction_scan_preserve_exact_ordering() {
+    let mut budget = TileBudget::conservative();
+    // Exact room for 8 pixel tiles.
+    budget.cpu_cache_bytes = 8 * TILE_RGBA_BYTES;
+    let mut mgr = WorldTileManager::new(budget, None);
+
+    // 1. Fill all 4,096 empty-meta slots; touch key 0 so key 1 becomes the oldest empty entry.
+    let mk_empty = |tx: i128| LayerTileKey::new(TileKey::new(90, tx, 0).unwrap(), 0);
+    let seq = mgr.layer_edit_seq(0);
+    for tx in 0..MAX_EMPTY_META_ENTRIES as i128 {
+        mgr.insert_layer_tile(mk_empty(tx), CachedLayerTile { rgba8: None, validated_seq: seq, pending_assets: 0, rendered_objects: 0, lru_tick: 0 });
+    }
+    assert_eq!(mgr.cpu_empty_tiles, MAX_EMPTY_META_ENTRIES);
+    assert_eq!(mgr.cpu_empty_lru.len(), MAX_EMPTY_META_ENTRIES);
+    assert!(mgr.get_valid_layer_tile(mk_empty(0)).is_some());
+
+    // Inserting empty entry 4096 must evict key 1 (oldest untouched) and retain key 0 (touched).
+    mgr.insert_layer_tile(
+        mk_empty(MAX_EMPTY_META_ENTRIES as i128),
+        CachedLayerTile { rgba8: None, validated_seq: seq, pending_assets: 0, rendered_objects: 0, lru_tick: 0 },
+    );
+    assert_eq!(mgr.cpu_empty_tiles, MAX_EMPTY_META_ENTRIES);
+    assert_eq!(mgr.cpu_empty_lru.len(), MAX_EMPTY_META_ENTRIES);
+    assert!(mgr.cpu_cache.contains_key(&mk_empty(0)), "touched empty meta entry 0 must survive");
+    assert!(!mgr.cpu_cache.contains_key(&mk_empty(1)), "oldest untouched empty meta entry 1 must be evicted");
+
+    // 2. Populate all 8 pixel-eviction tiers (0..=7) alongside the 4,096 empty entries and verify exact tier order!
+    mgr.hidden_layers = 1u8 << 3;
+    mgr.active_layer = 0;
+    let t_overview = TileKey::new(94, 10, 0).unwrap();
+    let t_vis = TileKey::new(94, 11, 0).unwrap();
+    let t_pref = TileKey::new(94, 12, 0).unwrap();
+    let t_off = TileKey::new(94, 13, 0).unwrap();
+    mgr.overview_tiles.insert(t_overview);
+    mgr.current_visible_tiles.insert(t_vis);
+    mgr.current_prefetch_tiles.insert(t_pref);
+
+    let expected_order = [
+        LayerTileKey::new(t_off, 3),      // tier 0: hidden
+        LayerTileKey::new(t_off, 1),      // tier 1: off-LOD non-active
+        LayerTileKey::new(t_off, 0),      // tier 2: off-LOD active
+        LayerTileKey::new(t_pref, 1),     // tier 3: prefetch non-active
+        LayerTileKey::new(t_pref, 0),     // tier 4: prefetch active
+        LayerTileKey::new(t_vis, 1),      // tier 5: visible non-active
+        LayerTileKey::new(t_vis, 0),      // tier 6: visible active
+        LayerTileKey::new(t_overview, 0), // tier 7: pinned overview
+    ];
+    let px = Arc::new(vec![200u8; TILE_RGBA_BYTES]);
+    for &k in expected_order.iter().rev() {
+        let s = mgr.layer_edit_seq(k.layer);
+        mgr.insert_layer_tile(k, CachedLayerTile { rgba8: Some(Arc::clone(&px)), validated_seq: s, pending_assets: 0, rendered_objects: 1, lru_tick: 0 });
+    }
+    assert_eq!(mgr.cpu_pixel_tiles, 8);
+    assert_eq!(mgr.cpu_pixel_keys.len(), 8);
+
+    // Trigger 7 evictions one by one via new overview-tier tiles and confirm exact tier 0..6 eviction order!
+    for (idx, &expected_victim) in expected_order.iter().take(7).enumerate() {
+        assert_eq!(mgr.pick_cpu_eviction_key(), Some(expected_victim), "tier {idx} victim mismatch");
+        let incoming_tile = TileKey::new(94, 100 + idx as i128, 0).unwrap();
+        mgr.overview_tiles.insert(incoming_tile);
+        let incoming = LayerTileKey::new(incoming_tile, 0);
+        mgr.insert_layer_tile(
+            incoming,
+            CachedLayerTile { rgba8: Some(Arc::clone(&px)), validated_seq: mgr.layer_edit_seq(0), pending_assets: 0, rendered_objects: 1, lru_tick: 0 },
+        );
+        assert!(!mgr.cpu_cache.contains_key(&expected_victim), "tier {idx} victim must be evicted");
+        assert_eq!(mgr.cpu_pixel_keys.len(), mgr.cpu_pixel_tiles);
+    }
+    assert!(mgr.cpu_cache.contains_key(&expected_order[7]), "tier 7 overview tile must survive last");
+}
+
+#[test]
+fn perf08_is_layer_tile_empty_memoizes_and_invalidates_on_edit_and_scope_bump() {
+    let mut world = WorldState::new(cid(), owner(0), "Perf08Memo".into()).unwrap();
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(1, 0, 0, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.9, 0.2, 0.2, 1.0]));
+    append_stroke(&mut world, 0, make_brush_stroke_on_layer(2, 0, 1, 0, vec![[10.0, 10.0], [80.0, 80.0]], [0.2, 0.9, 0.2, 1.0]));
+    let mut idx = WorldSceneIndex::new(&world).unwrap();
+
+    let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+    mgr.set_scope(ScopeKey::new(1, "https://perf08.invalid", owner(0).as_str(), dev(0).as_str(), cid(), None), Arc::new(idx.clone()));
+
+    let k_empty_l0 = LayerTileKey::new(TileKey::new(80, 50_000, 50_000).unwrap(), 0);
+    let k_empty_l1 = LayerTileKey::new(TileKey::new(80, 50_000, 50_000).unwrap(), 1);
+    let k_hit_l0 = LayerTileKey::new(TileKey::new(94, 0, 0).unwrap(), 0);
+
+    // First queries populate memo; repeated calls execute ZERO additional spatial index queries.
+    assert!(mgr.is_layer_tile_empty(k_empty_l0));
+    assert!(mgr.is_layer_tile_empty(k_empty_l1));
+    assert!(!mgr.is_layer_tile_empty(k_hit_l0));
+    let q_after_cold = mgr.tile_content_memo_spatial_queries();
+    assert_eq!(q_after_cold, 3);
+
+    for _ in 0..50 {
+        assert!(mgr.is_layer_tile_empty(k_empty_l0));
+        assert!(mgr.is_layer_tile_empty(k_empty_l1));
+        assert!(!mgr.is_layer_tile_empty(k_hit_l0));
+    }
+    assert_eq!(mgr.tile_content_memo_spatial_queries(), q_after_cold, "repeated frames at same layer_edit_seq must be O(1) memo hits");
+
+    // Edit ONLY layer 0: layer 0 invalidates immediately while layer 1 stays memoized!
+    let far_rect = k_empty_l0.tile.logical_rect();
+    let unit0 = photocraft_scene::coordinates::local_unit(0).unwrap() as f64;
+    let fx = (far_rect.min_x as f64 / unit0) + 0.005;
+    let fy = (far_rect.min_y as f64 / unit0) + 0.005;
+    let op = append_stroke(&mut world, 0, make_brush_stroke_on_layer(3, 0, 0, 0, vec![[fx, fy], [fx + 0.02, fy + 0.02]], [0.1, 0.1, 0.9, 1.0]));
+    let delta = idx.apply_accepted(&op).unwrap();
+    mgr.update_scene(Arc::new(idx.clone()), &delta);
+
+    assert!(mgr.is_layer_tile_empty(k_empty_l1));
+    assert_eq!(mgr.tile_content_memo_spatial_queries(), q_after_cold, "unaffected layer 1 must remain memoized");
+    assert!(!mgr.is_layer_tile_empty(k_empty_l0), "edited layer 0 must invalidate immediately and see new ink");
+    assert_eq!(mgr.tile_content_memo_spatial_queries(), q_after_cold + 1);
+
+    // Scope bump clears all memoized entries across all layers.
+    mgr.set_scope(ScopeKey::new(1, "https://perf08.invalid", owner(0).as_str(), dev(0).as_str(), cid(), Some(world.revision)), Arc::new(idx));
+    assert!(mgr.is_layer_tile_empty(k_empty_l1));
+    assert_eq!(mgr.tile_content_memo_spatial_queries(), q_after_cold + 2, "scope bump must invalidate memo");
 }

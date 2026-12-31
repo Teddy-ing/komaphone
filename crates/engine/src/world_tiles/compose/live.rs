@@ -78,7 +78,7 @@ pub fn composite_live_brush_onto_layer_rgba8(
     if stroke.preserve_alpha && stroke.erase {
         return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
     }
-    let Some(cov) = compute_legacy_stroke_coverage(stroke, key.tile)? else {
+    let Some(cov) = compute_legacy_stroke_coverage(stroke, key.tile, None)? else {
         return Ok(valid_base.and_then(|b| has_nonzero_alpha(b).then(|| b.to_vec())));
     };
     let mut out = match valid_base {

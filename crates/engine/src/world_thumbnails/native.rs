@@ -45,6 +45,7 @@ struct Job {
     generation: u64,
     job_source: JobSource,
     source: Option<Arc<WorldState>>,
+    disk_checked: bool,
 }
 struct Completed {
     key: Key,
@@ -184,7 +185,6 @@ enum SourceMode {
 #[derive(Default)]
 pub(super) struct State {
     worker: Option<Worker>,
-    cache_root: Option<PathBuf>,
     access: Option<WorldAccess>,
     source_mode: SourceMode,
     catalog: BTreeMap<CanvasId, Key>,
@@ -194,7 +194,6 @@ pub(super) struct State {
     failures: BTreeMap<CanvasId, (Instant, String)>,
     last_observe_at: BTreeMap<CanvasId, Instant>,
     debounced: BTreeMap<CanvasId, Option<Arc<WorldState>>>,
-    disk_miss: BTreeSet<(CanvasId, u64)>,
     active_canvas: Option<CanvasId>,
     wakeup: photocraft_room_client::WakeupNotifier,
 }
@@ -223,8 +222,7 @@ impl State {
             return Err(error("Canvas thumbnails already configured"));
         }
         let canonical = canonicalize_cache_root(&path)?;
-        self.worker = Some(Worker::start_with_wakeup(canonical.clone(), certificate, self.wakeup.clone())?);
-        self.cache_root = Some(canonical);
+        self.worker = Some(Worker::start_with_wakeup(canonical, certificate, self.wakeup.clone())?);
         Ok(())
     }
     pub fn set_wakeup(&self, wakeup: photocraft_room_client::WakeupCallback) {
@@ -254,7 +252,6 @@ impl State {
         self.failures.clear();
         self.last_observe_at.clear();
         self.debounced.clear();
-        self.disk_miss.clear();
         self.active_canvas = None;
         if let Some(worker) = &self.worker {
             let mut state = lock(&worker.shared);
@@ -295,7 +292,6 @@ impl State {
         self.failures.retain(|canvas, _| self.catalog.contains_key(canvas));
         self.last_observe_at.retain(|canvas, _| self.catalog.contains_key(canvas));
         self.debounced.retain(|canvas, _| self.catalog.contains_key(canvas));
-        self.disk_miss.retain(|(canvas, _)| self.catalog.contains_key(canvas));
         self.lru.retain(|canvas| self.memory.contains_key(canvas));
         if let Some(worker) = &self.worker {
             let mut state = lock(&worker.shared);
@@ -321,9 +317,6 @@ impl State {
             if previous.get(canvas).is_some_and(|old| old.info.revision < key.info.revision) {
                 self.failures.remove(canvas);
             }
-            if previous.get(canvas).is_some_and(|old| old.info.revision != key.info.revision || old.info.epoch != key.info.epoch) {
-                self.disk_miss.retain(|(c, _)| c != canvas);
-            }
         }
         self.reconcile();
     }
@@ -342,7 +335,6 @@ impl State {
             key.info = info.clone();
             let key = key.clone();
             self.failures.remove(&info.canvas);
-            self.disk_miss.retain(|(c, _)| *c != info.canvas);
             let now = Instant::now();
             let in_burst = self.pending.contains_key(&info.canvas) || self.last_observe_at.get(&info.canvas).is_some_and(|at| at.elapsed() < OBSERVE_DEBOUNCE);
             self.last_observe_at.insert(info.canvas, now);
@@ -395,7 +387,7 @@ impl State {
             return;
         }
         let generation = state.generation;
-        Self::insert_job_prioritized(&mut state.requests, Job { key: key.clone(), generation, job_source, source });
+        Self::insert_job_prioritized(&mut state.requests, Job { key: key.clone(), generation, job_source, source, disk_checked: false });
         self.pending.insert(canvas, key);
         worker.shared.wake.notify_one();
     }
@@ -411,6 +403,7 @@ impl State {
                     job.key = key.clone();
                     job.generation = state.generation;
                     job.source = Some(world);
+                    job.disk_checked = false;
                 }
                 Self::insert_job_prioritized(&mut state.requests, job);
                 self.pending.insert(canvas, key);
@@ -420,7 +413,7 @@ impl State {
             // An equally fresh or newer job for this canvas is already executing; do not enqueue a duplicate.
         } else if state.requests.len() < JOBS && state.completed.len() < JOBS {
             let generation = state.generation;
-            let job = Job { key: key.clone(), generation, job_source, source: Some(world) };
+            let job = Job { key: key.clone(), generation, job_source, source: Some(world), disk_checked: false };
             Self::insert_job_prioritized(&mut state.requests, job);
             self.pending.insert(canvas, key);
             worker.shared.wake.notify_one();
@@ -434,93 +427,10 @@ impl State {
         while self.memory.len() > MEMORY_ITEMS {
             if let Some(old) = self.lru.pop_front() {
                 self.memory.remove(&old);
-                self.disk_miss.retain(|(c, _)| *c != old);
             } else {
                 break;
             }
         }
-    }
-    fn try_load_disk_cache(&mut self, key: &Key) -> Result<Option<Arc<Thumbnail>>> {
-        let canvas = key.info.canvas;
-        if self.disk_miss.contains(&(canvas, key.info.revision)) {
-            return Ok(None);
-        }
-        if let SourceMode::Local { root, .. } = &self.source_mode {
-            let thumb_path = photocraft_room_client::local_world::thumb_path(root, canvas);
-            match read_local_cache(&thumb_path, key) {
-                Ok(LocalCacheHit::Exact(image)) => {
-                    let arc = Arc::new(image);
-                    self.insert_memory(key.clone(), Arc::clone(&arc));
-                    return Ok(Some(arc));
-                }
-                Ok(LocalCacheHit::Stale(stale_key, stale_image)) => {
-                    let keep_memory =
-                        self.memory.get(&canvas).is_some_and(|(stored, _)| same_grant(stored, key) && stored.info.revision >= stale_key.info.revision);
-                    if !keep_memory {
-                        self.insert_memory(*stale_key, Arc::new(stale_image));
-                    }
-                }
-                Ok(LocalCacheHit::Miss) => {}
-                Err(_) => {
-                    let _ = std::fs::remove_file(&thumb_path);
-                }
-            }
-            if self.disk_miss.len() >= 4096 {
-                self.disk_miss.clear();
-            }
-            self.disk_miss.insert((canvas, key.info.revision));
-            return Ok(None);
-        }
-        let (Some(root), Some(worker)) = (&self.cache_root, &self.worker) else {
-            return Ok(None);
-        };
-        let exact_path = root.join(format!("{}.thumb", key.id()?));
-        match read_cache(&exact_path, key) {
-            Ok(Some(image)) => {
-                lock_disk(&worker.shared).record(key.clone(), exact_path);
-                let arc = Arc::new(image);
-                self.insert_memory(key.clone(), Arc::clone(&arc));
-                return Ok(Some(arc));
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = std::fs::remove_file(&exact_path);
-                lock_disk(&worker.shared).evict_path(&exact_path);
-            }
-        }
-        let stale_entry = {
-            let mut index = lock_disk(&worker.shared);
-            let scope_key = scope_canvas_key(&key.scope, canvas);
-            if !index.latest_by_canvas.contains_key(&scope_key) {
-                index.scan_new_files(root);
-            } else if index.latest_by_canvas.get(&scope_key).is_some_and(|e| e.key.info.revision < key.info.revision) {
-                // Check for any newly persisted `.thumb` files written directly since the last scan.
-                index.scan_new_files(root);
-            }
-            index.latest_by_canvas.get(&scope_key).filter(|entry| same_grant(&entry.key, key)).cloned()
-        };
-        if let Some(entry) = stale_entry {
-            let keep_memory = self.memory.get(&canvas).is_some_and(|(stored, _)| same_grant(stored, key) && stored.info.revision >= entry.key.info.revision);
-            if !keep_memory {
-                match read_cache(&entry.path, &entry.key) {
-                    Ok(Some(stale_image)) => {
-                        self.insert_memory(entry.key, Arc::new(stale_image));
-                    }
-                    Ok(None) => {
-                        lock_disk(&worker.shared).evict_path(&entry.path);
-                    }
-                    Err(_) => {
-                        let _ = std::fs::remove_file(&entry.path);
-                        lock_disk(&worker.shared).evict_path(&entry.path);
-                    }
-                }
-            }
-        }
-        if self.disk_miss.len() >= 4096 {
-            self.disk_miss.clear();
-        }
-        self.disk_miss.insert((canvas, key.info.revision));
-        Ok(None)
     }
     pub fn contains(&self, canvas: CanvasId) -> bool {
         self.catalog.contains_key(&canvas)
@@ -562,7 +472,6 @@ impl State {
             match item.result {
                 Ok(image) => {
                     self.failures.remove(&canvas);
-                    self.disk_miss.retain(|(c, _)| *c != canvas);
                     let keep_existing = self.memory.get(&canvas).is_some_and(|(stored, existing)| {
                         stored.info.revision > item.key.info.revision
                             || (existing.revision > 0
@@ -619,11 +528,6 @@ impl State {
             self.lru.push_back(canvas);
             return Ok(Some(Arc::clone(image)));
         }
-        if let Some(exact) = self.try_load_disk_cache(&key)? {
-            self.failures.remove(&canvas);
-            self.debounced.remove(&canvas);
-            return Ok(Some(exact));
-        }
         let fallback = self.memory.get(&canvas).and_then(|(stored, image)| same_grant(stored, &key).then(|| Arc::clone(image)));
         if let Some((at, message)) = self.failures.get(&canvas).cloned() {
             if valid_source.is_some() {
@@ -668,11 +572,77 @@ fn pop_next_job(requests: &mut VecDeque<Job>, local_streak: &mut u8) -> Option<J
     }
     Some(job)
 }
+enum DiskProbe {
+    Exact(Thumbnail),
+    Stale(Box<Key>, Thumbnail),
+    Miss,
+}
+
+fn probe_disk_cache(root: &Path, shared: &Shared, job: &Job) -> DiskProbe {
+    match &job.job_source {
+        JobSource::Local { root: local_root } => {
+            let thumb_path = photocraft_room_client::local_world::thumb_path(local_root, job.key.info.canvas);
+            match read_local_cache(&thumb_path, &job.key) {
+                Ok(LocalCacheHit::Exact(image)) => DiskProbe::Exact(image),
+                Ok(LocalCacheHit::Stale(stale_key, stale_image)) => DiskProbe::Stale(stale_key, stale_image),
+                Ok(LocalCacheHit::Miss) => DiskProbe::Miss,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&thumb_path);
+                    DiskProbe::Miss
+                }
+            }
+        }
+        JobSource::Shared(_) => {
+            let Ok(root) = canonicalize_cache_root(root) else {
+                return DiskProbe::Miss;
+            };
+            let Ok(id) = job.key.id() else {
+                return DiskProbe::Miss;
+            };
+            let exact_path = root.join(format!("{id}.thumb"));
+            match read_cache(&exact_path, &job.key) {
+                Ok(Some(image)) => {
+                    lock_disk(shared).record(job.key.clone(), exact_path);
+                    return DiskProbe::Exact(image);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_file(&exact_path);
+                    lock_disk(shared).evict_path(&exact_path);
+                }
+            }
+            let stale_entry = {
+                let mut index = lock_disk(shared);
+                let scope_key = scope_canvas_key(&job.key.scope, job.key.info.canvas);
+                if !index.latest_by_canvas.contains_key(&scope_key)
+                    || index.latest_by_canvas.get(&scope_key).is_some_and(|e| e.key.info.revision < job.key.info.revision)
+                {
+                    index.scan_new_files(&root);
+                }
+                index.latest_by_canvas.get(&scope_key).filter(|entry| same_grant(&entry.key, &job.key)).cloned()
+            };
+            if let Some(entry) = stale_entry {
+                match read_cache(&entry.path, &entry.key) {
+                    Ok(Some(stale_image)) => return DiskProbe::Stale(Box::new(entry.key), stale_image),
+                    Ok(None) => {
+                        lock_disk(shared).evict_path(&entry.path);
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&entry.path);
+                        lock_disk(shared).evict_path(&entry.path);
+                    }
+                }
+            }
+            DiskProbe::Miss
+        }
+    }
+}
+
 fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
     let mut local_streak = 0u8;
     let mut shared_transport: Option<Transport> = None;
     loop {
-        let job = {
+        let mut job = {
             let mut state = lock(&shared);
             while (state.requests.is_empty() || state.completed.len() >= JOBS) && !state.closed {
                 state = shared.wake.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -680,13 +650,103 @@ fn work(shared: Arc<Shared>, root: PathBuf, certificate: Option<Vec<u8>>) {
             if state.closed {
                 return;
             }
-            let Some(job) = pop_next_job(&mut state.requests, &mut local_streak) else { continue };
+            let next_job = if let Some(idx) = state.requests.iter().position(|j| !j.disk_checked) {
+                state.requests.remove(idx)
+            } else {
+                pop_next_job(&mut state.requests, &mut local_streak)
+            };
+            let Some(job) = next_job else { continue };
             state.in_flight = Some((job.key.info.canvas, job.key.info.revision, job.generation, job.source.is_some()));
             job
         };
         if !current(&shared, &job.key, job.generation) {
             lock(&shared).in_flight = None;
             continue;
+        }
+        if !job.disk_checked {
+            job.disk_checked = true;
+            match probe_disk_cache(&root, &shared, &job) {
+                DiskProbe::Exact(thumb) => {
+                    let has_visible_ink = !is_blank_thumbnail(&thumb);
+                    let published = {
+                        let mut state = lock(&shared);
+                        state.in_flight = None;
+                        if !state.closed
+                            && state.generation == job.generation
+                            && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed))
+                            && state.completed.len() < JOBS
+                        {
+                            state.completed.push_back(Completed { key: job.key, generation: job.generation, has_visible_ink, result: Ok(thumb) });
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if published {
+                        shared.ui_wakeup.wake();
+                    }
+                    continue;
+                }
+                DiskProbe::Stale(stale_key, stale_thumb) => {
+                    let has_visible_ink = !is_blank_thumbnail(&stale_thumb);
+                    let (published, remaining_job) = {
+                        let mut state = lock(&shared);
+                        let valid = !state.closed
+                            && state.generation == job.generation
+                            && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed));
+                        let published = if valid && state.completed.len() < JOBS {
+                            state.completed.push_back(Completed { key: *stale_key, generation: job.generation, has_visible_ink, result: Ok(stale_thumb) });
+                            true
+                        } else {
+                            false
+                        };
+                        let defer_for_probes_or_room = state.requests.iter().any(|r| !r.disk_checked) || state.completed.len() >= JOBS;
+                        if !valid {
+                            state.in_flight = None;
+                            (published, None)
+                        } else if defer_for_probes_or_room {
+                            state.in_flight = None;
+                            if !state.requests.iter().any(|r| r.key.info.canvas == job.key.info.canvas) {
+                                State::insert_job_prioritized(&mut state.requests, job);
+                            }
+                            (published, None)
+                        } else {
+                            (published, Some(job))
+                        }
+                    };
+                    if published {
+                        shared.ui_wakeup.wake();
+                    }
+                    let Some(kept) = remaining_job else {
+                        continue;
+                    };
+                    job = kept;
+                }
+                DiskProbe::Miss => {
+                    let remaining_job = {
+                        let mut state = lock(&shared);
+                        let valid = !state.closed
+                            && state.generation == job.generation
+                            && state.allowed.get(&job.key.info.canvas).is_some_and(|allowed| same_grant(&job.key, allowed));
+                        if !valid {
+                            state.in_flight = None;
+                            None
+                        } else if state.requests.iter().any(|r| !r.disk_checked) {
+                            state.in_flight = None;
+                            if !state.requests.iter().any(|r| r.key.info.canvas == job.key.info.canvas) {
+                                State::insert_job_prioritized(&mut state.requests, job);
+                            }
+                            None
+                        } else {
+                            Some(job)
+                        }
+                    };
+                    let Some(kept) = remaining_job else {
+                        continue;
+                    };
+                    job = kept;
+                }
+            }
         }
         if matches!(job.job_source, JobSource::Shared(_)) && shared_transport.is_none() {
             shared_transport = Transport::new(certificate.as_deref()).ok();
@@ -1474,7 +1534,7 @@ mod wave1_tests {
     }
 
     #[test]
-    fn disk_thumb_returns_immediately_behind_slow_network_job() {
+    fn disk_thumb_resolves_asynchronously_ahead_of_queued_network_job_without_ui_blocking() {
         let root = tempfile::tempdir().unwrap();
         let access = make_access(root.path());
         let cache_dir = root.path().join("thumbs");
@@ -1499,31 +1559,49 @@ mod wave1_tests {
         let shared = Arc::clone(&state.worker.as_ref().unwrap().shared);
         let generation = lock(&shared).generation;
 
-        // Stall the worker thread via completed mailbox backpressure + queued slow network job for c1.
+        // Pause the worker thread via completed mailbox backpressure while we enqueue c1 (network miss)
+        // ahead of c2 (cached on disk), and also verify State::get NEVER blocks on disk I/O.
         {
             let mut mailbox = lock(&shared);
             for idx in 0..JOBS {
                 mailbox.completed.push_back(Completed {
                     key: k1.clone(),
-                    generation: generation.saturating_add(99), // stale generation so poll wouldn't install it
+                    generation: generation.saturating_add(99), // stale generation so poll drops it
                     has_visible_ink: false,
                     result: Err(format!("stall {idx}")),
                 });
             }
         }
-        assert!(state.get(c1, None).unwrap().is_none());
-
-        // Persist c2's `.thumb` on disk directly; get(c2, None) must return it synchronously
-        // without waiting behind c1's stalled worker queue!
         let c2_rgba = vec![77u8; (WIDTH * HEIGHT * 4) as usize];
         let canonical = canonicalize_cache_root(&cache_dir).unwrap();
         let c2_path = canonical.join(format!("{}.thumb", k2.id().unwrap()));
         write_cache(&canonical, &c2_path, &k2, &Thumbnail { width: WIDTH, height: HEIGHT, rgba: c2_rgba.clone(), revision: 4 }).unwrap();
 
-        let hit = state.get(c2, None).unwrap().expect("disk .thumb must return immediately even behind a blocked network queue");
+        // Both calls return None immediately without reading disk on the UI thread.
+        assert!(state.get(c1, None).unwrap().is_none());
+        assert!(state.get(c2, None).unwrap().is_none());
+        assert!(lock_disk(&shared).scanned_root.is_none(), "UI thread State::get must never scan DiskIndex");
+
+        // Drain the backpressure entries; now queue c1 (network miss) then c2 (disk hit).
+        state.poll();
+        assert!(state.get(c1, None).unwrap().is_none());
+        assert!(state.get(c2, None).unwrap().is_none());
+
+        // Worker thread probes c2 from disk and delivers exact 160x100 thumbnail via poll().
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut hit = None;
+        while Instant::now() < deadline {
+            state.poll();
+            if let Some(img) = state.get(c2, None).unwrap() {
+                hit = Some(img);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let hit = hit.expect("worker must deliver exact disk-cached .thumb asynchronously");
         assert_eq!(hit.revision, 4);
         assert_eq!(hit.rgba, c2_rgba);
-        assert!(!state.is_pending(c2), "exact disk hit must not enqueue a network job");
+        assert!(!state.is_pending(c2));
     }
 
     #[test]
@@ -1561,22 +1639,39 @@ mod wave1_tests {
             &Thumbnail { width: WIDTH, height: HEIGHT, rgba: rev3_rgba.clone(), revision: 3 },
         )
         .unwrap();
+        // Plant a corrupt .thumb file to verify worker-side DiskIndex scan cleans it up.
+        let corrupt_path = canonical.join(format!("{:064x}.thumb", 0xbad_cafe_u64));
+        std::fs::write(&corrupt_path, b"not valid json").unwrap();
 
         // Catalog advances to rev 5 (no rev 5 `.thumb` on disk yet).
         let mut info5 = k1.info.clone();
         info5.revision = 5;
         state.catalog(std::slice::from_ref(&info5));
 
-        let stale = state.get(canvas, None).unwrap().expect("must serve latest cached rev 3 immediately");
+        // Frame 0 on UI thread returns None immediately without synchronous disk scan!
+        assert!(state.get(canvas, None).unwrap().is_none(), "cold State::get must return None immediately without blocking on DiskIndex");
+        assert!(state.is_pending(canvas), "rev 5 revalidation must be scheduled in background");
+
+        // Worker scans DiskIndex off the UI thread, cleans corrupt file, and delivers stale rev 3.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stale = None;
+        while Instant::now() < deadline {
+            state.poll();
+            if let Some(img) = state.get(canvas, None).unwrap() {
+                stale = Some(img);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stale = stale.expect("worker must deliver latest cached rev 3 stale fallback");
         assert_eq!(stale.revision, 3);
         assert_eq!(stale.rgba, rev3_rgba);
-        assert!(state.is_pending(canvas), "rev 5 revalidation must be scheduled in background");
+        assert!(!corrupt_path.exists(), "worker DiskIndex scan must remove corrupt .thumb files");
 
         // Revision rollback below cached rev 3 MUST NOT serve stale rev 3.
         let mut info2 = k1.info.clone();
         info2.revision = 2;
         state.catalog(std::slice::from_ref(&info2));
-        // Only rev 1 is <= rev 2? Wait: latest_by_canvas tracks rev 3, which is > rev 2, so same_grant is false!
         assert!(state.get(canvas, None).unwrap().is_none(), "rollback below cached rev must not serve newer cached thumbnail");
 
         // Epoch bump MUST NOT serve stale epoch-1 thumbnail.
@@ -1751,6 +1846,7 @@ mod wave1_tests {
             generation: lock(&shared).generation,
             job_source: JobSource::Shared(access.copy_for_worker()),
             source: Some(Arc::clone(&scene2_arc)),
+            disk_checked: false,
         };
         let transport = Transport::new(None).unwrap();
         let (thumb_gte, _) = prepare(root.path(), &shared, &job_gte, None, Some(&transport)).unwrap();
@@ -1769,9 +1865,15 @@ mod wave1_tests {
         // 5. Fair scheduling serves a waiting `source: None` job after `MAX_LOCAL_STREAK` local jobs.
         let mut q = VecDeque::new();
         for _ in 0..3 {
-            q.push_back(Job { key: k1.clone(), generation: 0, job_source: JobSource::Shared(access.copy_for_worker()), source: Some(Arc::clone(&scene1_arc)) });
+            q.push_back(Job {
+                key: k1.clone(),
+                generation: 0,
+                job_source: JobSource::Shared(access.copy_for_worker()),
+                source: Some(Arc::clone(&scene1_arc)),
+                disk_checked: true,
+            });
         }
-        q.push_back(Job { key: k2.clone(), generation: 0, job_source: JobSource::Shared(access.copy_for_worker()), source: None });
+        q.push_back(Job { key: k2.clone(), generation: 0, job_source: JobSource::Shared(access.copy_for_worker()), source: None, disk_checked: true });
         let mut streak = 0u8;
         assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_some());
         assert!(pop_next_job(&mut q, &mut streak).unwrap().source.is_some());

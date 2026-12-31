@@ -122,6 +122,31 @@ struct PreparedWorldIndex {
     index: Arc<crate::world_tiles::WorldSceneIndex>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryAvailabilityKey {
+    pub(crate) canvas: CanvasId,
+    pub(crate) epoch: u64,
+    pub(crate) revision: u64,
+    pub(crate) layers_revision: u64,
+    pub(crate) base_revision: u64,
+    pub(crate) pending: usize,
+    pub(crate) strokes_len: usize,
+    pub(crate) media_len: usize,
+    pub(crate) patches_len: usize,
+    pub(crate) last_op_id: Option<photocraft_scene::shared::OpId>,
+    pub(crate) locked_layers_mask: u8,
+    pub(crate) profile: OwnerId,
+    pub(crate) device: DeviceId,
+}
+
+type HistoryAvailabilityPair = (std::result::Result<(), String>, std::result::Result<(), String>);
+
+#[derive(Default)]
+struct HistoryAvailabilityCache {
+    entry: Option<(HistoryAvailabilityKey, HistoryAvailabilityPair)>,
+    misses: u64,
+}
+
 #[derive(Default)]
 pub struct Worlds {
     pub mode: WorldMode,
@@ -197,6 +222,7 @@ pub struct Worlds {
     #[cfg(not(target_arch = "wasm32"))]
     wakeup: photocraft_room_client::WakeupNotifier,
     history_backfill: Option<(CanvasId, u64)>,
+    history_availability_cache: std::sync::Mutex<HistoryAvailabilityCache>,
 }
 impl Worlds {
     pub fn available(&self) -> bool {
@@ -238,6 +264,29 @@ impl Worlds {
     }
     pub fn world_history_loading(&self, canvas: CanvasId) -> bool {
         self.history_backfill.is_some_and(|(c, _)| c == canvas)
+    }
+    pub(crate) fn cached_history_availability(
+        &self,
+        key: HistoryAvailabilityKey,
+        compute: impl FnOnce() -> HistoryAvailabilityPair,
+    ) -> HistoryAvailabilityPair {
+        {
+            let guard = self.history_availability_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_key, cached_val)) = guard.entry.as_ref()
+                && *cached_key == key
+            {
+                return cached_val.clone();
+            }
+        }
+        let computed = compute();
+        let mut guard = self.history_availability_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.misses = guard.misses.saturating_add(1);
+        guard.entry = Some((key, computed.clone()));
+        computed
+    }
+    #[cfg(test)]
+    pub(crate) fn history_availability_cache_misses(&self) -> u64 {
+        self.history_availability_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).misses
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()

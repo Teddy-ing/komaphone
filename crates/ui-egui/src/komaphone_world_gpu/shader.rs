@@ -92,6 +92,7 @@ impl WorldGpu {
             initial_hold_started: None,
             has_presented_canvas: false,
             holding_cold_open: false,
+            scope_transition_hold_armed: false,
             #[cfg(test)]
             last_frame_queue_submits: 0,
             last_layer_edit_seqs: [0; LAYER_COUNT],

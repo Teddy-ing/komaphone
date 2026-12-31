@@ -295,3 +295,207 @@ fn accept_and_preview_invite_commands_validate_both_short_codes_and_full_tokens(
     assert!((cancel.run)(&mut session, &json!({})).is_ok());
     assert!(session.worlds.invite_preview.is_none());
 }
+
+#[test]
+fn perf10_history_availability_cache_matches_uncached_across_edits_locks_and_remote() {
+    use photocraft_scene::shared::LayerBlendMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("perf10_world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(crate::worlds::Account { endpoint: "https://localhost:43195".into(), profile: profile(10), device: device(20) });
+
+    let mut world = fixture();
+    let canvas_id = world.canvas;
+    add(&mut world, 20, 10, 200);
+    let install = |session: &mut Session, world: &WorldState| {
+        let arc = std::sync::Arc::new(world.clone());
+        session.worlds.active = Some(crate::worlds::Canvas {
+            info: wire::CanvasSummary {
+                canvas: world.canvas,
+                owner: world.owner,
+                name: world.name.clone(),
+                import_origin: None,
+                initial_name: world.name.clone(),
+                revision: world.revision,
+                epoch: 1,
+                updated_ms: 0,
+            },
+            canonical: arc.clone(),
+            display: arc,
+            pending: 0,
+            notice: None,
+            viewer: crate::worlds::Viewer {
+                camera: photocraft_scene::coordinates::home(canvas_id),
+                bookmarks: Vec::new(),
+                review: None,
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+        });
+    };
+    let assert_matches_uncached = |session: &Session, world: &WorldState| {
+        let exp_u = eval_history_target(world, history_target(world, profile(10), device(20), false), false);
+        let exp_r = eval_history_target(world, history_target(world, profile(10), device(20), true), true);
+        assert_eq!(can_undo(session), exp_u);
+        assert_eq!(can_redo(session), exp_r);
+    };
+
+    install(&mut session, &world);
+    assert_matches_uncached(&session, &world);
+    let misses_after_first = session.worlds.history_availability_cache_misses();
+    assert_eq!(misses_after_first, 1, "first (can_undo, can_redo) pair should miss once and serve both");
+
+    // 50 repeated frame checks must incur ZERO additional cache misses.
+    for _ in 0..50 {
+        assert_eq!(can_undo(&session), Ok(()));
+        assert!(can_redo(&session).is_err());
+    }
+    assert_eq!(session.worlds.history_availability_cache_misses(), misses_after_first, "repeated UI frames must hit memoized history cache");
+
+    // Undo stroke 200 -> cache invalidates immediately.
+    let s200 = StrokeId::new(&hex(200)).unwrap();
+    apply(&mut world, 20, 10, Edit::SetStrokeVisible { stroke: s200, visible: false });
+    install(&mut session, &world);
+    assert_matches_uncached(&session, &world);
+    assert!(can_undo(&session).is_err());
+    assert_eq!(can_redo(&session), Ok(()));
+    assert_eq!(session.worlds.history_availability_cache_misses(), misses_after_first + 1);
+
+    // Lock layer 0 -> redo now returns exact locked-layer disabled reason!
+    let rev0 = world.layers_revision;
+    apply(
+        &mut world,
+        20,
+        10,
+        Edit::UpdateLayer {
+            expected_revision: rev0,
+            layer: 0,
+            name: "Layer 1".into(),
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            locked: true,
+            lock_alpha: false,
+        },
+    );
+    install(&mut session, &world);
+    assert_matches_uncached(&session, &world);
+    assert_eq!(can_redo(&session), Err("Layer is locked — unlock it to undo or redo edits on this layer".into()));
+
+    // Unlock layer 0 -> redo becomes available again.
+    let rev1 = world.layers_revision;
+    apply(
+        &mut world,
+        20,
+        10,
+        Edit::UpdateLayer {
+            expected_revision: rev1,
+            layer: 0,
+            name: "Layer 1".into(),
+            opacity: 1.0,
+            blend_mode: LayerBlendMode::Normal,
+            locked: false,
+            lock_alpha: false,
+        },
+    );
+    install(&mut session, &world);
+    assert_matches_uncached(&session, &world);
+    assert_eq!(can_redo(&session), Ok(()));
+
+    // Remote edit from another author/device leaves our redo available and matches uncached.
+    add(&mut world, 22, 11, 201);
+    install(&mut session, &world);
+    assert_matches_uncached(&session, &world);
+    assert_eq!(can_redo(&session), Ok(()));
+
+    // New local draw invalidates redo and enables undo.
+    add(&mut world, 20, 10, 202);
+    install(&mut session, &world);
+    assert_matches_uncached(&session, &world);
+    assert_eq!(can_undo(&session), Ok(()));
+    assert!(can_redo(&session).is_err());
+
+    // Checkpoint epoch reset at identical revision/base_revision/layers_revision/lengths/last_op_id
+    // must miss cache solely due to `epoch` (no cross-epoch aliasing).
+    let mut w_ep1 = fixture();
+    add(&mut w_ep1, 20, 10, 203);
+    let ckpt_ep1 = WorldState::from_checkpoint(w_ep1.to_checkpoint()).unwrap();
+    let mut w_ep2 = fixture();
+    add(&mut w_ep2, 22, 11, 203);
+    let ckpt_ep2 = WorldState::from_checkpoint(w_ep2.to_checkpoint()).unwrap();
+    assert_eq!(ckpt_ep1.revision, ckpt_ep2.revision);
+    assert_eq!(ckpt_ep1.base_revision(), ckpt_ep2.base_revision());
+    assert_eq!(ckpt_ep1.layers_revision, ckpt_ep2.layers_revision);
+    assert_eq!(ckpt_ep1.strokes.len(), ckpt_ep2.strokes.len());
+    assert_eq!(ckpt_ep1.event_at(ckpt_ep1.revision).map(|e| e.op.id), ckpt_ep2.event_at(ckpt_ep2.revision).map(|e| e.op.id));
+
+    install(&mut session, &ckpt_ep1);
+    assert_matches_uncached(&session, &ckpt_ep1);
+    assert_eq!(can_undo(&session), Ok(()));
+    let misses_before_epoch = session.worlds.history_availability_cache_misses();
+
+    let ep2_arc = std::sync::Arc::new(ckpt_ep2.clone());
+    if let Some(active) = session.worlds.active.as_mut() {
+        active.info.epoch = 2;
+        active.info.revision = ckpt_ep2.revision;
+        active.canonical = ep2_arc.clone();
+        active.display = ep2_arc;
+    }
+    assert_matches_uncached(&session, &ckpt_ep2);
+    assert!(can_undo(&session).is_err(), "epoch 2 checkpoint with only remote stroke must not alias epoch 1 can_undo=Ok");
+    assert_eq!(session.worlds.history_availability_cache_misses(), misses_before_epoch + 1);
+}
+
+#[test]
+fn rsup03_review_begin_at_caught_up_head_skips_full_history_backfill_while_unreviewed_triggers_it() {
+    use photocraft_scene::shared::review::ReviewState;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("rsup03_world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(crate::worlds::Account { endpoint: "https://localhost:43195".into(), profile: profile(10), device: device(20) });
+
+    let mut full = fixture();
+    add(&mut full, 20, 10, 300);
+    let ckpt = std::sync::Arc::new(WorldState::from_checkpoint(full.to_checkpoint()).unwrap());
+    assert!(!ckpt.has_full_history(), "checkpointed canvas must require history backfill for non-empty review");
+    let canvas_id = ckpt.canvas;
+
+    let specs = specs();
+    let begin_spec = specs.iter().find(|s| s.id == "komaphone.world.review.begin").unwrap();
+    let cancel_spec = specs.iter().find(|s| s.id == "komaphone.world.review.control").unwrap();
+
+    // Case 1: Caught-up (reviewed_revision == head == 1) -> total_revisions() == 0 -> ZERO history backfill!
+    let caught_up_review = ReviewState::first_visit(canvas_id, profile(10), ckpt.revision).unwrap();
+    session.worlds.active = Some(crate::worlds::Canvas {
+        info: wire::CanvasSummary {
+            canvas: canvas_id,
+            owner: ckpt.owner,
+            name: ckpt.name.clone(),
+            import_origin: None,
+            initial_name: ckpt.name.clone(),
+            revision: ckpt.revision,
+            epoch: 1,
+            updated_ms: 0,
+        },
+        canonical: ckpt.clone(),
+        display: ckpt.clone(),
+        pending: 0,
+        notice: None,
+        viewer: crate::worlds::Viewer {
+            camera: photocraft_scene::coordinates::home(canvas_id),
+            bookmarks: Vec::new(),
+            review: Some(caught_up_review),
+            active_layer: 0,
+            hidden_layers: 0,
+        },
+    });
+    (begin_spec.run)(&mut session, &json!({})).unwrap();
+    assert!(!session.worlds.world_history_loading(canvas_id), "0/0 caught-up review must NOT trigger history backfill");
+
+    // Case 2: Unreviewed (reviewed_revision == 0 < head == 1) -> total_revisions() == 1 -> triggers history backfill normally!
+    (cancel_spec.run)(&mut session, &json!({"state": "cancel"})).unwrap();
+    session.worlds.active.as_mut().unwrap().viewer.review = Some(ReviewState::first_visit(canvas_id, profile(10), 0).unwrap());
+    (begin_spec.run)(&mut session, &json!({})).unwrap();
+    assert!(session.worlds.world_history_loading(canvas_id), "unreviewed canvas must trigger history backfill on review.begin");
+}
