@@ -38,6 +38,8 @@ pub(crate) struct LiveBlendInput<'a> {
 }
 
 pub(crate) mod atlas;
+pub(crate) mod brush_assets;
+pub(crate) mod brush_shader;
 pub(crate) mod compositor_shader;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod cp6_bench;
