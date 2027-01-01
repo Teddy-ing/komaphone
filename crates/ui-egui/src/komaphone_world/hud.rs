@@ -2148,12 +2148,12 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
         ui.add(egui::Label::new(RichText::new("No changes in range").size(10.5).color(tokens.text_dim)).selectable(false));
     }
 
-    ui.add(egui::Label::new(RichText::new(format!("{done}/{total}")).font(theme::mono(10.5)).color(tokens.text_dim)).selectable(false));
+    paint_review_counter(ui, done, total, tokens);
 
     let speed_popup_id = Id::unique(HUD_REVIEW_SPEED_POPUP_ID);
     let speed_open = can_step && Popup::is_id_open(ui.ctx(), speed_popup_id);
     let speed_label = format_speed(interval.speed);
-    let speed_resp = paint_pill_button(ui, &speed_label, speed_open, can_step, tokens);
+    let speed_resp = paint_review_speed_pill(ui, &speed_label, speed_open, can_step, tokens);
     let speed_tip = if can_step { "Playback speed (click for slider and presets)" } else { play_tip };
     speed_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_step, speed_tip));
     let speed_resp = attach_tooltip(speed_resp, speed_tip, can_step);
@@ -2165,6 +2165,7 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
         let mut shown = false;
         let popup_resp = Popup::from_toggle_button_response(&speed_resp)
             .id(speed_popup_id)
+            .width(HUD_REVIEW_SPEED_POPOVER_W + 18.0)
             .align(RectAlign::TOP)
             .align_alternatives(&[RectAlign::TOP_END, RectAlign::TOP_START, RectAlign::BOTTOM])
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -2200,6 +2201,83 @@ fn transport_review_row(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interva
     if can_ctl && exit_resp.clicked() && idle {
         run(app, "komaphone.world.review.control", json!({"state": "cancel"}));
     }
+}
+
+const HUD_REVIEW_SPEED_POPOVER_W: f32 = 264.0;
+
+fn decimal_digit_count(mut n: u64) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn review_counter_slot_width(ui: &Ui, total: u64, font: &FontId) -> f32 {
+    let digits = decimal_digit_count(total);
+    let mut max_w = 0.0_f32;
+    for ch in ['0', '8', '9'] {
+        let mut part = String::with_capacity(digits);
+        for _ in 0..digits {
+            part.push(ch);
+        }
+        let sample = format!("{part}/{part}");
+        let w = ui.painter().layout_no_wrap(sample, font.clone(), Color32::WHITE).size().x;
+        max_w = max_w.max(w);
+    }
+    let exact = ui.painter().layout_no_wrap(format!("{total}/{total}"), font.clone(), Color32::WHITE).size().x;
+    (max_w.max(exact) + 2.0).ceil()
+}
+
+fn paint_review_counter(ui: &mut Ui, done: u64, total: u64, tokens: &Tokens) {
+    let font = theme::mono(10.5);
+    let slot_w = review_counter_slot_width(ui, total, &font);
+    let text = format!("{done}/{total}");
+    let (rect, resp) = ui.allocate_exact_size(vec2(slot_w, CONTROL_HEIGHT), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let galley = ui.painter().layout_no_wrap(text.clone(), font, tokens.text_dim);
+        let text_x = (rect.right() - 1.0 - galley.size().x).max(rect.left());
+        let text_y = rect.center().y - galley.size().y * 0.5;
+        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(pos2(text_x, text_y), galley, tokens.text_dim);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.as_str()));
+}
+
+fn review_speed_pill_width(ui: &Ui) -> f32 {
+    let font = FontId::proportional(11.0);
+    let max_text_w = ["0.25x", "8.88x", "9.99x", "12.5x", "1024x", "4096x", "8888x"]
+        .into_iter()
+        .map(|sample| ui.painter().layout_no_wrap(sample.to_owned(), font.clone(), Color32::WHITE).size().x)
+        .fold(0.0_f32, f32::max);
+    (max_text_w + 14.0).ceil().max(52.0)
+}
+
+fn paint_review_speed_pill(ui: &mut Ui, label: &str, selected: bool, enabled: bool, tokens: &Tokens) -> Response {
+    let enabled = enabled && ui.is_enabled();
+    let width = review_speed_pill_width(ui);
+    let font = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.text);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), sense);
+    if ui.is_rect_visible(rect) {
+        let (fill, border, text_color) = if !enabled {
+            (tokens.field, tokens.card_border, tokens.text_faint)
+        } else if selected {
+            (tokens.primary_bg, tokens.accent_border, tokens.primary_text)
+        } else if resp.is_pointer_button_down_on() {
+            (tokens.pressed, tokens.field_border, tokens.text)
+        } else if resp.hovered() {
+            (tokens.hover, tokens.field_border, tokens.text)
+        } else {
+            (tokens.field, tokens.field_border, tokens.text)
+        };
+        ui.painter().rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let text_clip = rect.shrink2(vec2(3.0, 0.0)).intersect(ui.clip_rect());
+        ui.painter().with_clip_rect(text_clip).galley_with_override_text_color(rect.center() - galley.size() * 0.5, galley, text_color);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp
 }
 
 #[derive(Clone, Copy)]
@@ -2919,7 +2997,10 @@ fn forget_review_speed_popover(ctx: &Context, close: bool) {
 }
 
 fn hud_review_speed_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, interval: &Interval, idle: bool, tokens: &Tokens) {
-    const POPOVER_W: f32 = 264.0;
+    const POPOVER_W: f32 = HUD_REVIEW_SPEED_POPOVER_W;
+    const SLIDER_W: f32 = 184.0;
+    const VALUE_GAP: f32 = 6.0;
+    const VALUE_W: f32 = POPOVER_W - SLIDER_W - VALUE_GAP;
     const COLS: usize = 3;
     const GAP: f32 = 4.0;
     let total = interval.total_revisions();
@@ -2928,8 +3009,7 @@ fn hud_review_speed_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, interval:
     let total_secs = review::estimated_duration_secs(total, interval.speed);
     let rem_secs = review::estimated_duration_secs(remaining, interval.speed);
 
-    ui.set_min_width(POPOVER_W);
-    ui.set_max_width(POPOVER_W);
+    ui.set_width(POPOVER_W);
     ui.spacing_mut().item_spacing.y = 6.0;
 
     ui.horizontal(|ui| {
@@ -2947,21 +3027,41 @@ fn hud_review_speed_popover_body(app: &mut PhotocraftApp, ui: &mut Ui, interval:
     });
 
     let mut speed = interval.speed.clamp(review::MIN_PLAYBACK_SPEED, max_speed);
+    let mut changed = false;
     let slider_resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().slider_width = 186.0;
-            ui.add_enabled(
-                idle,
-                egui::Slider::new(&mut speed, review::MIN_PLAYBACK_SPEED..=max_speed)
-                    .logarithmic(true)
-                    .custom_formatter(|v, _| format_speed(v))
-                    .custom_parser(|s| s.trim().trim_end_matches(['x', 'X']).parse::<f64>().ok()),
-            )
-            .on_hover_text("Adjust review playback speed")
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = VALUE_GAP;
+            ui.spacing_mut().slider_width = SLIDER_W;
+            let slider_resp = ui
+                .add_enabled(idle, egui::Slider::new(&mut speed, review::MIN_PLAYBACK_SPEED..=max_speed).logarithmic(true).show_value(false))
+                .on_hover_text("Adjust review playback speed");
+            if slider_resp.changed() {
+                changed = true;
+            }
+            let value_resp = ui
+                .allocate_ui_with_layout(vec2(VALUE_W, CONTROL_HEIGHT), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                    ui.spacing_mut().button_padding.x = 6.0;
+                    ui.add_enabled(
+                        idle,
+                        egui::DragValue::new(&mut speed)
+                            .range(review::MIN_PLAYBACK_SPEED..=max_speed)
+                            .speed((interval.speed * 0.02).max(0.05))
+                            .min_size(vec2(VALUE_W, CONTROL_HEIGHT))
+                            .clip_text(true)
+                            .custom_formatter(|v, _| format_speed(v))
+                            .custom_parser(|s| s.trim().trim_end_matches(['x', 'X']).parse::<f64>().ok()),
+                    )
+                    .on_hover_text("Drag or click to type playback speed")
+                })
+                .inner;
+            if value_resp.changed() {
+                changed = true;
+            }
+            slider_resp
         })
         .inner;
     remember(ui, "world.transport.speed.slider", &slider_resp);
-    if slider_resp.changed() && idle {
+    if changed && idle {
         run(app, "komaphone.world.review.control", json!({"state": if interval.playing { "play" } else { "pause" }, "speed": speed}));
     }
 
@@ -3782,5 +3882,353 @@ mod tests {
             app.session.worlds.active = Some(make_active_canvas(local_items[1].clone()));
             assert_eq!(resolve_active_canvas_folder(&app), (None, None));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn review_speed_pill_and_counter_have_zero_x_shift_with_open_popover() {
+        use super::{ActiveTransport, HUD_REVIEW_SPEED_POPUP_ID, format_speed, transport_pill};
+        use egui::{Id, Popup, pos2};
+        use photocraft_engine::scene::shared::review::{Interval, ReviewState};
+
+        let size = vec2(1280.0, 720.0);
+        let canvas_rect = Rect::from_min_max(pos2(44.0, 44.0), pos2(1010.0, 720.0));
+        let spatial_rect = Rect::from_min_max(pos2(830.0, 682.0), pos2(1000.0, 710.0));
+        let total: u64 = 15_264;
+        let speeds = [0.25, 0.5, 1.0, 1.25, 2.5, 10.0, 40.0, 128.0, 512.0, 4096.0];
+        let positions = [0_u64, 7, 99, 1_234, 15_264];
+
+        let run_frame = |app: &mut PhotocraftApp, ctx: &egui::Context, interval: &Interval| -> Vec<(String, Rect)> {
+            let transport = ActiveTransport::Review(interval.clone());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() }, |ui| {
+                let _ = transport_pill(app, ui.ctx(), canvas_rect, &transport, spatial_rect);
+            });
+            let mut texts = Vec::new();
+            fn visit(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let r = t.visual_bounding_rect().intersect(clip);
+                        if r.is_positive() {
+                            out.push((t.galley.text().to_owned(), r));
+                        }
+                    }
+                    egui::Shape::Vec(list) => {
+                        for s in list {
+                            visit(s, clip, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &out.shapes {
+                visit(&clipped.shape, clipped.clip_rect, &mut texts);
+            }
+            out.textures_delta.clear();
+            texts
+        };
+
+        let assert_same_x = |label: &str, theme: ThemeKind, speed: f64, pos: u64, base: Rect, cur: Rect| {
+            assert!(
+                (cur.left() - base.left()).abs() < 0.01
+                    && (cur.right() - base.right()).abs() < 0.01
+                    && (cur.width() - base.width()).abs() < 0.01
+                    && (cur.center().x - base.center().x).abs() < 0.01
+                    && (cur.top() - base.top()).abs() < 0.01
+                    && (cur.bottom() - base.bottom()).abs() < 0.01,
+                "{theme:?} speed={speed} pos={pos}: `{label}` shifted: base={base:?} cur={cur:?}"
+            );
+        };
+
+        for theme in [ThemeKind::ProMedium, ThemeKind::ProLight] {
+            let worlds_dir = tempfile::tempdir().unwrap();
+            let shared_owner = owner(0x3001);
+            let shared_dev = device(0x3002);
+            let cid = canvas_id(0x3003);
+            let info = summary(cid, shared_owner, "Review Bounce Test");
+            let mut canvas = make_active_canvas(info.clone());
+            let mut interval = Interval { start_exclusive: 0, end_inclusive: total, position: 0, playing: false, speed: 1.0, fractional_ms: 0.0 };
+            canvas.viewer.review =
+                Some(ReviewState { canvas: cid, viewer: shared_owner, baseline_revision: 0, reviewed_revision: 0, interval: Some(interval.clone()) });
+
+            let mut app = PhotocraftApp::new(Session::new(), Services::default());
+            app.session.enable_worlds(worlds_dir.path().join("worlds.sqlite3"), Default::default()).unwrap();
+            app.ui.komaphone.enabled = true;
+            app.custom_titlebar = true;
+            app.ui.theme = theme;
+            app.session.worlds.mode = WorldMode::Shared;
+            app.session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: shared_owner, device: shared_dev });
+            app.session.worlds.items = vec![info];
+            app.session.worlds.active = Some(canvas);
+
+            let ctx = egui::Context::default();
+            PhotocraftApp::setup_context(&ctx, theme);
+            let popup_id = Id::unique(HUD_REVIEW_SPEED_POPUP_ID);
+
+            // Settle font stack and transport layout, then open and settle the Review speed popover.
+            for _ in 0..4 {
+                let _ = run_frame(&mut app, &ctx, &interval);
+            }
+            Popup::open_id(&ctx, popup_id);
+            for _ in 0..4 {
+                let _ = run_frame(&mut app, &ctx, &interval);
+            }
+
+            let base_pill = komaphone_workspace::control_rect(&ctx, "world.transport.pill").expect("transport pill");
+            let base_speed = komaphone_workspace::control_rect(&ctx, "world.transport.speed").expect("speed pill");
+            let base_slider = komaphone_workspace::control_rect(&ctx, "world.transport.speed.slider").expect("speed slider");
+            let base_popup = ctx.read_response(popup_id).expect("open speed popover").rect;
+            assert!(
+                base_popup.bottom() <= base_speed.top() + 1.0 && base_popup.bottom() >= base_speed.top() - 16.0,
+                "{theme:?}: expected settled popover anchored above speed pill: popup={base_popup:?} speed={base_speed:?}"
+            );
+
+            for &pos in &positions {
+                for &speed in &speeds {
+                    interval.position = pos;
+                    interval.speed = speed;
+                    if let Some(active) = app.session.worlds.active.as_mut()
+                        && let Some(rev) = active.viewer.review.as_mut()
+                    {
+                        rev.interval = Some(interval.clone());
+                    }
+
+                    // Run two frames per state so any Area/Popup cached-size feedback loop is caught.
+                    let _ = run_frame(&mut app, &ctx, &interval);
+                    let texts = run_frame(&mut app, &ctx, &interval);
+
+                    let pill = komaphone_workspace::control_rect(&ctx, "world.transport.pill").expect("transport pill");
+                    let speed_rect = komaphone_workspace::control_rect(&ctx, "world.transport.speed").expect("speed pill");
+                    let slider_rect = komaphone_workspace::control_rect(&ctx, "world.transport.speed.slider").expect("speed slider");
+                    let popup_rect = ctx.read_response(popup_id).expect("open speed popover").rect;
+
+                    assert_same_x("world.transport.pill", theme, speed, pos, base_pill, pill);
+                    assert_same_x("world.transport.speed", theme, speed, pos, base_speed, speed_rect);
+                    assert_same_x("review speed popover", theme, speed, pos, base_popup, popup_rect);
+                    assert_same_x("world.transport.speed.slider", theme, speed, pos, base_slider, slider_rect);
+
+                    // Verify speed label renders cleanly centered inside the fixed-width speed pill without truncation.
+                    let expected_speed = format_speed(speed);
+                    let speed_texts = pill_texts(&texts, speed_rect);
+                    assert!(
+                        speed_texts.iter().any(|t| t == &expected_speed),
+                        "{theme:?} speed={speed} pos={pos}: expected `{expected_speed}` inside {speed_rect:?}, got {speed_texts:?}"
+                    );
+                    let counter_expected = format!("{pos}/{total}");
+                    let pill_all_texts = pill_texts(&texts, pill);
+                    assert!(
+                        pill_all_texts.iter().any(|t| t == &counter_expected),
+                        "{theme:?} speed={speed} pos={pos}: expected `{counter_expected}` inside transport pill, got {pill_all_texts:?}"
+                    );
+                }
+            }
+
+            // Confirm every speed string across 0.25..=4096 fits comfortably inside the fixed pill width.
+            for sample_speed in [0.25, 0.33, 0.5, 0.75, 1.0, 1.25, 1.5, 2.5, 8.88, 9.99, 10.0, 12.5, 40.0, 128.0, 512.0, 1024.0, 4096.0] {
+                let label = format_speed(sample_speed);
+                let text_w = ctx.fonts_mut(|f| f.layout_no_wrap(label.clone(), egui::FontId::proportional(11.0), Color32::WHITE).size().x);
+                assert!(
+                    text_w + 10.0 <= base_speed.width(),
+                    "{theme:?}: `{label}` ({text_w:.1}px) too tight for fixed speed pill width {:.1}px",
+                    base_speed.width()
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "opt-in offscreen wgpu PNG screenshot capture (set KOMAPHONE_REVIEW_SPEED_SHOT)"]
+    fn render_review_speed_popover_screenshot() {
+        use super::HUD_REVIEW_SPEED_POPUP_ID;
+        use egui::{Id, Popup};
+        use photocraft_engine::paint::{BrushSettings, presets};
+        use photocraft_engine::scene::{
+            RegionKey, Srgba, Stroke, StrokeId,
+            shared::{
+                AcceptedOp, Edit, OpId, WorldOp,
+                review::{Interval, ReviewState},
+            },
+        };
+        use photocraft_engine::world_brush::to_stroke_brush;
+
+        let out_path = std::env::var_os("KOMAPHONE_REVIEW_SPEED_SHOT").expect("set KOMAPHONE_REVIEW_SPEED_SHOT");
+        let _worlds_dir = tempfile::tempdir().unwrap();
+        let worlds_path = _worlds_dir.path().to_path_buf();
+        let mut render_options = eframe::egui_wgpu::RendererOptions::PREDICTABLE;
+        render_options.predictable_texture_filtering = true;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1280.0, 720.0))
+            .with_pixels_per_point(1.0)
+            .with_max_steps(64)
+            .with_render_options(render_options)
+            .wgpu()
+            .build_eframe(move |cc| {
+                let services = Services {
+                    check_updates: Some(Box::new(|| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let _ = tx.send(Ok(None));
+                        Ok(rx)
+                    })),
+                    ..Services::default()
+                };
+                let mut app = PhotocraftApp::new(Session::new(), services);
+                app.session.enable_local_worlds(worlds_path).unwrap();
+                app.session.worlds.mode = WorldMode::Local;
+                let _ = app.run("komaphone.world.create", serde_json::json!({"name": "Sunset Mural"})).unwrap();
+                app.ui.komaphone.enabled = true;
+                app.ui.komaphone.home_open = false;
+                app.ui.komaphone.home_gallery_requested = true;
+                app.custom_titlebar = true;
+                app.ui.theme = ThemeKind::ProMedium;
+                app.ui.world.open = true;
+                PhotocraftApp::setup_context(&cc.egui_ctx, app.ui.theme);
+                if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                    app.set_wgpu(rs.clone());
+                }
+                app
+            });
+        // Drain the async create/open reply from LocalWorldWorker before injecting our 15,264-revision review snapshot.
+        let wait_open = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while harness.state().session.worlds.active.is_none() && std::time::Instant::now() < wait_open {
+            harness.run_steps(2);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        harness.run_steps(4);
+
+        let (cid, shared_owner, shared_dev) = {
+            let worlds = &harness.state().session.worlds;
+            let acct = worlds.local_account.clone().unwrap();
+            let cid = worlds.active.as_ref().expect("local canvas opened").info.canvas;
+            (cid, acct.profile, acct.device)
+        };
+        let mut world = WorldState::new(cid, shared_owner, "Sunset Mural".into()).unwrap();
+        let make_stroke = |id: u128, pts: Vec<[f64; 2]>, size: f32, color: [f32; 4]| {
+            let mut brush: BrushSettings = presets::builtin().into_iter().find(|p| p.name == "Hard Round").unwrap().brush;
+            brush.size = size;
+            brush.hardness = 0.88;
+            brush.opacity = color[3];
+            brush.color = color;
+            brush.seed = 400 + id as u64;
+            let sb = to_stroke_brush(&brush, 1.0, false).unwrap();
+            Stroke {
+                id: StrokeId::new(&format!("{:032x}", 0xD000 + id)).unwrap(),
+                canvas: cid,
+                owner: shared_owner,
+                revision: 0,
+                anchor: RegionKey::default(),
+                points: pts,
+                width: f64::from(size),
+                color: Srgba { rgba: color },
+                erase: false,
+                brush: Some(Box::new(sb)),
+                samples: None,
+                layer: 0,
+                preserve_alpha: false,
+            }
+        };
+        let strokes = [
+            (1, 0, vec![[-360.0, -90.0], [360.0, -90.0]], 220.0, [0.36, 0.62, 0.88, 1.0]),
+            (2, 0, vec![[-340.0, 20.0], [-90.0, -45.0], [120.0, 15.0], [340.0, -35.0]], 115.0, [0.90, 0.56, 0.34, 0.96]),
+            (3, 1, vec![[-300.0, 115.0], [0.0, 55.0], [300.0, 110.0]], 135.0, [0.22, 0.48, 0.42, 1.0]),
+            (4, 1, vec![[-160.0, 40.0], [0.0, -95.0], [160.0, 40.0]], 40.0, [0.84, 0.34, 0.26, 1.0]),
+            (5, 2, vec![[-160.0, 40.0], [0.0, -95.0], [160.0, 40.0], [-160.0, 40.0]], 7.0, [0.14, 0.17, 0.24, 1.0]),
+            (6, 2, vec![[175.0, -110.0], [178.0, -110.0]], 68.0, [0.98, 0.88, 0.46, 0.98]),
+        ];
+        for (idx, layer, pts, width, color) in strokes {
+            let rev = world.revision + 1;
+            let seq = world.next_sequence(shared_dev).unwrap();
+            let mut stroke = make_stroke(idx, pts, width, color);
+            stroke.layer = layer;
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&format!("{:032x}", 0xE000 + idx)).unwrap(),
+                        canvas: cid,
+                        author: shared_owner,
+                        device: shared_dev,
+                        sequence: seq,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        while world.revision < 15_264 {
+            let rev = world.revision + 1;
+            let seq = world.next_sequence(shared_dev).unwrap();
+            let exp = world.layers_revision;
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&format!("{:032x}", 0x10_0000 + u128::from(rev))).unwrap(),
+                        canvas: cid,
+                        author: shared_owner,
+                        device: shared_dev,
+                        sequence: seq,
+                        authority_epoch: 1,
+                        action: Edit::UpdateLayer {
+                            layer: 7,
+                            name: "Sketch Notes".into(),
+                            opacity: if rev % 2 == 0 { 0.50 } else { 0.51 },
+                            locked: false,
+                            blend_mode: photocraft_engine::scene::shared::LayerBlendMode::Normal,
+                            lock_alpha: false,
+                            expected_revision: exp,
+                        },
+                    },
+                })
+                .unwrap();
+        }
+        let mut info = summary(cid, shared_owner, "Sunset Mural");
+        info.revision = world.revision;
+        let world_arc = Arc::new(world);
+        let interval = Interval { start_exclusive: 0, end_inclusive: 15_264, position: 1_234, playing: false, speed: 128.0, fractional_ms: 0.0 };
+        let canvas = Canvas {
+            viewer: Viewer {
+                camera: coordinates::home(cid),
+                bookmarks: vec![],
+                review: Some(ReviewState { canvas: cid, viewer: shared_owner, baseline_revision: 0, reviewed_revision: 0, interval: Some(interval) }),
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+            info: info.clone(),
+            canonical: Arc::clone(&world_arc),
+            display: world_arc,
+            pending: 0,
+            notice: None,
+        };
+        harness.state_mut().session.worlds.items = vec![info];
+        harness.state_mut().session.worlds.active = Some(canvas);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        for _ in 0..40 {
+            harness.run_steps(2);
+            let snap = crate::control::inspect(harness.state(), &harness.ctx);
+            if !snap["worldRender"]["rendered_revision"].is_null() && snap["worldRender"]["stats"]["is_refining"].as_bool() == Some(false) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        Popup::open_id(&harness.ctx, Id::unique(HUD_REVIEW_SPEED_POPUP_ID));
+        harness.run_steps(6);
+        // Dismiss any synthetic-revision persistence toast from our in-memory 15,264-rev review snapshot.
+        if let Some(err) = harness.state().session.worlds.error.clone() {
+            harness.ctx.data_mut(|d| d.insert_temp::<String>(Id::unique(super::TOAST_DISMISSED_ID), err));
+        }
+        harness.state_mut().ui.world.message = None;
+        harness.run_steps(4);
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "world.toast").is_none(), "toast should not obscure review popover");
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "world.transport.speed").is_some(), "missing review speed pill");
+        assert!(komaphone_workspace::control_rect(&harness.ctx, "world.transport.speed.slider").is_some(), "missing open speed popover slider");
+        let image = harness.render().expect("wgpu render");
+        let path = std::path::Path::new(&out_path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        image.save(path).expect("save screenshot");
     }
 }
