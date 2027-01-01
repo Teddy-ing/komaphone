@@ -8,21 +8,25 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use photocraft_scene::shared::media::{AssetHash, MediaFrame};
-use photocraft_scene::shared::{Edit, MAX_EVENT_PAGE, OpId, PatchAssetRole, PatchId, RasterPatch, SharedStroke, WorldState};
+use photocraft_scene::shared::{Edit, MAX_EVENT_PAGE, OpId, PatchAssetRole, PatchId, PatchKind, RasterPatch, SharedStroke, WorldState};
 use photocraft_scene::spatial::{
     MAX_TILE_LOD, MAX_VISIBLE_TILES_CONSERVATIVE, MAX_VISIBLE_TILES_DESKTOP, TILE_APRON, TILE_PHYSICAL, TileKey, WorldRect, fallback_quads, patch_world_rect,
     pixel_ticks, tile_bounds_for_rect, tile_span, viewport_world_rect,
 };
-use photocraft_scene::{CanvasId, LAYER_COUNT, StrokeId, Viewport};
+use photocraft_scene::{CanvasId, Double, LAYER_COUNT, StrokeId, Viewport, coordinates};
 
 use super::compose::{
-    BakedCheckpointStats, BakedCheckpointStore, DecodedPatchAsset, GrayFrame, LayerTileCheckpointCtx, LayerTileComposeParams, LayerTileComposeResult,
-    LiveBlendPreview, RgbaFrame, compose_world_layer_tile_with_checkpoints, composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8,
-    composite_previews_onto_layer_rgba8, decode_patch_asset_png,
+    BakedCheckpointStats, BakedCheckpointStore, BakedLayerCheckpoint, CHECKPOINT_MIN_ITEMS, CHECKPOINT_RGBA16_LEN, DecodedPatchAsset, GpuPatchBounds,
+    GrayFrame, LayerTileCheckpointCtx, LayerTileComposeParams, LayerTileComposeResult, LiveBlendPreview, PlanItem, RgbaFrame, SlotKind,
+    build_single_layer_plan, compose_world_layer_tile_with_checkpoints, composite_fill_patch_onto_layer_rgba8, composite_live_blend_onto_layer_rgba8,
+    composite_previews_onto_layer_rgba8, compute_prefix_fingerprint, decode_patch_asset_png, item_max_rev, layer_tile_is_all_aliased,
+    max_static_checkpointable_len, patch_tile_bounds_gpu, plan_snapshot_targets, rasterize_summary_to_gpu_rect, tile_physical_origin_ticks,
 };
 use super::index::{SceneObject, WorldSceneIndex};
 use super::{LayerTileKey, SceneDirtyDelta};
-use crate::world_brush::RasterizedBrushStroke;
+use crate::world_brush::{
+    GpuStrokePackOutcome, GpuTileBrushStroke, MAX_GPU_LEGACY_CAPSULE_WIDTH, MAX_GPU_RECT_UPLOAD_BYTES, RasterizedBrushStroke, pack_world_stroke_for_gpu_tile,
+};
 use crate::{EngineError, Result};
 
 const TILE_RGBA_BYTES: usize = (TILE_PHYSICAL * TILE_PHYSICAL * 4) as usize;
@@ -255,6 +259,92 @@ pub struct CachedDynamicLayerTile {
     pub dynamic_sig: u64,
     pub request_gen: u64,
     pub pending_assets: usize,
+}
+
+/// One chronological item inside a GPU static tile bake plan (`TRL-09-B`, Contract B).
+#[derive(Clone, Debug)]
+pub enum GpuTileItem {
+    BrushStroke(Box<GpuTileBrushStroke>),
+    LegacyCapsule {
+        pts: Vec<[f32; 2]>,
+        outer: f32,
+        sub_scale: f32,
+        color: [f32; 4],
+        erase: bool,
+        preserve_alpha: bool,
+    },
+    RectPatchFill {
+        start_x: f32,
+        start_y: f32,
+        size_x: f32,
+        size_y: f32,
+        bounds: [u32; 4],
+        color: [f32; 4],
+        preserve_alpha: bool,
+        mask: Arc<GrayFrame>,
+    },
+    RectPatchBlend {
+        start_x: f32,
+        start_y: f32,
+        size_x: f32,
+        size_y: f32,
+        bounds: [u32; 4],
+        preserve_alpha: bool,
+        rgba: Arc<RgbaFrame>,
+        mask: Arc<GrayFrame>,
+    },
+    RectRgbaOver {
+        start_x: f32,
+        start_y: f32,
+        size_x: f32,
+        size_y: f32,
+        bounds: [u32; 4],
+        preserve_alpha: bool,
+        /// `true` when `rgba` is already premultiplied (e.g. `Summary`); `false` for straight RGBA8 (`DirectMedia`).
+        premul: bool,
+        /// `true` when nearest-neighbor sampling is required (matching `composite_media_in_tile` & tight `Summary` rects).
+        nearest: bool,
+        rgba: Arc<RgbaFrame>,
+    },
+}
+
+/// Planned `TRL-CHK` / `REV-01` `Rgba16Unorm` checkpoint emission target during a GPU tile bake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuCheckpointTarget {
+    /// 0-based index into [`GpuTileBakeJob::items`]: emit the `Rgba16Unorm` snapshot immediately
+    /// after executing `items[after_item_idx]`.
+    pub after_item_idx: usize,
+    pub cutoff_rev: u64,
+    pub prefix_len: usize,
+    pub prefix_fingerprint: [u8; 32],
+    pub rendered_objects: usize,
+    pub slot_kind: SlotKind,
+}
+
+/// Self-contained GPU static bake job for one `(tile, layer)` (`TRL-09-B`, Contract B).
+#[derive(Clone, Debug)]
+pub struct GpuTileBakeJob {
+    pub key: LayerTileKey,
+    pub scope_gen: u64,
+    pub validated_seq: u64,
+    pub is_review: bool,
+    pub aliased: bool,
+    pub base_checkpoint_rgba16: Option<Arc<Vec<u16>>>,
+    pub base_rendered_objects: usize,
+    pub items: Vec<GpuTileItem>,
+    pub checkpoint_targets: Vec<GpuCheckpointTarget>,
+    pub total_rendered_objects: usize,
+}
+
+/// Result of extracting a GPU static tile bake plan for `(tile, layer)`.
+#[derive(Clone, Debug)]
+pub enum LayerTileGpuPlan {
+    /// Layer tile has zero visible content at `validated_seq` (caller may mark empty immediately).
+    Empty { validated_seq: u64 },
+    /// Tile is eligible and ready for GPU compute rasterization.
+    Ready(GpuTileBakeJob),
+    /// Tile requires CPU worker fallback (pending assets, `> 4096×` zoom, huge capsule, or budget cap).
+    FallbackCpu,
 }
 
 /// Parameters for [`WorldTileManager::schedule_view_layers`], integrating per-layer visibility,
@@ -547,6 +637,9 @@ pub struct WorldTileManager {
     provisional_live_tiles: BTreeMap<LayerTileKey, (StrokeId, u64)>,
     failed_decode_hashes: BTreeSet<AssetHash>,
     failed_decode_lru: VecDeque<AssetHash>,
+    /// Tiles currently owned by the L6 GPU static baker `(scope_gen, validated_seq)` so CPU
+    /// workers skip duplicate baking while allowing instant CPU fallback on `cancel_gpu_tile_inflight`.
+    gpu_inflight: BTreeMap<LayerTileKey, (u64, u64)>,
     compose_errors: Arc<AtomicU64>,
     static_baked_by_layer: Arc<[AtomicU64; LAYER_COUNT]>,
     checkpoints: Arc<std::sync::Mutex<BakedCheckpointStore>>,
@@ -632,6 +725,7 @@ impl WorldTileManager {
             provisional_live_tiles: BTreeMap::new(),
             failed_decode_hashes: BTreeSet::new(),
             failed_decode_lru: VecDeque::new(),
+            gpu_inflight: BTreeMap::new(),
             compose_errors,
             static_baked_by_layer,
             checkpoints,
@@ -1172,6 +1266,7 @@ impl WorldTileManager {
         self.provisional_live_tiles.clear();
         self.failed_decode_hashes.clear();
         self.failed_decode_lru.clear();
+        self.gpu_inflight.clear();
     }
 
     /// Update the scene snapshot within the SAME `ScopeKey` using exact per-layer dirty rects.
@@ -1196,6 +1291,7 @@ impl WorldTileManager {
                 self.live_blend_handoff.retain(|k, _| k.layer != layer);
                 self.live_fallback_base_cache.retain(|k, _| k.layer != layer);
                 self.provisional_live_tiles.retain(|k, _| k.layer != layer);
+                self.gpu_inflight.retain(|k, _| k.layer != layer);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(dl) = self.layer_dirty_logs.get(l) {
                     self.pool.sync_layer_dirty_log(layer, dl, None);
@@ -1218,6 +1314,11 @@ impl WorldTileManager {
             self.invalidate_stale_patch_handoffs_for_layer(layer, &scene, &layer_rects, cur_seq);
             if !self.live_fallback_base_cache.is_empty() {
                 self.live_fallback_base_cache.retain(|k, _| k.layer != layer || !layer_rects.iter().any(|r| r.intersects(&k.tile.physical_rect())));
+            }
+            if !self.gpu_inflight.is_empty()
+                && let Some(dl) = self.layer_dirty_logs.get(l)
+            {
+                self.gpu_inflight.retain(|k, &mut (_, iseq)| k.layer != layer || dl.is_tile_valid(k.tile, iseq));
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(dl) = self.layer_dirty_logs.get(l) {
@@ -2924,6 +3025,30 @@ impl WorldTileManager {
 
         let effective_mask = req.visible_layer_mask & !self.hidden_layers;
         let ordered_layers = self.ordered_populated_layers(&scene, effective_mask);
+        let merged_gpu_satisfied;
+        let effective_req = if self.gpu_inflight.is_empty() {
+            None
+        } else {
+            let mut merged = req.gpu_satisfied.clone();
+            for (&k, &(isg, iseq)) in &self.gpu_inflight {
+                if isg == sg && self.is_layer_tile_valid_at(k, iseq) {
+                    merged.insert(k);
+                }
+            }
+            merged_gpu_satisfied = merged;
+            Some(ScheduleViewRequest {
+                view: req.view,
+                target_lod: req.target_lod,
+                active_layer: req.active_layer,
+                visible_layer_mask: req.visible_layer_mask,
+                visible_tiles: req.visible_tiles,
+                gpu_satisfied: &merged_gpu_satisfied,
+                missing_no_fallback: req.missing_no_fallback,
+                stale_same_lod: req.stale_same_lod,
+                allow_prefetch: req.allow_prefetch,
+            })
+        };
+        let req = effective_req.as_ref().unwrap_or(req);
         let visible_set: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
         let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &self.overview_tiles, &visible_set);
         let prev_lod = self.current_target_lod;
@@ -3055,6 +3180,478 @@ impl WorldTileManager {
         #[cfg(test)]
         {
             self.last_schedule_content_queries = query_count;
+        }
+    }
+
+    /// Mark `(tile, layer)` as currently owned by the L6 GPU static baker (`TRL-09-B`),
+    /// preventing CPU workers from duplicate-baking it until completed or cancelled.
+    pub fn mark_gpu_tile_inflight(&mut self, key: LayerTileKey, scope_gen: u64, validated_seq: u64) {
+        if usize::from(key.layer) >= LAYER_COUNT || scope_gen != self.scope_gen.load(Ordering::Acquire) {
+            return;
+        }
+        self.gpu_inflight.insert(key, (scope_gen, validated_seq));
+    }
+
+    /// Release a GPU-in-flight tile mark so CPU workers immediately pick up `key` if needed
+    /// (e.g. on per-tile fallback or mid-session `Fault::Lost`).
+    pub fn cancel_gpu_tile_inflight(&mut self, key: LayerTileKey) {
+        self.gpu_inflight.remove(&key);
+    }
+
+    /// Release all GPU-in-flight tile marks (e.g. on `Fault::Lost` -> `CpuTilePresenter` drop).
+    pub fn clear_gpu_tiles_inflight(&mut self) {
+        self.gpu_inflight.clear();
+    }
+
+    /// Return `true` iff `key` is currently marked GPU-in-flight for the active `scope_gen`
+    /// and its recorded `validated_seq` is still valid against layer dirty rects.
+    pub fn is_gpu_tile_inflight(&self, key: LayerTileKey) -> bool {
+        let sg = self.scope_gen.load(Ordering::Acquire);
+        self.gpu_inflight.get(&key).is_some_and(|&(isg, iseq)| isg == sg && self.is_layer_tile_valid_at(key, iseq))
+    }
+
+    /// Extract a deterministic, purely in-memory GPU static tile bake plan for `key` (`TRL-09-B`,
+    /// Contract B), reusing memoized spatial queries, `StrokeDabCache`, and verified `TRL-CHK` /
+    /// `REV-01` `Rgba16Unorm` checkpoints.
+    ///
+    /// Returns [`LayerTileGpuPlan::Empty`] when no visible content touches `key`,
+    /// [`LayerTileGpuPlan::Ready`] when all items are eligible for GPU compute rasterization, or
+    /// [`LayerTileGpuPlan::FallbackCpu`] when any asset is pending or a precision/budget cap fires.
+    pub fn extract_layer_tile_gpu_plan(
+        &mut self,
+        key: LayerTileKey,
+        elapsed_ms: u64,
+        is_review: bool,
+        max_dabs_per_tile: usize,
+        resolve_media: &mut dyn FnMut(&MediaFrame) -> Result<Option<Arc<RgbaFrame>>>,
+    ) -> Result<LayerTileGpuPlan> {
+        let layer_id = key.layer;
+        if usize::from(layer_id) >= LAYER_COUNT {
+            return Err(err("LayerTileKey layer index out of bounds"));
+        }
+        let scene = self.scene.as_ref().map(Arc::clone).ok_or_else(|| err("No active world scene in tile manager"))?;
+        let sg = self.scope_gen.load(Ordering::Acquire);
+        let validated_seq = self.layer_edit_seq(layer_id);
+
+        if !self.memoized_layer_tile_has_content(&scene, key) {
+            if is_review {
+                self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_review_head(sg, key);
+            }
+            return Ok(LayerTileGpuPlan::Empty { validated_seq });
+        }
+
+        let query = scene.query_tile_layer(key.tile, layer_id);
+        let tile_rect = key.tile.physical_rect();
+        let compose_params = LayerTileComposeParams {
+            index: &scene,
+            key,
+            scope_gen: sg,
+            validated_seq,
+            elapsed_ms,
+            previews: &[],
+            live_brush: None,
+            live_blend: None,
+            patch_assets: None,
+            allow_parallel_brush: false,
+            cancel: None,
+        };
+        let plan = build_single_layer_plan(&compose_params, &query, tile_rect)?;
+        if plan.items.is_empty() {
+            if is_review {
+                self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_review_head(sg, key);
+            }
+            return Ok(LayerTileGpuPlan::Empty { validated_seq });
+        }
+
+        let target_rev = scene.world().revision;
+        let static_len = max_static_checkpointable_len(&scene, &plan.items, None);
+        let mut prefix_max_revs = Vec::with_capacity(static_len);
+        let mut running_max = 0u64;
+        for (ckey, item) in plan.items.iter().take(static_len) {
+            running_max = running_max.max(item_max_rev(*ckey, item));
+            prefix_max_revs.push(running_max);
+        }
+
+        let mut base_checkpoint_rgba16: Option<Arc<Vec<u16>>> = None;
+        let mut base_rendered_objects = 0usize;
+        let mut start_idx = 0usize;
+        let mut matched_checkpoint = false;
+        let mut can_store_checkpoints = false;
+        let mut scope_active = false;
+
+        {
+            let candidate_info =
+                self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).candidate_descriptors(sg, key, is_review, target_rev);
+            if let Some((can_store, candidates)) = candidate_info {
+                scope_active = true;
+                can_store_checkpoints = can_store;
+                for cand in candidates {
+                    let prefix_len = plan.items.partition_point(|(ckey, _)| ckey.created_rev <= cand.cutoff_rev);
+                    if prefix_len == 0 || prefix_len != cand.prefix_len || prefix_len > static_len {
+                        continue;
+                    }
+                    if prefix_max_revs.get(prefix_len - 1).is_none_or(|&max_r| max_r > cand.cutoff_rev) {
+                        continue;
+                    }
+                    if prefix_len < plan.items.len() && plan.items.get(prefix_len).is_none_or(|(next_k, _)| cand.cutoff_rev >= next_k.created_rev) {
+                        continue;
+                    }
+                    let Some(prefix_slice) = plan.items.get(..prefix_len) else {
+                        continue;
+                    };
+                    let fp = compute_prefix_fingerprint(&scene, key, prefix_slice, cand.cutoff_rev);
+                    if fp != cand.prefix_fingerprint {
+                        continue;
+                    }
+                    let fetched =
+                        self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fetch_verified(sg, key, cand.slot, cand.cutoff_rev, fp);
+                    if let Some((rgba16, prefix_rendered)) = fetched {
+                        base_checkpoint_rgba16 = Some(rgba16);
+                        base_rendered_objects = prefix_rendered;
+                        start_idx = prefix_len;
+                        matched_checkpoint = true;
+                        break;
+                    }
+                }
+                if !matched_checkpoint && (is_review || plan.items.len() >= CHECKPOINT_MIN_ITEMS) {
+                    self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_miss(sg);
+                }
+            }
+        }
+
+        let raw_targets = if scope_active && can_store_checkpoints {
+            plan_snapshot_targets(&plan.items, static_len, &prefix_max_revs, start_idx, matched_checkpoint, is_review, target_rev)
+        } else {
+            Vec::new()
+        };
+
+        let world = scene.world();
+        let mut gpu_items: Vec<GpuTileItem> = Vec::with_capacity(plan.items.len().saturating_sub(start_idx));
+        let mut checkpoint_targets: Vec<GpuCheckpointTarget> = Vec::with_capacity(raw_targets.len());
+        let mut total_rendered_objects = base_rendered_objects;
+        let mut remaining_dabs = max_dabs_per_tile;
+        let mut remaining_rect_bytes = MAX_GPU_RECT_UPLOAD_BYTES;
+        let mut next_target_idx = 0usize;
+
+        // If a target sits right at `start_idx` (e.g. ReviewHead promotion of an exact rung hit),
+        // promote the already-verified checkpoint directly without emitting an empty GPU readback.
+        while let Some(t) = raw_targets.get(next_target_idx)
+            && t.prefix_len <= start_idx
+        {
+            if t.prefix_len == start_idx
+                && let Some(ref base_rgba16) = base_checkpoint_rgba16
+                && let Some(prefix_slice) = plan.items.get(..start_idx)
+            {
+                let fp = compute_prefix_fingerprint(&scene, key, prefix_slice, t.cutoff_rev);
+                self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_with_rendered_objects(
+                    sg,
+                    key,
+                    t.slot,
+                    BakedLayerCheckpoint { cutoff_rev: t.cutoff_rev, prefix_len: start_idx, prefix_fingerprint: fp, rgba16: Arc::clone(base_rgba16) },
+                    base_rendered_objects,
+                );
+            }
+            next_target_idx += 1;
+        }
+
+        for (plan_idx, (_, item)) in plan.items.iter().enumerate().skip(start_idx) {
+            match item {
+                PlanItem::DirectStroke(id) => {
+                    let Some(shared) = world.strokes.get(id) else {
+                        continue;
+                    };
+                    let stroke = &shared.stroke;
+                    if stroke.brush.is_some() {
+                        match pack_world_stroke_for_gpu_tile(stroke, key.tile, remaining_dabs)? {
+                            GpuStrokePackOutcome::Empty => {}
+                            GpuStrokePackOutcome::FallbackCpu => return Ok(LayerTileGpuPlan::FallbackCpu),
+                            GpuStrokePackOutcome::Ready(packed) => {
+                                remaining_dabs = remaining_dabs.saturating_sub(packed.dabs.len());
+                                gpu_items.push(GpuTileItem::BrushStroke(packed));
+                                total_rendered_objects = total_rendered_objects.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        match extract_legacy_capsule_gpu_item(stroke, key.tile)? {
+                            LegacyCapsuleExtract::Empty => {}
+                            LegacyCapsuleExtract::FallbackCpu => return Ok(LayerTileGpuPlan::FallbackCpu),
+                            LegacyCapsuleExtract::Ready(cap_item) => {
+                                gpu_items.push(cap_item);
+                                total_rendered_objects = total_rendered_objects.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                PlanItem::DirectPatch(id) => {
+                    let Some(shared) = world.patches.get(id) else {
+                        continue;
+                    };
+                    let patch = &shared.patch;
+                    let Some(GpuPatchBounds { start_x, start_y, size_x, size_y, bounds }) = patch_tile_bounds_gpu(patch, key.tile)? else {
+                        continue;
+                    };
+                    match &patch.kind {
+                        PatchKind::Fill { color, mask_asset, .. } => {
+                            let mask = match self.lookup_decoded_patch_asset(*mask_asset, PatchAssetRole::Gray8) {
+                                Some(DecodedPatchAsset::Gray(f)) if f.width == patch.pixel_w && f.height == patch.pixel_h => f,
+                                _ => return Ok(LayerTileGpuPlan::FallbackCpu),
+                            };
+                            if mask.gray.len() > remaining_rect_bytes {
+                                return Ok(LayerTileGpuPlan::FallbackCpu);
+                            }
+                            remaining_rect_bytes = remaining_rect_bytes.saturating_sub(mask.gray.len());
+                            gpu_items.push(GpuTileItem::RectPatchFill {
+                                start_x: start_x as f32,
+                                start_y: start_y as f32,
+                                size_x: size_x as f32,
+                                size_y: size_y as f32,
+                                bounds,
+                                color: color.rgba,
+                                preserve_alpha: patch.preserve_alpha,
+                                mask,
+                            });
+                            total_rendered_objects = total_rendered_objects.saturating_add(1);
+                        }
+                        PatchKind::Blend { asset, mask_asset, .. } => {
+                            let rgba = match self.lookup_decoded_patch_asset(*asset, PatchAssetRole::Rgba8) {
+                                Some(DecodedPatchAsset::Rgba(f)) if f.width == patch.pixel_w && f.height == patch.pixel_h => f,
+                                _ => return Ok(LayerTileGpuPlan::FallbackCpu),
+                            };
+                            let mask = match self.lookup_decoded_patch_asset(*mask_asset, PatchAssetRole::Gray8) {
+                                Some(DecodedPatchAsset::Gray(f)) if f.width == patch.pixel_w && f.height == patch.pixel_h => f,
+                                _ => return Ok(LayerTileGpuPlan::FallbackCpu),
+                            };
+                            let need = rgba.rgba.len().saturating_add(mask.gray.len());
+                            if need > remaining_rect_bytes {
+                                return Ok(LayerTileGpuPlan::FallbackCpu);
+                            }
+                            remaining_rect_bytes = remaining_rect_bytes.saturating_sub(need);
+                            gpu_items.push(GpuTileItem::RectPatchBlend {
+                                start_x: start_x as f32,
+                                start_y: start_y as f32,
+                                size_x: size_x as f32,
+                                size_y: size_y as f32,
+                                bounds,
+                                preserve_alpha: patch.preserve_alpha,
+                                rgba,
+                                mask,
+                            });
+                            total_rendered_objects = total_rendered_objects.saturating_add(1);
+                        }
+                    }
+                }
+                PlanItem::DirectMedia(id) => {
+                    let Some(shared) = world.media.get(id) else {
+                        continue;
+                    };
+                    let media = &shared.media;
+                    let (_, descriptor) = media.frame_at(elapsed_ms).map_err(|e| err(e.to_string()))?;
+                    let (ox, oy, pt) = tile_physical_origin_ticks(key.tile);
+                    let pt_d = Double::integer(pt);
+                    let p0 = coordinates::point(&media.anchor, media.offset).map_err(|e| err(e.to_string()))?;
+                    let p1 =
+                        coordinates::point(&media.anchor, [media.offset[0] + media.width, media.offset[1] + media.height]).map_err(|e| err(e.to_string()))?;
+                    let start_x = Double::integer(p0.x.0 - ox).div(pt_d).value();
+                    let start_y = Double::integer(p0.y.0 - oy).div(pt_d).value();
+                    let end_x = Double::integer(p1.x.0 - ox).div(pt_d).value();
+                    let end_y = Double::integer(p1.y.0 - oy).div(pt_d).value();
+                    let size_x = end_x - start_x;
+                    let size_y = end_y - start_y;
+                    if !size_x.is_finite() || !size_y.is_finite() || size_x <= 0.0 || size_y <= 0.0 {
+                        continue;
+                    }
+                    let x0 = start_x.floor().clamp(0.0, f64::from(TILE_PHYSICAL)) as u32;
+                    let x1 = end_x.ceil().clamp(0.0, f64::from(TILE_PHYSICAL)) as u32;
+                    let y0 = start_y.floor().clamp(0.0, f64::from(TILE_PHYSICAL)) as u32;
+                    let y1 = end_y.ceil().clamp(0.0, f64::from(TILE_PHYSICAL)) as u32;
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    let frame_opt = match resolve_media(descriptor)? {
+                        Some(f) => Some(f),
+                        None => self.lookup_decoded_media_frame(&descriptor.hash),
+                    };
+                    let Some(frame) = frame_opt else {
+                        return Ok(LayerTileGpuPlan::FallbackCpu);
+                    };
+                    if frame.width == 0 || frame.height == 0 {
+                        continue;
+                    }
+                    if frame.rgba.len() > remaining_rect_bytes {
+                        return Ok(LayerTileGpuPlan::FallbackCpu);
+                    }
+                    remaining_rect_bytes = remaining_rect_bytes.saturating_sub(frame.rgba.len());
+                    gpu_items.push(GpuTileItem::RectRgbaOver {
+                        start_x: start_x as f32,
+                        start_y: start_y as f32,
+                        size_x: size_x as f32,
+                        size_y: size_y as f32,
+                        bounds: [x0, y0, x1, y1],
+                        preserve_alpha: media.preserve_alpha,
+                        premul: false,
+                        nearest: true,
+                        rgba: frame,
+                    });
+                    total_rendered_objects = total_rendered_objects.saturating_add(1);
+                }
+                PlanItem::Summary(skey, epoch) => {
+                    if let Some((bounds, frame)) = rasterize_summary_to_gpu_rect(*skey, epoch, key.tile) {
+                        if frame.rgba.len() > remaining_rect_bytes {
+                            return Ok(LayerTileGpuPlan::FallbackCpu);
+                        }
+                        remaining_rect_bytes = remaining_rect_bytes.saturating_sub(frame.rgba.len());
+                        gpu_items.push(GpuTileItem::RectRgbaOver {
+                            start_x: bounds[0] as f32,
+                            start_y: bounds[1] as f32,
+                            size_x: bounds[2].saturating_sub(bounds[0]) as f32,
+                            size_y: bounds[3].saturating_sub(bounds[1]) as f32,
+                            bounds,
+                            preserve_alpha: false,
+                            premul: true,
+                            nearest: true,
+                            rgba: frame,
+                        });
+                    }
+                    total_rendered_objects = total_rendered_objects.saturating_add(1);
+                }
+                PlanItem::PreviewStroke(_) => {
+                    return Ok(LayerTileGpuPlan::FallbackCpu);
+                }
+            }
+
+            let prefix_len_now = plan_idx + 1;
+            let mut cached_fp: Option<(u64, [u8; 32])> = None;
+            while let Some(target) = raw_targets.get(next_target_idx)
+                && target.prefix_len == prefix_len_now
+            {
+                if let Some(after_item_idx) = gpu_items.len().checked_sub(1)
+                    && let Some(prefix_slice) = plan.items.get(..prefix_len_now)
+                {
+                    let fp = match cached_fp {
+                        Some((rev, fp)) if rev == target.cutoff_rev => fp,
+                        _ => {
+                            let computed = compute_prefix_fingerprint(&scene, key, prefix_slice, target.cutoff_rev);
+                            cached_fp = Some((target.cutoff_rev, computed));
+                            computed
+                        }
+                    };
+                    checkpoint_targets.push(GpuCheckpointTarget {
+                        after_item_idx,
+                        cutoff_rev: target.cutoff_rev,
+                        prefix_len: prefix_len_now,
+                        prefix_fingerprint: fp,
+                        rendered_objects: total_rendered_objects,
+                        slot_kind: target.slot,
+                    });
+                }
+                next_target_idx += 1;
+            }
+        }
+
+        if gpu_items.is_empty() && base_checkpoint_rgba16.is_none() {
+            return Ok(LayerTileGpuPlan::Empty { validated_seq });
+        }
+
+        if scope_active {
+            let tail_replayed = plan.items.len().saturating_sub(start_idx);
+            self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_tail_replayed(sg, tail_replayed);
+        }
+
+        let aliased = layer_tile_is_all_aliased(&scene, &query, &[], layer_id, false);
+        Ok(LayerTileGpuPlan::Ready(GpuTileBakeJob {
+            key,
+            scope_gen: sg,
+            validated_seq,
+            is_review,
+            aliased,
+            base_checkpoint_rgba16,
+            base_rendered_objects,
+            items: gpu_items,
+            checkpoint_targets,
+            total_rendered_objects,
+        }))
+    }
+
+    /// Ingest a GPU-baked static per-layer tile from the non-blocking async readback ring
+    /// (`TRL-09-B`), fenced strictly by `(scope_gen, validated_seq)` (`HIC-07`).
+    ///
+    /// Updates `cpu_cache` and triggers `.ktile` disk persistence while strictly honoring
+    /// `REV-01` Review disk-write suppression. Returns `true` iff the tile passed all fences.
+    pub fn ingest_gpu_baked_tile(&mut self, key: LayerTileKey, scope_gen: u64, validated_seq: u64, rgba8: Option<Vec<u8>>, rendered_objects: usize) -> bool {
+        let l = usize::from(key.layer);
+        if l >= LAYER_COUNT || scope_gen != self.scope_gen.load(Ordering::Acquire) {
+            return false;
+        }
+        if rgba8.as_ref().is_some_and(|b| b.len() != TILE_RGBA_BYTES) {
+            return false;
+        }
+        if self.gpu_inflight.get(&key).is_some_and(|&(isg, iseq)| isg == scope_gen && iseq <= validated_seq) {
+            self.gpu_inflight.remove(&key);
+        }
+        let Some(dl) = self.layer_dirty_logs.get(l) else {
+            return false;
+        };
+        if !dl.is_tile_valid(key.tile, validated_seq) {
+            return false;
+        }
+        if let Some(counter) = self.static_baked_by_layer.get(l) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bytes) = rgba8.as_deref() {
+            if self.is_review_scope() {
+                self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_review_disk_write_skipped(scope_gen);
+            } else if let (Some(scene), Some(dir)) = (self.scene.as_ref(), self.pool.disk_dir()) {
+                let query = scene.query_tile_layer(key.tile, key.layer);
+                let hash = scene.layer_tile_content_hash(key, &query);
+                pool::write_disk_tile(dir, &hash, bytes, self.pool.disk_max_bytes(), Some(self.pool.prune_state()));
+                self.stats.disk_writes = self.stats.disk_writes.saturating_add(1);
+            }
+        }
+        self.insert_layer_tile(key, CachedLayerTile { rgba8: rgba8.map(Arc::new), validated_seq, pending_assets: 0, rendered_objects, lru_tick: 0 });
+        true
+    }
+
+    /// Ingest a GPU-baked `Rgba16Unorm` `TRL-CHK` / `REV-01` checkpoint into `BakedCheckpointStore`,
+    /// strictly fenced by `scope_gen` (`HIC-07`). Returns `true` iff stored.
+    pub fn ingest_gpu_checkpoint(&mut self, scope_gen: u64, key: LayerTileKey, target: &GpuCheckpointTarget, rgba16: Vec<u16>) -> bool {
+        if usize::from(key.layer) >= LAYER_COUNT || scope_gen != self.scope_gen.load(Ordering::Acquire) || rgba16.len() != CHECKPOINT_RGBA16_LEN {
+            return false;
+        }
+        let ckpt = BakedLayerCheckpoint {
+            cutoff_rev: target.cutoff_rev,
+            prefix_len: target.prefix_len,
+            prefix_fingerprint: target.prefix_fingerprint,
+            rgba16: Arc::new(rgba16),
+        };
+        self.checkpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_with_rendered_objects(
+            scope_gen,
+            key,
+            target.slot_kind,
+            ckpt,
+            target.rendered_objects,
+        )
+    }
+
+    fn lookup_decoded_patch_asset(&self, hash: AssetHash, role: PatchAssetRole) -> Option<DecodedPatchAsset> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pool.patch_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.patches_wasm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&hash, role)
+        }
+    }
+
+    fn lookup_decoded_media_frame(&self, hash: &AssetHash) -> Option<Arc<RgbaFrame>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pool.media_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.media_wasm.get(hash)
         }
     }
 
@@ -3423,6 +4020,277 @@ impl WorldTileManager {
         } else {
             self.provisional_live_tiles.remove(&key);
         }
+    }
+}
+
+enum LegacyCapsuleExtract {
+    Empty,
+    Ready(GpuTileItem),
+    FallbackCpu,
+}
+
+fn extract_legacy_capsule_gpu_item(stroke: &photocraft_scene::Stroke, tile: TileKey) -> Result<LegacyCapsuleExtract> {
+    if stroke.points.is_empty() {
+        return Ok(LegacyCapsuleExtract::Empty);
+    }
+    if stroke.points.len() > 16_384 {
+        return Ok(LegacyCapsuleExtract::FallbackCpu);
+    }
+    let (ox, oy, pt) = tile_physical_origin_ticks(tile);
+    let anchor_unit = coordinates::local_unit(stroke.anchor.depth).map_err(|e| err(e.to_string()))?;
+    let pt_d = Double::integer(pt);
+    let scale = Double::integer(anchor_unit).div(pt_d).value();
+    if !scale.is_finite() || scale <= 0.0 {
+        return Ok(LegacyCapsuleExtract::Empty);
+    }
+    let width = stroke.width * scale;
+    if !width.is_finite() || width <= 0.0 {
+        return Ok(LegacyCapsuleExtract::Empty);
+    }
+    if width > MAX_GPU_LEGACY_CAPSULE_WIDTH {
+        return Ok(LegacyCapsuleExtract::FallbackCpu);
+    }
+    let outer = if width < 1.0 { 1.0 } else { width * 0.5 + 0.5 };
+    let sub_scale = if width < 1.0 { width } else { 1.0 };
+    let side_f = f64::from(TILE_PHYSICAL);
+    let mut pts = Vec::with_capacity(stroke.points.len());
+    let mut any_intersects = false;
+    for p in &stroke.points {
+        let w = coordinates::point(&stroke.anchor, *p).map_err(|e| err(e.to_string()))?;
+        let tx = Double::integer(w.x.0 - ox).div(pt_d).value();
+        let ty = Double::integer(w.y.0 - oy).div(pt_d).value();
+        if !tx.is_finite() || !ty.is_finite() {
+            return Ok(LegacyCapsuleExtract::FallbackCpu);
+        }
+        pts.push([tx as f32, ty as f32]);
+    }
+    if pts.len() == 1 {
+        if let Some(&p0) = pts.first() {
+            let x = f64::from(p0[0]);
+            let y = f64::from(p0[1]);
+            any_intersects = x + outer > 0.0 && x - outer < side_f && y + outer > 0.0 && y - outer < side_f;
+        }
+    } else {
+        for pair in pts.windows(2) {
+            if let [a, b] = pair {
+                let min_x = f64::from(a[0].min(b[0])) - outer;
+                let max_x = f64::from(a[0].max(b[0])) + outer;
+                let min_y = f64::from(a[1].min(b[1])) - outer;
+                let max_y = f64::from(a[1].max(b[1])) + outer;
+                if max_x > 0.0 && min_x < side_f && max_y > 0.0 && min_y < side_f {
+                    any_intersects = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !any_intersects {
+        return Ok(LegacyCapsuleExtract::Empty);
+    }
+    Ok(LegacyCapsuleExtract::Ready(GpuTileItem::LegacyCapsule {
+        pts,
+        outer: outer as f32,
+        sub_scale: sub_scale as f32,
+        color: stroke.color.rgba,
+        erase: stroke.erase,
+        preserve_alpha: stroke.preserve_alpha,
+    }))
+}
+
+#[cfg(test)]
+mod gpu_plan_tests {
+    use super::*;
+    use crate::world_brush::{MAX_GPU_DABS_PER_TILE_DESKTOP, to_stroke_brush};
+    use crate::world_tiles::compose::CHECKPOINT_STRIDE;
+    use photocraft_paint::presets;
+    use photocraft_scene::shared::{AcceptedOp, DeviceId, WorldOp};
+    use photocraft_scene::spatial::select_target_lod;
+    use photocraft_scene::{OwnerId, Srgba, Stroke};
+
+    fn hex_id(n: u128) -> String {
+        format!("{n:032x}")
+    }
+
+    fn make_world_with_strokes(count: usize, width: f64, with_brush: bool) -> (CanvasId, WorldState) {
+        let canvas = CanvasId::new(&hex_id(1)).unwrap();
+        let owner = OwnerId::new(&hex_id(2)).unwrap();
+        let dev = DeviceId::new(&hex_id(3)).unwrap();
+        let mut world = WorldState::new(canvas, owner, "GPU Plan Test".into()).unwrap();
+        let all = presets::builtin();
+        let rake = all.iter().find(|p| p.name == "Rake").unwrap();
+        let brush = to_stroke_brush(&rake.brush, 1.0, false).unwrap();
+        for i in 0..count {
+            let rev = (i as u64) + 1;
+            let stroke = Stroke {
+                id: StrokeId::new(&hex_id(100 + i as u128)).unwrap(),
+                canvas,
+                owner,
+                revision: 0,
+                anchor: Default::default(),
+                points: vec![[0.0, (i % 8) as f64 * 2.0], [32.0, (i % 8) as f64 * 2.0 + 4.0]],
+                width,
+                color: Srgba { rgba: [0.2, 0.4, 0.9, 1.0] },
+                erase: false,
+                preserve_alpha: false,
+                brush: with_brush.then(|| Box::new(brush.clone())),
+                samples: None,
+                layer: 0,
+            };
+            let seq = world.next_sequence(dev).unwrap();
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&hex_id(1000 + i as u128)).unwrap(),
+                        canvas,
+                        author: owner,
+                        device: dev,
+                        sequence: seq,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        (canvas, world)
+    }
+
+    fn tile_at_origin(canvas: CanvasId, zoom: f64) -> TileKey {
+        let base = Viewport { camera: coordinates::home(canvas), width: 512, height: 512 };
+        let cam = if (zoom - 1.0).abs() <= 1e-9 { base.camera } else { coordinates::zoom_at(&base, [256.0, 256.0], zoom).unwrap() };
+        let view = Viewport { camera: cam, width: 512, height: 512 };
+        let lod = select_target_lod(&view, 1.0, 64, None).unwrap();
+        let center = coordinates::center(&view.camera).unwrap();
+        let span = tile_span(lod);
+        TileKey { lod, tx: center.x.0.div_euclid(span), ty: center.y.0.div_euclid(span) }
+    }
+
+    #[test]
+    fn gpu_plan_checkpoint_reuse_ingest_and_scope_fencing() {
+        let (canvas, world) = make_world_with_strokes(CHECKPOINT_STRIDE + 5, 32.0, true);
+        let index = Arc::new(WorldSceneIndex::new(&world).unwrap());
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let scope = ScopeKey::new(1, "https://example.invalid", "owner", "dev", canvas, None);
+        mgr.set_scope(scope.clone(), index);
+
+        let tile = tile_at_origin(canvas, 1.0);
+        let key = LayerTileKey::new(tile, 0);
+        let empty_key = LayerTileKey::new(tile, 1);
+
+        let LayerTileGpuPlan::Empty { .. } = mgr.extract_layer_tile_gpu_plan(empty_key, 0, false, MAX_GPU_DABS_PER_TILE_DESKTOP, &mut |_| Ok(None)).unwrap()
+        else {
+            panic!("unused layer 1 should plan Empty");
+        };
+
+        let LayerTileGpuPlan::Ready(job1) = mgr.extract_layer_tile_gpu_plan(key, 0, false, MAX_GPU_DABS_PER_TILE_DESKTOP, &mut |_| Ok(None)).unwrap() else {
+            panic!("layer 0 should plan Ready");
+        };
+        assert_eq!(job1.items.len(), CHECKPOINT_STRIDE + 5);
+        assert!(job1.base_checkpoint_rgba16.is_none());
+        assert_eq!(job1.checkpoint_targets.len(), 1);
+        let target = job1.checkpoint_targets[0];
+        assert_eq!(target.prefix_len, CHECKPOINT_STRIDE);
+        assert_eq!(target.after_item_idx, CHECKPOINT_STRIDE - 1);
+
+        // Wrong scope_gen must be rejected by `ingest_gpu_checkpoint` and `ingest_gpu_baked_tile` (HIC-07).
+        let stale_sg = job1.scope_gen.saturating_add(99);
+        assert!(!mgr.ingest_gpu_checkpoint(stale_sg, key, &target, vec![0u16; CHECKPOINT_RGBA16_LEN]));
+        assert!(!mgr.ingest_gpu_baked_tile(key, stale_sg, job1.validated_seq, Some(vec![255u8; TILE_RGBA_BYTES]), job1.total_rendered_objects));
+        assert!(mgr.get_valid_layer_tile(key).is_none());
+
+        // Valid scope_gen stores the TRL-CHK milestone rung, and subsequent plan reuses it!
+        assert!(mgr.ingest_gpu_checkpoint(job1.scope_gen, key, &target, vec![12345u16; CHECKPOINT_RGBA16_LEN]));
+        let LayerTileGpuPlan::Ready(job2) = mgr.extract_layer_tile_gpu_plan(key, 0, false, MAX_GPU_DABS_PER_TILE_DESKTOP, &mut |_| Ok(None)).unwrap() else {
+            panic!("second plan with cached rung should be Ready");
+        };
+        assert!(job2.base_checkpoint_rgba16.is_some());
+        assert_eq!(job2.items.len(), 5, "only the 5 items after the 50-item milestone should remain");
+        assert_eq!(mgr.checkpoint_stats().milestone_hits, 1);
+
+        // GPU inflight mark tracks current scope/seq and clears on ingest or cancel.
+        mgr.mark_gpu_tile_inflight(key, job1.scope_gen, job1.validated_seq);
+        assert!(mgr.is_gpu_tile_inflight(key));
+        mgr.cancel_gpu_tile_inflight(key);
+        assert!(!mgr.is_gpu_tile_inflight(key));
+
+        mgr.mark_gpu_tile_inflight(key, job1.scope_gen, job1.validated_seq);
+        assert!(mgr.ingest_gpu_baked_tile(key, job1.scope_gen, job1.validated_seq, Some(vec![200u8; TILE_RGBA_BYTES]), job1.total_rendered_objects));
+        assert!(!mgr.is_gpu_tile_inflight(key));
+        assert!(mgr.get_valid_layer_tile(key).is_some());
+
+        // Review scope suppresses disk writes on ingest_gpu_baked_tile (`REV-01`).
+        let review_scope = ScopeKey::new(1, "https://example.invalid", "owner", "dev", canvas, Some(world.revision));
+        let index2 = Arc::new(WorldSceneIndex::new(&world).unwrap());
+        mgr.set_scope(review_scope, index2);
+        let r_sg = mgr.scope_gen();
+        let r_seq = mgr.layer_edit_seq(0);
+        assert!(mgr.ingest_gpu_baked_tile(key, r_sg, r_seq, Some(vec![180u8; TILE_RGBA_BYTES]), 1));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(mgr.checkpoint_stats().review_disk_writes_skipped, 1);
+    }
+
+    #[test]
+    fn gpu_plan_legacy_capsule_and_huge_capsule_fallback() {
+        let (canvas, world_ok) = make_world_with_strokes(2, 12.0, false);
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        mgr.set_scope(ScopeKey::new(2, "https://example.invalid", "o", "d", canvas, None), Arc::new(WorldSceneIndex::new(&world_ok).unwrap()));
+        let tile = tile_at_origin(canvas, 1.0);
+        let LayerTileGpuPlan::Ready(job) =
+            mgr.extract_layer_tile_gpu_plan(LayerTileKey::new(tile, 0), 0, false, MAX_GPU_DABS_PER_TILE_DESKTOP, &mut |_| Ok(None)).unwrap()
+        else {
+            panic!("normal legacy capsule should plan Ready");
+        };
+        assert_eq!(job.items.len(), 2);
+        assert!(matches!(job.items[0], GpuTileItem::LegacyCapsule { .. }));
+
+        // Physical width > 2048 px (64 px stroke viewed at 100x zoom -> 6400 px) must return FallbackCpu (`raster_huge_capsule`).
+        let (canvas2, world_huge) = make_world_with_strokes(1, 64.0, false);
+        mgr.set_scope(ScopeKey::new(3, "https://example.invalid", "o", "d", canvas2, None), Arc::new(WorldSceneIndex::new(&world_huge).unwrap()));
+        let tile2 = tile_at_origin(canvas2, 100.0);
+        let plan_huge = mgr.extract_layer_tile_gpu_plan(LayerTileKey::new(tile2, 0), 0, false, MAX_GPU_DABS_PER_TILE_DESKTOP, &mut |_| Ok(None)).unwrap();
+        assert!(matches!(plan_huge, LayerTileGpuPlan::FallbackCpu));
+    }
+
+    #[test]
+    fn gpu_inflight_skips_cpu_worker_duplication_and_recovers_on_cancel_or_dirty() {
+        let (canvas, world) = make_world_with_strokes(3, 24.0, true);
+        let index = Arc::new(WorldSceneIndex::new(&world).unwrap());
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        mgr.set_scope(ScopeKey::new(4, "https://example.invalid", "o", "d", canvas, None), Arc::clone(&index));
+
+        let view = Viewport { camera: coordinates::home(canvas), width: 256, height: 256 };
+        let lod = select_target_lod(&view, 1.0, mgr.budget().max_visible_tiles, None).unwrap();
+        let tiles = photocraft_scene::spatial::visible_tiles(&view, lod, mgr.budget().max_visible_tiles).unwrap();
+        let sg = mgr.scope_gen();
+        let seq = mgr.layer_edit_seq(0);
+        for &t in &tiles {
+            mgr.mark_gpu_tile_inflight(LayerTileKey::new(t, 0), sg, seq);
+        }
+        let empty = BTreeSet::new();
+        mgr.schedule_view_layers(&ScheduleViewRequest {
+            view: &view,
+            target_lod: lod,
+            visible_tiles: &tiles,
+            visible_layer_mask: 1,
+            active_layer: 0,
+            missing_no_fallback: &[],
+            stale_same_lod: &empty,
+            gpu_satisfied: &empty,
+            allow_prefetch: false,
+        });
+        assert_eq!(mgr.stats().pending_jobs, 0, "GPU-inflight tiles must not be enqueued on CPU workers");
+
+        // Stale dirty-rect invalidation drops affected `gpu_inflight` marks and rejects stale ingest.
+        let tile0 = tiles[0];
+        let key0 = LayerTileKey::new(tile0, 0);
+        assert!(mgr.is_gpu_tile_inflight(key0));
+        let delta = SceneDirtyDelta::from_rect(0, tile0.physical_rect());
+        mgr.update_scene(index, &delta);
+        assert!(!mgr.is_gpu_tile_inflight(key0), "dirty rect on layer 0 must clear stale gpu_inflight");
+        assert!(
+            !mgr.ingest_gpu_baked_tile(key0, sg, seq, Some(vec![128u8; TILE_RGBA_BYTES]), 3),
+            "stale validated_seq ingest must be rejected after dirty-rect edit"
+        );
     }
 }
 

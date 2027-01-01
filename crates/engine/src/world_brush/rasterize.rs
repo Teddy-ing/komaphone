@@ -104,7 +104,7 @@ pub(super) struct PreparedAssets {
     pub(super) texture: Option<Arc<PatternImage>>,
 }
 
-fn hash_tip(h: &mut blake3::Hasher, tip: &BrushTip) {
+pub(super) fn hash_tip(h: &mut blake3::Hasher, tip: &BrushTip) {
     match tip {
         BrushTip::Round => {
             h.update(&[0]);
@@ -125,7 +125,7 @@ fn hash_tip(h: &mut blake3::Hasher, tip: &BrushTip) {
     }
 }
 
-fn hash_pattern(h: &mut blake3::Hasher, pattern: &BrushPattern) {
+pub(super) fn hash_pattern(h: &mut blake3::Hasher, pattern: &BrushPattern) {
     match pattern {
         BrushPattern::Procedural { style, size, seed } => {
             h.update(&[1, *style as u8]);
@@ -246,10 +246,10 @@ fn soft_exp(u: f32) -> f32 {
 }
 
 #[derive(Clone, Copy)]
-struct ScaledTipProfile {
-    core: f32,
-    shoulder: f32,
-    reach: f32,
+pub(super) struct ScaledTipProfile {
+    pub(super) core: f32,
+    pub(super) shoulder: f32,
+    pub(super) reach: f32,
 }
 
 impl ScaledTipProfile {
@@ -328,8 +328,8 @@ pub(super) struct BrushTransform {
     pub(super) phys_w: u32,
     pub(super) phys_h: u32,
     /// Camera center expressed in canonical brush-space (106-bit precision).
-    cam_bx: Double,
-    cam_by: Double,
+    pub(super) cam_bx: Double,
+    pub(super) cam_by: Double,
     /// Physical pixels per 1 brush-space unit along X and Y.
     phys_per_brush_x: f64,
     phys_per_brush_y: f64,
@@ -550,7 +550,7 @@ impl BrushTransform {
 
     /// Project a canonical brush-space box `[cx - reach_x, cx + reach_x] × [cy - reach_y, cy + reach_y]`
     /// to clamped physical viewport pixel bounds `[x0, y0, x1, y1)`.
-    fn clip_dab_rect_xy(&self, cx: f64, cy: f64, reach_x: f64, reach_y: f64) -> Option<(u32, u32, u32, u32)> {
+    pub(super) fn clip_dab_rect_xy(&self, cx: f64, cy: f64, reach_x: f64, reach_y: f64) -> Option<(u32, u32, u32, u32)> {
         let half_w = f64::from(self.phys_w) * 0.5;
         let half_h = f64::from(self.phys_h) * 0.5;
         let rel_x = Double::scalar(cx).sub(self.cam_bx);
@@ -569,7 +569,7 @@ impl BrushTransform {
         (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
     }
 
-    fn clip_dab_rect(&self, cx: f64, cy: f64, reach_brush: f64) -> Option<(u32, u32, u32, u32)> {
+    pub(super) fn clip_dab_rect(&self, cx: f64, cy: f64, reach_brush: f64) -> Option<(u32, u32, u32, u32)> {
         self.clip_dab_rect_xy(cx, cy, reach_brush, reach_brush)
     }
 
@@ -785,13 +785,13 @@ struct SampledSliceKey {
 }
 
 #[derive(Clone, Copy)]
-struct SampledSliceParams {
-    cs: f32,
-    sn: f32,
-    dx_c: f64,
-    dy_c: f64,
-    half_bx: f64,
-    half_by: f64,
+pub(super) struct SampledSliceParams {
+    pub(super) cs: f32,
+    pub(super) sn: f32,
+    pub(super) dx_c: f64,
+    pub(super) dy_c: f64,
+    pub(super) half_bx: f64,
+    pub(super) half_by: f64,
     sx: f64,
     sy: f64,
     dfx_dx: f64,
@@ -1036,7 +1036,7 @@ impl StrokeRenderCtx {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_sampled_slice_params(
+pub(super) fn compute_sampled_slice_params(
     pm: &PaddedMipLevel,
     tw: f32,
     th: f32,

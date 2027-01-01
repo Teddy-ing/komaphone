@@ -41,9 +41,35 @@ pub use live::{
 };
 pub use render::blend_layer_pixel_over;
 
-use checkpoint::{compute_prefix_fingerprint, item_max_rev, max_static_checkpointable_len, plan_snapshot_targets};
+pub(crate) use checkpoint::{compute_prefix_fingerprint, item_max_rev, max_static_checkpointable_len, plan_snapshot_targets};
 use live::{is_layer_tile_all_aliased, is_tile_all_aliased};
 use render::{ItemRunCtx, blend_layer_over, composite_live_blend_in_tile, run_plan_items};
+
+pub(crate) fn layer_tile_is_all_aliased(index: &WorldSceneIndex, query: &LayerTileQuery, previews: &[SharedStroke], layer: u8, has_live_blend: bool) -> bool {
+    is_layer_tile_all_aliased(index, query, previews, layer, has_live_blend)
+}
+
+pub(crate) fn tile_physical_origin_ticks(tile: TileKey) -> (i128, i128, i128) {
+    render::tile_origin_ticks(tile)
+}
+
+pub(crate) struct GpuPatchBounds {
+    pub(crate) start_x: f64,
+    pub(crate) start_y: f64,
+    pub(crate) size_x: f64,
+    pub(crate) size_y: f64,
+    pub(crate) bounds: [u32; 4],
+}
+
+pub(crate) fn patch_tile_bounds_gpu(patch: &photocraft_scene::shared::RasterPatch, tile: TileKey) -> Result<Option<GpuPatchBounds>> {
+    Ok(render::patch_tile_bounds(patch, tile)?.map(|b| GpuPatchBounds {
+        start_x: b.start_x,
+        start_y: b.start_y,
+        size_x: b.size_x,
+        size_y: b.size_y,
+        bounds: [b.x0 as u32, b.y0 as u32, b.x1 as u32, b.y1 as u32],
+    }))
+}
 
 /// Live in-progress color-smudge / blender preview composited inside `layer` via exact
 /// bilinear premultiplied replace-lerp (`out = dst * (1 - m) + patch_premul * m`).
@@ -96,7 +122,7 @@ pub struct LayerTileComposeResult {
 }
 
 #[derive(Clone)]
-pub(super) enum PlanItem {
+pub(crate) enum PlanItem {
     DirectStroke(StrokeId),
     DirectMedia(MediaId),
     DirectPatch(PatchId),
@@ -105,9 +131,9 @@ pub(super) enum PlanItem {
 }
 
 #[derive(Default)]
-struct LayerPlan {
-    items: Vec<(ChronologicalKey, PlanItem)>,
-    has_live_blend: bool,
+pub(crate) struct LayerPlan {
+    pub(crate) items: Vec<(ChronologicalKey, PlanItem)>,
+    pub(crate) has_live_blend: bool,
 }
 
 struct TilePlan {
@@ -597,7 +623,7 @@ fn preview_base_rev(index: &WorldSceneIndex) -> u64 {
         .saturating_add(1)
 }
 
-fn build_single_layer_plan(params: &LayerTileComposeParams<'_>, query: &LayerTileQuery, tile_rect: WorldRect) -> Result<LayerPlan> {
+pub(crate) fn build_single_layer_plan(params: &LayerTileComposeParams<'_>, query: &LayerTileQuery, tile_rect: WorldRect) -> Result<LayerPlan> {
     let index = params.index;
     let world = index.world();
     let layer_id = params.key.layer;
@@ -673,6 +699,98 @@ fn build_single_layer_plan(params: &LayerTileComposeParams<'_>, query: &LayerTil
         lp.items.sort_by_key(|(k, _)| *k);
     }
     Ok(lp)
+}
+
+/// Rasterize one sub-pixel [`SummaryEpoch`] into a tight premultiplied RGBA8 bounding rect
+/// inside `tile` (`0..=260`) for GPU `cs_composite_rect_item` (`TRL-09-B`), matching
+/// `composite_summary_in_tile` verbatim.
+pub(crate) fn rasterize_summary_to_gpu_rect(skey: SummaryKey, epoch: &SummaryEpoch, tile: TileKey) -> Option<([u32; 4], Arc<RgbaFrame>)> {
+    let (ox, oy, pt) = render::tile_origin_ticks(tile);
+    let pt_f = pt as f64;
+    if pt_f <= 0.0 || epoch.cells.is_empty() {
+        return None;
+    }
+    let tile_f = f64::from(photocraft_scene::spatial::TILE_PHYSICAL);
+    let mut min_x = SIDE;
+    let mut min_y = SIDE;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for &(sub_idx, px) in &epoch.cells {
+        if px[3] <= 0.0 {
+            continue;
+        }
+        let rect = skey.subcell_rect(sub_idx);
+        let sx0 = ((rect.min_x - ox) as f64 / pt_f).clamp(0.0, tile_f);
+        let sy0 = ((rect.min_y - oy) as f64 / pt_f).clamp(0.0, tile_f);
+        let sx1 = ((rect.max_x - ox) as f64 / pt_f).clamp(0.0, tile_f);
+        let sy1 = ((rect.max_y - oy) as f64 / pt_f).clamp(0.0, tile_f);
+        if sx0 >= sx1 || sy0 >= sy1 {
+            continue;
+        }
+        min_x = min_x.min(sx0.floor() as usize);
+        min_y = min_y.min(sy0.floor() as usize);
+        max_x = max_x.max((sx1.ceil() as usize).min(SIDE));
+        max_y = max_y.max((sy1.ceil() as usize).min(SIDE));
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    let mut accum = vec![[0.0f32; 4]; bw.saturating_mul(bh)];
+    for &(sub_idx, px) in &epoch.cells {
+        if px[3] <= 0.0 {
+            continue;
+        }
+        let rect = skey.subcell_rect(sub_idx);
+        let sx0 = ((rect.min_x - ox) as f64 / pt_f).clamp(0.0, tile_f);
+        let sy0 = ((rect.min_y - oy) as f64 / pt_f).clamp(0.0, tile_f);
+        let sx1 = ((rect.max_x - ox) as f64 / pt_f).clamp(0.0, tile_f);
+        let sy1 = ((rect.max_y - oy) as f64 / pt_f).clamp(0.0, tile_f);
+        if sx0 >= sx1 || sy0 >= sy1 {
+            continue;
+        }
+        let ix0 = (sx0.floor() as usize).max(min_x);
+        let ix1 = (sx1.ceil() as usize).min(max_x);
+        let iy0 = (sy0.floor() as usize).max(min_y);
+        let iy1 = (sy1.ceil() as usize).min(max_y);
+        for py in iy0..iy1 {
+            let oy_frac = (sy1.min((py + 1) as f64) - sy0.max(py as f64)).clamp(0.0, 1.0) as f32;
+            let row = (py - min_y) * bw;
+            for pxx in ix0..ix1 {
+                let ox_frac = (sx1.min((pxx + 1) as f64) - sx0.max(pxx as f64)).clamp(0.0, 1.0) as f32;
+                let w = ox_frac * oy_frac;
+                if w <= 0.0 {
+                    continue;
+                }
+                let sa = (px[3] * w).clamp(0.0, 1.0);
+                let inv = 1.0 - sa;
+                if let Some(dst) = accum.get_mut(row + (pxx - min_x)) {
+                    dst[0] = (px[0] * w + dst[0] * inv).clamp(0.0, 1.0);
+                    dst[1] = (px[1] * w + dst[1] * inv).clamp(0.0, 1.0);
+                    dst[2] = (px[2] * w + dst[2] * inv).clamp(0.0, 1.0);
+                    dst[3] = (sa + dst[3] * inv).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    let mut rgba = vec![0u8; bw.saturating_mul(bh).saturating_mul(4)];
+    let mut any_nonzero = false;
+    for (src, dst) in accum.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+        if src[3] <= 0.0 {
+            continue;
+        }
+        let a = (src[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a == 0 {
+            continue;
+        }
+        any_nonzero = true;
+        dst[0] = ((src[0].clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        dst[1] = ((src[1].clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        dst[2] = ((src[2].clamp(0.0, 1.0) * 255.0).round() as u8).min(a);
+        dst[3] = a;
+    }
+    any_nonzero.then(|| ([min_x as u32, min_y as u32, max_x as u32, max_y as u32], Arc::new(RgbaFrame { width: bw as u32, height: bh as u32, rgba })))
 }
 
 fn build_layered_plan(params: &TileComposeParams<'_>, query: &TileQuery, tile_rect: WorldRect, filter_zero_opacity: bool) -> Result<TilePlan> {

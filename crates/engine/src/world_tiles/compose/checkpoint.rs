@@ -107,11 +107,11 @@ pub struct BakedCheckpointStats {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CheckpointCandidate {
-    pub(super) slot: SlotKind,
-    pub(super) cutoff_rev: u64,
-    pub(super) prefix_len: usize,
-    pub(super) prefix_fingerprint: [u8; 32],
+pub(crate) struct CheckpointCandidate {
+    pub(crate) slot: SlotKind,
+    pub(crate) cutoff_rev: u64,
+    pub(crate) prefix_len: usize,
+    pub(crate) prefix_fingerprint: [u8; 32],
 }
 
 /// Scope-fenced (`HIC-07`), byte-bounded LRU store of per-layer [`BakedLayerCheckpoint`]s
@@ -241,7 +241,7 @@ impl BakedCheckpointStore {
         self.insert_with_rendered_objects(scope_gen, key, slot, checkpoint, rendered)
     }
 
-    pub(super) fn candidate_descriptors(
+    pub(crate) fn candidate_descriptors(
         &self,
         scope_gen: u64,
         key: LayerTileKey,
@@ -280,7 +280,7 @@ impl BakedCheckpointStore {
         Some((can_store, out))
     }
 
-    pub(super) fn fetch_verified(
+    pub(crate) fn fetch_verified(
         &mut self,
         scope_gen: u64,
         key: LayerTileKey,
@@ -320,7 +320,7 @@ impl BakedCheckpointStore {
         Some((rgba16, rendered_objects))
     }
 
-    pub(super) fn insert_with_rendered_objects(
+    pub(crate) fn insert_with_rendered_objects(
         &mut self,
         scope_gen: u64,
         key: LayerTileKey,
@@ -440,7 +440,7 @@ impl BakedCheckpointStore {
         removed
     }
 
-    pub(super) fn remove_review_head(&mut self, scope_gen: u64, key: LayerTileKey) {
+    pub(crate) fn remove_review_head(&mut self, scope_gen: u64, key: LayerTileKey) {
         if self.scope_gen != scope_gen {
             return;
         }
@@ -455,13 +455,13 @@ impl BakedCheckpointStore {
         }
     }
 
-    pub(super) fn record_miss(&mut self, scope_gen: u64) {
+    pub(crate) fn record_miss(&mut self, scope_gen: u64) {
         if self.scope_gen == scope_gen {
             self.misses = self.misses.saturating_add(1);
         }
     }
 
-    pub(super) fn record_tail_replayed(&mut self, scope_gen: u64, items: usize) {
+    pub(crate) fn record_tail_replayed(&mut self, scope_gen: u64, items: usize) {
         if self.scope_gen == scope_gen {
             self.tail_items_replayed = self.tail_items_replayed.saturating_add(items as u64);
         }
@@ -557,7 +557,7 @@ pub fn unpack_rgba16_to_f32(rgba16: &[u16], out: &mut [[f32; 4]]) {
 
 /// Maximum revision covered by a single plan item (`epoch.max_rev` for summaries, `created_rev` otherwise).
 #[inline]
-pub(super) fn item_max_rev(ckey: ChronologicalKey, item: &PlanItem) -> u64 {
+pub(crate) fn item_max_rev(ckey: ChronologicalKey, item: &PlanItem) -> u64 {
     match item {
         PlanItem::Summary(_, epoch) => ckey.created_rev.max(epoch.max_rev),
         _ => ckey.created_rev,
@@ -566,7 +566,7 @@ pub(super) fn item_max_rev(ckey: ChronologicalKey, item: &PlanItem) -> u64 {
 
 /// Length of the longest leading slice `plan.items[0..len]` containing zero previews,
 /// zero `live_brush` overrides, and zero animated/0-frame media (`frames.len() != 1`).
-pub(super) fn max_static_checkpointable_len(
+pub(crate) fn max_static_checkpointable_len(
     index: &WorldSceneIndex,
     items: &[(ChronologicalKey, PlanItem)],
     live_brush_id: Option<photocraft_scene::StrokeId>,
@@ -590,7 +590,7 @@ pub(super) fn max_static_checkpointable_len(
 
 /// Compute an airtight `blake3` fingerprint over `(KCHK01_TAG, tile, layer, cutoff_rev, prefix_len,
 /// items[0..prefix_len])` matching every input that affects rendered pixels of `0..prefix_len`.
-pub(super) fn compute_prefix_fingerprint(
+pub(crate) fn compute_prefix_fingerprint(
     index: &WorldSceneIndex,
     key: LayerTileKey,
     prefix_items: &[(ChronologicalKey, PlanItem)],
@@ -737,14 +737,14 @@ pub(super) fn compute_prefix_fingerprint(
 }
 
 /// Planned snapshot breakpoints `(prefix_len, slot_kind, cutoff_rev)` sorted ascending by `prefix_len`.
-pub(super) struct SnapshotTarget {
-    pub(super) prefix_len: usize,
-    pub(super) slot: SlotKind,
-    pub(super) cutoff_rev: u64,
+pub(crate) struct SnapshotTarget {
+    pub(crate) prefix_len: usize,
+    pub(crate) slot: SlotKind,
+    pub(crate) cutoff_rev: u64,
 }
 
 /// Choose eligible checkpoint snapshot targets in `(start_idx..=static_len]` for one compose pass.
-pub(super) fn plan_snapshot_targets(
+pub(crate) fn plan_snapshot_targets(
     items: &[(ChronologicalKey, PlanItem)],
     static_len: usize,
     prefix_max_revs: &[u64],

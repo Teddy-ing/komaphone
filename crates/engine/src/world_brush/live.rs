@@ -1,4 +1,7 @@
 use super::convert::{blend_mode_to_paint, to_generator_settings};
+use super::gpu_pack::{
+    GpuDabRecord, GpuLiveDeltaOutcome, GpuLiveTileDelta, PackDabResult, build_gpu_stroke_template, check_transform_gpu_eligible, pack_dab_for_gpu,
+};
 use super::rasterize::{
     AccumTile, Accumulator, BrushTile, BrushTransform, PreparedAssets, RasterizedBrushStroke, accumulate_dab_on_tile, dab_reach_brush_params,
     finalize_single_tile, prepare_assets,
@@ -390,6 +393,7 @@ fn dab_aabb(brush: &StrokeBrush, assets: &PreparedAssets, d: &Dab, dual: bool, p
 pub struct LiveTileBrush {
     stroke: Stroke,
     lod: u8,
+    lod_epoch: u64,
     p0: [f64; 2],
     brush_per_local: f64,
     assets: Arc<PreparedAssets>,
@@ -420,6 +424,7 @@ impl LiveTileBrush {
         let mut live = Self {
             stroke: stroke.clone(),
             lod,
+            lod_epoch: 0,
             p0,
             brush_per_local: f64::from(brush.authored_size) / stroke.width,
             assets,
@@ -450,11 +455,29 @@ impl LiveTileBrush {
         self.lod
     }
 
+    /// Monotonic counter incremented whenever `lod` changes via [`Self::ensure_lod`] or
+    /// [`Self::ensure_lod_gpu`], allowing GPU live-brush pools to reset per-tile accum state cleanly.
+    pub fn lod_epoch(&self) -> u64 {
+        self.lod_epoch
+    }
+
+    /// Monotonic counter incremented whenever ephemeral smoothing/tail dabs change.
+    pub fn tail_rev(&self) -> u64 {
+        self.tail_rev
+    }
+
+    /// Total `(committed_primary_dabs, committed_dual_dabs)` currently emitted by `DabGenerator`.
+    pub fn committed_dab_counts(&self) -> (usize, usize) {
+        let duals = self.committed_dabs.iter().filter(|(_, dual)| *dual).count();
+        (self.committed_dabs.len().saturating_sub(duals), duals)
+    }
+
     /// Re-target this live brush to `lod` (e.g. across LOD hysteresis transitions) while
     /// keeping `committed_dabs` and `generator` intact so dabs are never re-generated.
     pub fn ensure_lod(&mut self, lod: u8) {
         if self.lod != lod {
             self.lod = lod;
+            self.lod_epoch = self.lod_epoch.saturating_add(1);
             self.tile_states.clear();
             self.lod_scale_cache = None;
             self.committed_bounds.clear();
@@ -462,6 +485,170 @@ impl LiveTileBrush {
             self.last_batch_aabb = None;
             self.tail_aabb = None;
         }
+    }
+
+    /// GPU-mode LOD retarget (`PERF-09B`): updates `lod` and bumps `lod_epoch` without
+    /// allocating or rebuilding CPU [`AccumTile`] buffers so `GpuLiveBrushEngine` can
+    /// re-stamp all `committed_dabs` on the GPU in `< 2 ms`.
+    pub fn ensure_lod_gpu(&mut self, lod: u8) {
+        if self.lod != lod {
+            self.lod = lod;
+            self.lod_epoch = self.lod_epoch.saturating_add(1);
+            self.tile_states.clear();
+            self.lod_scale_cache = None;
+            self.committed_bounds.clear();
+            self.all_committed_aabb = None;
+            self.last_batch_aabb = None;
+            self.tail_aabb = None;
+        }
+    }
+
+    /// Return all visible tiles at `self.lod` intersecting either committed or ephemeral tail dabs,
+    /// without allocating CPU `AccumTile`s or running CPU pixel loops (`PERF-09B`).
+    pub fn intersecting_tiles_gpu(&mut self, tiles: &[photocraft_scene::spatial::TileKey]) -> Result<Vec<photocraft_scene::spatial::TileKey>> {
+        let Some(brush) = self.stroke.brush.clone() else {
+            return Ok(Vec::new());
+        };
+        if self.lod_scale_cache.is_none()
+            && let Some(sample_tile) = tiles.iter().copied().find(|t| t.lod == self.lod)
+            && let Some(xf) = BrushTransform::for_world_tile(&self.stroke, &brush, sample_tile)?
+        {
+            self.ensure_bounds_for_scale(xf.phys_per_brush, xf.brush_per_phys_x.max(xf.brush_per_phys_y));
+        }
+        let all_committed_aabb = self.all_committed_aabb;
+        let tail_aabb = self.tail_aabb;
+        let mut out = Vec::new();
+        for &tile in tiles {
+            if tile.lod != self.lod {
+                continue;
+            }
+            let Some(xf) = BrushTransform::for_world_tile(&self.stroke, &brush, tile)? else {
+                continue;
+            };
+            if self.lod_scale_cache.is_some() {
+                let tile_aabb = xf.brush_bounds();
+                let any_hit = all_committed_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b)) || tail_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b));
+                if !any_hit {
+                    continue;
+                }
+            }
+            out.push(tile);
+        }
+        Ok(out)
+    }
+
+    /// Fast O(delta) check whether `tile` has any new committed dabs or tail changes since
+    /// `(applied_committed, applied_duals, applied_tail_rev, had_tail)` (`PERF-09B`).
+    pub fn tile_has_gpu_updates(
+        &mut self,
+        tile: photocraft_scene::spatial::TileKey,
+        applied_committed: usize,
+        applied_duals: usize,
+        applied_tail_rev: u64,
+        had_tail: bool,
+    ) -> Result<bool> {
+        if tile.lod != self.lod {
+            return Ok(false);
+        }
+        let Some(brush) = self.stroke.brush.clone() else {
+            return Ok(false);
+        };
+        let Some(xf) = BrushTransform::for_world_tile(&self.stroke, &brush, tile)? else {
+            return Ok(false);
+        };
+        if self.lod_scale_cache.is_none() {
+            self.ensure_bounds_for_scale(xf.phys_per_brush, xf.brush_per_phys_x.max(xf.brush_per_phys_y));
+        }
+        let start = applied_committed.saturating_add(applied_duals);
+        let dabs_behind = start < self.committed_dabs.len();
+        let tail_behind = applied_tail_rev != self.tail_rev;
+        if !dabs_behind && !tail_behind {
+            return Ok(false);
+        }
+        let tile_aabb = xf.brush_bounds();
+        let new_dabs_hit = dabs_behind && self.committed_range_intersects(start, tile_aabb);
+        let tail_hit = tail_behind && (had_tail || self.tail_aabb.is_some_and(|b| aabbs_intersect(tile_aabb, b)));
+        Ok(new_dabs_hit || tail_hit)
+    }
+
+    /// Pack only the newly committed dabs (`(applied_committed + applied_duals)..`) plus
+    /// current ephemeral `tail_dabs` intersecting `tile` for `GpuLiveBrushEngine` (`PERF-09B`).
+    ///
+    /// Returns [`GpuLiveDeltaOutcome::Empty`] ONLY when `applied_committed == 0 && applied_duals == 0`
+    /// and zero committed or tail dabs intersect `tile`. When the GPU slot already holds prior
+    /// committed coverage (`applied > 0`), returns [`GpuLiveDeltaOutcome::Ready`] even if zero
+    /// new delta dabs were added so Pass L2 can still re-finalize or drop an expired tail.
+    pub fn extract_gpu_delta_for_tile(
+        &self,
+        tile: photocraft_scene::spatial::TileKey,
+        applied_committed: usize,
+        applied_duals: usize,
+        max_dabs: usize,
+    ) -> Result<GpuLiveDeltaOutcome> {
+        if tile.lod != self.lod {
+            return Ok(GpuLiveDeltaOutcome::Empty);
+        }
+        let Some(brush) = self.stroke.brush.as_deref() else {
+            return Ok(GpuLiveDeltaOutcome::Empty);
+        };
+        let Some(xf) = BrushTransform::for_world_tile(&self.stroke, brush, tile)? else {
+            return Ok(GpuLiveDeltaOutcome::Empty);
+        };
+        if !check_transform_gpu_eligible(&xf) {
+            return Ok(GpuLiveDeltaOutcome::FallbackCpu);
+        }
+        let Some(mut stroke_params) = build_gpu_stroke_template(&self.stroke, brush, &self.assets, &xf) else {
+            return Ok(GpuLiveDeltaOutcome::FallbackCpu);
+        };
+
+        let start = applied_committed.saturating_add(applied_duals).min(self.committed_dabs.len());
+        let mut next_committed = applied_committed;
+        let mut next_duals = applied_duals;
+        for (d, dual) in self.committed_dabs.get(start..).unwrap_or_default() {
+            if *dual {
+                next_duals = next_duals.saturating_add(1);
+            } else {
+                next_committed = next_committed.saturating_add(1);
+            }
+            match pack_dab_for_gpu(brush, &self.assets, &xf, d, *dual) {
+                PackDabResult::Skip => {}
+                PackDabResult::FallbackCpu => return Ok(GpuLiveDeltaOutcome::FallbackCpu),
+                PackDabResult::Packed(rec) => {
+                    if stroke_params.dabs.len() >= max_dabs {
+                        return Ok(GpuLiveDeltaOutcome::FallbackCpu);
+                    }
+                    stroke_params.dabs.push(rec);
+                }
+            }
+        }
+
+        let remaining_for_tail = MAX_STROKE_DABS.saturating_sub(self.committed_dabs.len());
+        let mut tail_dabs: Vec<GpuDabRecord> = Vec::new();
+        for (d, dual) in self.tail_dabs.iter().take(remaining_for_tail) {
+            match pack_dab_for_gpu(brush, &self.assets, &xf, d, *dual) {
+                PackDabResult::Skip => {}
+                PackDabResult::FallbackCpu => return Ok(GpuLiveDeltaOutcome::FallbackCpu),
+                PackDabResult::Packed(rec) => {
+                    if stroke_params.dabs.len().saturating_add(tail_dabs.len()) >= max_dabs {
+                        return Ok(GpuLiveDeltaOutcome::FallbackCpu);
+                    }
+                    tail_dabs.push(rec);
+                }
+            }
+        }
+
+        if applied_committed == 0 && applied_duals == 0 && stroke_params.dabs.is_empty() && tail_dabs.is_empty() {
+            return Ok(GpuLiveDeltaOutcome::Empty);
+        }
+
+        Ok(GpuLiveDeltaOutcome::Ready(Box::new(GpuLiveTileDelta {
+            stroke_params,
+            tail_dabs,
+            next_applied_committed: next_committed,
+            next_applied_duals: next_duals,
+            lod_epoch: self.lod_epoch,
+            tail_rev: self.tail_rev,
+        })))
     }
 
     pub fn wants_time(&self) -> bool {

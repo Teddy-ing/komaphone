@@ -15,6 +15,7 @@ mod convert;
 #[path = "tests.rs"]
 mod cp2_tests;
 mod dab_cache;
+pub mod gpu_pack;
 mod live;
 mod rasterize;
 
@@ -22,6 +23,14 @@ pub use convert::{blend_mode_from_paint, blend_mode_to_paint, to_color_blend_mod
 pub use dab_cache::{
     CachedStrokeDabs, DAB_CHUNK, STROKE_DAB_CACHE_MAX_BYTES, STROKE_DAB_CACHE_MAX_ENTRIES, STROKE_DAB_CACHE_MIN_DABS, STROKE_DAB_CACHE_MIN_POINTS,
     StrokeDabCache, StrokeDabCacheKey, StrokeDabCacheStats, clear_stroke_dab_cache, global_stroke_dab_cache, stroke_dab_cache_stats,
+};
+pub use gpu_pack::{
+    DAB_FLAG_ALIASED, DAB_FLAG_ALIASED_SSAA, DAB_FLAG_DUAL, DAB_FLAG_NOISE, DAB_FLAG_SAMPLED, DAB_FLAG_SMALL_SSAA, DAB_FLAG_SQUARE, DAB_FLAG_TEX_TIP,
+    DAB_FLAG_WET, GpuAssetKey, GpuAssetPayload, GpuDabRecord, GpuLiveDeltaOutcome, GpuLiveTileDelta, GpuStrokePackOutcome, GpuTileBrushStroke,
+    MAX_GPU_DABS_PER_TILE_CONSERVATIVE, MAX_GPU_DABS_PER_TILE_DESKTOP, MAX_GPU_LEGACY_CAPSULE_WIDTH, MAX_GPU_PHYS_PER_BRUSH, MAX_GPU_RECT_UPLOAD_BYTES,
+    MAX_GPU_TILE_BRUSH_SPAN, STROKE_ALIASED, STROKE_BEHIND, STROKE_DISSOLVE, STROKE_ERASE, STROKE_HAS_DUAL, STROKE_HAS_STROKE_TEX, STROKE_LIVE_ACCUM_ONLY,
+    STROKE_PER_DAB_COLOR, STROKE_PRESERVE_ALPHA, STROKE_WET_EDGES, gpu_blend_mode_id, gpu_mask_mode_id, gpu_pattern_asset_key, gpu_tip_asset_key,
+    i128_to_le_u32x4, pack_world_stroke_for_gpu_tile, pack_world_stroke_for_gpu_tile_with_dab_cache, tile_dither_world_origin_u32x4,
 };
 pub use live::{LiveTileBrush, LiveWorldBrush};
 pub use rasterize::{

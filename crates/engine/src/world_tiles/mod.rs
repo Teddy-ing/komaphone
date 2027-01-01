@@ -162,7 +162,10 @@ pub use index::{
     ChronologicalKey, LayerTileQuery, MAX_INTERLEAVED_EXPAND, MAX_SUMMARY_LEVEL, MAX_SUMMARY_NODES_PER_TILE, SceneObject, SummaryEpoch, SummaryKey, TileQuery,
     WorldSceneIndex,
 };
-pub use manager::{CachedDynamicLayerTile, CachedLayerTile, DirtyLog, ScheduleViewRequest, ScopeKey, TileBudget, TileManagerStats, WorldTileManager};
+pub use manager::{
+    CachedDynamicLayerTile, CachedLayerTile, DirtyLog, GpuCheckpointTarget, GpuTileBakeJob, GpuTileItem, LayerTileGpuPlan, ScheduleViewRequest, ScopeKey,
+    TileBudget, TileManagerStats, WorldTileManager,
+};
 
 #[cfg(test)]
 mod tests {
