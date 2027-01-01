@@ -132,6 +132,14 @@ pub struct PresetOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smoothing_amount: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoothing_pulled_string: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoothing_catch_up: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoothing_catch_up_on_end: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoothing_adjust_for_zoom: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub roundness: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f32>,
@@ -166,6 +174,10 @@ impl PresetOverride {
             hardness: diff_f32(stock.hardness, current.hardness, 0.0, 1.0, UNIT_EPS),
             smoothing_enabled: (current.smoothing.enabled != stock.smoothing.enabled).then_some(current.smoothing.enabled),
             smoothing_amount: diff_f32(stock.smoothing.amount, current.smoothing.amount, 0.0, 1.0, UNIT_EPS),
+            smoothing_pulled_string: (current.smoothing.pulled_string != stock.smoothing.pulled_string).then_some(current.smoothing.pulled_string),
+            smoothing_catch_up: (current.smoothing.catch_up != stock.smoothing.catch_up).then_some(current.smoothing.catch_up),
+            smoothing_catch_up_on_end: (current.smoothing.catch_up_on_end != stock.smoothing.catch_up_on_end).then_some(current.smoothing.catch_up_on_end),
+            smoothing_adjust_for_zoom: (current.smoothing.adjust_for_zoom != stock.smoothing.adjust_for_zoom).then_some(current.smoothing.adjust_for_zoom),
             roundness: diff_f32(stock.roundness, current.roundness, 0.01, 1.0, UNIT_EPS),
             angle: diff_f32(stock.angle, current.angle, -180.0, 180.0, ANGLE_EPS),
             spacing: diff_f32(stock.spacing, current.spacing, 0.01, 10.0, UNIT_EPS),
@@ -183,6 +195,10 @@ impl PresetOverride {
             hardness: sanitize_opt_f32(self.hardness, 0.0, 1.0),
             smoothing_enabled: self.smoothing_enabled,
             smoothing_amount: sanitize_opt_f32(self.smoothing_amount, 0.0, 1.0),
+            smoothing_pulled_string: self.smoothing_pulled_string,
+            smoothing_catch_up: self.smoothing_catch_up,
+            smoothing_catch_up_on_end: self.smoothing_catch_up_on_end,
+            smoothing_adjust_for_zoom: self.smoothing_adjust_for_zoom,
             roundness: sanitize_opt_f32(self.roundness, 0.01, 1.0),
             angle: sanitize_opt_f32(self.angle, -180.0, 180.0),
             spacing: sanitize_opt_f32(self.spacing, 0.01, 10.0),
@@ -200,6 +216,10 @@ impl PresetOverride {
             hardness: self.hardness.and_then(|v| diff_f32(stock.hardness, v, 0.0, 1.0, UNIT_EPS)),
             smoothing_enabled: self.smoothing_enabled.filter(|&v| v != stock.smoothing.enabled),
             smoothing_amount: self.smoothing_amount.and_then(|v| diff_f32(stock.smoothing.amount, v, 0.0, 1.0, UNIT_EPS)),
+            smoothing_pulled_string: self.smoothing_pulled_string.filter(|&v| v != stock.smoothing.pulled_string),
+            smoothing_catch_up: self.smoothing_catch_up.filter(|&v| v != stock.smoothing.catch_up),
+            smoothing_catch_up_on_end: self.smoothing_catch_up_on_end.filter(|&v| v != stock.smoothing.catch_up_on_end),
+            smoothing_adjust_for_zoom: self.smoothing_adjust_for_zoom.filter(|&v| v != stock.smoothing.adjust_for_zoom),
             roundness: self.roundness.and_then(|v| diff_f32(stock.roundness, v, 0.01, 1.0, UNIT_EPS)),
             angle: self.angle.and_then(|v| diff_f32(stock.angle, v, -180.0, 180.0, ANGLE_EPS)),
             spacing: self.spacing.and_then(|v| diff_f32(stock.spacing, v, 0.01, 10.0, UNIT_EPS)),
@@ -216,6 +236,10 @@ impl PresetOverride {
             && self.hardness.is_none()
             && self.smoothing_enabled.is_none()
             && self.smoothing_amount.is_none()
+            && self.smoothing_pulled_string.is_none()
+            && self.smoothing_catch_up.is_none()
+            && self.smoothing_catch_up_on_end.is_none()
+            && self.smoothing_adjust_for_zoom.is_none()
             && self.roundness.is_none()
             && self.angle.is_none()
             && self.spacing.is_none()
@@ -238,13 +262,32 @@ impl PresetOverride {
         if let Some(v) = self.hardness.filter(|v| v.is_finite()) {
             obj.insert("hardness".into(), json!(v.clamp(0.0, 1.0)));
         }
-        if !smoothing_locked && (self.smoothing_enabled.is_some() || self.smoothing_amount.is_some()) {
+        if !smoothing_locked
+            && (self.smoothing_enabled.is_some()
+                || self.smoothing_amount.is_some()
+                || self.smoothing_pulled_string.is_some()
+                || self.smoothing_catch_up.is_some()
+                || self.smoothing_catch_up_on_end.is_some()
+                || self.smoothing_adjust_for_zoom.is_some())
+        {
             let mut sm = Map::new();
             if let Some(enabled) = self.smoothing_enabled {
                 sm.insert("enabled".into(), Value::Bool(enabled));
             }
             if let Some(amount) = self.smoothing_amount.filter(|v| v.is_finite()) {
                 sm.insert("amount".into(), json!(amount.clamp(0.0, 1.0)));
+            }
+            if let Some(pulled_string) = self.smoothing_pulled_string {
+                sm.insert("pulledString".into(), Value::Bool(pulled_string));
+            }
+            if let Some(catch_up) = self.smoothing_catch_up {
+                sm.insert("catchUp".into(), Value::Bool(catch_up));
+            }
+            if let Some(catch_up_on_end) = self.smoothing_catch_up_on_end {
+                sm.insert("catchUpOnEnd".into(), Value::Bool(catch_up_on_end));
+            }
+            if let Some(adjust_for_zoom) = self.smoothing_adjust_for_zoom {
+                sm.insert("adjustForZoom".into(), Value::Bool(adjust_for_zoom));
             }
             if !sm.is_empty() {
                 obj.insert("smoothing".into(), Value::Object(sm));
@@ -292,6 +335,10 @@ impl PresetOverride {
         if stock.smoothing.amount.is_finite() {
             sm.insert("amount".into(), json!(stock.smoothing.amount.clamp(0.0, 1.0)));
         }
+        sm.insert("pulledString".into(), Value::Bool(stock.smoothing.pulled_string));
+        sm.insert("catchUp".into(), Value::Bool(stock.smoothing.catch_up));
+        sm.insert("catchUpOnEnd".into(), Value::Bool(stock.smoothing.catch_up_on_end));
+        sm.insert("adjustForZoom".into(), Value::Bool(stock.smoothing.adjust_for_zoom));
         obj.insert("smoothing".into(), Value::Object(sm));
         if stock.roundness.is_finite() {
             obj.insert("roundness".into(), json!(stock.roundness.clamp(0.01, 1.0)));
@@ -323,6 +370,10 @@ impl PresetOverride {
             if amt.is_finite() {
                 sm.insert("amount".into(), json!(amt.clamp(0.0, 1.0)));
             }
+            sm.insert("pulledString".into(), Value::Bool(self.smoothing_pulled_string.unwrap_or(stock.smoothing.pulled_string)));
+            sm.insert("catchUp".into(), Value::Bool(self.smoothing_catch_up.unwrap_or(stock.smoothing.catch_up)));
+            sm.insert("catchUpOnEnd".into(), Value::Bool(self.smoothing_catch_up_on_end.unwrap_or(stock.smoothing.catch_up_on_end)));
+            sm.insert("adjustForZoom".into(), Value::Bool(self.smoothing_adjust_for_zoom.unwrap_or(stock.smoothing.adjust_for_zoom)));
             obj.insert("smoothing".into(), Value::Object(sm));
         }
         val
@@ -341,6 +392,10 @@ impl PresetOverride {
         hf(self.hardness, h);
         self.smoothing_enabled.hash(h);
         hf(self.smoothing_amount, h);
+        self.smoothing_pulled_string.hash(h);
+        self.smoothing_catch_up.hash(h);
+        self.smoothing_catch_up_on_end.hash(h);
+        self.smoothing_adjust_for_zoom.hash(h);
         hf(self.roundness, h);
         hf(self.angle, h);
         hf(self.spacing, h);
@@ -375,6 +430,18 @@ impl PresetOverride {
             (_, Some(sm)) => parts.push(format!("Smooth {}%", (sm.clamp(0.0, 1.0) * 100.0).round() as i32)),
             (Some(true), None) => parts.push("Smooth On".to_owned()),
             (None, None) => {}
+        }
+        if let Some(pulled_string) = self.smoothing_pulled_string {
+            parts.push(if pulled_string { "Pulled String".to_owned() } else { "Standard Smooth".to_owned() });
+        }
+        if let Some(catch_up) = self.smoothing_catch_up {
+            parts.push(if catch_up { "Catch-Up On".to_owned() } else { "Catch-Up Off".to_owned() });
+        }
+        if let Some(catch_up_on_end) = self.smoothing_catch_up_on_end {
+            parts.push(if catch_up_on_end { "End Catch-Up On".to_owned() } else { "End Catch-Up Off".to_owned() });
+        }
+        if let Some(adjust_for_zoom) = self.smoothing_adjust_for_zoom {
+            parts.push(if adjust_for_zoom { "Zoom Smooth On".to_owned() } else { "Zoom Smooth Off".to_owned() });
         }
         if let Some(roundness) = self.roundness.filter(|v| v.is_finite()) {
             parts.push(format!("Round {}%", (roundness.clamp(0.01, 1.0) * 100.0).round() as i32));
@@ -1394,5 +1461,89 @@ mod tests {
         app.ui.tool = crate::state::Tool::Eraser;
         crate::paint_mouse::sync_tool_brush(&mut app);
         assert!((app.session.tools.brush.size - 120.0).abs() < 1e-2, "Eraser brush must stay untouched");
+    }
+
+    #[test]
+    fn smooth01_preset_override_tracks_pulled_string_and_smoothing_options_across_switches_prefs_and_reset() {
+        let mut app = PhotocraftApp::new(Session::new(), Services::default());
+        app.ui.komaphone.enabled = true;
+        let hard_preset = app.session.tools.presets.iter().find(|p| p.name == "Hard Round").cloned().unwrap();
+        let soft_preset = app.session.tools.presets.iter().find(|p| p.name == "Soft Round").cloned().unwrap();
+        let stock_hard = hard_preset.brush.clone();
+        let stock_soft = soft_preset.brush.clone();
+
+        assert!(select_preset(&mut app, "Hard Round", true));
+        app.run(
+            "tools.setBrush",
+            json!({
+                "brush": {
+                    "smoothing": {
+                        "enabled": true,
+                        "amount": 0.65,
+                        "pulledString": true,
+                        "catchUp": false,
+                        "catchUpOnEnd": false,
+                        "adjustForZoom": false,
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        sync_from_session(&mut app);
+
+        let ov = app.ui.komaphone.dock.active_override(&hard_preset).expect("smoothing options recorded in PresetOverride");
+        assert!((ov.smoothing_amount.unwrap() - 0.65).abs() < 1e-4);
+        assert_eq!(ov.smoothing_pulled_string, Some(true));
+        assert_eq!(ov.smoothing_catch_up, Some(false));
+        assert_eq!(ov.smoothing_catch_up_on_end, Some(false));
+        assert_eq!(ov.smoothing_adjust_for_zoom, Some(false));
+        let summary = ov.summary();
+        assert!(summary.contains("Smooth 65%") && summary.contains("Pulled String"), "unexpected summary: {summary}");
+
+        // View prefs round-trip preserves all smoothing option overrides.
+        let mut map = Map::new();
+        write_to_view_prefs(&app.ui.komaphone.dock, &app.ui.komaphone.quick_wheel, &mut map);
+        let mut restored_dock = KomaphoneDockState::default();
+        let mut restored_qw = QuickWheelState::default();
+        restore_from_view_prefs(&Value::Object(map), &mut restored_dock, &mut restored_qw);
+        assert_eq!(restored_dock.override_for("Hard Round"), Some(&ov));
+
+        // Switching to Soft Round restores Soft Round's stock smoothing options (zero leak!).
+        assert!(select_preset(&mut app, "Soft Round", true));
+        let sm_soft = &app.session.tools.brush.smoothing;
+        assert_eq!(sm_soft.pulled_string, stock_soft.smoothing.pulled_string);
+        assert_eq!(sm_soft.catch_up, stock_soft.smoothing.catch_up);
+        assert_eq!(sm_soft.catch_up_on_end, stock_soft.smoothing.catch_up_on_end);
+        assert_eq!(sm_soft.adjust_for_zoom, stock_soft.smoothing.adjust_for_zoom);
+        assert!(!app.ui.komaphone.dock.is_modified(&soft_preset));
+
+        // Switching back to Hard Round restores all 4 smoothing options + amount.
+        assert!(select_preset(&mut app, "Hard Round", true));
+        let sm_hard = &app.session.tools.brush.smoothing;
+        assert!(sm_hard.enabled);
+        assert!((sm_hard.amount - 0.65).abs() < 1e-4);
+        assert!(sm_hard.pulled_string);
+        assert!(!sm_hard.catch_up);
+        assert!(!sm_hard.catch_up_on_end);
+        assert!(!sm_hard.adjust_for_zoom);
+
+        // Reset restores stock pulled-string and catch-up options cleanly and clears Mod badge.
+        assert!(reset_preset(&mut app, "Hard Round"));
+        assert!(!app.ui.komaphone.dock.is_modified(&hard_preset));
+        let sm_reset = &app.session.tools.brush.smoothing;
+        assert_eq!(sm_reset.enabled, stock_hard.smoothing.enabled);
+        assert!((sm_reset.amount - stock_hard.smoothing.amount).abs() < 1e-4);
+        assert_eq!(sm_reset.pulled_string, stock_hard.smoothing.pulled_string);
+        assert_eq!(sm_reset.catch_up, stock_hard.smoothing.catch_up);
+        assert_eq!(sm_reset.catch_up_on_end, stock_hard.smoothing.catch_up_on_end);
+        assert_eq!(sm_reset.adjust_for_zoom, stock_hard.smoothing.adjust_for_zoom);
+
+        // Toggling ONLY Pulled String Mode (with default amount) still marks preset modified and resets cleanly.
+        app.run("tools.setBrush", json!({ "brush": { "smoothing": { "pulledString": true } } })).unwrap();
+        sync_from_session(&mut app);
+        assert!(app.ui.komaphone.dock.is_modified(&hard_preset));
+        assert!(reset_preset(&mut app, "Hard Round"));
+        assert!(!app.ui.komaphone.dock.is_modified(&hard_preset));
+        assert!(!app.session.tools.brush.smoothing.pulled_string);
     }
 }

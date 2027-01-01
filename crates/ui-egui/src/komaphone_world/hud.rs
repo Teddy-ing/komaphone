@@ -836,10 +836,35 @@ pub(super) fn floating_toast_only(app: &mut PhotocraftApp, ctx: &Context, bounds
     }
 }
 
+const SMOOTHING_POPUP_ID: &str = "world-brush-smoothing-popup";
+const SMOOTHING_BAR_IDS: [&str; 3] = ["world.brush.smoothing", "world.smoothing", "world.brush.smoothing.options"];
+const SMOOTHING_POPUP_IDS: [&str; 5] = [
+    "world.brush.smoothing.slider",
+    "world.brush.smoothing.pulledString",
+    "world.brush.smoothing.catchUp",
+    "world.brush.smoothing.catchUpOnEnd",
+    "world.brush.smoothing.adjustForZoom",
+];
+
+fn forget_smoothing_controls(ctx: &Context) {
+    forget_rects(ctx, SMOOTHING_BAR_IDS.iter().copied());
+    forget_rects(ctx, SMOOTHING_POPUP_IDS.iter().copied());
+    Popup::close_id(ctx, Id::unique(SMOOTHING_POPUP_ID));
+}
+
+fn pill_vline(ui: &mut Ui, compact: bool, tokens: &Tokens) {
+    let width = if compact { 5.0 } else { 9.0 };
+    let (r, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    if ui.is_rect_visible(r) {
+        ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, tokens.separator));
+    }
+}
+
 fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) {
     let wtool = if app.ui.world.tool == WorldTool::Blender { WorldTool::Brush } else { app.ui.world.tool };
     if matches!(wtool, WorldTool::Eyedropper | WorldTool::Pan) {
         forget_rects(ctx, BRUSH_VALUE_IDS.iter().chain(STUDIO_BRUSH_ONLY_IDS.iter()).chain(FILL_OPTION_IDS.iter()).copied());
+        forget_smoothing_controls(ctx);
         forget_line_controls(ctx);
         forget_shape_controls(ctx);
         return;
@@ -848,17 +873,27 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
     let brush_idle = visual_editing && !app.ui.world.is_actively_drawing();
     let canvas_w = canvas_rect.width();
     let tight = canvas_w < 860.0;
-    let medium = canvas_w < 1040.0;
+    let medium = canvas_w < 1120.0;
+    let is_brush_row = matches!(wtool, WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender);
+    let compact_brush = is_brush_row && medium;
     let preset_w = if tight {
-        78.0
+        72.0
     } else if medium {
         96.0
     } else {
-        124.0
+        120.0
     };
-    let slider_w = if tight {
+    let slider_w = if is_brush_row {
+        if tight {
+            38.0
+        } else if medium {
+            46.0
+        } else {
+            76.0
+        }
+    } else if tight {
         48.0
-    } else if medium {
+    } else if canvas_w < 1040.0 {
         56.0
     } else {
         80.0
@@ -868,12 +903,12 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
         pivot: Align2::CENTER_TOP,
         pos: pos2(canvas_rect.center().x, canvas_rect.top() + 8.0),
         bounds: canvas_rect,
-        margin: Margin::symmetric(8, 4),
+        margin: if compact_brush { Margin::symmetric(6, 4) } else { Margin::symmetric(8, 4) },
     };
     floating_pill_area(app, ctx, anchor, |app, ui, tokens| {
         ui.horizontal(|ui| {
             ui.set_height(CONTROL_HEIGHT);
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = if compact_brush { 3.0 } else { 4.0 };
             match wtool {
                 WorldTool::Brush | WorldTool::Pencil | WorldTool::Eraser | WorldTool::Blender => {
                     forget_rects(ctx, FILL_OPTION_IDS.iter().copied());
@@ -883,17 +918,20 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
                 }
                 WorldTool::Fill => {
                     forget_rects(ctx, BRUSH_VALUE_IDS.iter().chain(STUDIO_BRUSH_ONLY_IDS.iter()).copied());
+                    forget_smoothing_controls(ctx);
                     forget_line_controls(ctx);
                     forget_shape_controls(ctx);
                     fill_options_row(app, ui, visual_editing, tokens);
                 }
                 WorldTool::Line => {
                     forget_rects(ctx, STUDIO_BRUSH_ONLY_IDS.iter().chain(FILL_OPTION_IDS.iter()).copied());
+                    forget_smoothing_controls(ctx);
                     forget_shape_controls(ctx);
                     line_options_row(app, ui, slider_w, tight, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
                 }
                 WorldTool::Rectangle | WorldTool::Triangle | WorldTool::Ellipse => {
                     forget_rects(ctx, STUDIO_BRUSH_ONLY_IDS.iter().chain(FILL_OPTION_IDS.iter()).copied());
+                    forget_smoothing_controls(ctx);
                     forget_line_controls(ctx);
                     if let Some(kind) = wtool.shape_kind() {
                         shape_options_row(app, ui, kind, slider_w, tight, ButtonState { selected: brush_idle, enabled: visual_editing }, tokens);
@@ -908,15 +946,25 @@ fn studio_brush_pill(app: &mut PhotocraftApp, ctx: &Context, canvas_rect: Rect) 
 fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32, preset_w: f32, slider_w: f32, state: ButtonState, tokens: &Tokens) {
     let (idle, visual_editing) = (state.selected, state.enabled);
     let compact = canvas_w < 860.0;
+    let medium = canvas_w < 1120.0;
+    let size_field_w = if medium { 42.0 } else { 46.0 };
+    let pct_field_w = if medium { 42.0 } else { 44.0 };
+    let hard_slot_w = if medium { 72.0 } else { 76.0 };
     preset_dropdown_button(app, ui, preset_w, idle, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
+    pill_vline(ui, medium, tokens);
 
     let before = app.session.tools.brush.clone();
     let mut brush = before.clone();
     let active_tool = active_world_tool(app);
     if matches!(active_tool, Tool::Brush | Tool::Pencil) {
         let held = app.held_erase;
-        let mode_w = if canvas_w < 1040.0 { 82.0 } else { 94.0 };
+        let mode_w = if compact {
+            70.0
+        } else if medium {
+            78.0
+        } else {
+            94.0
+        };
         let clear = if active_tool == Tool::Pencil { &mut app.ui.tool_options.pencil_clear } else { &mut app.ui.tool_options.brush_clear };
         let mode_resp = ui
             .add_enabled_ui(visual_editing, |ui| {
@@ -925,43 +973,164 @@ fn studio_standard_brush_row(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32
             .response
             .on_hover_text("Brush blend mode");
         remember(ui, "world.brush.mode", &mode_resp);
-        widgets::vline(ui, 18.0);
+        pill_vline(ui, medium, tokens);
     } else {
         forget_rect(ui.ctx(), "world.brush.mode");
     }
-    let size_changed = size_control(ui, "world-studio-size", slider_w, &mut brush.size, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
+    let size_changed = size_control_sized(ui, "world-studio-size", slider_w, size_field_w, &mut brush.size, visual_editing, tokens);
+    pill_vline(ui, medium, tokens);
 
     ui.add(egui::Label::new(RichText::new("Opac").size(11.5).color(tokens.text_dim)).selectable(false));
-    percent_field(ui, &mut brush.opacity, "world.opacity", "Brush opacity", visual_editing);
-    widgets::vline(ui, 18.0);
+    percent_field_width(ui, &mut brush.opacity, "world.opacity", "Brush opacity", pct_field_w, visual_editing);
+    pill_vline(ui, medium, tokens);
 
     ui.add(egui::Label::new(RichText::new("Flow").size(11.5).color(tokens.text_dim)).selectable(false));
-    percent_field(ui, &mut brush.flow, "world.flow", "Brush flow", visual_editing);
+    percent_field_width(ui, &mut brush.flow, "world.flow", "Brush flow", pct_field_w, visual_editing);
 
     let show_hard = active_tool != Tool::Pencil && matches!(brush.tip, TipShape::Round);
     let hard_enabled = show_hard && visual_editing;
-    ui.allocate_ui_with_layout(vec2(76.0, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(76.0, CONTROL_HEIGHT));
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.allocate_ui_with_layout(vec2(hard_slot_w, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(hard_slot_w, CONTROL_HEIGHT));
+        ui.spacing_mut().item_spacing.x = if medium { 3.0 } else { 4.0 };
         let label_color = if show_hard { tokens.text_dim } else { tokens.text_faint };
         let lbl = ui.add(egui::Label::new(RichText::new("Hard").size(11.5).color(label_color)).selectable(false));
-        let resp = percent_field(ui, &mut brush.hardness, "world.hardness", "Brush hardness", hard_enabled);
+        let resp = percent_field_width(ui, &mut brush.hardness, "world.hardness", "Brush hardness", pct_field_w, hard_enabled);
         if !show_hard {
             let tip = if active_tool == Tool::Pencil { "Hardness does not apply to Pencil" } else { "Hardness applies to round tips only" };
             let _ = lbl.on_hover_text(tip);
             let _ = resp.on_disabled_hover_text(tip);
         }
     });
-    widgets::vline(ui, 18.0);
+    pill_vline(ui, medium, tokens);
+
+    brush_smoothing_control(ui, &mut brush, canvas_w, pct_field_w, visual_editing, tokens);
+    pill_vline(ui, medium, tokens);
 
     let locked = app.ui.world.tools.lock_width;
     let toggled = paint_lock_width_toggle(ui, locked, compact, visual_editing, tokens);
-    widgets::vline(ui, 18.0);
+    pill_vline(ui, medium, tokens);
     f5_settings_button(app, ui, canvas_w, idle, visual_editing, tokens);
 
     commit_world_brush(app, ui.ctx(), &before, &brush, idle);
     sync_lock_width(app, idle, if toggled { !locked } else { locked }, toggled, size_changed);
+}
+
+fn brush_smoothing_control(ui: &mut Ui, brush: &mut photocraft_paint::BrushSettings, canvas_w: f32, field_w: f32, visual_editing: bool, tokens: &Tokens) {
+    let label_text = if canvas_w < 780.0 { "Smth" } else { "Smooth" };
+    let label_color = if visual_editing { tokens.text_dim } else { tokens.text_faint };
+    let lbl = ui.add(egui::Label::new(RichText::new(label_text).size(11.5).color(label_color)).selectable(false));
+    let _ = lbl.on_hover_text("Brush smoothing (0-100%)");
+
+    let mut amount = if brush.smoothing.enabled && brush.smoothing.amount.is_finite() { brush.smoothing.amount.clamp(0.0, 1.0) } else { 0.0 };
+    let mut pct = amount * 100.0;
+    let field_resp = ui
+        .add_enabled_ui(visual_editing, |ui| widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", field_w, 22.0).accessible_name("Brush smoothing"))
+        .inner
+        .on_hover_text("Brush smoothing (0-100%)");
+    let mut smooth_changed = field_resp.changed();
+    if smooth_changed {
+        amount = if pct.is_finite() { (pct / 100.0).clamp(0.0, 1.0) } else { 0.0 };
+    }
+    remember(ui, "world.brush.smoothing", &field_resp);
+    remember(ui, "world.smoothing", &field_resp);
+
+    let popup_id = Id::unique(SMOOTHING_POPUP_ID);
+    let open = Popup::is_id_open(ui.ctx(), popup_id);
+    let pulled_active = brush.smoothing.pulled_string;
+    let btn_resp = paint_smoothing_options_button(ui, open, pulled_active, visual_editing, tokens);
+    let tip = if pulled_active { "Smoothing options (Pulled String Mode active)" } else { "Smoothing options (Pulled String Mode, Stroke Catch-Up, Zoom)" };
+    btn_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, visual_editing, open || pulled_active, "Smoothing options"));
+    let btn_resp = attach_tooltip(btn_resp, tip, visual_editing);
+    remember(ui, "world.brush.smoothing.options", &btn_resp);
+
+    let mut shown = false;
+    if visual_editing {
+        Popup::from_toggle_button_response(&btn_resp)
+            .id(popup_id)
+            .align(RectAlign::BOTTOM_START)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .frame(popup_frame(ui, Margin::same(10), tokens))
+            .show(|ui| {
+                shown = true;
+                ui.set_width(214.0);
+                ui.set_max_width(214.0);
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new("Smoothing").strong().size(11.5).color(tokens.text)).selectable(false));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let readout = format!("{}%", (amount * 100.0).round() as i32);
+                        ui.add(egui::Label::new(RichText::new(readout).font(theme::mono(11.0)).color(tokens.text_dim)).selectable(false));
+                    });
+                });
+                let spec = SliderSpec { label: "Brush smoothing", min: 0.0, max: 1.0, curve: None, reset: Some(0.0), wheel_step: Some(0.05), enabled: true };
+                let slider_resp = paint_horizontal_slider(ui, ui.scope_id().with("world-brush-smooth-slider"), 214.0, &mut amount, spec, tokens);
+                if slider_resp.changed() {
+                    smooth_changed = true;
+                }
+                remember(ui, "world.brush.smoothing.slider", &slider_resp);
+
+                widgets::hairline(ui);
+
+                let ps_resp = widgets::checkbox(ui, &mut brush.smoothing.pulled_string, "Pulled String Mode")
+                    .on_hover_text("Lazy-mouse: paint only when the pointer pulls a string taut (length scales with Smoothing %)");
+                remember(ui, "world.brush.smoothing.pulledString", &ps_resp);
+
+                let cu_resp = widgets::checkbox(ui, &mut brush.smoothing.catch_up, "Stroke Catch-Up")
+                    .on_hover_text("Keep pulling the brush toward a paused cursor during standard exponential smoothing");
+                remember(ui, "world.brush.smoothing.catchUp", &cu_resp);
+
+                let cue_resp = widgets::checkbox(ui, &mut brush.smoothing.catch_up_on_end, "Catch-Up on Stroke End")
+                    .on_hover_text("Finish the stroke cleanly at the final pointer position on release");
+                remember(ui, "world.brush.smoothing.catchUpOnEnd", &cue_resp);
+
+                let zoom_resp = widgets::checkbox(ui, &mut brush.smoothing.adjust_for_zoom, "Adjust for Zoom")
+                    .on_hover_text("Scale pulled-string length inversely with canvas zoom");
+                remember(ui, "world.brush.smoothing.adjustForZoom", &zoom_resp);
+
+                if brush.smoothing.pulled_string && amount <= 0.0 {
+                    ui.add(
+                        egui::Label::new(RichText::new("Raise Smoothing above 0% to pull string.").size(10.5).color(tokens.text_dim)).selectable(false).wrap(),
+                    );
+                }
+            });
+    } else {
+        Popup::close_id(ui.ctx(), popup_id);
+    }
+    if !shown {
+        forget_rects(ui.ctx(), SMOOTHING_POPUP_IDS.iter().copied());
+    }
+
+    if smooth_changed {
+        let clamped = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
+        brush.smoothing.enabled = clamped > 0.0;
+        brush.smoothing.amount = clamped;
+    }
+}
+
+fn paint_smoothing_options_button(ui: &mut Ui, open: bool, pulled_active: bool, enabled: bool, tokens: &Tokens) -> Response {
+    let enabled = enabled && ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(vec2(CONTROL_HEIGHT, CONTROL_HEIGHT), if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let (fill, border, tint) = if !enabled {
+            (tokens.field, tokens.card_border, tokens.text_faint)
+        } else if open {
+            (tokens.primary_bg, tokens.accent_border, tokens.primary_text)
+        } else if pulled_active {
+            (tokens.accent_soft, tokens.accent_border, tokens.accent_soft_text_pair(tokens.card).0)
+        } else if resp.is_pointer_button_down_on() {
+            (tokens.pressed, tokens.field_border, tokens.text)
+        } else if resp.hovered() {
+            (tokens.hover, tokens.field_border, tokens.text)
+        } else {
+            (tokens.field, tokens.field_border, tokens.icon)
+        };
+        ui.painter().rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        if resp.has_focus() && enabled {
+            ui.painter().rect_stroke(rect, CornerRadius::same(CONTROL_RADIUS), Stroke::new(1.0, tokens.accent), StrokeKind::Outside);
+        }
+        icons::paint(ui, rect, "settings", 13.0, tint);
+    }
+    resp
 }
 
 fn line_options_row(app: &mut PhotocraftApp, ui: &mut Ui, slider_w: f32, compact: bool, state: ButtonState, tokens: &Tokens) {
@@ -1375,14 +1544,28 @@ fn f5_settings_button(app: &mut PhotocraftApp, ui: &mut Ui, canvas_w: f32, idle:
     }
 }
 
-fn size_control(ui: &mut Ui, id_salt: &'static str, slider_w: f32, brush_size: &mut f32, visual_editing: bool, tokens: &Tokens) -> bool {
-    size_control_with(ui, id_salt, slider_w, brush_size, ("Brush size", "Brush size value", DEFAULT_BRUSH_SIZE), visual_editing, tokens)
+fn size_control_sized(ui: &mut Ui, id_salt: &'static str, slider_w: f32, field_w: f32, brush_size: &mut f32, visual_editing: bool, tokens: &Tokens) -> bool {
+    size_control_with_width(ui, id_salt, slider_w, field_w, brush_size, ("Brush size", "Brush size value", DEFAULT_BRUSH_SIZE), visual_editing, tokens)
 }
 
 fn size_control_with(
     ui: &mut Ui,
     id_salt: &'static str,
     slider_w: f32,
+    size: &mut f32,
+    meta: (&'static str, &'static str, f32),
+    visual_editing: bool,
+    tokens: &Tokens,
+) -> bool {
+    size_control_with_width(ui, id_salt, slider_w, 46.0, size, meta, visual_editing, tokens)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn size_control_with_width(
+    ui: &mut Ui,
+    id_salt: &'static str,
+    slider_w: f32,
+    field_w: f32,
     size: &mut f32,
     meta: (&'static str, &'static str, f32),
     visual_editing: bool,
@@ -1398,7 +1581,9 @@ fn size_control_with(
         *size = slider_val.round();
     }
     let value_resp = ui
-        .add_enabled_ui(visual_editing, |ui| widgets::compact_value_field_prec(ui, size, 1.0..=MAX_BRUSH_SIZE, "", 46.0, 22.0, 0).accessible_name(value_name))
+        .add_enabled_ui(visual_editing, |ui| {
+            widgets::compact_value_field_prec(ui, size, 1.0..=MAX_BRUSH_SIZE, "", field_w, 22.0, 0).accessible_name(value_name)
+        })
         .inner;
     ui.add(egui::Label::new(RichText::new("px").size(11.0).color(label_color)).selectable(false));
     let changed = slider_resp.changed() || value_resp.changed();
@@ -1407,10 +1592,14 @@ fn size_control_with(
 }
 
 fn percent_field(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, visual_editing: bool) -> egui::Response {
+    percent_field_width(ui, value, control_id, name, 44.0, visual_editing)
+}
+
+fn percent_field_width(ui: &mut Ui, value: &mut f32, control_id: &str, name: &str, width: f32, visual_editing: bool) -> egui::Response {
     // Keep fractional percent intact while scrubbing (`compact_value_field` uses `speed = 0.5`),
     // otherwise 1 px/frame drags round right back to the previous integer every frame.
     let mut pct = value.clamp(0.0, 1.0) * 100.0;
-    let resp = ui.add_enabled_ui(visual_editing, |ui| widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", 44.0, 22.0).accessible_name(name)).inner;
+    let resp = ui.add_enabled_ui(visual_editing, |ui| widgets::compact_value_field(ui, &mut pct, 0.0..=100.0, "%", width, 22.0).accessible_name(name)).inner;
     if resp.changed() {
         *value = (pct / 100.0).clamp(0.0, 1.0);
     }
@@ -1470,10 +1659,15 @@ fn paint_lock_width_toggle(ui: &mut Ui, locked: bool, compact: bool, enabled: bo
 
 fn commit_world_brush(app: &mut PhotocraftApp, ctx: &Context, before: &photocraft_paint::BrushSettings, brush: &photocraft_paint::BrushSettings, idle: bool) {
     if idle {
-        if before != brush {
+        let changed = before != brush;
+        if changed {
             app.ui.world.message = None;
+            crate::komaphone_presets::sync_from_session(app);
         }
         crate::brush_panel::commit_gesture(app, ctx, before, brush);
+        if changed {
+            crate::komaphone_presets::sync_from_session(app);
+        }
     }
 }
 
