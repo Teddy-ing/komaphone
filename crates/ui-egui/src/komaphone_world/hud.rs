@@ -2356,25 +2356,33 @@ fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, is_local: bool, token
         }
         ui.add_space(2.0);
         let mut submit_create = false;
+        let ready = app.session.worlds.ready();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let btn_w = 104.0;
             let input_w = (inner_w - btn_w - 6.0).max(100.0);
-            let input_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.world.name).desired_width(input_w).hint_text("New canvas name"));
+            let input_resp = ui.add(egui::TextEdit::singleline(&mut app.ui.world.name).desired_width(input_w).hint_text("New canvas name…"));
             if !app.ui.world.canvas_gallery_open {
                 remember(ui, "world.name", &input_resp);
             }
-            if input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let has_name = !app.ui.world.name.trim().is_empty();
+            if visual_enabled && ready && has_name && input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 submit_create = true;
             }
-            let create_resp = ui.add_enabled(
-                visual_enabled,
-                egui::Button::new(RichText::new("Create canvas").color(tokens.text))
-                    .fill(tokens.field)
-                    .stroke(Stroke::new(1.0, tokens.field_border))
-                    .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                    .min_size(vec2(btn_w, 26.0)),
-            );
+            let can_create = visual_enabled && ready && has_name;
+            let create_text_color = if can_create { tokens.text } else { tokens.text_dim };
+            let disabled_tip =
+                if !visual_enabled { "Finish or save your current stroke before creating a canvas" } else { "Enter a canvas name to enable Create" };
+            let create_resp = ui
+                .add_enabled(
+                    can_create,
+                    egui::Button::new(RichText::new("Create canvas").color(create_text_color))
+                        .fill(tokens.field)
+                        .stroke(Stroke::new(1.0, tokens.field_border))
+                        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                        .min_size(vec2(btn_w, 26.0)),
+                )
+                .on_disabled_hover_text(disabled_tip);
             if !app.ui.world.canvas_gallery_open {
                 remember(ui, "komaphone.world.create", &create_resp);
             }
@@ -2382,7 +2390,7 @@ fn empty_canvas_card(app: &mut PhotocraftApp, ui: &mut Ui, is_local: bool, token
                 submit_create = true;
             }
         });
-        if submit_create && visual_enabled {
+        if submit_create && visual_enabled && ready && !app.ui.world.name.trim().is_empty() {
             create_canvas(app);
         }
         ui.add(
@@ -2420,10 +2428,14 @@ fn create_canvas(app: &mut PhotocraftApp) {
     if app.ui.world.unfinished() {
         return;
     }
+    let name = app.ui.world.name.trim().to_owned();
+    if name.is_empty() {
+        return;
+    }
     app.ui.world.message = None;
     super::clear_world_notice(app);
     super::layers_panel::flush_pending_layer_edits_now(app);
-    match app.run("komaphone.world.create", json!({"name": app.ui.world.name})) {
+    match app.run("komaphone.world.create", json!({"name": name})) {
         Ok(out) => {
             app.ui.world.pending_create_canvas = out.get("canvas").and_then(Value::as_str).and_then(|s| CanvasId::new(s).ok());
         }

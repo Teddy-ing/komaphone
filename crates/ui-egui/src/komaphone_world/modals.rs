@@ -618,10 +618,12 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene:
         FolderView::Browse | FolderView::All => None,
     };
     let hint = match target_folder.as_ref() {
-        Some((_, fname)) => format!("New canvas in {fname}"),
-        None => "New canvas name".to_owned(),
+        Some((_, fname)) => format!("New canvas in {fname}…"),
+        None => "New canvas name…".to_owned(),
     };
     let kind_word = if is_local { "local" } else { "shared" };
+    let ready = app.session.worlds.ready();
+    let can_create = idle && ready && !app.ui.world.name.trim().is_empty();
     let mut trigger_create = false;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -639,7 +641,11 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene:
                 Some((_, fname)) => format!("Create a new {kind_word} canvas inside \"{fname}\""),
                 None => format!("Create a new {kind_word} canvas"),
             };
-            let create = ui.add_enabled(idle, matte_primary_button_enabled(tokens, "Create canvas", idle).min_size(vec2(0.0, 24.0))).on_hover_text(create_tip);
+            let disabled_tip = if !idle { "Finish or save your current stroke before creating a canvas" } else { "Enter a canvas name to enable Create" };
+            let create = ui
+                .add_enabled(can_create, matte_primary_button_enabled(tokens, "Create canvas", can_create).min_size(vec2(0.0, 24.0)))
+                .on_hover_text(create_tip)
+                .on_disabled_hover_text(disabled_tip);
             remember(ui, "komaphone.world.create", &create);
             if create.clicked() {
                 trigger_create = true;
@@ -648,17 +654,18 @@ fn create_canvas_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, profile: scene:
             let field_w = ui.available_width().max(120.0);
             let input = ui.add(egui::TextEdit::singleline(&mut app.ui.world.name).desired_width(field_w).hint_text(hint));
             remember(ui, "world.name", &input);
-            if idle && input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if idle && ready && !app.ui.world.name.trim().is_empty() && input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 trigger_create = true;
             }
         });
     });
 
-    if trigger_create && idle {
+    let trimmed_name = app.ui.world.name.trim().to_owned();
+    if trigger_create && idle && ready && !app.ui.world.unfinished() && !trimmed_name.is_empty() {
         app.ui.world.message = None;
         super::clear_world_notice(app);
         super::layers_panel::flush_pending_layer_edits_now(app);
-        match app.run("komaphone.world.create", json!({ "name": app.ui.world.name })) {
+        match app.run("komaphone.world.create", json!({ "name": trimmed_name })) {
             Ok(out) => {
                 let created = out.get("canvas").and_then(Value::as_str).and_then(|s| scene::CanvasId::new(s).ok());
                 app.ui.world.pending_create_canvas = created;
@@ -1583,5 +1590,205 @@ mod tests {
             run_step(&mut app, &mut t, vec![]);
         }
         assert!(!app.ui.world.gallery_trash_open, "WSCF-04: Trash must reset collapsed on Local/Shared mode switch");
+    }
+
+    #[test]
+    fn rsup08_gallery_create_blank_and_whitespace_gate_in_shared_and_local_tabs() {
+        let (owner, account) = test_account();
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.session.worlds.account = Some(account.clone());
+        app.session.worlds.local_account = Some(account);
+        app.ui.world.open = true;
+        app.ui.world.canvas_gallery_open = true;
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: gallery name input must start blank");
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        let tokens = super::Tokens::get(&ctx);
+        let mut t = 0.0_f64;
+
+        let mut step = |app: &mut PhotocraftApp, events: Vec<Event>| -> egui::FullOutput {
+            t += 0.05;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() }, |ui| show(app, ui.ctx()));
+            out.textures_delta.clear();
+            out
+        };
+
+        fn collect_fills(shape: &egui::Shape, target: Rect, fills: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Rect(r) if r.rect.intersects(target) && r.fill.a() > 0 => fills.push(r.fill),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_fills(s, target, fills)),
+                _ => {}
+            }
+        }
+        fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(txt) => txt.galley.text().contains(needle),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+
+        for mode in [photocraft_engine::worlds::WorldMode::Shared, photocraft_engine::worlds::WorldMode::Local] {
+            app.session.worlds.mode = mode;
+            super::super::sync_account_transition(&mut app);
+            app.ui.world.canvas_gallery_open = true;
+            assert!(app.ui.world.name.is_empty(), "mode {mode:?} must start with blank name");
+
+            // Blank ("") and whitespace-only ("   ") keep Create disabled and ignore click + Enter.
+            for bad_name in ["", "   "] {
+                app.ui.world.name = bad_name.into();
+                let _ = step(&mut app, vec![]);
+                let out = step(&mut app, vec![]);
+                if bad_name.is_empty() {
+                    assert!(out.shapes.iter().any(|cs| has_text(&cs.shape, "New canvas name…")), "missing placeholder hint in {mode:?}");
+                }
+                let create_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.create").unwrap();
+                let mut fills = Vec::new();
+                for cs in &out.shapes {
+                    collect_fills(&cs.shape, create_rect, &mut fills);
+                }
+                assert!(!fills.contains(&tokens.primary_bg), "Create button must render disabled (not primary_bg) for {bad_name:?} in {mode:?}");
+
+                // Clicking disabled Create must do nothing (no error message, no pending canvas).
+                let pos = create_rect.center();
+                step(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                    ],
+                );
+                step(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                    ],
+                );
+                assert!(app.ui.world.pending_create_canvas.is_none());
+                assert!(app.ui.world.message.is_none(), "disabled Create click must not dispatch command or set error for {bad_name:?} in {mode:?}");
+
+                // Focusing world.name and pressing Enter while blank/whitespace must NOT trigger create.
+                let input_pos = crate::komaphone_workspace::control_rect(&ctx, "world.name").unwrap().center();
+                step(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(input_pos),
+                        Event::PointerButton { pos: input_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                        Event::PointerButton { pos: input_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                    ],
+                );
+                step(&mut app, vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+                assert!(app.ui.world.pending_create_canvas.is_none());
+                assert!(app.ui.world.message.is_none(), "Enter on {bad_name:?} must not dispatch komaphone.world.create in {mode:?}");
+            }
+
+            // Typing a non-empty name enables the primary Create button styling immediately.
+            app.ui.world.name = "Landscape Mural".into();
+            let _ = step(&mut app, vec![]);
+            let out_enabled = step(&mut app, vec![]);
+            let create_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.create").unwrap();
+            let mut fills = Vec::new();
+            for cs in &out_enabled.shapes {
+                collect_fills(&cs.shape, create_rect, &mut fills);
+            }
+            assert!(fills.contains(&tokens.primary_bg), "Create button must render enabled primary_bg once a non-empty name is present in {mode:?}");
+        }
+
+        // Inside a folder, placeholder hint names the target folder when blank.
+        let comics = app.ui.world.folders.create_folder(owner, "Comics").unwrap();
+        app.ui.world.name.clear();
+        app.ui.world.folder_ui.view = super::FolderView::Folder(comics.id);
+        let out_folder = step(&mut app, vec![]);
+        assert!(out_folder.shapes.iter().any(|cs| has_text(&cs.shape, "New canvas in Comics…")), "folder view should show folder-scoped placeholder hint");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rsup08_gallery_create_resets_blank_and_allows_same_folder_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = photocraft_engine::Session::new();
+        session.enable_local_worlds(tmp.path().join("local-gallery")).unwrap();
+        session.worlds.mode = photocraft_engine::worlds::WorldMode::Local;
+        let profile = session.worlds.local_account.as_ref().unwrap().profile;
+
+        let mut app = PhotocraftApp::new(session, crate::Services::default());
+        app.ui.komaphone.enabled = true;
+        app.ui.world.open = true;
+        super::super::sync_account_transition(&mut app);
+        app.ui.world.canvas_gallery_open = true;
+        let folder = app.ui.world.folders.create_folder(profile, "Sketchbooks").unwrap();
+        app.ui.world.folder_ui.view = super::FolderView::Folder(folder.id.clone());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+        let mut t = 0.0_f64;
+
+        let mut step = |app: &mut PhotocraftApp, events: Vec<Event>| {
+            t += 0.05;
+            app.session.poll_worlds();
+            ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() }, |ui| super::super::show(app, ui))
+                .textures_delta
+                .clear();
+        };
+        let click_control = |step: &mut dyn FnMut(&mut PhotocraftApp, Vec<Event>), app: &mut PhotocraftApp, id: &str| {
+            let pos = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing {id}")).center();
+            step(
+                app,
+                vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            );
+            step(
+                app,
+                vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+            );
+        };
+
+        step(&mut app, vec![]);
+        step(&mut app, vec![]);
+        assert!(app.ui.world.name.is_empty());
+
+        // 1. Create first canvas via typing + Create button click.
+        click_control(&mut step, &mut app, "world.name");
+        step(&mut app, vec![Event::Text("Morning Warmup".into())]);
+        step(&mut app, vec![]);
+        assert_eq!(app.ui.world.name, "Morning Warmup");
+        click_control(&mut step, &mut app, "komaphone.world.create");
+        let cid_1 = app.ui.world.pending_create_canvas.expect("Create click with non-empty name must dispatch");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && (!app.ui.world.name.is_empty() || !app.session.worlds.items.iter().any(|item| item.canvas == cid_1)) {
+            step(&mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: input must reset to blank after create confirms");
+        assert!(app.ui.world.pending_create_canvas.is_none());
+        assert_eq!(app.ui.world.folders.folder_id_for_canvas(profile, cid_1), Some(folder.id.as_str()));
+
+        // Clicking Create again while blank must NOT create another canvas.
+        click_control(&mut step, &mut app, "komaphone.world.create");
+        step(&mut app, vec![]);
+        assert!(app.ui.world.pending_create_canvas.is_none(), "subsequent Create click on reset blank box must be disabled");
+        assert!(app.ui.world.message.is_none());
+
+        // 2. Same-folder duplicate name remains allowed via Enter key and resets back to blank afterward.
+        click_control(&mut step, &mut app, "world.name");
+        step(&mut app, vec![Event::Text("Morning Warmup".into())]);
+        step(&mut app, vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        let cid_2 = app.ui.world.pending_create_canvas.expect("duplicate name in same folder must remain allowed");
+        assert_ne!(cid_1, cid_2);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && (!app.ui.world.name.is_empty() || !app.session.worlds.items.iter().any(|item| item.canvas == cid_2)) {
+            step(&mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: input must reset to blank after duplicate create");
+        assert_eq!(app.ui.world.folders.folder_id_for_canvas(profile, cid_2), Some(folder.id.as_str()));
+        let dup_count = app.session.worlds.items.iter().filter(|item| item.name == "Morning Warmup").count();
+        assert_eq!(dup_count, 2, "RSUP-08: same-folder duplicate canvas names must remain allowed");
+        assert!(app.ui.world.message.is_none());
     }
 }

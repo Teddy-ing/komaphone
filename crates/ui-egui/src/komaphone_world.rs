@@ -491,7 +491,7 @@ impl Default for WorldUi {
             line: WorldLineOptions::default(),
             shape: WorldShapeOptions::default(),
             tools: Default::default(),
-            name: "Our canvas".into(),
+            name: String::new(),
             rename: String::new(),
             bookmark: "A detail".into(),
             invite_to: None,
@@ -3072,5 +3072,151 @@ mod tests {
         sync_review_history_backfill(&mut app);
         assert!(app.ui.world.history_backfill_key.is_none(), "0/0 interval must not arm history backfill key");
         assert!(!app.session.worlds.world_history_loading(cid), "0/0 interval must trigger 0 history backfill requests");
+    }
+
+    #[test]
+    fn rsup08_default_and_account_transition_keep_world_name_blank() {
+        assert!(WorldUi::default().name.is_empty(), "RSUP-08: WorldUi::default().name must start blank");
+
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: new app must start with blank world.name");
+
+        app.session.worlds.account = Some(test_account("a"));
+        app.ui.world.name = "Unsaved Draft".into();
+        sync_account_transition(&mut app);
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: account transition must reset world.name to blank");
+
+        app.ui.world.name = "Another Draft".into();
+        app.session.worlds.mode = photocraft_engine::worlds::WorldMode::Local;
+        sync_account_transition(&mut app);
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: Shared/Local mode transition must reset world.name to blank");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rsup08_empty_canvas_card_gates_create_on_non_empty_name_and_allows_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_dir = tmp.path().join("local-worlds");
+        let make_app = || {
+            let mut session = photocraft_engine::Session::new();
+            session.enable_local_worlds(local_dir.clone()).unwrap();
+            session.worlds.mode = photocraft_engine::worlds::WorldMode::Local;
+            let mut app = PhotocraftApp::new(session, crate::Services::default());
+            app.ui.komaphone.enabled = true;
+            app.ui.world.open = true;
+            sync_account_transition(&mut app);
+            app
+        };
+        let mut app = make_app();
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: initial world.name must be blank");
+
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, crate::theme::ThemeKind::Pro);
+        let mut time = 0.0_f64;
+
+        let mut step = |app: &mut PhotocraftApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.05;
+            app.session.poll_worlds();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), time: Some(time), events, ..Default::default() }, |ui| {
+                show(app, ui);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let click_control = |step: &mut dyn FnMut(&mut PhotocraftApp, Vec<egui::Event>) -> egui::FullOutput, app: &mut PhotocraftApp, id: &str| {
+            let pos = crate::komaphone_workspace::control_rect(&ctx, id).unwrap_or_else(|| panic!("missing {id}")).center();
+            step(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+            step(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+        };
+
+        fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(needle),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+
+        // 1. Blank state: placeholder hint visible, Create click and Enter do NOT trigger creation.
+        let out = step(&mut app, vec![]);
+        assert!(out.shapes.iter().any(|cs| has_text(&cs.shape, "New canvas name")), "expected placeholder hint in empty canvas card");
+        click_control(&mut step, &mut app, "komaphone.world.create");
+        step(&mut app, vec![]);
+        assert!(app.ui.world.pending_create_canvas.is_none(), "clicking disabled Create on blank name must not create");
+        assert!(app.ui.world.message.is_none(), "clicking disabled Create on blank name must not set error");
+        assert!(app.session.worlds.items.is_empty());
+
+        click_control(&mut step, &mut app, "world.name");
+        step(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        step(&mut app, vec![]);
+        assert!(app.ui.world.pending_create_canvas.is_none(), "pressing Enter on blank name must not create");
+        assert!(app.ui.world.message.is_none());
+
+        // 2. Whitespace-only state ("   "): Create click and Enter do NOT trigger creation.
+        app.ui.world.name = "   \t  ".into();
+        step(&mut app, vec![]);
+        click_control(&mut step, &mut app, "komaphone.world.create");
+        step(&mut app, vec![]);
+        assert!(app.ui.world.pending_create_canvas.is_none(), "clicking disabled Create on whitespace must not create");
+        assert!(app.ui.world.message.is_none());
+
+        click_control(&mut step, &mut app, "world.name");
+        step(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        step(&mut app, vec![]);
+        assert!(app.ui.world.pending_create_canvas.is_none(), "pressing Enter on whitespace must not create");
+        assert!(app.ui.world.message.is_none());
+
+        // 3. Typing a non-empty name enables Create, creates the canvas, and resets world.name back to "".
+        app.ui.world.name = "  Evening Study  ".into();
+        step(&mut app, vec![]);
+        click_control(&mut step, &mut app, "komaphone.world.create");
+        let first_cid = app.ui.world.pending_create_canvas.expect("non-empty name must dispatch komaphone.world.create");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && (!app.ui.world.name.is_empty() || app.session.worlds.active.as_ref().is_none_or(|a| a.info.canvas != first_cid))
+        {
+            step(&mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.session.worlds.active.as_ref().map(|a| a.info.canvas), Some(first_cid));
+        assert_eq!(app.session.worlds.active.as_ref().map(|a| a.info.name.as_str()), Some("Evening Study"));
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: world.name must reset back to blank after create confirms");
+        assert!(app.ui.world.message.is_none());
+        drop(app);
+
+        // 4. Reopen empty-state card against same storage: duplicate name remains allowed (via Enter) and resets back to "".
+        let mut app = make_app();
+        step(&mut app, vec![]);
+        step(&mut app, vec![]);
+        click_control(&mut step, &mut app, "world.name");
+        step(&mut app, vec![egui::Event::Text("Evening Study".into())]);
+        step(&mut app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        let second_cid = app.ui.world.pending_create_canvas.expect("Enter with non-empty duplicate name must create");
+        assert_ne!(first_cid, second_cid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && (!app.ui.world.name.is_empty() || app.session.worlds.active.as_ref().is_none_or(|a| a.info.canvas != second_cid))
+        {
+            step(&mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.session.worlds.active.as_ref().map(|a| a.info.canvas), Some(second_cid));
+        assert_eq!(app.session.worlds.active.as_ref().map(|a| a.info.name.as_str()), Some("Evening Study"));
+        assert!(app.ui.world.name.is_empty(), "RSUP-08: world.name must reset back to blank after duplicate create");
+        assert!(app.ui.world.message.is_none());
     }
 }
