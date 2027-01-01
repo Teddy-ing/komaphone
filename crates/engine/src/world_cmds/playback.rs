@@ -55,6 +55,43 @@ struct Changes {
 fn tour(s: &Session, id: TourId) -> Result<&Tour> {
     active(s)?.display.tours.get(&id).ok_or_else(|| error("Tour was not found"))
 }
+fn can_begin_full_review(s: &Session) -> std::result::Result<(), String> {
+    opened(s)?;
+    let active = s.worlds.active.as_ref().ok_or_else(|| "Open a canvas first".to_owned())?;
+    let Some(review) = active.viewer.review.as_ref() else {
+        return Err("This canvas's first-visit baseline is still loading".into());
+    };
+    if review.interval.is_some() {
+        return Err("Review is already active; resume or exit it first".into());
+    }
+    if active.canonical.revision == 0 {
+        return Err("No canvas history to replay yet".into());
+    }
+    Ok(())
+}
+fn can_mark_review_seen(s: &Session) -> std::result::Result<(), String> {
+    opened(s)?;
+    let active = s.worlds.active.as_ref().ok_or_else(|| "Open a canvas first".to_owned())?;
+    let Some(review) = active.viewer.review.as_ref() else {
+        return Err("This canvas's first-visit baseline is still loading".into());
+    };
+    let Some(interval) = review.interval.as_ref() else {
+        return Err("Begin a review first".into());
+    };
+    if review.reviewed_revision >= interval.end_inclusive {
+        return Err("All changes in this replay are already marked seen".into());
+    }
+    Ok(())
+}
+fn ensure_review_history(s: &mut Session) {
+    if let Some(active) = s.worlds.active.as_ref()
+        && !active.canonical.has_full_history()
+        && active.viewer.review.as_ref().and_then(|r| r.interval.as_ref()).is_some_and(|iv| iv.total_revisions() > 0)
+    {
+        let canvas = active.info.canvas;
+        let _ = s.world_ensure_full_history(canvas);
+    }
+}
 fn review(s: &mut Session, change: impl FnOnce(&mut photocraft_scene::shared::ReviewState, u64) -> Result<()>) -> Result<Value> {
     let mut viewer = active(s)?.viewer.clone();
     let revision = active(s)?.canonical.revision;
@@ -147,13 +184,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         spec("komaphone.world.review.begin", "Review unseen canvas changes", "{}", opened, |s, p| {
             empty(p)?;
             let value = review(s, |state, revision| state.begin(revision).map_err(error))?;
-            if let Some(active) = s.worlds.active.as_ref()
-                && !active.canonical.has_full_history()
-                && active.viewer.review.as_ref().and_then(|r| r.interval.as_ref()).is_some_and(|iv| iv.total_revisions() > 0)
-            {
-                let canvas = active.info.canvas;
-                let _ = s.world_ensure_full_history(canvas);
-            }
+            ensure_review_history(s);
+            Ok(value)
+        }),
+        spec("komaphone.world.review.beginFull", "Replay full canvas history from start to now", "{}", can_begin_full_review, |s, p| {
+            empty(p)?;
+            let value = review(s, |state, revision| state.begin_full(revision).map_err(error))?;
+            ensure_review_history(s);
             Ok(value)
         }),
         spec("komaphone.world.review.control", "Control change playback", r#"{"state":"play|pause|cancel","speed":number=1(0.25..4096)}"#, opened, |s, p| {
@@ -183,7 +220,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             let p: Scrub = parse(p)?;
             review(s, |state, _| state.scrub(p.revision).map_err(error))
         }),
-        spec("komaphone.world.review.markSeen", "Mark the fixed review interval seen", "{}", opened, |s, p| {
+        spec("komaphone.world.review.markSeen", "Mark the fixed review interval seen", "{}", can_mark_review_seen, |s, p| {
             empty(p)?;
             review(s, |state, revision| state.mark_seen(revision).map_err(error))
         }),

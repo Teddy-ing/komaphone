@@ -980,6 +980,7 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
     ui.add(egui::Label::new(format!("Last reviewed: revision {} (current: {available})", review.reviewed_revision)).wrap());
     ui.add(egui::Label::new(format!("{unseen} changes since your last review")).wrap());
     if let Some(interval) = review.interval {
+        forget_rects(ui.ctx(), ["komaphone.world.review.begin", "komaphone.world.review.beginFull"]);
         let total = interval.total_revisions();
         let has_range = total > 0;
         if has_range && !has_full_history {
@@ -1060,13 +1061,31 @@ fn review(app: &mut PhotocraftApp, ui: &mut egui::Ui, idle: bool) {
             );
             button(app, ui, "Exit review", "komaphone.world.review.control", json!({"state":"cancel"}), idle);
         });
-        button(app, ui, "Mark these changes seen", "komaphone.world.review.markSeen", json!({}), idle);
-        ui.small("New changes arriving during playback stay unseen. Drawing resumes after you exit review.");
+        let can_mark_seen = idle && review.reviewed_revision < interval.end_inclusive;
+        button(app, ui, "Mark these changes seen", "komaphone.world.review.markSeen", json!({}), can_mark_seen);
+        let full_replay = interval.start_exclusive == 0 && review.reviewed_revision > 0;
+        let note = if full_replay && review.reviewed_revision >= interval.end_inclusive {
+            format!(
+                "Replaying full history (0 → {}). Your last-reviewed position stays at revision {}. Drawing resumes after you exit review.",
+                interval.end_inclusive, review.reviewed_revision
+            )
+        } else if full_replay {
+            format!(
+                "Replaying full history (0 → {}). Exit review to keep last reviewed at revision {}, or mark seen to advance to {}.",
+                interval.end_inclusive, review.reviewed_revision, interval.end_inclusive
+            )
+        } else {
+            "New changes arriving during playback stay unseen. Drawing resumes after you exit review.".to_owned()
+        };
+        ui.add(egui::Label::new(egui::RichText::new(note).small()).wrap());
         super::review::show(app, ui, &interval);
     } else {
-        forget_rects(ui.ctx(), ["world.review.loadHistory", "world.review.speed", "world.review.scrub"]);
-        button(app, ui, "Review changes", "komaphone.world.review.begin", json!({}), idle && !caught_up);
-        if caught_up {
+        forget_rects(ui.ctx(), ["world.review.loadHistory", "world.review.speed", "world.review.scrub", "komaphone.world.review.markSeen"]);
+        button(app, ui, "Review new changes", "komaphone.world.review.begin", json!({}), idle && !caught_up);
+        button(app, ui, "Replay full history (start → now)", "komaphone.world.review.beginFull", json!({}), idle && available > 0);
+        if available == 0 {
+            ui.add(egui::Label::new(egui::RichText::new("No changes on this canvas yet.").small()).wrap());
+        } else if caught_up {
             ui.add(egui::Label::new(egui::RichText::new("You're caught up — no new changes since your last review.").small()).wrap());
         }
     }
@@ -1645,5 +1664,342 @@ mod tests {
         out_active.textures_delta.clear();
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.scrub").is_some(), "unreviewed active review must render scrub slider");
         assert!(crate::komaphone_workspace::control_rect(&ctx, "world.review.speed").is_some(), "unreviewed active review must render speed slider");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rsup04_review_panel_exposes_full_history_replay_and_preserves_watermark_in_shared_and_local() {
+        use photocraft_engine::worlds::{Account, Canvas, Viewer, WorldMode};
+        use scene::shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, review::ReviewState};
+        use std::sync::Arc;
+
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let dev = DeviceId::new(&"2".repeat(32)).unwrap();
+        let canvas = scene::CanvasId::new(&"3".repeat(32)).unwrap();
+        let mut world = scene::shared::WorldState::new(canvas, owner, "RSUP04 Canvas".into()).unwrap();
+        for rev in 1..=10u64 {
+            let stroke = scene::Stroke {
+                id: scene::StrokeId::new(&format!("{:032x}", 100 + rev)).unwrap(),
+                canvas,
+                owner,
+                revision: 0,
+                anchor: scene::RegionKey::default(),
+                points: vec![[rev as f64 * 12.0, 0.0], [rev as f64 * 12.0 + 40.0, 40.0]],
+                width: 6.0,
+                color: scene::Srgba { rgba: [0.2, 0.4, 0.8, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+                layer: 0,
+                preserve_alpha: false,
+            };
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&format!("{:032x}", 200 + rev)).unwrap(),
+                        canvas,
+                        author: owner,
+                        device: dev,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        let world_arc = Arc::new(world);
+        let empty_world = Arc::new(scene::shared::WorldState::new(canvas, owner, "Empty Canvas".into()).unwrap());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = photocraft_engine::Session::new();
+        session.enable_worlds(tmp.path().join("rsup04_ui.db"), Default::default()).unwrap();
+        session.enable_local_worlds(tmp.path().join("rsup04_local")).unwrap();
+        session.worlds.account = Some(Account { endpoint: "https://example.invalid".into(), profile: owner, device: dev });
+        session.worlds.local_account = Some(Account { endpoint: "local://device".into(), profile: owner, device: dev });
+
+        let mut app = PhotocraftApp::new(session, crate::Services::default());
+        app.ui.world.open = true;
+
+        let make_canvas = |w: &Arc<scene::shared::WorldState>, rev_state: ReviewState| Canvas {
+            info: scene::world_protocol::CanvasSummary {
+                canvas,
+                owner,
+                name: w.name.clone(),
+                initial_name: w.name.clone(),
+                revision: w.revision,
+                epoch: 1,
+                updated_ms: 0,
+                import_origin: None,
+            },
+            canonical: Arc::clone(w),
+            display: Arc::clone(w),
+            pending: 0,
+            viewer: Viewer { camera: scene::coordinates::home(canvas), bookmarks: vec![], review: Some(rev_state), active_layer: 0, hidden_layers: 0 },
+            notice: None,
+        };
+
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        let dock_screen = Rect::from_min_size(Pos2::ZERO, vec2(super::RIGHT_DOCK_WIDTH - 24.0, 600.0));
+        let ctx = egui::Context::default();
+        PhotocraftApp::setup_context(&ctx, app.ui.theme);
+
+        let click = |ctx: &egui::Context, app: &mut PhotocraftApp, pos: Pos2| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(dock_screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                    ],
+                    ..Default::default()
+                },
+                |ui| super::review(app, ui, true),
+            );
+            out.textures_delta.clear();
+        };
+
+        // 1. Shared mode, caught up (reviewed_revision == 10, head == 10):
+        //    - Shows both "Review new changes" (disabled) and "Replay full history (start → now)" (enabled) unclipped inside dock width.
+        //    - Clicking "Replay full history (start → now)" enters 0 -> 10 while keeping reviewed_revision == 10.
+        app.session.worlds.mode = WorldMode::Shared;
+        app.session.worlds.active = Some(make_canvas(&world_arc, ReviewState::first_visit(canvas, owner, 10).unwrap()));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(dock_screen), ..Default::default() }, |ui| {
+            super::review(&mut app, ui, true);
+        });
+        out.textures_delta.clear();
+        let texts = collect_texts(&out.shapes);
+        assert!(texts.iter().any(|t| t == "Review new changes"), "expected updated label: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Replay full history (start → now)"), "expected full-history replay label: {texts:?}");
+        let new_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.begin").expect("review.begin rect");
+        let full_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.beginFull").expect("review.beginFull rect");
+        assert!(dock_screen.expand(0.5).contains_rect(new_rect), "Review new changes clipped: {new_rect:?} vs {dock_screen:?}");
+        assert!(dock_screen.expand(0.5).contains_rect(full_rect), "Replay full history clipped: {full_rect:?} vs {dock_screen:?}");
+
+        // Disabled "Review new changes" does nothing.
+        click(&ctx, &mut app, new_rect.center());
+        assert!(app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.is_none());
+
+        // Enabled "Replay full history (start → now)" starts 0 -> 10 replay keeping watermark == 10.
+        click(&ctx, &mut app, full_rect.center());
+        {
+            let rev = app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+            let iv = rev.interval.as_ref().expect("full replay interval");
+            assert_eq!((iv.start_exclusive, iv.end_inclusive, iv.position), (0, 10, 0));
+            assert_eq!(rev.reviewed_revision, 10);
+        }
+
+        // During caught-up full-history replay, Mark seen is disabled and leaves watermark intact.
+        let mut out_playing = ctx.run_ui(egui::RawInput { screen_rect: Some(dock_screen), ..Default::default() }, |ui| {
+            super::review(&mut app, ui, true);
+        });
+        out_playing.textures_delta.clear();
+        let mark_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.markSeen").expect("markSeen rect");
+        click(&ctx, &mut app, mark_rect.center());
+        {
+            let rev = app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+            assert!(rev.interval.is_some(), "disabled markSeen must not close caught-up full replay");
+            assert_eq!(rev.reviewed_revision, 10);
+        }
+
+        // 2. Partially reviewed (reviewed_revision == 5, head == 10):
+        //    - Start full replay -> 0 -> 10, watermark stays 5.
+        //    - Mark seen is enabled and advances watermark monotonically to 10.
+        let mut partial = ReviewState::first_visit(canvas, owner, 0).unwrap();
+        partial.begin(5).unwrap();
+        partial.mark_seen(5).unwrap();
+        app.session.worlds.active = Some(make_canvas(&world_arc, partial));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(dock_screen), ..Default::default() }, |ui| super::review(&mut app, ui, true)).textures_delta.clear();
+        let full_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.beginFull").expect("beginFull rect");
+        click(&ctx, &mut app, full_rect.center());
+        assert_eq!(app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().reviewed_revision, 5);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(dock_screen), ..Default::default() }, |ui| super::review(&mut app, ui, true)).textures_delta.clear();
+        let mark_rect = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.markSeen").expect("markSeen rect");
+        click(&ctx, &mut app, mark_rect.center());
+        {
+            let rev = app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+            assert!(rev.interval.is_none());
+            assert_eq!(rev.reviewed_revision, 10);
+        }
+
+        // 3. Empty canvas (available == 0): both Review new changes and Replay full history are disabled.
+        app.session.worlds.active = Some(make_canvas(&empty_world, ReviewState::first_visit(canvas, owner, 0).unwrap()));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(dock_screen), ..Default::default() }, |ui| super::review(&mut app, ui, true)).textures_delta.clear();
+        let empty_full = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.beginFull").expect("empty beginFull rect");
+        click(&ctx, &mut app, empty_full.center());
+        assert!(app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.is_none());
+
+        // 4. Local canvas mode: caught-up full-history replay also works identically.
+        app.session.worlds.mode = WorldMode::Local;
+        app.session.worlds.active = Some(make_canvas(&world_arc, ReviewState::first_visit(canvas, owner, 10).unwrap()));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(dock_screen), ..Default::default() }, |ui| super::review(&mut app, ui, true)).textures_delta.clear();
+        let local_full = crate::komaphone_workspace::control_rect(&ctx, "komaphone.world.review.beginFull").expect("local beginFull rect");
+        click(&ctx, &mut app, local_full.center());
+        {
+            let rev = app.session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+            let iv = rev.interval.as_ref().expect("local full replay interval");
+            assert_eq!((iv.start_exclusive, iv.end_inclusive, iv.position), (0, 10, 0));
+            assert_eq!(rev.reviewed_revision, 10);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "renders RSUP-04 1280x720 wgpu PNG when RSUP04_SCREENSHOT_PATH is set"]
+    fn rsup04_capture_review_panel_wgpu_1280x720() {
+        use photocraft_engine::worlds::{Account, Canvas, Viewer};
+        use scene::shared::{AcceptedOp, DeviceId, Edit, OpId, WorldOp, review::ReviewState};
+        use std::sync::Arc;
+
+        let out_path = std::env::var_os("RSUP04_SCREENSHOT_PATH").expect("set RSUP04_SCREENSHOT_PATH");
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("rsup04_shot.db");
+
+        let owner = scene::OwnerId::new(&"1".repeat(32)).unwrap();
+        let dev = DeviceId::new(&"2".repeat(32)).unwrap();
+        let canvas = scene::CanvasId::new(&"3".repeat(32)).unwrap();
+        let mut world = scene::shared::WorldState::new(canvas, owner, "Weekend Mural".into()).unwrap();
+        let strokes_spec: &[(&[[f64; 2]], [f32; 4], f64)] = &[
+            (&[[-260.0, 80.0], [-140.0, -70.0], [20.0, 60.0], [190.0, -90.0]], [0.18, 0.48, 0.82, 1.0], 18.0),
+            (&[[-200.0, -110.0], [-40.0, 95.0], [150.0, 40.0], [240.0, -30.0]], [0.88, 0.36, 0.24, 1.0], 14.0),
+            (&[[-120.0, 120.0], [10.0, -120.0], [160.0, 110.0]], [0.22, 0.68, 0.46, 1.0], 16.0),
+            (&[[-240.0, -20.0], [-80.0, -40.0], [90.0, 10.0], [210.0, 75.0]], [0.92, 0.72, 0.22, 1.0], 12.0),
+        ];
+        for (idx, (pts, rgba, width)) in strokes_spec.iter().enumerate() {
+            let rev = (idx + 1) as u64;
+            let stroke = scene::Stroke {
+                id: scene::StrokeId::new(&format!("{:032x}", 500 + rev)).unwrap(),
+                canvas,
+                owner,
+                revision: 0,
+                anchor: scene::RegionKey::default(),
+                points: pts.to_vec(),
+                width: *width,
+                color: scene::Srgba { rgba: *rgba },
+                erase: false,
+                brush: None,
+                samples: None,
+                layer: 0,
+                preserve_alpha: false,
+            };
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&format!("{:032x}", 600 + rev)).unwrap(),
+                        canvas,
+                        author: owner,
+                        device: dev,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        let world_arc = Arc::new(world);
+
+        let mut render_options = eframe::egui_wgpu::RendererOptions::PREDICTABLE;
+        render_options.predictable_texture_filtering = true;
+        let size = vec2(1280.0, 720.0);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(size)
+            .with_pixels_per_point(1.0)
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(64)
+            .with_render_options(render_options)
+            .wgpu()
+            .build_eframe(move |cc| {
+                let mut session = photocraft_engine::Session::new();
+                session.enable_worlds(db_path, Default::default()).unwrap();
+                session.worlds.account = Some(Account { endpoint: "https://komaphone.tedsoftware.org".into(), profile: owner, device: dev });
+                session.worlds.active = Some(Canvas {
+                    info: scene::world_protocol::CanvasSummary {
+                        canvas,
+                        owner,
+                        name: world_arc.name.clone(),
+                        initial_name: world_arc.name.clone(),
+                        revision: world_arc.revision,
+                        epoch: 1,
+                        updated_ms: 0,
+                        import_origin: None,
+                    },
+                    canonical: Arc::clone(&world_arc),
+                    display: Arc::clone(&world_arc),
+                    pending: 0,
+                    viewer: Viewer {
+                        camera: scene::coordinates::home(canvas),
+                        bookmarks: vec![scene::Bookmark { name: "Main Arch".into(), camera: scene::coordinates::home(canvas) }],
+                        review: Some(ReviewState::first_visit(canvas, owner, world_arc.revision).unwrap()),
+                        active_layer: 0,
+                        hidden_layers: 0,
+                    },
+                    notice: None,
+                });
+                let mut app = PhotocraftApp::new(session, crate::Services::default());
+                app.ui.komaphone.enabled = true;
+                app.ui.komaphone.home_open = false;
+                app.ui.komaphone.studio_mode = true;
+                app.ui.komaphone.home_gallery_requested = true;
+                app.custom_titlebar = true;
+                app.ui.theme = crate::theme::ThemeKind::ProMedium;
+                app.ui.world.open = true;
+                app.ui.world.sidebar_collapsed = false;
+                app.ui.world.active_drawer = WorldDockTab::World;
+                PhotocraftApp::setup_context(&cc.egui_ctx, app.ui.theme);
+                if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                    app.set_wgpu(rs.clone());
+                }
+                app
+            });
+        harness.run_steps(8);
+
+        // Expand the "Since you were away" section in the right dock so both RSUP-04 buttons are visible.
+        let header_rect = crate::komaphone_workspace::control_rect(&harness.ctx, "world.section.review").expect("world.section.review");
+        let pos = header_rect.center();
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        harness.step();
+        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        harness.event(egui::Event::PointerGone);
+        harness.run_steps(10);
+
+        // Wait briefly for the tile renderer to settle and clear any offline-worker notice toast.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            harness.step();
+            if !harness.state().world_render.preparing && harness.state().world_render.rendered_revision.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        harness.state_mut().ui.world.message = None;
+        harness.state_mut().session.worlds.error = None;
+        harness.run_steps(6);
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, size);
+        let new_rect = crate::komaphone_workspace::control_rect(&harness.ctx, "komaphone.world.review.begin").expect("Review new changes rect");
+        let full_rect = crate::komaphone_workspace::control_rect(&harness.ctx, "komaphone.world.review.beginFull").expect("Replay full history rect");
+        assert!(viewport.contains_rect(new_rect), "Review new changes clipped: {new_rect:?}");
+        assert!(viewport.contains_rect(full_rect), "Replay full history clipped: {full_rect:?}");
+        assert!(full_rect.right() <= size.x - 10.0, "Replay full history touches scrollbar/edge: {full_rect:?}");
+
+        let img = harness.render().expect("wgpu offscreen render");
+        img.save(out_path).expect("save RSUP-04 screenshot");
     }
 }

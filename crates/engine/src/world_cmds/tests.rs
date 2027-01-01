@@ -499,3 +499,121 @@ fn rsup03_review_begin_at_caught_up_head_skips_full_history_backfill_while_unrev
     (begin_spec.run)(&mut session, &json!({})).unwrap();
     assert!(session.worlds.world_history_loading(canvas_id), "unreviewed canvas must trigger history backfill on review.begin");
 }
+
+#[test]
+fn rsup04_review_begin_full_covers_caught_up_partial_empty_backfill_and_invalid_params() {
+    use photocraft_scene::shared::review::ReviewState;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::new();
+    session.enable_worlds(root.path().join("rsup04_world.db"), Default::default()).unwrap();
+    session.worlds.account = Some(crate::worlds::Account { endpoint: "https://localhost:43195".into(), profile: profile(10), device: device(20) });
+
+    let mut full = fixture();
+    for i in 0..10 {
+        add(&mut full, 20, 10, 400 + i);
+    }
+    let ckpt = std::sync::Arc::new(WorldState::from_checkpoint(full.to_checkpoint()).unwrap());
+    assert_eq!(ckpt.revision, 10);
+    assert!(!ckpt.has_full_history(), "checkpointed canvas must trigger history backfill on beginFull");
+    let canvas_id = ckpt.canvas;
+
+    let install_world = |session: &mut Session, world: &std::sync::Arc<WorldState>, review: ReviewState| {
+        session.worlds.active = Some(crate::worlds::Canvas {
+            info: wire::CanvasSummary {
+                canvas: world.canvas,
+                owner: world.owner,
+                name: world.name.clone(),
+                import_origin: None,
+                initial_name: world.name.clone(),
+                revision: world.revision,
+                epoch: 1,
+                updated_ms: 0,
+            },
+            canonical: std::sync::Arc::clone(world),
+            display: std::sync::Arc::clone(world),
+            pending: 0,
+            notice: None,
+            viewer: crate::worlds::Viewer {
+                camera: photocraft_scene::coordinates::home(world.canvas),
+                bookmarks: Vec::new(),
+                review: Some(review),
+                active_layer: 0,
+                hidden_layers: 0,
+            },
+        });
+    };
+
+    // 1. Caught up (reviewed_revision == head == 10): beginFull replays 0 -> 10, triggers backfill,
+    // keeps reviewed_revision == 10, and disables markSeen while caught up.
+    let caught_up = ReviewState::first_visit(canvas_id, profile(10), 10).unwrap();
+    install_world(&mut session, &ckpt, caught_up);
+    assert!(session.is_enabled("komaphone.world.review.beginFull"));
+    assert!(!session.is_enabled("komaphone.world.review.markSeen"));
+
+    session.execute("komaphone.world.review.beginFull", json!({})).unwrap();
+    {
+        let rev = session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+        let iv = rev.interval.as_ref().unwrap();
+        assert_eq!((iv.start_exclusive, iv.end_inclusive, iv.position), (0, 10, 0));
+        assert_eq!(rev.reviewed_revision, 10);
+    }
+    assert!(session.worlds.world_history_loading(canvas_id), "beginFull on checkpointed canvas must trigger history backfill");
+    assert!(!session.is_enabled("komaphone.world.review.beginFull"), "beginFull disabled while review already active");
+    assert!(!session.is_enabled("komaphone.world.review.markSeen"), "markSeen disabled when already seen through interval.end_inclusive");
+    assert!(session.execute("komaphone.world.review.markSeen", json!({})).is_err());
+    assert_eq!(session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().reviewed_revision, 10);
+
+    session.execute("komaphone.world.review.control", json!({"state": "cancel"})).unwrap();
+    {
+        let rev = session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+        assert!(rev.interval.is_none());
+        assert_eq!(rev.reviewed_revision, 10);
+    }
+
+    // 2. Partially reviewed (reviewed_revision == 5, head == 10): cancel keeps watermark at 5,
+    // while markSeen advances monotonically to 10.
+    let full_arc = std::sync::Arc::new(full);
+    let mut partial = ReviewState::first_visit(canvas_id, profile(10), 0).unwrap();
+    partial.begin(5).unwrap();
+    partial.mark_seen(5).unwrap();
+    install_world(&mut session, &full_arc, partial);
+
+    session.execute("komaphone.world.review.beginFull", json!({})).unwrap();
+    {
+        let rev = session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+        let iv = rev.interval.as_ref().unwrap();
+        assert_eq!((iv.start_exclusive, iv.end_inclusive, iv.position), (0, 10, 0));
+        assert_eq!(rev.reviewed_revision, 5);
+    }
+    assert!(session.is_enabled("komaphone.world.review.markSeen"), "markSeen enabled when reviewed_revision (5) < end_inclusive (10)");
+
+    session.execute("komaphone.world.review.control", json!({"state": "cancel"})).unwrap();
+    assert_eq!(session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().reviewed_revision, 5);
+
+    session.execute("komaphone.world.review.beginFull", json!({})).unwrap();
+    session.execute("komaphone.world.review.markSeen", json!({})).unwrap();
+    {
+        let rev = session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap();
+        assert!(rev.interval.is_none());
+        assert_eq!(rev.reviewed_revision, 10);
+    }
+
+    // 3. Empty canvas (available == 0): gracefully disabled and returns Err without panicking.
+    let empty_world = std::sync::Arc::new(fixture());
+    let empty_review = ReviewState::first_visit(empty_world.canvas, profile(10), 0).unwrap();
+    install_world(&mut session, &empty_world, empty_review);
+    assert!(!session.is_enabled("komaphone.world.review.beginFull"));
+    assert!(session.execute("komaphone.world.review.beginFull", json!({})).is_err());
+    let begin_full_spec = specs().into_iter().find(|s| s.id == "komaphone.world.review.beginFull").unwrap();
+    assert!((begin_full_spec.run)(&mut session, &json!({})).is_err());
+
+    // 4. Invalid JSON params return Err (never panic) even on a valid non-empty canvas.
+    let ready = ReviewState::first_visit(full_arc.canvas, profile(10), 10).unwrap();
+    install_world(&mut session, &full_arc, ready);
+    for bad in [json!({"unexpected": true}), json!({"revision": 0}), json!([1, 2]), json!("bad"), json!(42)] {
+        assert!(session.execute("komaphone.world.review.beginFull", bad.clone()).is_err(), "execute must reject {bad}");
+        assert!((begin_full_spec.run)(&mut session, &bad).is_err(), "direct run must reject {bad}");
+    }
+    assert!(session.worlds.active.as_ref().unwrap().viewer.review.as_ref().unwrap().interval.is_none());
+}

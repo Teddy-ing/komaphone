@@ -101,7 +101,8 @@ impl ReviewState {
             return Err(Error::Invalid("review watermark"));
         }
         if let Some(interval) = &self.interval
-            && (interval.start_exclusive != self.reviewed_revision
+            && ((interval.start_exclusive != self.reviewed_revision && interval.start_exclusive != 0)
+                || interval.end_inclusive < self.reviewed_revision
                 || interval.end_inclusive > available_revision
                 || interval.start_exclusive > interval.position
                 || interval.position > interval.end_inclusive
@@ -133,6 +134,19 @@ impl ReviewState {
         });
         Ok(())
     }
+    /// Begin a full-history replay from revision `0` through `available_revision`
+    /// without altering the viewer's monotonic `reviewed_revision` watermark.
+    pub fn begin_full(&mut self, available_revision: u64) -> Result<()> {
+        self.validate(available_revision)?;
+        if self.interval.is_some() {
+            return Err(Error::Invalid("review already active; resume or cancel it"));
+        }
+        if available_revision == 0 {
+            return Err(Error::Invalid("no history to replay yet"));
+        }
+        self.interval = Some(Interval { start_exclusive: 0, end_inclusive: available_revision, position: 0, playing: false, speed: 1.0, fractional_ms: 0.0 });
+        Ok(())
+    }
     pub fn scrub(&mut self, position: u64) -> Result<()> {
         let interval = self.interval.as_mut().ok_or(Error::Invalid("no active review"))?;
         if position < interval.start_exclusive || position > interval.end_inclusive {
@@ -162,10 +176,11 @@ impl ReviewState {
     }
     /// Call only for the explicit Reviewed/Mark seen action. Events accepted
     /// after begin() remain unseen even if downloaded while playback was active.
+    /// Watermark updates are strictly monotonic and never move backwards.
     pub fn mark_seen(&mut self, available_revision: u64) -> Result<()> {
         self.validate(available_revision)?;
         let interval = self.interval.take().ok_or(Error::Invalid("no active review"))?;
-        self.reviewed_revision = interval.end_inclusive;
+        self.reviewed_revision = self.reviewed_revision.max(interval.end_inclusive);
         Ok(())
     }
     pub fn cancel(&mut self) {
@@ -204,5 +219,168 @@ impl ReviewState {
         }
         let interval = self.interval.as_ref().ok_or(Error::Invalid("no active review"))?;
         world.replay_to(interval.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{AcceptedOp, Edit, OpId, WorldOp};
+    use crate::{RegionKey, Srgba, Stroke, StrokeId};
+
+    fn hex(n: u128) -> String {
+        format!("{n:032x}")
+    }
+
+    fn ids() -> (CanvasId, OwnerId, DeviceId) {
+        (CanvasId::new(&hex(1)).unwrap(), OwnerId::new(&hex(2)).unwrap(), DeviceId::new(&hex(3)).unwrap())
+    }
+
+    fn world_with_revisions(count: u64) -> (WorldState, OwnerId) {
+        let (canvas, owner, dev) = ids();
+        let mut world = WorldState::new(canvas, owner, "RSUP04".into()).unwrap();
+        for rev in 1..=count {
+            let stroke = Stroke {
+                id: StrokeId::new(&hex(100 + u128::from(rev))).unwrap(),
+                canvas,
+                owner,
+                revision: 0,
+                anchor: RegionKey::default(),
+                points: vec![[0.0, 0.0], [rev as f64, rev as f64]],
+                width: 4.0,
+                color: Srgba { rgba: [0.0, 0.0, 0.0, 1.0] },
+                erase: false,
+                brush: None,
+                samples: None,
+                layer: 0,
+                preserve_alpha: false,
+            };
+            world
+                .apply(&AcceptedOp {
+                    revision: rev,
+                    op: WorldOp {
+                        id: OpId::new(&hex(1000 + u128::from(rev))).unwrap(),
+                        canvas,
+                        author: owner,
+                        device: dev,
+                        sequence: rev,
+                        authority_epoch: 1,
+                        action: Edit::AddStroke { stroke },
+                    },
+                })
+                .unwrap();
+        }
+        (world, owner)
+    }
+
+    #[test]
+    fn rsup04_begin_full_when_caught_up_replays_zero_to_head_and_preserves_watermark() {
+        let (world, owner) = world_with_revisions(10);
+        let mut review = ReviewState::first_visit(world.canvas, owner, 10).unwrap();
+        assert_eq!(review.baseline_revision, 10);
+        assert_eq!(review.reviewed_revision, 10);
+        assert_eq!(review.unseen_revisions(10).unwrap(), 0);
+
+        review.begin_full(10).unwrap();
+        let iv = review.interval.as_ref().unwrap();
+        assert_eq!((iv.start_exclusive, iv.end_inclusive, iv.position), (0, 10, 0));
+        assert_eq!(review.reviewed_revision, 10);
+        assert_eq!(review.baseline_revision, 10);
+        review.validate(10).unwrap();
+
+        // Zero serialized struct/wire changes: exact JSON round-trip stays valid.
+        let encoded = serde_json::to_string(&review).unwrap();
+        let mut restored: ReviewState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, review);
+        restored.validate(10).unwrap();
+
+        // Replay changes, scrub, advance, and scene reconstruction from 0 -> head all work.
+        let page = restored.changes(&world, 0, 128, None, true).unwrap();
+        assert_eq!(page.changes.len(), 10);
+        assert_eq!(restored.scene_at_position(&world).unwrap().revision, 0);
+        restored.scrub(4).unwrap();
+        assert_eq!(restored.scene_at_position(&world).unwrap().revision, 4);
+        restored.interval.as_mut().unwrap().playing = true;
+        restored.advance(500, 10).unwrap();
+        assert_eq!(restored.interval.as_ref().unwrap().position, 6);
+        assert_eq!(restored.reviewed_revision, 10);
+
+        // Cancel leaves watermark untouched.
+        restored.cancel();
+        assert!(restored.interval.is_none());
+        assert_eq!(restored.reviewed_revision, 10);
+
+        // Direct mark_seen when already caught up is a safe monotonic no-op on the watermark.
+        restored.begin_full(10).unwrap();
+        restored.mark_seen(10).unwrap();
+        assert!(restored.interval.is_none());
+        assert_eq!(restored.reviewed_revision, 10);
+    }
+
+    #[test]
+    fn rsup04_begin_full_when_partially_reviewed_keeps_watermark_on_cancel_and_advances_on_mark_seen() {
+        let (canvas, owner, _) = ids();
+        let mut review = ReviewState::first_visit(canvas, owner, 0).unwrap();
+        review.begin(5).unwrap();
+        review.mark_seen(5).unwrap();
+        assert_eq!(review.reviewed_revision, 5);
+
+        // Start full-history replay 0 -> 10 while reviewed_revision == 5.
+        review.begin_full(10).unwrap();
+        let iv = review.interval.as_ref().unwrap();
+        assert_eq!((iv.start_exclusive, iv.end_inclusive, iv.position), (0, 10, 0));
+        assert_eq!(review.reviewed_revision, 5);
+        assert_eq!(review.unseen_revisions(10).unwrap(), 5);
+        review.scrub(3).unwrap();
+        review.validate(10).unwrap();
+
+        // Cancelling full replay keeps reviewed_revision == 5 intact.
+        review.cancel();
+        assert_eq!(review.reviewed_revision, 5);
+        assert_eq!(review.unseen_revisions(10).unwrap(), 5);
+
+        // Starting full replay again and marking seen advances monotonically to 10 (leaving 11..=12 unseen).
+        review.begin_full(10).unwrap();
+        review.validate(12).unwrap();
+        review.mark_seen(12).unwrap();
+        assert_eq!(review.reviewed_revision, 10);
+        assert_eq!(review.unseen_revisions(12).unwrap(), 2);
+    }
+
+    #[test]
+    fn rsup04_begin_full_rejects_empty_canvas_active_review_and_invalid_intervals() {
+        let (canvas, owner, _) = ids();
+        let mut empty = ReviewState::first_visit(canvas, owner, 0).unwrap();
+        assert!(empty.begin_full(0).is_err());
+        assert!(empty.interval.is_none());
+
+        // Cannot start begin_full while another review interval is active.
+        let mut active = ReviewState::first_visit(canvas, owner, 2).unwrap();
+        active.begin(5).unwrap();
+        assert!(active.begin_full(5).is_err());
+        active.cancel();
+        active.begin_full(5).unwrap();
+        assert!(active.begin_full(5).is_err());
+        assert!(active.begin(5).is_err());
+
+        // Tampered non-zero start_exclusive != reviewed_revision is rejected.
+        let bad_start = ReviewState {
+            canvas,
+            viewer: owner,
+            baseline_revision: 0,
+            reviewed_revision: 5,
+            interval: Some(Interval { start_exclusive: 3, end_inclusive: 10, position: 3, playing: false, speed: 1.0, fractional_ms: 0.0 }),
+        };
+        assert!(bad_start.validate(10).is_err());
+
+        // Tampered full-history interval with end_inclusive < reviewed_revision is rejected.
+        let bad_end = ReviewState {
+            canvas,
+            viewer: owner,
+            baseline_revision: 0,
+            reviewed_revision: 5,
+            interval: Some(Interval { start_exclusive: 0, end_inclusive: 3, position: 0, playing: false, speed: 1.0, fractional_ms: 0.0 }),
+        };
+        assert!(bad_end.validate(10).is_err());
     }
 }

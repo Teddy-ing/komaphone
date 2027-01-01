@@ -390,6 +390,7 @@ pub(super) fn with_world_hash(app: &PhotocraftApp, ctx: &egui::Context, world_ha
         "komaphone.world.go",
         "komaphone.world.bookmark.remove",
         "komaphone.world.review.begin",
+        "komaphone.world.review.beginFull",
         "komaphone.world.review.control",
         "komaphone.world.review.markSeen",
         "komaphone.world.tour.put",
