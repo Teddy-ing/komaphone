@@ -1,7 +1,8 @@
 //! Phase 0 Brush Presets UI integration tests & opt-in offscreen wgpu PNG captures:
-//! - `UDB-11`: Top-pinned Search bar above the Brush Presets scroll grid, 4 compact columns with
-//!   start-of-name labels, clean top-scroll caption hygiene (no dangling/sliced captions), and
-//!   consistent behavior across Solo Studio, Shared Canvas dock, and floating brush picker popover.
+//! - `UDB-11` & `RSUP-11`: Top-pinned Search bar above the Brush Presets scroll grid, 3 wider
+//!   columns with start-of-name labels so multi-word preset families remain distinguishable,
+//!   clean top-scroll caption hygiene (no dangling/sliced captions), and consistent behavior
+//!   across Solo Studio, Shared Canvas dock, and floating brush picker popover.
 //! - `TBF-03-SKIP (Option B)`: All 11 per-preset override fields persist across switches, visible
 //!   theme-Token `Mod` badge + override tooltip in dark & light themes, visible `Reset` action
 //!   (dock header pill, floating picker pill, tile context menu, Reset All Modified), and clean
@@ -24,7 +25,7 @@ use photocraft_engine::scene::{
 use photocraft_engine::world_brush::to_stroke_brush;
 use photocraft_engine::worlds::{Account, Canvas, Viewer};
 use photocraft_ui_egui::control;
-use photocraft_ui_egui::komaphone_dock::DEFAULT_DOCK_WIDTH;
+use photocraft_ui_egui::komaphone_dock::{DEFAULT_DOCK_WIDTH, PRESET_GRID_COLS};
 use photocraft_ui_egui::komaphone_presets::{self, PresetOverride};
 use photocraft_ui_egui::komaphone_quick_wheel::record_recent_color;
 use photocraft_ui_egui::komaphone_workspace;
@@ -278,7 +279,7 @@ fn setup_world(app: &mut PhotocraftApp) {
 }
 
 #[test]
-fn udb11_top_search_4col_grid_and_no_dangling_top_scroll_captions() {
+fn udb11_top_search_3col_grid_and_no_dangling_top_scroll_captions() {
     let size = vec2(1280.0, 720.0);
     let mut harness = build_harness(size, ThemeKind::Pro, false, setup_world);
 
@@ -289,15 +290,52 @@ fn udb11_top_search_4col_grid_and_no_dangling_top_scroll_captions() {
     assert!(search_before.bottom() <= first_tile.top(), "UDB-11: search ({search_before:?}) must be pinned above first preset tile ({first_tile:?})");
     assert!(filter_before.bottom() <= first_tile.top(), "UDB-11: filter ({filter_before:?}) must be pinned above first preset tile ({first_tile:?})");
 
-    // 2. Keep 4 compact columns on row 0 without widening tiles.
-    let row0_names: Vec<String> =
-        harness.state().session.tools.presets.iter().filter(|p| p.group != "Blenders" && p.brush.smudge.is_none()).take(4).map(|p| p.name.clone()).collect();
-    let row0_rects: Vec<Rect> = row0_names.iter().map(|n| require_rect(&harness.ctx, size, &format!("dock.preset.{n}"))).collect();
-    assert_eq!(row0_rects.len(), 4);
+    // 2. RSUP-11: 3 wider columns on row 0 (~79 pt wide inside 270 pt dock), 4th preset wraps
+    // onto row 1, and zero tiles overflow the right dock bounds.
+    let dock_left = size.x - DEFAULT_DOCK_WIDTH;
+    let first_six: Vec<String> =
+        harness.state().session.tools.presets.iter().filter(|p| p.group != "Blenders" && p.brush.smudge.is_none()).take(6).map(|p| p.name.clone()).collect();
+    let row0_rects: Vec<Rect> = first_six[..PRESET_GRID_COLS].iter().map(|n| require_rect(&harness.ctx, size, &format!("dock.preset.{n}"))).collect();
+    let row1_first = require_rect(&harness.ctx, size, &format!("dock.preset.{}", first_six[PRESET_GRID_COLS]));
+    assert_eq!(row0_rects.len(), 3);
     for r in &row0_rects {
-        assert!((r.width() - 56.0).abs() <= 1.0, "expected compact 56 pt column width, got {r:?}");
+        assert!((r.width() - 79.0).abs() <= 1.5, "RSUP-11: expected wider 3-col tile (~79 pt), got {r:?}");
         assert!((r.top() - row0_rects[0].top()).abs() <= 0.5, "row 0 tiles must stay aligned: {row0_rects:?}");
+        assert!(r.left() >= dock_left && r.right() <= size.x, "tile overflowed right dock: {r:?}");
     }
+    for pair in row0_rects.windows(2) {
+        assert!(pair[0].right() < pair[1].left(), "row 0 tiles must not overlap: {row0_rects:?}");
+    }
+    assert!(row1_first.top() > row0_rects[0].bottom(), "4th preset must wrap onto row 1: {row1_first:?} vs {row0_rects:?}");
+    assert!((row1_first.left() - row0_rects[0].left()).abs() <= 0.5, "row 1 col 0 must align with row 0 col 0");
+
+    // 2b. Multi-word preset families remain clearly distinguishable in 3 wider columns.
+    let mut assert_family_distinguishable = |query: &str, names: &[&str]| {
+        harness.state_mut().ui.komaphone.dock.search = query.into();
+        harness.run_steps(4);
+        let visible_texts = collect_visible_text_rects(&harness.output().shapes);
+        let captions: Vec<String> = names
+            .iter()
+            .map(|name| {
+                let tile = require_rect(&harness.ctx, size, &format!("dock.preset.{name}"));
+                visible_texts
+                    .iter()
+                    .find(|(_, bounds, _)| tile.intersects(*bounds) && bounds.center().y > tile.center().y)
+                    .map(|(text, _, _)| text.clone())
+                    .unwrap_or_else(|| panic!("missing caption inside `{name}` tile ({tile:?})"))
+            })
+            .collect();
+        for i in 0..captions.len() {
+            for j in (i + 1)..captions.len() {
+                assert_ne!(captions[i], captions[j], "RSUP-11: presets `{}` and `{}` collapsed onto identical label `{}`", names[i], names[j], captions[i]);
+            }
+        }
+    };
+    assert_family_distinguishable("Halftone", &["Halftone Dots", "Halftone Screen"]);
+    assert_family_distinguishable("Watercolor", &["Watercolor Wet Edges", "Watercolor Wash"]);
+    assert_family_distinguishable("Hard Round", &["Hard Round", "Hard Round Fine"]);
+    click_control(&mut harness, size, "dock.presets.search.clear");
+    assert!(harness.state().ui.komaphone.dock.search.is_empty());
 
     // 3. Fractional mouse-wheel scrolling keeps top Search pinned and produces zero top-sliced captions.
     let grid_hover = pos2(first_tile.center().x, first_tile.bottom() + 8.0);
@@ -355,11 +393,14 @@ fn udb11_top_search_4col_grid_and_no_dangling_top_scroll_captions() {
     assert!(harness.state().ui.komaphone.dock.search.is_empty());
     require_rect(&harness.ctx, size, "dock.preset.Hard Round");
 
-    // 5. Same layout consistency holds in Solo Studio as well.
+    // 5. Same 3-column layout consistency holds in Solo Studio as well.
     let solo = build_harness(size, ThemeKind::Pro, false, setup_solo_doc);
     let solo_search = require_rect(&solo.ctx, size, "dock.presets.search");
     let solo_tile = require_rect(&solo.ctx, size, "dock.preset.Hard Round");
     assert!(solo_search.bottom() <= solo_tile.top(), "Solo Studio search must also be pinned above grid");
+    assert!((solo_tile.width() - 79.0).abs() <= 1.5, "Solo Studio must also use wider 3-col tiles, got {solo_tile:?}");
+    let solo_row1 = require_rect(&solo.ctx, size, &format!("dock.preset.{}", first_six[PRESET_GRID_COLS]));
+    assert!(solo_row1.top() > solo_tile.bottom(), "Solo Studio 4th preset must wrap onto row 1");
 }
 
 #[test]
@@ -532,7 +573,7 @@ fn phase0_brushes_visual_screenshots_when_dir_requested() {
     std::fs::create_dir_all(&out_dir).expect("create phase0 screenshot dir");
     let size = vec2(1280.0, 720.0);
 
-    // 1. Dark theme (Pro) — top search bar, 4-col grid, Mod badge on Hard Round & Soft Round, Reset pill visible.
+    // 1. Dark theme (Pro) — top search bar, 3-col grid, Mod badge on Hard Round & Soft Round, Reset pill visible.
     save_shot(&out_dir, "01-world-dark-modified-before-reset-1280x720.png", size, ThemeKind::Pro, setup_world_with_modified_presets, settle_world);
 
     // 2. Dark theme (Pro) — after clicking Reset on Hard Round (badge cleared, Reset pill collapsed).
@@ -542,7 +583,7 @@ fn phase0_brushes_visual_screenshots_when_dir_requested() {
         h.run_steps(6);
     });
 
-    // 3. Light theme (ProLight) — top search bar, 4-col grid, Mod badge + Reset pill readability check.
+    // 3. Light theme (ProLight) — top search bar, 3-col grid, Mod badge + Reset pill readability check.
     save_shot(&out_dir, "03-world-light-modified-before-reset-1280x720.png", size, ThemeKind::ProLight, setup_world_with_modified_presets, settle_world);
 
     // 4. Light theme (ProLight) — after clicking Reset on Hard Round.
@@ -566,4 +607,37 @@ fn phase0_brushes_visual_screenshots_when_dir_requested() {
         click_control(h, size, "world.brush.preset");
         h.run_steps(6);
     });
+
+    // 7. Dark theme (Pro) — RSUP-11 showcase with multi-word preset families visible across 3 wider columns
+    // (expanded Brush Presets pane via dock splits + Halftone/Watercolor/Hard Round presets).
+    save_shot(
+        &out_dir,
+        "07-rsup11-3col-brush-presets-1280x720.png",
+        size,
+        ThemeKind::Pro,
+        |app| {
+            setup_world_with_modified_presets(app);
+            // Give Brush Presets extra vertical height and mark Watercolor + Halftone presets as favorites
+            // or show Special Effects / Wet Media / General mix via Favorites filter so Halftone...,
+            // Watercolor..., and Hard Round... all appear side-by-side in one crisp 1280x720 capture!
+            app.ui.komaphone.dock.splits = photocraft_ui_egui::komaphone_presets::DockSplits { color: 0.24, layers: 0.26 };
+            for name in [
+                "Hard Round",
+                "Hard Round Fine",
+                "Soft Round",
+                "Watercolor Wet Edges",
+                "Watercolor Wash",
+                "Halftone Dots",
+                "Halftone Screen",
+                "Sponge Texture",
+                "Canvas Texture",
+            ] {
+                if !app.ui.komaphone.dock.is_favorite(name) {
+                    app.ui.komaphone.dock.toggle_favorite(name);
+                }
+            }
+            app.ui.komaphone.dock.filter = photocraft_ui_egui::komaphone_presets::PresetFilter::Favorites;
+        },
+        settle_world,
+    );
 }

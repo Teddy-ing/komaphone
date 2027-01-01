@@ -10,7 +10,7 @@
 //! 4. **Draggable horizontal split handle** (`dock.split.1`).
 //! 5. **Brush Presets** pane (header with favorite/tags/visible Reset action, pinned top search
 //!    bar with vector `×` clear button + category/tag filter dropdown, hairline divider, and
-//!    virtualized 4-column scrollable thumbnail grid reusing [`brush_preview`] with on-tile
+//!    virtualized 3-column scrollable thumbnail grid reusing [`brush_preview`] with on-tile
 //!    modified badges and clean top-scroll clipping).
 //!
 //! Zero nested `ScrollArea`s are created: each pane receives a fixed clipped rectangle.
@@ -32,10 +32,12 @@ use crate::komaphone_studio::{ButtonState, attach_tooltip, paint_segment, rgb_to
 use crate::komaphone_workspace::{forget_rect, forget_rects, hides_blender_ui, is_blender_preset, remember, remember_rect};
 use crate::state::ColorPanelMode;
 use crate::theme::{self, Tokens, composite_over, contrast_ratio, mix_color};
-use crate::{PhotocraftApp, brush_preview, brushes_tab, icons, panels, widgets};
+use crate::{PhotocraftApp, brush_preview, icons, panels, widgets};
 
 /// Shared default right-dock width across Solo/Party Studio and Shared Canvas.
 pub const DEFAULT_DOCK_WIDTH: f32 = 270.0;
+/// Target column count for the stacked right-dock Brush Presets grid (`RSUP-11`).
+pub const PRESET_GRID_COLS: usize = 3;
 /// Height of each draggable horizontal split handle between stacked panes.
 pub const SPLIT_HANDLE_HEIGHT: f32 = 10.0;
 
@@ -53,9 +55,10 @@ const CLEAR_BTN_SIDE: f32 = 18.0;
 const RECENT_SWATCH_MIN_H: f32 = 10.0;
 const RECENT_SWATCH_MAX_H: f32 = 14.0;
 
-const PRESET_CELL_W: f32 = 56.0;
+const PRESET_MIN_CELL_W: f32 = 64.0;
 const PRESET_CELL_H: f32 = 54.0;
 const PRESET_GRID_GAP: f32 = 4.0;
+const PRESET_SCROLL_GUTTER: f32 = 8.0;
 const FILTER_ROW_H: f32 = 22.0;
 const SEARCH_ROW_H: f32 = 22.0;
 const HEADER_ICON_SIDE: f32 = 20.0;
@@ -821,7 +824,7 @@ fn tags_popover_body(
 
 /// Pinned top Search + category/tag Filter controls above the Brush Presets scroll grid (`UDB-11`).
 /// Places Search (left) and Filter (right) on one compact row at normal dock widths so the scroll
-/// area keeps room for two full 4-column rows at 720p, and stacks cleanly if narrowed below 210 pt.
+/// area keeps room for two full 3-column rows at 720p, and stacks cleanly if narrowed below 210 pt.
 fn presets_top_controls(app: &mut PhotocraftApp, ui: &mut Ui, hide_blenders: bool, tokens: &Tokens) {
     let avail_w = ui.available_width().max(80.0);
     if avail_w >= 210.0 {
@@ -849,6 +852,29 @@ fn presets_filter_dropdown(app: &mut PhotocraftApp, ui: &mut Ui, hide_blenders: 
         })
         .response;
     remember(ui, "dock.presets.filter", &resp);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PresetGridLayout {
+    cols: usize,
+    cell_w: f32,
+    left_pad: f32,
+}
+
+/// Computes the Brush Presets grid column count (capped at [`PRESET_GRID_COLS`]), tile width,
+/// and centering left padding for `avail_w` without exceeding `avail_w` (reserving room for the
+/// vertical scrollbar gutter whenever the dock is wide enough).
+fn preset_grid_layout(avail_w: f32) -> PresetGridLayout {
+    let safe_w = if avail_w.is_finite() { avail_w.max(0.0) } else { DEFAULT_DOCK_WIDTH - 16.0 };
+    let gutter = if safe_w >= PRESET_MIN_CELL_W + PRESET_SCROLL_GUTTER { PRESET_SCROLL_GUTTER } else { 0.0 };
+    let inner_w = (safe_w - gutter).max(1.0);
+    let max_fit = (((inner_w + PRESET_GRID_GAP) / (PRESET_MIN_CELL_W + PRESET_GRID_GAP)).floor() as usize).max(1);
+    let cols = max_fit.min(PRESET_GRID_COLS);
+    let gaps = PRESET_GRID_GAP * (cols.saturating_sub(1) as f32);
+    let cell_w = ((inner_w - gaps) / cols as f32).floor().max(1.0);
+    let used_w = cols as f32 * cell_w + gaps;
+    let left_pad = ((inner_w - used_w) * 0.5).max(0.0).floor();
+    PresetGridLayout { cols, cell_w, left_pad }
 }
 
 /// Computes a row-aligned vertical scroll offset so auto-scrolling to `target_row` never lands
@@ -896,8 +922,8 @@ fn presets_grid(
         return;
     }
 
-    let inner_w = (ui.available_width() - 8.0).max(PRESET_CELL_W);
-    let (left_pad, cols) = brushes_tab::grid_columns(inner_w, PRESET_CELL_W, 0.0, PRESET_GRID_GAP);
+    let grid_layout = preset_grid_layout(ui.available_width());
+    let (left_pad, cols, cell_w) = (grid_layout.left_pad, grid_layout.cols, grid_layout.cell_w);
     let row_count = matched.len().div_ceil(cols);
     let row_stride = PRESET_CELL_H + PRESET_GRID_GAP;
     let all_tags = app.ui.komaphone.dock.sorted_tags();
@@ -963,7 +989,7 @@ fn presets_grid(
                     preset_tile(
                         ui,
                         preset,
-                        TileFlags { active: is_active, favorite: is_fav, modified: has_ov, effective_size: eff_size, modified_count },
+                        TileFlags { cell_w, active: is_active, favorite: is_fav, modified: has_ov, effective_size: eff_size, modified_count },
                         ov_summary.as_deref(),
                         assigned,
                         &all_tags,
@@ -978,6 +1004,7 @@ fn presets_grid(
 
 #[derive(Clone, Copy)]
 struct TileFlags {
+    cell_w: f32,
     active: bool,
     favorite: bool,
     modified: bool,
@@ -1002,7 +1029,7 @@ fn preset_tile(
     let clip = ui.clip_rect();
     let expected_top = ui.cursor().min.y;
     let expected_dangling_top_sliver = expected_top < clip.top() && (expected_top + PRESET_CELL_H) - clip.top() < 16.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(PRESET_CELL_W, PRESET_CELL_H), if expected_dangling_top_sliver { Sense::hover() } else { Sense::click() });
+    let (rect, resp) = ui.allocate_exact_size(vec2(flags.cell_w, PRESET_CELL_H), if expected_dangling_top_sliver { Sense::hover() } else { Sense::click() });
     let visible_below_top = rect.bottom() - clip.top();
     let dangling_top_sliver = rect.top() < clip.top() && visible_below_top < 16.0;
     if dangling_top_sliver {
@@ -1036,22 +1063,22 @@ fn preset_tile(
             }
             if flags.modified {
                 let (badge_fill, badge_border, badge_fg) = modified_badge_colors(tokens, base_bg);
-                let badge_right = if flags.favorite { rect.right() - 12.5 } else { rect.right() - 2.0 };
+                let badge_right = if flags.favorite { rect.right() - 13.0 } else { rect.right() - 2.5 };
                 let avail_w = badge_right - (rect.left() + 3.0 + size_w + 1.5);
-                let (label, bw) = if avail_w >= 20.5 { ("Mod", 21.0) } else { ("M", 11.5) };
+                let (label, bw) = if avail_w >= 21.0 { ("Mod", 21.0) } else { ("M", 11.5) };
                 let badge_rect = Rect::from_min_size(pos2((badge_right - bw).max(rect.left() + 2.0), rect.top() + 1.5), vec2(bw, 10.5));
                 paint_modified_badge(p, badge_rect, label, badge_fill, badge_border, badge_fg);
             }
         }
 
-        let stroke_tex = brush_preview::stroke_texture(ui.ctx(), &format!("koma-dock-stroke:{}", preset.name), &preset.brush, 96, 40, fg_ink);
+        let stroke_tex = brush_preview::stroke_texture(ui.ctx(), &format!("koma-dock-stroke:{}", preset.name), &preset.brush, 112, 40, fg_ink);
         let stroke_rect = Rect::from_min_max(pos2(rect.left() + 3.0, rect.top() + 13.5), pos2(rect.right() - 3.0, rect.bottom() - 14.5));
         if stroke_rect.is_positive() {
             p.image(stroke_tex.id(), stroke_rect, full_uv(), Color32::WHITE);
         }
 
         let name_color = if flags.active { fg_ink } else { meta_ink };
-        let galley = crate::tab_strip::elided(ui, &preset.name, FontId::proportional(9.0), name_color, PRESET_CELL_W - 6.0);
+        let galley = crate::tab_strip::elided(ui, &preset.name, FontId::proportional(9.0), name_color, (flags.cell_w - 6.0).max(1.0));
         let tx = (rect.center().x - galley.size().x * 0.5).max(rect.left() + 3.0);
         let ty = rect.bottom() - galley.size().y - 2.0;
         let caption_unclipped = ty >= clip.top() + 0.5 && rect.bottom() - 1.5 <= clip.bottom() + 0.5 && clip.top() <= stroke_rect.center().y;
@@ -1329,8 +1356,8 @@ mod tests {
     use photocraft_engine::Session;
 
     use super::{
-        DEFAULT_DOCK_WIDTH, DockHost, PRESET_CELL_H, PRESET_GRID_GAP, SPLIT_HANDLE_HEIGHT, SplitEvent, apply_split_drag, modified_badge_colors,
-        row_aligned_scroll_y, show_stacked_dock, star_color_on,
+        DEFAULT_DOCK_WIDTH, DockHost, PRESET_CELL_H, PRESET_GRID_COLS, PRESET_GRID_GAP, PRESET_SCROLL_GUTTER, SPLIT_HANDLE_HEIGHT, SplitEvent,
+        apply_split_drag, modified_badge_colors, preset_grid_layout, row_aligned_scroll_y, show_stacked_dock, star_color_on,
     };
     use crate::komaphone_presets::{DockSplits, PresetOverride};
     use crate::komaphone_workspace::control_rect;
@@ -1427,9 +1454,44 @@ mod tests {
     }
 
     #[test]
-    fn presets_pane_places_search_above_4col_grid_and_expands_reset_pill_when_modified() {
+    fn preset_grid_layout_uses_three_wider_columns_without_horizontal_overflow() {
+        // Default 270 pt dock (254 pt inner width): 3 wider 79 pt tiles + scrollbar gutter.
+        let default = preset_grid_layout(DEFAULT_DOCK_WIDTH - 16.0);
+        assert_eq!(default.cols, PRESET_GRID_COLS);
+        assert!((default.cell_w - 79.0).abs() <= 0.5, "expected ~79 pt wider tile, got {default:?}");
+        let default_used = default.left_pad + default.cols as f32 * default.cell_w + (default.cols - 1) as f32 * PRESET_GRID_GAP;
+        assert!(default_used <= DEFAULT_DOCK_WIDTH - 16.0 - PRESET_SCROLL_GUTTER + 0.01);
+
+        // Minimum Studio sidebar (256 pt -> 240 pt inner): stays 3 wider columns without overflow.
+        let min_studio = preset_grid_layout(256.0 - 16.0);
+        assert_eq!(min_studio.cols, 3);
+        assert!(min_studio.cell_w >= 72.0, "expected >=72 pt tile at min Studio dock, got {min_studio:?}");
+        let min_used = min_studio.left_pad + min_studio.cols as f32 * min_studio.cell_w + (min_studio.cols - 1) as f32 * PRESET_GRID_GAP;
+        assert!(min_used <= 240.0 - PRESET_SCROLL_GUTTER + 0.01);
+
+        // Wide Studio sidebar (340 pt -> 324 pt inner): caps at 3 wider columns rather than returning to 4 cramped ones.
+        let wide_studio = preset_grid_layout(340.0 - 16.0);
+        assert_eq!(wide_studio.cols, 3);
+        assert!(wide_studio.cell_w > default.cell_w);
+
+        // Very narrow and hostile widths never panic, overflow, or return 0 columns.
+        for avail_w in [200.0_f32, 140.0, 120.0, 80.0, 40.0, 0.0, -50.0, f32::NAN, f32::INFINITY] {
+            let l = preset_grid_layout(avail_w);
+            assert!((1..=PRESET_GRID_COLS).contains(&l.cols), "avail_w={avail_w} -> {l:?}");
+            assert!(l.cell_w.is_finite() && l.cell_w >= 1.0);
+            assert!(l.left_pad.is_finite() && l.left_pad >= 0.0);
+            if avail_w.is_finite() && avail_w >= 1.0 {
+                let used = l.left_pad + l.cols as f32 * l.cell_w + (l.cols - 1) as f32 * PRESET_GRID_GAP;
+                assert!(used <= avail_w + 0.01, "horizontal overflow at avail_w={avail_w}: used={used}, {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn presets_pane_places_search_above_3col_grid_and_expands_reset_pill_when_modified() {
         let mut app = PhotocraftApp::new(Session::new(), Services::default());
         app.ui.komaphone.enabled = true;
+        app.ui.komaphone.dock.toggle_favorite("Hard Round");
         let _ = crate::komaphone_presets::select_preset(&mut app, "Hard Round", false);
         let ctx = egui::Context::default();
         PhotocraftApp::setup_context(&ctx, ThemeKind::Pro);
@@ -1453,35 +1515,78 @@ mod tests {
         assert!(search.bottom() < first_tile.top(), "UDB-11: search ({search:?}) must sit above preset grid ({first_tile:?})");
         assert!(filter.bottom() < first_tile.top(), "filter ({filter:?}) must sit above preset grid ({first_tile:?})");
 
-        // Verify 4 compact columns on row 0.
+        // RSUP-11: Verify 3 wider columns on row 0 and 4th preset wrapping onto row 1,
+        // with zero horizontal overflow outside the dock screen bounds.
         let non_blenders: Vec<String> =
-            app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).take(4).map(|p| p.name.clone()).collect();
-        let row0: Vec<Rect> = non_blenders.iter().map(|n| control_rect(&ctx, &format!("dock.preset.{n}")).expect("row0 tile")).collect();
-        assert_eq!(row0.len(), 4);
+            app.session.tools.presets.iter().filter(|p| !crate::komaphone_workspace::is_blender_preset(p)).take(6).map(|p| p.name.clone()).collect();
+        let row0: Vec<Rect> = non_blenders[..3].iter().map(|n| control_rect(&ctx, &format!("dock.preset.{n}")).expect("row0 tile")).collect();
+        let row1_first = control_rect(&ctx, &format!("dock.preset.{}", non_blenders[3])).expect("row1 first tile");
+        assert_eq!(row0.len(), 3);
         for pair in row0.windows(2) {
             assert!((pair[0].top() - pair[1].top()).abs() < 0.5, "row 0 tiles must share top: {row0:?}");
             assert!(pair[0].right() < pair[1].left(), "row 0 tiles must not overlap: {row0:?}");
         }
+        for r in &row0 {
+            assert!(r.width() >= 76.0 && r.width() <= 82.0, "RSUP-11: expected wider 3-col tile (~79 pt), got {r:?}");
+            assert!(r.left() >= screen.left() && r.right() <= screen.right(), "tile overflowed dock bounds: {r:?} vs {screen:?}");
+        }
+        assert!(row1_first.top() > row0[0].bottom(), "4th preset must wrap onto row 1: {row1_first:?} vs {row0:?}");
+        assert!((row1_first.left() - row0[0].left()).abs() < 0.5, "row 1 col 0 must align with row 0 col 0");
 
         // Clean state: reset is compact disabled icon (20 pt wide).
         let clean_reset = control_rect(&ctx, "dock.presets.reset").expect("clean reset");
         assert!(clean_reset.width() <= 22.0, "clean reset should stay compact icon: {clean_reset:?}");
 
-        // Modified state: reset expands into visible labeled Reset pill and tile shows `Mod` badge.
-        app.ui.komaphone.dock.overrides.insert("Hard Round".into(), PresetOverride { size: Some(77.0), opacity: Some(0.5), ..Default::default() });
+        // Modified + favorited + 4-digit brush size state: reset expands into visible labeled Reset pill,
+        // full `Mod` badge renders cleanly between size text and favorite star with zero overlap.
+        app.ui.komaphone.dock.overrides.insert("Hard Round".into(), PresetOverride { size: Some(1200.0), opacity: Some(0.5), ..Default::default() });
         let shapes = run_once(&mut app);
         let mod_reset = control_rect(&ctx, "dock.presets.reset").expect("modified reset pill");
         assert!(mod_reset.width() >= 48.0, "modified reset should expand into labeled Reset pill: {mod_reset:?}");
-        let mut texts = Vec::new();
-        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        let mut texts: Vec<(String, Rect)> = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {
-                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
                 egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
                 _ => {}
             }
         }
         shapes.iter().for_each(|cs| collect(&cs.shape, &mut texts));
-        assert!(texts.iter().any(|t| t == "Mod"), "modified preset tile must render visible Mod badge: {texts:?}");
-        assert!(texts.iter().any(|t| t == "Reset"), "modified active preset must render visible Reset pill: {texts:?}");
+        let size_rect = texts.iter().find(|(t, r)| t == "1200" && first_tile.intersects(*r)).map(|(_, r)| *r).expect("size text inside Hard Round tile");
+        let mod_rect = texts.iter().find(|(t, r)| t == "Mod" && first_tile.intersects(*r)).map(|(_, r)| *r).expect("Mod badge inside Hard Round tile");
+        assert!(size_rect.right() < mod_rect.left(), "size text ({size_rect:?}) must not overlap Mod badge ({mod_rect:?})");
+        assert!(mod_rect.right() <= first_tile.right() - 11.0, "Mod badge ({mod_rect:?}) must stay clear of favorite star in {first_tile:?}");
+        assert!(texts.iter().any(|(t, _)| t == "Reset"), "modified active preset must render visible Reset pill: {texts:?}");
+
+        // RSUP-11 label legibility: multi-word preset families remain clearly distinguishable in 3 wider columns.
+        let mut check_family = |query: &str, expected_distinct: &[&str]| {
+            app.ui.komaphone.dock.search = query.into();
+            let fam_shapes = run_once(&mut app);
+            let mut fam_texts = Vec::new();
+            fam_shapes.iter().for_each(|cs| collect(&cs.shape, &mut fam_texts));
+            let rendered_labels: Vec<String> = expected_distinct
+                .iter()
+                .map(|name| {
+                    let tile = control_rect(&ctx, &format!("dock.preset.{name}")).unwrap_or_else(|| panic!("missing tile `{name}` for query `{query}`"));
+                    fam_texts
+                        .iter()
+                        .find(|(_, r)| tile.intersects(*r) && r.center().y > tile.center().y)
+                        .map(|(t, _)| t.clone())
+                        .unwrap_or_else(|| panic!("missing caption inside `{name}` tile ({tile:?})"))
+                })
+                .collect();
+            for i in 0..rendered_labels.len() {
+                for j in (i + 1)..rendered_labels.len() {
+                    assert_ne!(
+                        rendered_labels[i], rendered_labels[j],
+                        "RSUP-11: presets `{}` and `{}` collided onto identical truncated label `{}`",
+                        expected_distinct[i], expected_distinct[j], rendered_labels[i]
+                    );
+                }
+            }
+        };
+        check_family("Halftone", &["Halftone Dots", "Halftone Screen"]);
+        check_family("Watercolor", &["Watercolor Wet Edges", "Watercolor Wash"]);
+        check_family("Hard Round", &["Hard Round", "Hard Round Fine"]);
     }
 }
