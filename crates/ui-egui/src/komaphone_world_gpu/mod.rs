@@ -60,6 +60,10 @@ mod run1_shader_tests;
 mod run2_bench;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod run2_parity_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run3_bench;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod run3_parity_tests;
 mod shader;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -370,6 +374,8 @@ impl WorldGpu {
     /// recover, and clearing live GPU brush telemetry.
     pub(crate) fn on_device_fault(&mut self, mgr: &mut WorldTileManager) {
         self.brush_gpu = None;
+        self.purge_slots();
+        mgr.set_gpu_brush_active(false);
         mgr.clear_gpu_tiles_inflight();
         self.stats.gpu_brush_active = false;
         self.stats.gpu_brush_vram_bytes = 0;
@@ -872,6 +878,7 @@ impl WorldGpu {
         let visible = visible_tiles(view, target_lod, effective_max_visible).map_err(|e| e.to_string())?;
 
         let use_gpu_brush = self.gpu_brush_active();
+        mgr.set_gpu_brush_active(use_gpu_brush);
         let mut live_brushes: Vec<&mut LiveTileBrush> = Vec::with_capacity(extra_live_brushes.len().saturating_add(1));
         if let Some(primary) = params.live_tile_brush.take() {
             live_brushes.push(primary);

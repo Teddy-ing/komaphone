@@ -29,9 +29,12 @@ use super::brush_shader::{
     LIVE_BASE_COARSE_NEAREST, LIVE_BASE_EMPTY, LIVE_BASE_EXACT_SLOT, TILE_PIXELS, pack_flags_lod_layer,
 };
 
-/// Persistent GPU live-accum pool slot capacity (`16` desktop = `17.3 MiB`, `6` conservative = `6.5 MiB`).
-pub(crate) const LIVE_ACCUM_SLOTS_DESKTOP: u32 = 16;
-pub(crate) const LIVE_ACCUM_SLOTS_CONSERVATIVE: u32 = 6;
+/// Persistent GPU live-accum pool slot capacity (`48` desktop = `51.9 MiB` lazily allocated
+/// only during active live strokes, auto-freed to `0 B` after `120` idle frames; `12` conservative
+/// = `13.0 MiB`). Sized to cover full `1280×720` / `1920×1080` `500 px` multi-stroke rings with
+/// zero `FallbackCpu` spills.
+pub(crate) const LIVE_ACCUM_SLOTS_DESKTOP: u32 = 48;
+pub(crate) const LIVE_ACCUM_SLOTS_CONSERVATIVE: u32 = 12;
 
 /// Idle frames without any active live brush before lazily allocated GPU live buffers are released.
 pub(crate) const LIVE_IDLE_RELEASE_FRAMES: u32 = 120;
@@ -81,6 +84,15 @@ impl GpuLiveBase {
             v1.clamp(0.0, TILE_PHYSICAL as f32),
         ])
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileAppliedCursor {
+    lod_epoch: u64,
+    applied_committed: usize,
+    applied_duals: usize,
+    applied_tail_rev: u64,
+    had_tail: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,6 +147,9 @@ pub(crate) struct GpuLiveBrushEngine {
     live_accum: Option<wgpu::Buffer>,
     live_col: Option<wgpu::Buffer>,
     entries: BTreeMap<(StrokeId, TileKey), LiveSlotEntry>,
+    /// Per-`(stroke, tile)` applied dab cursor retained even if the GPU `live_accum` slot is
+    /// evicted, preventing untouched resident `Dynamic` tiles from cascade-evicting on huge strokes.
+    tile_cursors: BTreeMap<(StrokeId, TileKey), TileAppliedCursor>,
     occupied: Vec<Option<(StrokeId, TileKey)>>,
     queued_stamps: Vec<PreparedLiveStamp>,
     queued_finalizes: Vec<PreparedLiveFinalize>,
@@ -153,6 +168,7 @@ impl GpuLiveBrushEngine {
             live_accum: None,
             live_col: None,
             entries: BTreeMap::new(),
+            tile_cursors: BTreeMap::new(),
             occupied: vec![None; pool_slots as usize],
             queued_stamps: Vec::new(),
             queued_finalizes: Vec::new(),
@@ -184,6 +200,7 @@ impl GpuLiveBrushEngine {
 
     /// Prune slot entries for strokes that have aged out of `LiveTileBrushRing`.
     pub(crate) fn retain_active_strokes(&mut self, active_ids: &[StrokeId]) {
+        self.tile_cursors.retain(|(sid, _), _| active_ids.contains(sid));
         if self.entries.is_empty() {
             return;
         }
@@ -218,18 +235,26 @@ impl GpuLiveBrushEngine {
     pub(crate) fn tile_needs_restamp(&mut self, tile: TileKey, chronological_brushes: &mut [&mut LiveTileBrush]) -> Result<bool> {
         for lb in chronological_brushes.iter_mut() {
             let key = (lb.stroke_id(), tile);
-            let Some(entry) = self.entries.get(&key).copied() else {
+            let Some(cursor) = self.tile_cursors.get(&key).copied() else {
                 return Ok(true);
             };
-            if entry.lod_epoch != lb.lod_epoch() {
+            if cursor.lod_epoch != lb.lod_epoch() {
                 return Ok(true);
             }
-            if lb.tile_has_gpu_updates(tile, entry.applied_committed, entry.applied_duals, entry.applied_tail_rev, entry.had_tail).map_err(|e| e.to_string())? {
+            if lb
+                .tile_has_gpu_updates(tile, cursor.applied_committed, cursor.applied_duals, cursor.applied_tail_rev, cursor.had_tail)
+                .map_err(|e| e.to_string())?
+            {
                 return Ok(true);
             }
-            // Even when no new dabs hit this tile, advance the entry's applied cursors so future
-            // checks remain O(delta) and touch its LRU frame.
+            // Even when no new dabs hit this tile, advance the applied cursors so future checks
+            // remain O(delta) and never re-stamp untouched tiles even after GPU slot eviction.
             let (next_c, next_d) = lb.committed_dab_counts();
+            if let Some(c_mut) = self.tile_cursors.get_mut(&key) {
+                c_mut.applied_committed = next_c;
+                c_mut.applied_duals = next_d;
+                c_mut.applied_tail_rev = lb.tail_rev();
+            }
             if let Some(e_mut) = self.entries.get_mut(&key) {
                 e_mut.applied_committed = next_c;
                 e_mut.applied_duals = next_d;
@@ -375,6 +400,16 @@ impl GpuLiveBrushEngine {
             if let Some(occ) = self.occupied.get_mut(slot_idx) {
                 *occ = Some(upd.key);
             }
+            self.tile_cursors.insert(
+                upd.key,
+                TileAppliedCursor {
+                    lod_epoch: upd.entry.lod_epoch,
+                    applied_committed: upd.entry.applied_committed,
+                    applied_duals: upd.entry.applied_duals,
+                    applied_tail_rev: upd.entry.applied_tail_rev,
+                    had_tail: upd.entry.had_tail,
+                },
+            );
             self.entries.insert(upd.key, upd.entry);
         }
 
@@ -573,6 +608,7 @@ impl GpuLiveBrushEngine {
         self.live_accum = None;
         self.live_col = None;
         self.entries.clear();
+        self.tile_cursors.clear();
         self.occupied.fill(None);
         self.queued_stamps.clear();
         self.queued_finalizes.clear();

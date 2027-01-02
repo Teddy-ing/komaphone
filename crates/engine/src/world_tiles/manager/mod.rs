@@ -640,6 +640,9 @@ pub struct WorldTileManager {
     /// Tiles currently owned by the L6 GPU static baker `(scope_gen, validated_seq)` so CPU
     /// workers skip duplicate baking while allowing instant CPU fallback on `cancel_gpu_tile_inflight`.
     gpu_inflight: BTreeMap<LayerTileKey, (u64, u64)>,
+    /// True while the L6 GPU static baker (`TRL-09-B`) is active on the current presentation
+    /// frame, suppressing off-screen CPU `pan_ring` / `coarse_prefetch` worker spin at deep zoom.
+    gpu_brush_active: bool,
     compose_errors: Arc<AtomicU64>,
     static_baked_by_layer: Arc<[AtomicU64; LAYER_COUNT]>,
     checkpoints: Arc<std::sync::Mutex<BakedCheckpointStore>>,
@@ -726,6 +729,7 @@ impl WorldTileManager {
             failed_decode_hashes: BTreeSet::new(),
             failed_decode_lru: VecDeque::new(),
             gpu_inflight: BTreeMap::new(),
+            gpu_brush_active: false,
             compose_errors,
             static_baked_by_layer,
             checkpoints,
@@ -3050,7 +3054,8 @@ impl WorldTileManager {
         };
         let req = effective_req.as_ref().unwrap_or(req);
         let visible_set: BTreeSet<TileKey> = req.visible_tiles.iter().copied().collect();
-        let (pan_ring, coarse_prefetch) = Self::collect_prefetch_tiles(req, &self.overview_tiles, &visible_set);
+        let (pan_ring, coarse_prefetch) =
+            if self.gpu_brush_active { (Vec::new(), Vec::new()) } else { Self::collect_prefetch_tiles(req, &self.overview_tiles, &visible_set) };
         let prev_lod = self.current_target_lod;
         self.current_target_lod = Some(req.target_lod);
         self.current_visible_tiles = visible_set.clone();
@@ -3570,6 +3575,13 @@ impl WorldTileManager {
             checkpoint_targets,
             total_rendered_objects,
         }))
+    }
+
+    /// Inform the tile manager whether L6 GPU static brush baking (`TRL-09-B`) is active.
+    /// While active, off-screen CPU `pan_ring` and `coarse_prefetch` worker jobs are suppressed
+    /// so `50x–120x` zoom-ins do not spin CPU workers baking neighbor multi-bristle tiles.
+    pub fn set_gpu_brush_active(&mut self, active: bool) {
+        self.gpu_brush_active = active;
     }
 
     /// Ingest a GPU-baked static per-layer tile from the non-blocking async readback ring
