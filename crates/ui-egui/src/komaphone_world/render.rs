@@ -278,6 +278,7 @@ impl Presentation {
         self.gpu = None;
         self.health = None;
         if let Some(mgr) = self.tile_manager.as_mut() {
+            mgr.set_gpu_brush_active(false);
             mgr.clear_gpu_tiles_inflight();
         }
         self.output.clear();
@@ -1233,6 +1234,7 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
             if let Some(gpu) = p.gpu.as_mut() {
                 gpu.on_device_fault(mgr);
             }
+            mgr.set_gpu_brush_active(false);
             mgr.clear_gpu_tiles_inflight();
             p.gpu = None;
             p.health = None;
@@ -1311,7 +1313,11 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
 
     // Ordinary live browsing may show temporary fallback while tiles settle.
     // Pixel evidence binds ONLY the exact pinned scene once all target & animated tiles have settled.
-    if p.ready.as_ref() == Some(&key) && !p.stats.is_refining && p.stats.anim_pending_tiles == 0 {
+    // Background `MAP_READ` readbacks warming `cpu_cache`/`.ktile` after `SlotOrigin::GpuStatic`
+    // is already crisp on screen must not block `world_probe::rendered()`.
+    let gpu_only_readback_warming =
+        p.stats.pending_tiles == 0 && p.stats.fallback_tiles == 0 && p.gpu.as_ref().is_some_and(|g| !g.is_holding_cold_open() && g.has_pending_gpu_readbacks());
+    if p.ready.as_ref() == Some(&key) && (!p.stats.is_refining || gpu_only_readback_warming) && p.stats.anim_pending_tiles == 0 {
         crate::world_probe::rendered(app, ui, rect, view, &previews);
     }
     let gpu_budget_throttled = p.gpu.as_ref().is_some_and(|gpu| gpu.has_throttled_gpu_work());
@@ -3491,5 +3497,31 @@ mod b8_render_tests {
         p.texture = None;
         p.initial_hold_since = Some(web_time::Instant::now());
         assert!(p.shows_preparing_overlay(), "cold open without retained texture must still show immediately");
+    }
+
+    #[test]
+    fn drop_gpu_resets_tile_manager_gpu_brush_active_and_inflight() {
+        let mut mgr = WorldTileManager::new(TileBudget::conservative(), None);
+        let tile = TileKey::new(94, 0, 0).unwrap();
+        let lkey = LayerTileKey::new(tile, 0);
+        let sg = mgr.scope_gen();
+        mgr.set_gpu_brush_active(true);
+        mgr.mark_gpu_tile_inflight(lkey, sg, 1);
+        assert!(mgr.is_gpu_brush_active());
+        assert!(mgr.is_gpu_tile_inflight(lkey));
+
+        let mut p = Presentation { tile_manager: Some(mgr), ..Default::default() };
+        p.stats.gpu_brush_active = true;
+        p.stats.gpu_brush_vram_bytes = 64 * 1024;
+        p.stats.gpu_pages = 2;
+
+        p.drop_gpu();
+
+        let mgr = p.tile_manager.as_ref().expect("tile manager preserved");
+        assert!(!mgr.is_gpu_brush_active(), "Presentation::drop_gpu must reset mgr.set_gpu_brush_active(false)");
+        assert!(!mgr.is_gpu_tile_inflight(lkey), "Presentation::drop_gpu must clear gpu_inflight marks");
+        assert!(!p.stats.gpu_brush_active);
+        assert_eq!(p.stats.gpu_brush_vram_bytes, 0);
+        assert_eq!(p.stats.gpu_pages, 0);
     }
 }

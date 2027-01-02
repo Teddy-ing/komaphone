@@ -3584,6 +3584,10 @@ impl WorldTileManager {
         self.gpu_brush_active = active;
     }
 
+    pub fn is_gpu_brush_active(&self) -> bool {
+        self.gpu_brush_active
+    }
+
     /// Ingest a GPU-baked static per-layer tile from the non-blocking async readback ring
     /// (`TRL-09-B`), fenced strictly by `(scope_gen, validated_seq)` (`HIC-07`).
     ///

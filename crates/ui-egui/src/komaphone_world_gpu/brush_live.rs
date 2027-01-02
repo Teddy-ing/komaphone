@@ -680,7 +680,7 @@ mod tests {
     fn gpu_live_brush_incremental_sweep_ensure_lod_and_idle_release() {
         let _lock = photocraft_testkit::gpu_lock();
         let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
-        let caps = GpuBrushCapabilities::detect(&rs.device);
+        let caps = GpuBrushCapabilities::detect(&rs.device, &rs.adapter.get_info());
         if !caps.supported {
             return;
         }

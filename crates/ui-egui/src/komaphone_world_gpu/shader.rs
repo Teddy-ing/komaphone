@@ -45,7 +45,7 @@ impl WorldGpu {
         let pipelines = CompositorPipelines::new(device, initial_accum_fmt);
         let tile_bind = pipelines.create_tile_array_bind_group(device, &array_view);
         let tile_load_bind = pipelines.create_tile_array_load_bind_group(device, &array_view);
-        let brush_caps = GpuBrushCapabilities::detect(device);
+        let brush_caps = GpuBrushCapabilities::detect(device, &info);
         let brush_gpu = brush_caps.supported.then(|| GpuBrushRuntime::new(device, conservative));
 
         let staging_slots = (budget.staging_ring_bytes as usize / STAGING_TILE_BYTES).max(4);
@@ -234,7 +234,7 @@ impl WorldGpu {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_layer_stack(
         &mut self,
-        mgr: Option<&mut WorldTileManager>,
+        mut mgr: Option<&mut WorldTileManager>,
         size: [u32; 2],
         stack: &LayerStackSpec,
         layer_has_overlap: &[bool; LAYER_COUNT],
@@ -280,158 +280,178 @@ impl WorldGpu {
 
         // 0.5. Encode queued GPU static tile bakes (`TRL-09-B`) and GPU live brush stamps (`PERF-09B`)
         //      directly into `self.tile_array` before `TRL-09-A` mips and compositing read them.
-        self.encode_gpu_brush_passes_into(&mut encoder, mgr)?;
-
-        let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
-
-        // 1. Run TRL-09-A dyadic mip synthesis into `mip_scratch` -> copy to `tile_array`.
-        if !mip_dispatches.is_empty()
-            && let Some(mip_scratch) = targets.mip_scratch.as_ref()
-        {
-            self.pipelines.encode_mip_dyadic_batch(&self.rs.device, &mut encoder, &self.tile_load_bind, mip_scratch, &self.tile_array, mip_dispatches)?;
+        if let Err(err) = self.encode_gpu_brush_passes_into(&mut encoder, mgr.as_deref_mut()) {
+            if let Some(rt) = self.brush_gpu.as_mut() {
+                rt.baker.abort_unsubmitted_readbacks(mgr);
+            }
+            return Err(err);
         }
 
-        // 2. Composite visible layers bottom-to-top onto opaque white paper.
-        let mut cleared_accum_a = false;
-        let mut active_is_b = false;
-        let mut layer_passes = 0usize;
+        let encode_post_brush = (|| -> Result<(bool, usize)> {
+            let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
 
-        for (layer_id, spec) in stack.visible_layers_bottom_to_top() {
-            let idx = usize::from(layer_id);
-            let Some(quads) = self.layer_quads.get(idx) else {
-                continue;
-            };
-            let layer_ov = overlay.filter(|o| o.layer == layer_id);
-            if quads.is_empty() && layer_ov.is_none() {
-                continue;
+            // 1. Run TRL-09-A dyadic mip synthesis into `mip_scratch` -> copy to `tile_array`.
+            if !mip_dispatches.is_empty()
+                && let Some(mip_scratch) = targets.mip_scratch.as_ref()
+            {
+                self.pipelines.encode_mip_dyadic_batch(&self.rs.device, &mut encoder, &self.tile_load_bind, mip_scratch, &self.tile_array, mip_dispatches)?;
             }
-            let op = spec.clamped_opacity();
-            let has_overlap = layer_has_overlap.get(idx).copied().unwrap_or(false);
-            let needs_scratch = !spec.blend_mode.is_normal() || has_overlap || layer_ov.is_some_and(|ov| ov.effective_preserve_alpha(spec) || op < 1.0 - 1e-6);
 
-            if !needs_scratch {
-                let target_view = if active_is_b { &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view } else { &targets.accum_a.view };
-                let clear_color = if !cleared_accum_a {
-                    cleared_accum_a = true;
-                    Some(wgpu::Color::WHITE)
-                } else {
-                    None
+            // 2. Composite visible layers bottom-to-top onto opaque white paper.
+            let mut cleared_accum_a = false;
+            let mut active_is_b = false;
+            let mut layer_passes = 0usize;
+
+            for (layer_id, spec) in stack.visible_layers_bottom_to_top() {
+                let idx = usize::from(layer_id);
+                let Some(quads) = self.layer_quads.get(idx) else {
+                    continue;
                 };
-                if !quads.is_empty() || clear_color.is_some() {
+                let layer_ov = overlay.filter(|o| o.layer == layer_id);
+                if quads.is_empty() && layer_ov.is_none() {
+                    continue;
+                }
+                let op = spec.clamped_opacity();
+                let has_overlap = layer_has_overlap.get(idx).copied().unwrap_or(false);
+                let needs_scratch =
+                    !spec.blend_mode.is_normal() || has_overlap || layer_ov.is_some_and(|ov| ov.effective_preserve_alpha(spec) || op < 1.0 - 1e-6);
+
+                if !needs_scratch {
+                    let target_view = if active_is_b { &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view } else { &targets.accum_a.view };
+                    let clear_color = if !cleared_accum_a {
+                        cleared_accum_a = true;
+                        Some(wgpu::Color::WHITE)
+                    } else {
+                        None
+                    };
+                    if !quads.is_empty() || clear_color.is_some() {
+                        self.pipelines.encode_tile_pass(
+                            &self.rs.device,
+                            &mut encoder,
+                            TilePassParams {
+                                tile_bind: &self.tile_bind,
+                                target_view,
+                                clear_color,
+                                vertices: &quads.vertices,
+                                indices: &quads.indices,
+                                index_count: quads.index_count(),
+                                opacity: op,
+                                replace: false,
+                            },
+                        )?;
+                        if !quads.is_empty() {
+                            layer_passes += 1;
+                        }
+                    }
+                    if let Some(ov) = layer_ov {
+                        self.pipelines.encode_overlay_pass(
+                            &self.rs.device,
+                            &self.rs.queue,
+                            &mut encoder,
+                            OverlayPassParams { target_view, overlay: &ov, surface_size: size, opacity: 1.0, preserve_alpha: false, target_is_scratch: false },
+                        )?;
+                        layer_passes += 1;
+                    }
+                } else {
+                    if !cleared_accum_a {
+                        cleared_accum_a = true;
+                        self.pipelines.encode_tile_pass(
+                            &self.rs.device,
+                            &mut encoder,
+                            TilePassParams {
+                                tile_bind: &self.tile_bind,
+                                target_view: &targets.accum_a.view,
+                                clear_color: Some(wgpu::Color::WHITE),
+                                vertices: &[],
+                                indices: &[],
+                                index_count: 0,
+                                opacity: 1.0,
+                                replace: false,
+                            },
+                        )?;
+                    }
+                    let scratch_view = &targets.layer_scratch.as_ref().ok_or("Missing GPU layer_scratch target")?.view;
+                    let accum_b_view = &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view;
                     self.pipelines.encode_tile_pass(
                         &self.rs.device,
                         &mut encoder,
                         TilePassParams {
                             tile_bind: &self.tile_bind,
-                            target_view,
-                            clear_color,
+                            target_view: scratch_view,
+                            clear_color: Some(wgpu::Color::TRANSPARENT),
                             vertices: &quads.vertices,
                             indices: &quads.indices,
                             index_count: quads.index_count(),
-                            opacity: op,
-                            replace: false,
+                            opacity: 1.0,
+                            replace: true,
                         },
                     )?;
-                    if !quads.is_empty() {
-                        layer_passes += 1;
+                    if let Some(ov) = layer_ov {
+                        self.pipelines.encode_overlay_pass(
+                            &self.rs.device,
+                            &self.rs.queue,
+                            &mut encoder,
+                            OverlayPassParams {
+                                target_view: scratch_view,
+                                overlay: &ov,
+                                surface_size: size,
+                                opacity: 1.0,
+                                preserve_alpha: ov.effective_preserve_alpha(spec),
+                                target_is_scratch: true,
+                            },
+                        )?;
                     }
-                }
-                if let Some(ov) = layer_ov {
-                    self.pipelines.encode_overlay_pass(
+                    let (src_view, dst_view) = if active_is_b { (accum_b_view, &targets.accum_a.view) } else { (&targets.accum_a.view, accum_b_view) };
+                    self.pipelines.encode_layer_blend_pass(
                         &self.rs.device,
-                        &self.rs.queue,
                         &mut encoder,
-                        OverlayPassParams { target_view, overlay: &ov, surface_size: size, opacity: 1.0, preserve_alpha: false, target_is_scratch: false },
+                        LayerBlendPassParams {
+                            accum_src_view: src_view,
+                            layer_scratch_view: scratch_view,
+                            accum_dst_view: dst_view,
+                            mode: spec.blend_mode,
+                            opacity: op,
+                        },
                     )?;
+                    active_is_b = !active_is_b;
                     layer_passes += 1;
                 }
-            } else {
-                if !cleared_accum_a {
-                    cleared_accum_a = true;
-                    self.pipelines.encode_tile_pass(
-                        &self.rs.device,
-                        &mut encoder,
-                        TilePassParams {
-                            tile_bind: &self.tile_bind,
-                            target_view: &targets.accum_a.view,
-                            clear_color: Some(wgpu::Color::WHITE),
-                            vertices: &[],
-                            indices: &[],
-                            index_count: 0,
-                            opacity: 1.0,
-                            replace: false,
-                        },
-                    )?;
-                }
-                let scratch_view = &targets.layer_scratch.as_ref().ok_or("Missing GPU layer_scratch target")?.view;
-                let accum_b_view = &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view;
+            }
+
+            if !cleared_accum_a {
                 self.pipelines.encode_tile_pass(
                     &self.rs.device,
                     &mut encoder,
                     TilePassParams {
                         tile_bind: &self.tile_bind,
-                        target_view: scratch_view,
-                        clear_color: Some(wgpu::Color::TRANSPARENT),
-                        vertices: &quads.vertices,
-                        indices: &quads.indices,
-                        index_count: quads.index_count(),
+                        target_view: &targets.accum_a.view,
+                        clear_color: Some(wgpu::Color::WHITE),
+                        vertices: &[],
+                        indices: &[],
+                        index_count: 0,
                         opacity: 1.0,
-                        replace: true,
+                        replace: false,
                     },
                 )?;
-                if let Some(ov) = layer_ov {
-                    self.pipelines.encode_overlay_pass(
-                        &self.rs.device,
-                        &self.rs.queue,
-                        &mut encoder,
-                        OverlayPassParams {
-                            target_view: scratch_view,
-                            overlay: &ov,
-                            surface_size: size,
-                            opacity: 1.0,
-                            preserve_alpha: ov.effective_preserve_alpha(spec),
-                            target_is_scratch: true,
-                        },
-                    )?;
-                }
-                let (src_view, dst_view) = if active_is_b { (accum_b_view, &targets.accum_a.view) } else { (&targets.accum_a.view, accum_b_view) };
-                self.pipelines.encode_layer_blend_pass(
-                    &self.rs.device,
-                    &mut encoder,
-                    LayerBlendPassParams {
-                        accum_src_view: src_view,
-                        layer_scratch_view: scratch_view,
-                        accum_dst_view: dst_view,
-                        mode: spec.blend_mode,
-                        opacity: op,
-                    },
-                )?;
-                active_is_b = !active_is_b;
-                layer_passes += 1;
             }
-        }
 
-        if !cleared_accum_a {
-            self.pipelines.encode_tile_pass(
-                &self.rs.device,
-                &mut encoder,
-                TilePassParams {
-                    tile_bind: &self.tile_bind,
-                    target_view: &targets.accum_a.view,
-                    clear_color: Some(wgpu::Color::WHITE),
-                    vertices: &[],
-                    indices: &[],
-                    index_count: 0,
-                    opacity: 1.0,
-                    replace: false,
-                },
-            )?;
-        }
+            if let Some(out) = targets.output.as_ref() {
+                let final_accum = if active_is_b { &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view } else { &targets.accum_a.view };
+                self.pipelines.encode_output_pass(&self.rs.device, &mut encoder, final_accum, &out.view);
+            }
 
-        if let Some(out) = targets.output.as_ref() {
-            let final_accum = if active_is_b { &targets.accum_b.as_ref().ok_or("Missing GPU accum_b target")?.view } else { &targets.accum_a.view };
-            self.pipelines.encode_output_pass(&self.rs.device, &mut encoder, final_accum, &out.view);
-        }
+            Ok((active_is_b, layer_passes))
+        })();
+
+        let (active_is_b, layer_passes) = match encode_post_brush {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(rt) = self.brush_gpu.as_mut() {
+                    rt.baker.abort_unsubmitted_readbacks(mgr);
+                }
+                return Err(err);
+            }
+        };
 
         self.rs.queue.submit([encoder.finish()]);
         if let Some(rt) = self.brush_gpu.as_mut() {
@@ -442,6 +462,7 @@ impl WorldGpu {
             self.last_frame_queue_submits = self.last_frame_queue_submits.saturating_add(1);
         }
         self.last_active_is_b = active_is_b;
+        let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
         let id = targets.present_texture_id(active_is_b).ok_or("Missing GPU present texture ID")?;
         Ok((id, layer_passes))
     }

@@ -8,6 +8,8 @@
 // Wired into `WorldGpu` by `run3-integ` (`brush_baker.rs` / `brush_live.rs`).
 #![allow(dead_code)]
 
+use std::sync::OnceLock;
+
 use eframe::wgpu;
 use photocraft_color::BlendMode as ColorBlendMode;
 use photocraft_engine::scene::brush::{BrushBlendMode, BrushMaskMode};
@@ -619,6 +621,15 @@ impl GpuLiveCompositeParams {
 // Runtime Capability Detection & Scratch Pool
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when `stroke` requires the lazily-compiled extended 31-mode blend kernel
+/// rather than the fast common-case (`Normal` / `Dissolve` / `Erase` / `Behind` + `preserve_alpha`) kernel.
+#[inline]
+pub(crate) const fn stroke_needs_extended_blend(stroke: &GpuStrokeParams) -> bool {
+    let is_erase = (stroke.flags & STROKE_FLAG_ERASE) != 0;
+    let is_behind = (stroke.flags & STROKE_FLAG_BEHIND) != 0;
+    !is_erase && !is_behind && stroke.blend_mode != 0 && stroke.blend_mode != 1
+}
+
 /// Compute capability check gating the Run 3 GPU brush pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GpuBrushCapabilities {
@@ -630,15 +641,22 @@ pub(crate) struct GpuBrushCapabilities {
 }
 
 impl GpuBrushCapabilities {
-    /// Inspect `device.limits()` to verify WebGPU compute support without storage textures.
-    pub(crate) fn detect(device: &wgpu::Device) -> Self {
-        let limits = device.limits();
+    /// Inspect adapter info and `device.limits()` to verify hardware WebGPU compute support
+    /// without storage textures. Software adapters (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
+    /// and Mesa llvmpipe) are explicitly gated off so they use the fast native multi-threaded CPU
+    /// rasterizer instead of compiling/emulating WGSL brush compute shaders on CPU.
+    pub(crate) fn detect(device: &wgpu::Device, adapter_info: &wgpu::AdapterInfo) -> Self {
+        Self::detect_from_limits(&device.limits(), adapter_info.device_type)
+    }
+
+    pub(crate) fn detect_from_limits(limits: &wgpu::Limits, device_type: wgpu::DeviceType) -> Self {
         let max_storage_binding = limits.max_storage_buffer_binding_size.min(u64::from(u32::MAX)) as u32;
         let max_workgroup_storage = limits.max_compute_workgroup_storage_size;
         let max_storage_buffers_per_stage = limits.max_storage_buffers_per_shader_stage;
         let max_compute_workgroups = limits.max_compute_workgroups_per_dimension;
 
-        let supported = max_compute_workgroups >= 64
+        let supported = device_type != wgpu::DeviceType::Cpu
+            && max_compute_workgroups >= 64
             && max_storage_buffers_per_stage >= 6
             && max_workgroup_storage >= 16_384
             && max_storage_binding >= 16 * 1024 * 1024
@@ -743,7 +761,13 @@ impl GpuTileScratchPool {
 // Compiled Compute Pipelines & Ergonomic Dispatch Helpers
 // ---------------------------------------------------------------------------
 
-/// All 7 Run 3 GPU brush compute pipelines and their explicit bind-group layouts.
+/// Lazily compiled Run 3 GPU brush compute pipelines and their explicit bind-group layouts.
+///
+/// Pipelines compile on first dispatch (`OnceLock`) rather than synchronously inside
+/// `WorldGpu::new`, and stroke/live compositing splits into a lean fast-path pipeline
+/// (`Normal`/`Dissolve`/`Erase`/`Behind` + `preserve_alpha`, zero 33-mode blend switch) plus a
+/// lazily-compiled extended-blend pipeline (compiled only when a stroke actually uses one of the
+/// other 31 `BrushBlendMode`s), eliminating multi-second DX12 FXC startup stalls.
 pub(crate) struct GpuBrushPipelines {
     uniform_align: u32,
     pub(crate) clear_unpack_layout: wgpu::BindGroupLayout,
@@ -756,13 +780,15 @@ pub(crate) struct GpuBrushPipelines {
     pub(crate) live_finalize_assets_layout: wgpu::BindGroupLayout,
     pub(crate) live_finalize_batch_layout: wgpu::BindGroupLayout,
 
-    pub(crate) clear_or_unpack: wgpu::ComputePipeline,
-    pub(crate) raster_stroke: wgpu::ComputePipeline,
-    pub(crate) raster_capsule: wgpu::ComputePipeline,
-    pub(crate) composite_rect: wgpu::ComputePipeline,
-    pub(crate) pack_tile: wgpu::ComputePipeline,
-    pub(crate) live_stamp_committed: wgpu::ComputePipeline,
-    pub(crate) live_finalize_composite: wgpu::ComputePipeline,
+    clear_or_unpack: OnceLock<wgpu::ComputePipeline>,
+    raster_stroke_fast: OnceLock<wgpu::ComputePipeline>,
+    raster_stroke_blend: OnceLock<wgpu::ComputePipeline>,
+    raster_capsule: OnceLock<wgpu::ComputePipeline>,
+    composite_rect: OnceLock<wgpu::ComputePipeline>,
+    pack_tile: OnceLock<wgpu::ComputePipeline>,
+    live_stamp_committed: OnceLock<wgpu::ComputePipeline>,
+    live_finalize_fast: OnceLock<wgpu::ComputePipeline>,
+    live_finalize_blend: OnceLock<wgpu::ComputePipeline>,
 }
 
 impl GpuBrushPipelines {
@@ -835,48 +861,6 @@ impl GpuBrushPipelines {
             ],
         });
 
-        let clear_src = format!("{WGSL_COMMON}\n{WGSL_KERNEL_CLEAR_OR_UNPACK}");
-        let clear_or_unpack =
-            build_compute_pipeline(device, "world brush cs_clear_or_unpack_tile", &[Some(&clear_unpack_layout)], &clear_src, "cs_clear_or_unpack_tile");
-
-        let stroke_src = format!("{WGSL_COMMON}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_KERNEL_RASTER_STROKE}");
-        let raster_stroke = build_compute_pipeline(
-            device,
-            "world brush cs_raster_stroke_tile",
-            &[Some(&stroke_assets_scratch_layout), Some(&stroke_batch_layout)],
-            &stroke_src,
-            "cs_raster_stroke_tile",
-        );
-
-        let capsule_src = format!("{WGSL_COMMON}\n{WGSL_KERNEL_LEGACY_CAPSULE}");
-        let raster_capsule =
-            build_compute_pipeline(device, "world brush cs_raster_legacy_capsule", &[Some(&capsule_layout)], &capsule_src, "cs_raster_legacy_capsule");
-
-        let rect_src = format!("{WGSL_COMMON}\n{WGSL_KERNEL_COMPOSITE_RECT}");
-        let composite_rect =
-            build_compute_pipeline(device, "world brush cs_composite_rect_item", &[Some(&rect_item_layout)], &rect_src, "cs_composite_rect_item");
-
-        let pack_src = format!("{WGSL_COMMON}\n{WGSL_KERNEL_PACK_LAYER_TILE}");
-        let pack_tile = build_compute_pipeline(device, "world brush cs_pack_layer_tile", &[Some(&pack_tile_layout)], &pack_src, "cs_pack_layer_tile");
-
-        let live_stamp_src = format!("{WGSL_COMMON}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_KERNEL_LIVE_STAMP}");
-        let live_stamp_committed = build_compute_pipeline(
-            device,
-            "world brush cs_live_stamp_committed",
-            &[Some(&live_stamp_assets_layout), Some(&stroke_batch_layout)],
-            &live_stamp_src,
-            "cs_live_stamp_committed",
-        );
-
-        let live_fin_src = format!("{WGSL_COMMON}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_KERNEL_LIVE_FINALIZE}");
-        let live_finalize_composite = build_compute_pipeline(
-            device,
-            "world brush cs_live_finalize_and_composite",
-            &[Some(&live_finalize_assets_layout), Some(&live_finalize_batch_layout)],
-            &live_fin_src,
-            "cs_live_finalize_and_composite",
-        );
-
         Self {
             uniform_align,
             clear_unpack_layout,
@@ -888,14 +872,163 @@ impl GpuBrushPipelines {
             live_stamp_assets_layout,
             live_finalize_assets_layout,
             live_finalize_batch_layout,
-            clear_or_unpack,
-            raster_stroke,
-            raster_capsule,
-            composite_rect,
-            pack_tile,
-            live_stamp_committed,
-            live_finalize_composite,
+            clear_or_unpack: OnceLock::new(),
+            raster_stroke_fast: OnceLock::new(),
+            raster_stroke_blend: OnceLock::new(),
+            raster_capsule: OnceLock::new(),
+            composite_rect: OnceLock::new(),
+            pack_tile: OnceLock::new(),
+            live_stamp_committed: OnceLock::new(),
+            live_finalize_fast: OnceLock::new(),
+            live_finalize_blend: OnceLock::new(),
         }
+    }
+
+    fn clear_or_unpack_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.clear_or_unpack.get_or_init(|| {
+            let src = format!("{WGSL_TILE_CONSTS}\n{WGSL_KERNEL_CLEAR_OR_UNPACK}");
+            build_compute_pipeline(device, "world brush cs_clear_or_unpack_tile", &[Some(&self.clear_unpack_layout)], &src, "cs_clear_or_unpack_tile")
+        })
+    }
+
+    fn raster_stroke_fast_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.raster_stroke_fast.get_or_init(|| {
+            let src = format!(
+                "{WGSL_TILE_CONSTS}\n{WGSL_RNG_64}\n{WGSL_BRUSH_TYPES_AND_MASKS}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_COMPOSITE_FAST}\n{WGSL_KERNEL_RASTER_STROKE}"
+            );
+            build_compute_pipeline(
+                device,
+                "world brush cs_raster_stroke_tile (fast)",
+                &[Some(&self.stroke_assets_scratch_layout), Some(&self.stroke_batch_layout)],
+                &src,
+                "cs_raster_stroke_tile",
+            )
+        })
+    }
+
+    fn raster_stroke_blend_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.raster_stroke_blend.get_or_init(|| {
+            let src = format!(
+                "{WGSL_TILE_CONSTS}\n{WGSL_RNG_64}\n{WGSL_BRUSH_TYPES_AND_MASKS}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_COMPOSITE_EXTENDED}\n{WGSL_KERNEL_RASTER_STROKE}"
+            );
+            build_compute_pipeline(
+                device,
+                "world brush cs_raster_stroke_tile (blend)",
+                &[Some(&self.stroke_assets_scratch_layout), Some(&self.stroke_batch_layout)],
+                &src,
+                "cs_raster_stroke_tile",
+            )
+        })
+    }
+
+    fn raster_capsule_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.raster_capsule.get_or_init(|| {
+            let src = format!("{WGSL_TILE_CONSTS}\n{WGSL_KERNEL_LEGACY_CAPSULE}");
+            build_compute_pipeline(device, "world brush cs_raster_legacy_capsule", &[Some(&self.capsule_layout)], &src, "cs_raster_legacy_capsule")
+        })
+    }
+
+    fn composite_rect_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.composite_rect.get_or_init(|| {
+            let src = format!("{WGSL_TILE_CONSTS}\n{WGSL_KERNEL_COMPOSITE_RECT}");
+            build_compute_pipeline(device, "world brush cs_composite_rect_item", &[Some(&self.rect_item_layout)], &src, "cs_composite_rect_item")
+        })
+    }
+
+    fn pack_tile_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.pack_tile.get_or_init(|| {
+            let src = format!("{WGSL_TILE_CONSTS}\n{WGSL_RNG_64}\n{WGSL_PACK_HELPERS}\n{WGSL_KERNEL_PACK_LAYER_TILE}");
+            build_compute_pipeline(device, "world brush cs_pack_layer_tile", &[Some(&self.pack_tile_layout)], &src, "cs_pack_layer_tile")
+        })
+    }
+
+    fn live_stamp_committed_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.live_stamp_committed.get_or_init(|| {
+            let src = format!("{WGSL_TILE_CONSTS}\n{WGSL_RNG_64}\n{WGSL_BRUSH_TYPES_AND_MASKS}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_KERNEL_LIVE_STAMP}");
+            build_compute_pipeline(
+                device,
+                "world brush cs_live_stamp_committed",
+                &[Some(&self.live_stamp_assets_layout), Some(&self.stroke_batch_layout)],
+                &src,
+                "cs_live_stamp_committed",
+            )
+        })
+    }
+
+    fn live_finalize_fast_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.live_finalize_fast.get_or_init(|| {
+            let src = format!(
+                "{WGSL_TILE_CONSTS}\n{WGSL_RNG_64}\n{WGSL_PACK_HELPERS}\n{WGSL_BRUSH_TYPES_AND_MASKS}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_COMPOSITE_FAST}\n{WGSL_KERNEL_LIVE_FINALIZE}"
+            );
+            build_compute_pipeline(
+                device,
+                "world brush cs_live_finalize_and_composite (fast)",
+                &[Some(&self.live_finalize_assets_layout), Some(&self.live_finalize_batch_layout)],
+                &src,
+                "cs_live_finalize_and_composite",
+            )
+        })
+    }
+
+    fn live_finalize_blend_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.live_finalize_blend.get_or_init(|| {
+            let src = format!(
+                "{WGSL_TILE_CONSTS}\n{WGSL_RNG_64}\n{WGSL_PACK_HELPERS}\n{WGSL_BRUSH_TYPES_AND_MASKS}\n{WGSL_SAMPLE_AND_ACCUM}\n{WGSL_COMPOSITE_EXTENDED}\n{WGSL_KERNEL_LIVE_FINALIZE}"
+            );
+            build_compute_pipeline(
+                device,
+                "world brush cs_live_finalize_and_composite (blend)",
+                &[Some(&self.live_finalize_assets_layout), Some(&self.live_finalize_batch_layout)],
+                &src,
+                "cs_live_finalize_and_composite",
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiled_pipeline_count(&self) -> usize {
+        [
+            self.clear_or_unpack.get().is_some(),
+            self.raster_stroke_fast.get().is_some(),
+            self.raster_stroke_blend.get().is_some(),
+            self.raster_capsule.get().is_some(),
+            self.composite_rect.get().is_some(),
+            self.pack_tile.get().is_some(),
+            self.live_stamp_committed.get().is_some(),
+            self.live_finalize_fast.get().is_some(),
+            self.live_finalize_blend.get().is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_raster_stroke_blend_compiled(&self) -> bool {
+        self.raster_stroke_blend.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_finalize_blend_compiled(&self) -> bool {
+        self.live_finalize_blend.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_fast_path_for_test(&self, device: &wgpu::Device) {
+        let _ = self.clear_or_unpack_pipeline(device);
+        let _ = self.raster_stroke_fast_pipeline(device);
+        let _ = self.raster_capsule_pipeline(device);
+        let _ = self.composite_rect_pipeline(device);
+        let _ = self.pack_tile_pipeline(device);
+        let _ = self.live_stamp_committed_pipeline(device);
+        let _ = self.live_finalize_fast_pipeline(device);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_all_for_test(&self, device: &wgpu::Device) {
+        self.compile_fast_path_for_test(device);
+        let _ = self.raster_stroke_blend_pipeline(device);
+        let _ = self.live_finalize_blend_pipeline(device);
     }
 
     pub(crate) fn uniform_align(&self) -> u32 {
@@ -939,7 +1072,7 @@ impl GpuBrushPipelines {
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush clear/unpack pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.clear_or_unpack);
+        pass.set_pipeline(self.clear_or_unpack_pipeline(device));
         for idx in 0..params.len() {
             let offset = (idx as u32).saturating_mul(self.uniform_align);
             pass.set_bind_group(0, &bg, &[offset]);
@@ -998,9 +1131,14 @@ impl GpuBrushPipelines {
         });
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush raster strokes pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.raster_stroke);
-        pass.set_bind_group(0, &bg0, &[]);
-        for idx in 0..strokes.len() {
+        let mut active_extended: Option<bool> = None;
+        for (idx, stroke) in strokes.iter().enumerate() {
+            let ext = stroke_needs_extended_blend(stroke);
+            if active_extended != Some(ext) {
+                pass.set_pipeline(if ext { self.raster_stroke_blend_pipeline(device) } else { self.raster_stroke_fast_pipeline(device) });
+                pass.set_bind_group(0, &bg0, &[]);
+                active_extended = Some(ext);
+            }
             let offset = (idx as u32).saturating_mul(self.uniform_align);
             pass.set_bind_group(1, &bg1, &[offset]);
             pass.dispatch_workgroups(TILE_DISPATCH_GROUPS, TILE_DISPATCH_GROUPS, 1);
@@ -1054,7 +1192,7 @@ impl GpuBrushPipelines {
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush legacy capsules pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.raster_capsule);
+        pass.set_pipeline(self.raster_capsule_pipeline(device));
         for idx in 0..capsules.len() {
             let offset = (idx as u32).saturating_mul(self.uniform_align);
             pass.set_bind_group(0, &bg, &[offset]);
@@ -1101,7 +1239,7 @@ impl GpuBrushPipelines {
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush composite rect pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.composite_rect);
+        pass.set_pipeline(self.composite_rect_pipeline(device));
         for idx in 0..items.len() {
             let offset = (idx as u32).saturating_mul(self.uniform_align);
             pass.set_bind_group(0, &bg, &[offset]);
@@ -1154,7 +1292,7 @@ impl GpuBrushPipelines {
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush pack layer tiles pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.pack_tile);
+        pass.set_pipeline(self.pack_tile_pipeline(device));
         for idx in 0..packs.len() {
             let offset = (idx as u32).saturating_mul(self.uniform_align);
             pass.set_bind_group(0, &bg, &[offset]);
@@ -1218,7 +1356,7 @@ impl GpuBrushPipelines {
         });
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush live stamp pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.live_stamp_committed);
+        pass.set_pipeline(self.live_stamp_committed_pipeline(device));
         pass.set_bind_group(0, &bg0, &[]);
         for idx in 0..strokes.len() {
             let offset = (idx as u32).saturating_mul(self.uniform_align);
@@ -1304,9 +1442,14 @@ impl GpuBrushPipelines {
         });
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("world brush live finalize pass"), timestamp_writes: None });
-        pass.set_pipeline(&self.live_finalize_composite);
-        pass.set_bind_group(0, &bg0, &[]);
-        for idx in 0..items.len() {
+        let mut active_extended: Option<bool> = None;
+        for (idx, (stroke, _)) in items.iter().enumerate() {
+            let ext = stroke_needs_extended_blend(stroke);
+            if active_extended != Some(ext) {
+                pass.set_pipeline(if ext { self.live_finalize_blend_pipeline(device) } else { self.live_finalize_fast_pipeline(device) });
+                pass.set_bind_group(0, &bg0, &[]);
+                active_extended = Some(ext);
+            }
             let offset = (idx as u32).saturating_mul(self.uniform_align);
             pass.set_bind_group(1, &bg1, &[offset, offset]);
             pass.dispatch_workgroups(TILE_DISPATCH_GROUPS, TILE_DISPATCH_GROUPS, 1);
@@ -1407,17 +1550,129 @@ fn pack_aligned_uniforms(device: &wgpu::Device, label: &str, align: u32, count: 
 }
 
 // ---------------------------------------------------------------------------
-// WGSL Shaders (100% WebGPU-Clean, Zero Storage Textures, Exact Parity Math)
+// Modular WGSL Shaders (100% WebGPU-Clean, Zero Storage Textures, Exact Parity Math)
 // ---------------------------------------------------------------------------
 
-const WGSL_COMMON: &str = r#"
+/// Core tile dimension constants shared by every kernel.
+const WGSL_TILE_CONSTS: &str = r#"
 const TILE_SIDE: u32 = 260u;
 const TILE_PIXELS: u32 = 67600u;
 const ALIGNED_ROW_U32S: u32 = 320u;
 const ALIGNED_TILE_RGBA8_U32S: u32 = 83200u;
 const TILE_RGBA16_U32S: u32 = 135200u;
 const GPU_NONE_INDEX: u32 = 0xFFFFFFFFu;
+"#;
 
+/// Exact 64-bit integer arithmetic & SplitMix64 RNG matching `photocraft_paint::rng`.
+const WGSL_RNG_64: &str = r#"
+fn add64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let lo = a.x + b.x;
+    let carry = select(0u, 1u, lo < a.x);
+    return vec2<u32>(lo, a.y + b.y + carry);
+}
+
+fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let a0 = a.x & 0xFFFFu;
+    let a1 = a.x >> 16u;
+    let b0 = b.x & 0xFFFFu;
+    let b1 = b.x >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    let lo = (p00 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
+    let hi_from_lo = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    let hi = hi_from_lo + a.x * b.y + a.y * b.x;
+    return vec2<u32>(lo, hi);
+}
+
+fn shr64(a: vec2<u32>, s: u32) -> vec2<u32> {
+    if (s == 0u) {
+        return a;
+    }
+    if (s >= 32u) {
+        return vec2<u32>(a.y >> (s - 32u), 0u);
+    }
+    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+fn splitmix64_finalize(x_in: vec2<u32>) -> vec2<u32> {
+    var z = x_in;
+    z = mul64(z ^ shr64(z, 30u), vec2<u32>(0x1CE4E5B9u, 0xBF58476Du));
+    z = mul64(z ^ shr64(z, 27u), vec2<u32>(0x133111EBu, 0x94D049BBu));
+    return z ^ shr64(z, 31u);
+}
+
+// Matches `photocraft_paint::rng::mix64` verbatim.
+fn mix64(z_in: vec2<u32>) -> vec2<u32> {
+    let z = add64(z_in, vec2<u32>(0x7F4A7C15u, 0x9E3779B9u));
+    return splitmix64_finalize(z);
+}
+
+fn hash_u64_to_unit_f32(h: vec2<u32>) -> f32 {
+    return f32(h.y >> 8u) * (1.0 / 16777216.0);
+}
+
+// Matches `photocraft_paint::rng::hash2` verbatim.
+fn hash2(x: i32, y: i32, salt: vec2<u32>) -> f32 {
+    let k = vec2<u32>(bitcast<u32>(y), bitcast<u32>(x));
+    let sm = mul64(salt, vec2<u32>(0x963EE407u, 0xA24BAED4u));
+    return hash_u64_to_unit_f32(mix64(k ^ sm));
+}
+
+// Matches Rust `f32::round()` (ties away from zero) for non-negative values.
+fn round_half_up(x: f32) -> f32 {
+    return floor(x + 0.5);
+}
+"#;
+
+/// 128-bit world-space dither & premultiplied RGBA8 packer (used only by pack & live finalize kernels).
+const WGSL_PACK_HELPERS: &str = r#"
+const DITHER_SALT: vec2<u32> = vec2<u32>(0x74686572u, 0x00006469u);
+
+fn add128_u32(v: vec4<u32>, delta: u32) -> vec4<u32> {
+    let w0 = v.x + delta;
+    let c0 = select(0u, 1u, w0 < v.x);
+    let w1 = v.y + c0;
+    let c1 = select(0u, 1u, w1 < v.y);
+    let w2 = v.z + c1;
+    let c2 = select(0u, 1u, w2 < v.z);
+    let w3 = v.w + c2;
+    return vec4<u32>(w0, w1, w2, w3);
+}
+
+// Matches `crates/engine/src/world_brush/rasterize.rs::world_layer_dither_noise` bit-for-bit.
+fn world_layer_dither_noise(base_wx: vec4<u32>, base_wy: vec4<u32>, lx: u32, ly: u32, lod: u32, layer: u32) -> f32 {
+    let wx = add128_u32(base_wx, lx);
+    let wy = add128_u32(base_wy, ly);
+    var h = mul64(wx.xy, vec2<u32>(0x7F4A7C15u, 0x9E3779B9u));
+    h = h ^ mul64(wy.xy, vec2<u32>(0x1CE4E5B9u, 0xBF58476Du));
+    h = h ^ mul64(wx.zw, vec2<u32>(0x133111EBu, 0x94D049BBu));
+    h = h ^ mul64(wy.zw, vec2<u32>(0x6659FD93u, 0xD6E8FEB8u));
+    h = h ^ (mul64(vec2<u32>(lod, 0u), vec2<u32>(0x27220A95u, 0x517CC1B7u)) ^ DITHER_SALT);
+    h = h ^ mul64(vec2<u32>(layer + 1u, 0u), vec2<u32>(0x4F6CDD1Du, 0x2545F491u));
+    h = splitmix64_finalize(h);
+    return hash_u64_to_unit_f32(h);
+}
+
+fn pack_premul_rgba8_u32(px: vec4<f32>, d: f32) -> u32 {
+    if (px.a <= 0.0) {
+        return 0u;
+    }
+    let a = u32(round_half_up(clamp(px.a + d, 0.0, 1.0) * 255.0));
+    if (a == 0u) {
+        return 0u;
+    }
+    let r = min(u32(round_half_up(clamp(px.r + d, 0.0, 1.0) * 255.0)), a);
+    let g = min(u32(round_half_up(clamp(px.g + d, 0.0, 1.0) * 255.0)), a);
+    let b = min(u32(round_half_up(clamp(px.b + d, 0.0, 1.0) * 255.0)), a);
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+"#;
+
+/// Brush POD structs, dab/stroke flags, tip falloff, wet edges, and dual/texture mask combiners.
+const WGSL_BRUSH_TYPES_AND_MASKS: &str = r#"
 const DAB_FLAG_DUAL: u32 = 1u << 0u;
 const DAB_FLAG_SAMPLED: u32 = 1u << 1u;
 const DAB_FLAG_ALIASED: u32 = 1u << 2u;
@@ -1439,7 +1694,6 @@ const STROKE_FLAG_DISSOLVE: u32 = 1u << 7u;
 const STROKE_FLAG_ALIASED: u32 = 1u << 8u;
 
 const NOISE_SALT: vec2<u32> = vec2<u32>(0x6F697365u, 0x0000006Eu);
-const DITHER_SALT: vec2<u32> = vec2<u32>(0x74686572u, 0x00006469u);
 const HEIGHT_REACH: f32 = 12.0;
 
 struct GpuMipMeta {
@@ -1512,114 +1766,10 @@ struct GpuStrokeParams {
     tile_by0: f32,
 }
 
-// ---- Exact 64-bit / 128-bit integer arithmetic & RNG parity ----
-
-fn add64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let lo = a.x + b.x;
-    let carry = select(0u, 1u, lo < a.x);
-    return vec2<u32>(lo, a.y + b.y + carry);
-}
-
-fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let a0 = a.x & 0xFFFFu;
-    let a1 = a.x >> 16u;
-    let b0 = b.x & 0xFFFFu;
-    let b1 = b.x >> 16u;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
-    let lo = (p00 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
-    let hi_from_lo = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
-    let hi = hi_from_lo + a.x * b.y + a.y * b.x;
-    return vec2<u32>(lo, hi);
-}
-
-fn shr64(a: vec2<u32>, s: u32) -> vec2<u32> {
-    if (s == 0u) {
-        return a;
-    }
-    if (s >= 32u) {
-        return vec2<u32>(a.y >> (s - 32u), 0u);
-    }
-    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
-}
-
-fn splitmix64_finalize(x_in: vec2<u32>) -> vec2<u32> {
-    var z = x_in;
-    z = mul64(z ^ shr64(z, 30u), vec2<u32>(0x1CE4E5B9u, 0xBF58476Du));
-    z = mul64(z ^ shr64(z, 27u), vec2<u32>(0x133111EBu, 0x94D049BBu));
-    return z ^ shr64(z, 31u);
-}
-
-// Matches `photocraft_paint::rng::mix64` verbatim.
-fn mix64(z_in: vec2<u32>) -> vec2<u32> {
-    let z = add64(z_in, vec2<u32>(0x7F4A7C15u, 0x9E3779B9u));
-    return splitmix64_finalize(z);
-}
-
-fn hash_u64_to_unit_f32(h: vec2<u32>) -> f32 {
-    return f32(h.y >> 8u) * (1.0 / 16777216.0);
-}
-
-// Matches `photocraft_paint::rng::hash2` verbatim.
-fn hash2(x: i32, y: i32, salt: vec2<u32>) -> f32 {
-    let k = vec2<u32>(bitcast<u32>(y), bitcast<u32>(x));
-    let sm = mul64(salt, vec2<u32>(0x963EE407u, 0xA24BAED4u));
-    return hash_u64_to_unit_f32(mix64(k ^ sm));
-}
-
-fn add128_u32(v: vec4<u32>, delta: u32) -> vec4<u32> {
-    let w0 = v.x + delta;
-    let c0 = select(0u, 1u, w0 < v.x);
-    let w1 = v.y + c0;
-    let c1 = select(0u, 1u, w1 < v.y);
-    let w2 = v.z + c1;
-    let c2 = select(0u, 1u, w2 < v.z);
-    let w3 = v.w + c2;
-    return vec4<u32>(w0, w1, w2, w3);
-}
-
-// Matches `crates/engine/src/world_brush/rasterize.rs::world_layer_dither_noise` bit-for-bit.
-fn world_layer_dither_noise(base_wx: vec4<u32>, base_wy: vec4<u32>, lx: u32, ly: u32, lod: u32, layer: u32) -> f32 {
-    let wx = add128_u32(base_wx, lx);
-    let wy = add128_u32(base_wy, ly);
-    var h = mul64(wx.xy, vec2<u32>(0x7F4A7C15u, 0x9E3779B9u));
-    h = h ^ mul64(wy.xy, vec2<u32>(0x1CE4E5B9u, 0xBF58476Du));
-    h = h ^ mul64(wx.zw, vec2<u32>(0x133111EBu, 0x94D049BBu));
-    h = h ^ mul64(wy.zw, vec2<u32>(0x6659FD93u, 0xD6E8FEB8u));
-    h = h ^ (mul64(vec2<u32>(lod, 0u), vec2<u32>(0x27220A95u, 0x517CC1B7u)) ^ DITHER_SALT);
-    h = h ^ mul64(vec2<u32>(layer + 1u, 0u), vec2<u32>(0x4F6CDD1Du, 0x2545F491u));
-    h = splitmix64_finalize(h);
-    return hash_u64_to_unit_f32(h);
-}
-
-// Matches Rust `f32::round()` (ties away from zero) for non-negative values.
-fn round_half_up(x: f32) -> f32 {
-    return floor(x + 0.5);
-}
-
-fn pack_premul_rgba8_u32(px: vec4<f32>, d: f32) -> u32 {
-    if (px.a <= 0.0) {
-        return 0u;
-    }
-    let a = u32(round_half_up(clamp(px.a + d, 0.0, 1.0) * 255.0));
-    if (a == 0u) {
-        return 0u;
-    }
-    let r = min(u32(round_half_up(clamp(px.r + d, 0.0, 1.0) * 255.0)), a);
-    let g = min(u32(round_half_up(clamp(px.g + d, 0.0, 1.0) * 255.0)), a);
-    let b = min(u32(round_half_up(clamp(px.b + d, 0.0, 1.0) * 255.0)), a);
-    return r | (g << 8u) | (b << 16u) | (a << 24u);
-}
-
 fn hash_cell(base_cell: i32, base_frac: f32, step: u32, d_step: f32) -> i32 {
     let off = base_frac + f32(step) * d_step;
     return base_cell + i32(floor(off));
 }
-
-// ---- Tip falloff, wet edges, mask_combine & texture_combine ----
 
 fn smoothstep_exact(e0: f32, e1: f32, x: f32) -> f32 {
     let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
@@ -1725,126 +1875,88 @@ fn texture_combine(mode: u32, v: f32, t: f32, d: f32) -> f32 {
     }
     return clamp(r, 0.0, 1.0);
 }
+"#;
 
-// ---- Exact 33-Mode Brush Blend Math (`crates/color/src/blend.rs`) ----
+/// Fast common-case pixel compositor (`Normal`, `Dissolve`, `Erase`, `Behind`, `preserve_alpha`).
+/// Contains zero 33-mode blend branches or HSL math so DX12 FXC compiles it in milliseconds.
+const WGSL_COMPOSITE_FAST: &str = r#"
+fn composite_brush_pixel(dst: vec4<f32>, src_straight: vec4<f32>, k: f32, flags: u32, _mode: u32) -> vec4<f32> {
+    let is_erase = (flags & STROKE_FLAG_ERASE) != 0u;
+    let is_behind = ((flags & STROKE_FLAG_BEHIND) != 0u) && !is_erase;
+    let preserve_alpha = (flags & STROKE_FLAG_PRESERVE_ALPHA) != 0u;
 
-fn blend_color_burn(cb: f32, cs: f32) -> f32 {
-    if (cb >= 1.0) {
-        return 1.0;
+    if (preserve_alpha) {
+        let dst_a = clamp(dst.a, 0.0, 1.0);
+        if (dst_a <= 1e-6 || is_behind || is_erase) {
+            return dst;
+        }
+        let sa = clamp(src_straight.a * k, 0.0, 1.0);
+        let src_p = src_straight.rgb * sa;
+        let keep = clamp(1.0 - sa, 0.0, 1.0);
+        return vec4<f32>(clamp(src_p * dst_a + dst.rgb * keep, vec3<f32>(0.0), vec3<f32>(dst_a)), dst_a);
     }
-    if (cs <= 0.0) {
-        return 0.0;
+
+    if (is_erase) {
+        let keep = clamp(1.0 - k, 0.0, 1.0);
+        return dst * keep;
     }
-    return 1.0 - min((1.0 - cb) / cs, 1.0);
+    let sa = clamp(src_straight.a * k, 0.0, 1.0);
+    let src_p = vec4<f32>(src_straight.rgb * sa, sa);
+    if (is_behind) {
+        let keep = clamp(1.0 - dst.a, 0.0, 1.0);
+        return clamp(dst + src_p * keep, vec4<f32>(0.0), vec4<f32>(1.0));
+    }
+    let keep = clamp(1.0 - sa, 0.0, 1.0);
+    return clamp(src_p + dst * keep, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+"#;
+
+/// Full 33-mode vectorized SIMD brush blend compositor (lazily compiled only on non-Normal strokes).
+/// Matches `crates/color/src/blend.rs` & `rasterize.rs::composite_single_brush_pixel` verbatim.
+const WGSL_COMPOSITE_EXTENDED: &str = r#"
+fn blend_color_burn3(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let safe_cs = max(cs, vec3<f32>(1e-20));
+    let mid = vec3<f32>(1.0) - min((vec3<f32>(1.0) - cb) / safe_cs, vec3<f32>(1.0));
+    let z = select(mid, vec3<f32>(0.0), cs <= vec3<f32>(0.0));
+    return select(z, vec3<f32>(1.0), cb >= vec3<f32>(1.0));
 }
 
-fn blend_color_dodge(cb: f32, cs: f32) -> f32 {
-    if (cb <= 0.0) {
-        return 0.0;
-    }
-    if (cs >= 1.0) {
-        return 1.0;
-    }
-    return min(cb / (1.0 - cs), 1.0);
+fn blend_color_dodge3(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let safe_d = max(vec3<f32>(1.0) - cs, vec3<f32>(1e-20));
+    let mid = min(cb / safe_d, vec3<f32>(1.0));
+    let o = select(mid, vec3<f32>(1.0), cs >= vec3<f32>(1.0));
+    return select(o, vec3<f32>(0.0), cb <= vec3<f32>(0.0));
 }
 
-fn blend_hard_light(cb: f32, cs: f32) -> f32 {
-    if (cs <= 0.5) {
-        return cb * 2.0 * cs;
-    }
-    let s = 2.0 * cs - 1.0;
-    return cb + s - cb * s;
+fn blend_hard_light3(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let s = 2.0 * cs - vec3<f32>(1.0);
+    let hi = cb + s - cb * s;
+    let lo = cb * (2.0 * cs);
+    return select(hi, lo, cs <= vec3<f32>(0.5));
 }
 
-fn blend_soft_light_ps(cb: f32, cs: f32) -> f32 {
-    if (cs <= 0.5) {
-        return 2.0 * cb * cs + cb * cb * (1.0 - 2.0 * cs);
-    }
-    let b = max(cb, 0.0);
-    let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= 0.25);
-    return 2.0 * cb * (1.0 - cs) + d * (2.0 * cs - 1.0);
+fn blend_soft_light_ps3(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let lo = 2.0 * cb * cs + cb * cb * (vec3<f32>(1.0) - 2.0 * cs);
+    let b = max(cb, vec3<f32>(0.0));
+    let d = select(sqrt(b), ((16.0 * b - vec3<f32>(12.0)) * b + vec3<f32>(4.0)) * b, b <= vec3<f32>(0.25));
+    let hi = 2.0 * cb * (vec3<f32>(1.0) - cs) + d * (2.0 * cs - vec3<f32>(1.0));
+    return select(hi, lo, cs <= vec3<f32>(0.5));
 }
 
-fn blend_vivid_light_hard_mix(cb: f32, cs: f32) -> f32 {
-    let edge = 1e-4;
-    if (cs <= 0.5) {
-        if (cb >= 1.0 - edge) {
-            return 1.0;
-        }
-        if (cs <= 0.0) {
-            return 0.0;
-        }
-        return 1.0 - min((1.0 - cb) / (2.0 * cs), 1.0);
-    }
-    if (cb <= edge) {
-        return 0.0;
-    }
-    if (cs >= 1.0) {
-        return 1.0;
-    }
-    return min(cb / (2.0 * (1.0 - cs)), 1.0);
+fn blend_vivid_light_hard_mix3(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let edge = vec3<f32>(1e-4);
+    let lo_raw = vec3<f32>(1.0) - min((vec3<f32>(1.0) - cb) / max(2.0 * cs, vec3<f32>(1e-20)), vec3<f32>(1.0));
+    let lo_z = select(lo_raw, vec3<f32>(0.0), cs <= vec3<f32>(0.0));
+    let lo = select(lo_z, vec3<f32>(1.0), cb >= vec3<f32>(1.0) - edge);
+    let hi_raw = min(cb / max(2.0 * (vec3<f32>(1.0) - cs), vec3<f32>(1e-20)), vec3<f32>(1.0));
+    let hi_o = select(hi_raw, vec3<f32>(1.0), cs >= vec3<f32>(1.0));
+    let hi = select(hi_o, vec3<f32>(0.0), cb <= edge);
+    return select(hi, lo, cs <= vec3<f32>(0.5));
 }
 
-fn blend_reflect(cb: f32, cs: f32) -> f32 {
-    if (cs >= 1.0) {
-        return 1.0;
-    }
-    return min(cb * cb / (1.0 - cs), 1.0);
-}
-
-fn blend_channel(mode: u32, cb: f32, cs: f32) -> f32 {
-    switch (mode) {
-        case 0u, 1u: { return cs; } // Normal, Dissolve
-        case 2u: { return min(cb, cs); } // Darken
-        case 3u: { return cb * cs; } // Multiply
-        case 4u: { return blend_color_burn(cb, cs); } // ColorBurn
-        case 5u: { return max(cb + cs - 1.0, 0.0); } // LinearBurn
-        case 7u: { return max(cb, cs); } // Lighten
-        case 8u: { return cb + cs - cb * cs; } // Screen
-        case 9u: { return blend_color_dodge(cb, cs); } // ColorDodge
-        case 10u: { return min(cb + cs, 1.0); } // LinearDodge
-        case 12u: { return blend_hard_light(cs, cb); } // Overlay
-        case 13u: { return blend_soft_light_ps(cb, cs); } // SoftLight
-        case 14u: { return blend_hard_light(cb, cs); } // HardLight
-        case 15u: { // VividLight
-            if (cs <= 0.0) { return 0.0; }
-            if (cs >= 1.0) { return 1.0; }
-            if (cs <= 0.5) { return blend_color_burn(cb, 2.0 * cs); }
-            return blend_color_dodge(cb, 2.0 * (cs - 0.5));
-        }
-        case 16u: { return clamp(cb + 2.0 * cs - 1.0, 0.0, 1.0); } // LinearLight
-        case 17u: { // PinLight
-            if (cs <= 0.5) { return min(cb, 2.0 * cs); }
-            return max(cb, 2.0 * cs - 1.0);
-        }
-        case 18u: { // HardMix
-            return select(0.0, 1.0, blend_vivid_light_hard_mix(cb, cs) >= 0.5 - 1e-6);
-        }
-        case 19u: { return abs(cb - cs); } // Difference
-        case 20u: { return cb + cs - 2.0 * cb * cs; } // Exclusion
-        case 21u: { return max(cb - cs, 0.0); } // Subtract
-        case 22u: { // Divide
-            if (cs <= 0.0) { return select(1.0, 0.0, cb <= 0.0); }
-            return min(cb / cs, 1.0);
-        }
-        case 27u: { return blend_reflect(cb, cs); } // Reflect
-        case 28u: { return blend_reflect(cs, cb); } // Glow
-        case 29u: { return 1.0 - abs(1.0 - cb - cs); } // Negation
-        case 30u: { // Xor
-            let b = u32(round_half_up(clamp(cb, 0.0, 1.0) * 255.0));
-            let s = u32(round_half_up(clamp(cs, 0.0, 1.0) * 255.0));
-            return f32(b ^ s) / 255.0;
-        }
-        case 31u: { // PaintNetColorBurn
-            if (cs <= 0.0) { return 0.0; }
-            return max(1.0 - (1.0 - cb) / cs, 0.0);
-        }
-        case 32u: { // PaintNetColorDodge
-            if (cs >= 1.0) { return 1.0; }
-            return min(cb / (1.0 - cs), 1.0);
-        }
-        default: { return cs; }
-    }
+fn blend_reflect3(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let raw = min((cb * cb) / max(vec3<f32>(1.0) - cs, vec3<f32>(1e-20)), vec3<f32>(1.0));
+    return select(raw, vec3<f32>(1.0), cs >= vec3<f32>(1.0));
 }
 
 fn blend_lum(c: vec3<f32>) -> f32 {
@@ -1885,109 +1997,89 @@ fn blend_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
 }
 
 fn blend_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
-    var vals = array<f32, 3>(c.r, c.g, c.b);
-    var idx = array<u32, 3>(0u, 1u, 2u);
-    if (vals[idx[0]] > vals[idx[1]]) {
-        let t = idx[0]; idx[0] = idx[1]; idx[1] = t;
+    let mx = max(max(c.r, c.g), c.b);
+    let mn = min(min(c.r, c.g), c.b);
+    if (mx > mn) {
+        return (c - vec3<f32>(mn)) * s / (mx - mn);
     }
-    if (vals[idx[1]] > vals[idx[2]]) {
-        let t = idx[1]; idx[1] = idx[2]; idx[2] = t;
-    }
-    if (vals[idx[0]] > vals[idx[1]]) {
-        let t = idx[0]; idx[0] = idx[1]; idx[1] = t;
-    }
-    var out = array<f32, 3>(0.0, 0.0, 0.0);
-    let cmin = vals[idx[0]];
-    let cmid = vals[idx[1]];
-    let cmax = vals[idx[2]];
-    if (cmax > cmin) {
-        out[idx[1]] = (cmid - cmin) * s / (cmax - cmin);
-        out[idx[2]] = s;
-    }
-    out[idx[0]] = 0.0;
-    return vec3<f32>(out[0], out[1], out[2]);
+    return vec3<f32>(0.0);
 }
 
 fn blend_rgb(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
     switch (mode) {
-        case 6u: { // DarkerColor
-            return select(cb, cs, blend_lum(cs) < blend_lum(cb));
+        case 0u, 1u: { return cs; } // Normal, Dissolve
+        case 2u: { return min(cb, cs); } // Darken
+        case 3u: { return cb * cs; } // Multiply
+        case 4u: { return blend_color_burn3(cb, cs); } // ColorBurn
+        case 5u: { return max(cb + cs - vec3<f32>(1.0), vec3<f32>(0.0)); } // LinearBurn
+        case 6u: { return select(cb, cs, blend_lum(cs) < blend_lum(cb)); } // DarkerColor
+        case 7u: { return max(cb, cs); } // Lighten
+        case 8u: { return cb + cs - cb * cs; } // Screen
+        case 9u: { return blend_color_dodge3(cb, cs); } // ColorDodge
+        case 10u: { return min(cb + cs, vec3<f32>(1.0)); } // LinearDodge
+        case 11u: { return select(cb, cs, blend_lum(cs) > blend_lum(cb)); } // LighterColor
+        case 12u: { return blend_hard_light3(cs, cb); } // Overlay
+        case 13u: { return blend_soft_light_ps3(cb, cs); } // SoftLight
+        case 14u: { return blend_hard_light3(cb, cs); } // HardLight
+        case 15u: { // VividLight
+            let lo = blend_color_burn3(cb, 2.0 * cs);
+            let hi = blend_color_dodge3(cb, 2.0 * (cs - vec3<f32>(0.5)));
+            let mid = select(hi, lo, cs <= vec3<f32>(0.5));
+            let hi_c = select(mid, vec3<f32>(1.0), cs >= vec3<f32>(1.0));
+            return select(hi_c, vec3<f32>(0.0), cs <= vec3<f32>(0.0));
         }
-        case 11u: { // LighterColor
-            return select(cb, cs, blend_lum(cs) > blend_lum(cb));
+        case 16u: { return clamp(cb + 2.0 * cs - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0)); } // LinearLight
+        case 17u: { return select(max(cb, 2.0 * cs - vec3<f32>(1.0)), min(cb, 2.0 * cs), cs <= vec3<f32>(0.5)); } // PinLight
+        case 18u: { return select(vec3<f32>(0.0), vec3<f32>(1.0), blend_vivid_light_hard_mix3(cb, cs) >= vec3<f32>(0.5 - 1e-6)); } // HardMix
+        case 19u: { return abs(cb - cs); } // Difference
+        case 20u: { return cb + cs - 2.0 * cb * cs; } // Exclusion
+        case 21u: { return max(cb - cs, vec3<f32>(0.0)); } // Subtract
+        case 22u: { // Divide
+            let raw = min(cb / max(cs, vec3<f32>(1e-20)), vec3<f32>(1.0));
+            let zero_cs = select(vec3<f32>(1.0), vec3<f32>(0.0), cb <= vec3<f32>(0.0));
+            return select(raw, zero_cs, cs <= vec3<f32>(0.0));
         }
-        case 23u: { // Hue
-            return blend_set_lum(blend_set_sat(cs, blend_sat(cb)), blend_lum(cb));
+        case 23u: { return blend_set_lum(blend_set_sat(cs, blend_sat(cb)), blend_lum(cb)); } // Hue
+        case 24u: { return blend_set_lum(blend_set_sat(cb, blend_sat(cs)), blend_lum(cb)); } // Saturation
+        case 25u: { return blend_set_lum(cs, blend_lum(cb)); } // Color
+        case 26u: { return blend_set_lum(cb, blend_lum(cs)); } // Luminosity
+        case 27u: { return blend_reflect3(cb, cs); } // Reflect
+        case 28u: { return blend_reflect3(cs, cb); } // Glow
+        case 29u: { return vec3<f32>(1.0) - abs(vec3<f32>(1.0) - cb - cs); } // Negation
+        case 30u: { // Xor
+            let b = vec3<u32>(floor(clamp(cb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5)));
+            let s = vec3<u32>(floor(clamp(cs, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5)));
+            return vec3<f32>(b ^ s) / 255.0;
         }
-        case 24u: { // Saturation
-            return blend_set_lum(blend_set_sat(cb, blend_sat(cs)), blend_lum(cb));
+        case 31u: { // PaintNetColorBurn
+            let raw = max(vec3<f32>(1.0) - (vec3<f32>(1.0) - cb) / max(cs, vec3<f32>(1e-20)), vec3<f32>(0.0));
+            return select(raw, vec3<f32>(0.0), cs <= vec3<f32>(0.0));
         }
-        case 25u: { // Color
-            return blend_set_lum(cs, blend_lum(cb));
+        case 32u: { // PaintNetColorDodge
+            let raw = min(cb / max(vec3<f32>(1.0) - cs, vec3<f32>(1e-20)), vec3<f32>(1.0));
+            return select(raw, vec3<f32>(1.0), cs >= vec3<f32>(1.0));
         }
-        case 26u: { // Luminosity
-            return blend_set_lum(cb, blend_lum(cs));
-        }
-        default: {
-            return vec3<f32>(
-                blend_channel(mode, cb.r, cs.r),
-                blend_channel(mode, cb.g, cs.g),
-                blend_channel(mode, cb.b, cs.b)
-            );
-        }
+        default: { return cs; }
     }
 }
 
-fn blend_composite(mode: u32, backdrop: vec4<f32>, source: vec4<f32>, opacity: f32) -> vec4<f32> {
-    let ab = backdrop.a;
-    let as_ = source.a * opacity;
-    if (as_ <= 0.0) {
-        return backdrop;
-    }
-    let b = blend_rgb(mode, backdrop.rgb, source.rgb);
-    let ao = as_ + ab * (1.0 - as_);
-    if (ao <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let premul = (1.0 - as_) * ab * backdrop.rgb + (1.0 - ab) * as_ * source.rgb + as_ * ab * b;
-    return vec4<f32>(premul / ao, ao);
-}
-
-fn blend_composite_atop(mode: u32, backdrop: vec4<f32>, source: vec4<f32>, opacity: f32) -> vec4<f32> {
-    let as_ = source.a * opacity;
-    if (as_ <= 0.0) {
-        return backdrop;
-    }
-    let b = blend_rgb(mode, backdrop.rgb, source.rgb);
-    return vec4<f32>((1.0 - as_) * backdrop.rgb + as_ * b, backdrop.a);
-}
-
-// Matches `crates/engine/src/world_brush/rasterize.rs::composite_single_brush_pixel` verbatim.
 fn composite_brush_pixel(dst: vec4<f32>, src_straight: vec4<f32>, k: f32, flags: u32, mode: u32) -> vec4<f32> {
     let is_erase = (flags & STROKE_FLAG_ERASE) != 0u;
     let is_behind = ((flags & STROKE_FLAG_BEHIND) != 0u) && !is_erase;
     let preserve_alpha = (flags & STROKE_FLAG_PRESERVE_ALPHA) != 0u;
     let direct_premul = is_erase || is_behind || (mode == 0u) || (mode == 1u);
 
-    if (preserve_alpha) {
-        let dst_a = clamp(dst.a, 0.0, 1.0);
-        if (dst_a <= 1e-6 || is_behind || is_erase) {
-            return dst;
-        }
-        if (direct_premul) {
+    if (direct_premul) {
+        if (preserve_alpha) {
+            let dst_a = clamp(dst.a, 0.0, 1.0);
+            if (dst_a <= 1e-6 || is_behind || is_erase) {
+                return dst;
+            }
             let sa = clamp(src_straight.a * k, 0.0, 1.0);
             let src_p = src_straight.rgb * sa;
             let keep = clamp(1.0 - sa, 0.0, 1.0);
             return vec4<f32>(clamp(src_p * dst_a + dst.rgb * keep, vec3<f32>(0.0), vec3<f32>(dst_a)), dst_a);
-        } else {
-            let inv_a = 1.0 / dst_a;
-            let dst_s = vec4<f32>(clamp(dst.rgb * inv_a, vec3<f32>(0.0), vec3<f32>(1.0)), dst_a);
-            let out_s = blend_composite_atop(mode, dst_s, src_straight, k);
-            return vec4<f32>(clamp(out_s.rgb * dst_a, vec3<f32>(0.0), vec3<f32>(dst_a)), dst_a);
         }
-    }
-
-    if (direct_premul) {
         if (is_erase) {
             let keep = clamp(1.0 - k, 0.0, 1.0);
             return dst * keep;
@@ -2002,22 +2094,43 @@ fn composite_brush_pixel(dst: vec4<f32>, src_straight: vec4<f32>, k: f32, flags:
         return clamp(src_p + dst * keep, vec4<f32>(0.0), vec4<f32>(1.0));
     }
 
-    var dst_s = vec4<f32>(0.0);
-    if (dst.a > 1e-6) {
-        dst_s = vec4<f32>(clamp(dst.rgb / dst.a, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(dst.a, 0.0, 1.0));
+    let dst_a = clamp(dst.a, 0.0, 1.0);
+    if (preserve_alpha && dst_a <= 1e-6) {
+        return dst;
     }
-    let out_s = blend_composite(mode, dst_s, src_straight, k);
-    let a = clamp(out_s.a, 0.0, 1.0);
-    return vec4<f32>(clamp(out_s.rgb * a, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+    let as_ = src_straight.a * k;
+    if (as_ <= 0.0) {
+        return dst;
+    }
+    var dst_rgb = vec3<f32>(0.0);
+    if (dst_a > 1e-6) {
+        dst_rgb = clamp(dst.rgb / dst_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let b = blend_rgb(mode, dst_rgb, src_straight.rgb);
+    if (preserve_alpha) {
+        let out_rgb = (1.0 - as_) * dst_rgb + as_ * b;
+        return vec4<f32>(clamp(out_rgb * dst_a, vec3<f32>(0.0), vec3<f32>(dst_a)), dst_a);
+    }
+    let ao = as_ + dst_a * (1.0 - as_);
+    if (ao <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let premul = (1.0 - as_) * dst_a * dst_rgb + (1.0 - dst_a) * as_ * src_straight.rgb + as_ * dst_a * b;
+    let out_rgb = premul / ao;
+    let a = clamp(ao, 0.0, 1.0);
+    return vec4<f32>(clamp(out_rgb * a, vec3<f32>(0.0), vec3<f32>(1.0)), a);
 }
 "#;
 
-/// Shared asset samplers and dab evaluator bound at `@group(0) @binding(0..1)`.
+/// Shared asset samplers and dab evaluator bound at `@group(0) @binding(0..1)` and `@group(1) @binding(0)`.
 const WGSL_SAMPLE_AND_ACCUM: &str = r#"
 @group(0) @binding(0) var<storage, read> asset_f32: array<f32>;
 @group(0) @binding(1) var<storage, read> mip_meta: array<GpuMipMeta>;
+@group(1) @binding(0) var<uniform> stroke: GpuStrokeParams;
 
-var<private> SUBPIXEL_OFF: array<f32, 4> = array<f32, 4>(-0.375, -0.125, 0.125, 0.375);
+fn subpixel_off(i: u32) -> f32 {
+    return (f32(i) - 1.5) * 0.25;
+}
 
 fn sample_mip_clamped(meta_idx: u32, u: f32, v: f32) -> f32 {
     if (meta_idx == GPU_NONE_INDEX) {
@@ -2065,7 +2178,7 @@ fn rem_euclid_f32(a: f32, m: f32) -> f32 {
     return a - floor(a / m) * m;
 }
 
-fn sample_pattern(meta_idx: u32, lx: u32, ly: u32, stroke: GpuStrokeParams) -> f32 {
+fn sample_pattern(meta_idx: u32, lx: u32, ly: u32) -> f32 {
     if (meta_idx == GPU_NONE_INDEX) {
         return 1.0;
     }
@@ -2107,26 +2220,26 @@ struct DabSample {
     rn: f32,
 }
 
-fn eval_dab(d: GpuDab, lx: u32, ly: u32, stroke: GpuStrokeParams) -> DabSample {
+fn eval_dab(d: GpuDab, lx: u32, ly: u32) -> DabSample {
     let f = d.flags;
     let lxf = f32(lx);
     let lyf = f32(ly);
     let is_sampled = (f & DAB_FLAG_SAMPLED) != 0u;
     let is_aliased = (f & DAB_FLAG_ALIASED) != 0u;
     let is_square = (f & DAB_FLAG_SQUARE) != 0u;
+    // Runtime-bounded `16u` (every dab reaching `eval_dab` satisfies `x0 <= lx < 260`) keeps
+    // DX12 FXC from statically unrolling all three 16-sample SSAA loops inside the dab loop.
+    let ssaa_n = select(16u, 0u, (d.x0_x1 & 0xFFFFu) == 0xFFFFu);
 
     // 1. Aliased Square (`Pixel Square` etc.)
     if (is_aliased && is_square && !is_sampled) {
         if ((f & DAB_FLAG_ALIASED_SSAA) != 0u) {
             var hits = 0u;
-            for (var syi = 0u; syi < 4u; syi += 1u) {
-                let sdy = floor(d.p2 + d.v0 + (lyf + SUBPIXEL_OFF[syi]) * stroke.dby) + 0.5 - d.p2;
-                let y_in = abs(sdy) < d.p0;
-                for (var sxi = 0u; sxi < 4u; sxi += 1u) {
-                    let sdx = floor(d.p1 + d.u0 + (lxf + SUBPIXEL_OFF[sxi]) * stroke.dbx) + 0.5 - d.p1;
-                    if (y_in && abs(sdx) < d.p0) {
-                        hits += 1u;
-                    }
+            for (var si = 0u; si < ssaa_n; si += 1u) {
+                let sdy = floor(d.p2 + d.v0 + (lyf + subpixel_off(si >> 2u)) * stroke.dby) + 0.5 - d.p2;
+                let sdx = floor(d.p1 + d.u0 + (lxf + subpixel_off(si & 3u)) * stroke.dbx) + 0.5 - d.p1;
+                if (abs(sdy) < d.p0 && abs(sdx) < d.p0) {
+                    hits += 1u;
                 }
             }
             return DabSample(hits > 0u, f32(hits) / 16.0, 0.0);
@@ -2162,15 +2275,13 @@ fn eval_dab(d: GpuDab, lx: u32, ly: u32, stroke: GpuStrokeParams) -> DabSample {
     if (is_aliased) {
         if ((f & DAB_FLAG_ALIASED_SSAA) != 0u) {
             var hits = 0u;
-            for (var syi = 0u; syi < 4u; syi += 1u) {
-                let sdy = floor(d.p2 + d.v0 + (lyf + SUBPIXEL_OFF[syi]) * stroke.dby) + 0.5 - d.p2;
-                for (var sxi = 0u; sxi < 4u; sxi += 1u) {
-                    let sdx = floor(d.p1 + d.u0 + (lxf + SUBPIXEL_OFF[sxi]) * stroke.dbx) + 0.5 - d.p1;
-                    let tu = sdx * d.du_dx + sdy * d.du_dy;
-                    let tv = sdx * d.dv_dx + sdy * d.dv_dy;
-                    if (sqrt(tu * tu + tv * tv) <= d.p0) {
-                        hits += 1u;
-                    }
+            for (var si = 0u; si < ssaa_n; si += 1u) {
+                let sdy = floor(d.p2 + d.v0 + (lyf + subpixel_off(si >> 2u)) * stroke.dby) + 0.5 - d.p2;
+                let sdx = floor(d.p1 + d.u0 + (lxf + subpixel_off(si & 3u)) * stroke.dbx) + 0.5 - d.p1;
+                let tu = sdx * d.du_dx + sdy * d.du_dy;
+                let tv = sdx * d.dv_dx + sdy * d.dv_dy;
+                if (sqrt(tu * tu + tv * tv) <= d.p0) {
+                    hits += 1u;
                 }
             }
             return DabSample(hits > 0u, f32(hits) / 16.0, 0.0);
@@ -2197,16 +2308,12 @@ fn eval_dab(d: GpuDab, lx: u32, ly: u32, stroke: GpuStrokeParams) -> DabSample {
     }
     if ((f & DAB_FLAG_SMALL_SSAA) != 0u) {
         var sum = 0.0;
-        for (var syi = 0u; syi < 4u; syi += 1u) {
-            let oy = SUBPIXEL_OFF[syi];
-            let uy = u + oy * d.du_dy;
-            let vy = v + oy * d.dv_dy;
-            for (var sxi = 0u; sxi < 4u; sxi += 1u) {
-                let ox = SUBPIXEL_OFF[sxi];
-                let su = uy + ox * d.du_dx;
-                let sv = vy + ox * d.dv_dx;
-                sum += scaled_tip_falloff(sqrt(su * su + sv * sv), d.p0, d.p1);
-            }
+        for (var si = 0u; si < ssaa_n; si += 1u) {
+            let oy = subpixel_off(si >> 2u);
+            let ox = subpixel_off(si & 3u);
+            let su = u + oy * d.du_dy + ox * d.du_dx;
+            let sv = v + oy * d.dv_dy + ox * d.dv_dx;
+            sum += scaled_tip_falloff(sqrt(su * su + sv * sv), d.p0, d.p1);
         }
         let val = sum / 16.0;
         return DabSample(val > 0.0, val, sqrt(d2) * d.inv_rm);
@@ -2223,7 +2330,7 @@ struct AccumRegs {
     col: vec4<f32>,
 }
 
-fn accumulate_one_dab(acc_in: AccumRegs, d: GpuDab, lx: u32, ly: u32, stroke: GpuStrokeParams) -> AccumRegs {
+fn accumulate_one_dab(acc_in: AccumRegs, d: GpuDab, lx: u32, ly: u32) -> AccumRegs {
     var acc = acc_in;
     let x0 = d.x0_x1 & 0xFFFFu;
     let x1 = d.x0_x1 >> 16u;
@@ -2239,7 +2346,7 @@ fn accumulate_one_dab(acc_in: AccumRegs, d: GpuDab, lx: u32, ly: u32, stroke: Gp
         return acc;
     }
 
-    let ds = eval_dab(d, lx, ly, stroke);
+    let ds = eval_dab(d, lx, ly);
     if (!ds.hit || ds.val <= 0.0) {
         return acc;
     }
@@ -2252,7 +2359,7 @@ fn accumulate_one_dab(acc_in: AccumRegs, d: GpuDab, lx: u32, ly: u32, stroke: Gp
         val += (hard - val) * 0.7;
     }
     if ((d.flags & DAB_FLAG_TEX_TIP) != 0u) {
-        let t = sample_pattern(stroke.tex_meta_idx, lx, ly, stroke);
+        let t = sample_pattern(stroke.tex_meta_idx, lx, ly);
         val = texture_combine(stroke.tex_mode, val, t, d.depth_param);
     }
     let v = val * d.alpha;
@@ -2327,7 +2434,6 @@ fn cs_clear_or_unpack_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
 const WGSL_KERNEL_RASTER_STROKE: &str = r#"
 @group(0) @binding(2) var<storage, read_write> layer_scratch: array<vec4<f32>>;
 
-@group(1) @binding(0) var<uniform> stroke: GpuStrokeParams;
 @group(1) @binding(1) var<storage, read> dabs: array<GpuDab>;
 
 var<workgroup> wg_dabs: array<GpuDab, 32>;
@@ -2377,7 +2483,7 @@ fn cs_raster_stroke_tile(
             while (mask != 0u) {
                 let idx = countTrailingZeros(mask);
                 mask = mask & (mask - 1u);
-                acc = accumulate_one_dab(acc, wg_dabs[idx], lx, ly, stroke);
+                acc = accumulate_one_dab(acc, wg_dabs[idx], lx, ly);
             }
         }
         workgroupBarrier();
@@ -2395,7 +2501,7 @@ fn cs_raster_stroke_tile(
         m = mask_combine(stroke.dual_mode, m, acc.dual, 1.0);
     }
     if ((stroke.flags & STROKE_FLAG_HAS_STROKE_TEX) != 0u) {
-        let t = sample_pattern(stroke.tex_meta_idx, lx, ly, stroke);
+        let t = sample_pattern(stroke.tex_meta_idx, lx, ly);
         m = texture_combine(stroke.tex_mode, m, t, stroke.tex_depth);
     }
     var k = clamp(m * stroke.opacity, 0.0, 1.0);
@@ -2835,7 +2941,6 @@ const WGSL_KERNEL_LIVE_STAMP: &str = r#"
 @group(0) @binding(2) var<storage, read_write> live_accum: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> live_col: array<vec4<f32>>;
 
-@group(1) @binding(0) var<uniform> stroke: GpuStrokeParams;
 @group(1) @binding(1) var<storage, read> dabs: array<GpuDab>;
 
 var<workgroup> wg_dabs: array<GpuDab, 32>;
@@ -2897,7 +3002,7 @@ fn cs_live_stamp_committed(
             while (mask != 0u) {
                 let d_idx = countTrailingZeros(mask);
                 mask = mask & (mask - 1u);
-                acc = accumulate_one_dab(acc, wg_dabs[d_idx], lx, ly, stroke);
+                acc = accumulate_one_dab(acc, wg_dabs[d_idx], lx, ly);
             }
         }
         workgroupBarrier();
@@ -2938,7 +3043,6 @@ struct GpuLiveCompositeParams {
 @group(0) @binding(2) var<storage, read> live_accum: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> live_col: array<vec4<f32>>;
 
-@group(1) @binding(0) var<uniform> stroke: GpuStrokeParams;
 @group(1) @binding(1) var<uniform> comp: GpuLiveCompositeParams;
 @group(1) @binding(2) var<storage, read> tail_dabs: array<GpuDab>;
 @group(1) @binding(3) var atlas_tex: texture_2d_array<f32>;
@@ -3038,7 +3142,7 @@ fn cs_live_finalize_and_composite(
             while (mask != 0u) {
                 let d_idx = countTrailingZeros(mask);
                 mask = mask & (mask - 1u);
-                acc = accumulate_one_dab(acc, wg_dabs[d_idx], lx, ly, stroke);
+                acc = accumulate_one_dab(acc, wg_dabs[d_idx], lx, ly);
             }
         }
         workgroupBarrier();
@@ -3061,7 +3165,7 @@ fn cs_live_finalize_and_composite(
             m = mask_combine(stroke.dual_mode, m, acc.dual, 1.0);
         }
         if ((stroke.flags & STROKE_FLAG_HAS_STROKE_TEX) != 0u) {
-            let t = sample_pattern(stroke.tex_meta_idx, lx, ly, stroke);
+            let t = sample_pattern(stroke.tex_meta_idx, lx, ly);
             m = texture_combine(stroke.tex_mode, m, t, stroke.tex_depth);
         }
         var k = clamp(m * stroke.opacity, 0.0, 1.0);
@@ -3319,19 +3423,62 @@ mod tests {
     }
 
     #[test]
+    fn device_type_cpu_disables_gpu_brush_capabilities() {
+        let limits = wgpu::Limits::default();
+        assert!(
+            !GpuBrushCapabilities::detect_from_limits(&limits, wgpu::DeviceType::Cpu).supported,
+            "software adapters (DeviceType::Cpu / WARP / llvmpipe) must disable GpuBrushCapabilities"
+        );
+        assert!(GpuBrushCapabilities::detect_from_limits(&limits, wgpu::DeviceType::DiscreteGpu).supported);
+        assert!(GpuBrushCapabilities::detect_from_limits(&limits, wgpu::DeviceType::IntegratedGpu).supported);
+        assert!(GpuBrushCapabilities::detect_from_limits(&limits, wgpu::DeviceType::VirtualGpu).supported);
+
+        // Also verify `detect(device, &adapter_info)` respects `adapter_info.device_type == Cpu`.
+        let _lock = photocraft_testkit::gpu_lock();
+        let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+        let mut cpu_info = rs.adapter.get_info();
+        cpu_info.device_type = wgpu::DeviceType::Cpu;
+        assert!(!GpuBrushCapabilities::detect(&rs.device, &cpu_info).supported);
+    }
+
+    #[test]
     fn pipelines_compile_cleanly_on_headless_wgpu() {
         let _lock = photocraft_testkit::gpu_lock();
         let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+        let info = rs.adapter.get_info();
         let errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let errs_cb = std::sync::Arc::clone(&errs);
         rs.device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
             errs_cb.lock().unwrap().push(e.to_string());
         }));
-        let caps = GpuBrushCapabilities::detect(&rs.device);
-        assert!(caps.supported, "Expected compute support on test adapter: {caps:?}");
+        let caps = GpuBrushCapabilities::detect(&rs.device, &info);
+        if info.device_type != wgpu::DeviceType::Cpu {
+            assert!(caps.supported, "Expected compute support on hardware test adapter: {caps:?}");
+        }
 
+        let t0 = std::time::Instant::now();
         let pipes = GpuBrushPipelines::new(&rs.device);
+        let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(pipes.compiled_pipeline_count(), 0, "GpuBrushPipelines::new must compile 0 shaders eagerly");
         assert!(pipes.uniform_align() >= 256);
+
+        let t_fast = std::time::Instant::now();
+        pipes.compile_fast_path_for_test(&rs.device);
+        let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
+        assert!(!pipes.has_raster_stroke_blend_compiled(), "fast-path compile must not compile extended raster blend");
+        assert!(!pipes.has_live_finalize_blend_compiled(), "fast-path compile must not compile extended live blend");
+
+        let t_all = std::time::Instant::now();
+        pipes.compile_all_for_test(&rs.device);
+        let ext_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(pipes.compiled_pipeline_count(), 9);
+        eprintln!(
+            "brush_shader compile ({:?}/{:?}): init={init_ms:.2}ms fast7={fast_ms:.1}ms ext2={ext_ms:.1}ms total={:.1}ms",
+            info.backend,
+            info.device_type,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+
         let scratch = GpuTileScratchPool::new(&rs.device, false);
         assert_eq!(scratch.slot_count(), SCRATCH_SLOTS_DESKTOP);
         assert_eq!(scratch.rgba16_slot_count(), RGBA16_SLOTS_DESKTOP);
@@ -3344,10 +3491,73 @@ mod tests {
         assert_eq!(brush_mask_mode_to_u32(BrushMaskMode::Multiply), 0);
         assert_eq!(brush_mask_mode_to_u32(BrushMaskMode::Height), 9);
 
+        // Verify fast-path vs extended-blend routing predicate.
+        let base_s = GpuStrokeParams::default();
+        assert!(!stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 0, ..base_s }));
+        assert!(!stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 1, ..base_s }));
+        assert!(!stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 3, flags: STROKE_FLAG_ERASE, ..base_s }));
+        assert!(!stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 3, flags: STROKE_FLAG_BEHIND, ..base_s }));
+        assert!(!stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 0, flags: STROKE_FLAG_PRESERVE_ALPHA, ..base_s }));
+        assert!(stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 3, ..base_s }));
+        assert!(stroke_needs_extended_blend(&GpuStrokeParams { blend_mode: 26, flags: STROKE_FLAG_PRESERVE_ALPHA, ..base_s }));
+
         rs.queue.submit([]);
         let _ = rs.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         let captured = errs.lock().unwrap().clone();
         assert!(captured.is_empty(), "wgpu validation errors:\n{}", captured.join("\n---\n"));
+    }
+
+    #[test]
+    fn fast_path_skips_extended_blend_compile_and_extended_modes_compile_lazily() {
+        let _lock = photocraft_testkit::gpu_lock();
+        let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
+        let health = photocraft_gpu::DeviceHealth::watch(&rs.device);
+
+        let pipes = GpuBrushPipelines::new(&rs.device);
+        let assets = GpuBrushAssetPool::new(&rs.device, true);
+        let scratch = GpuTileScratchPool::new_with_slots(&rs.device, 1, 1);
+
+        let d_round = make_round_dab(32.0, 32.0, 12.0, 0.8, 0.9, 1.0, [0.85, 0.25, 0.15, 1.0], 0);
+        let normal_stroke = GpuStrokeParams {
+            tile_slot: 0,
+            dab_start: 0,
+            dab_count: 1,
+            flags: STROKE_FLAG_ALIASED,
+            blend_mode: brush_blend_mode_to_u32(BrushBlendMode::Normal),
+            tex_meta_idx: GPU_NONE_INDEX,
+            color: [0.85, 0.25, 0.15, 1.0],
+            opacity: 0.9,
+            dbx: 1.0,
+            dby: 1.0,
+            ..Default::default()
+        };
+        let behind_stroke = GpuStrokeParams { flags: STROKE_FLAG_BEHIND | STROKE_FLAG_ALIASED, ..normal_stroke };
+        let erase_stroke = GpuStrokeParams { flags: STROKE_FLAG_ERASE | STROKE_FLAG_ALIASED, ..normal_stroke };
+
+        let mut enc = rs.device.create_command_encoder(&Default::default());
+        pipes
+            .encode_clear_or_unpack_tiles(
+                &rs.device,
+                &mut enc,
+                &scratch.layer_scratch,
+                &scratch.dummy_storage,
+                &[GpuClearUnpackParams { tile_slot: 0, mode: CLEAR_MODE_ZERO, src_u32_offset: 0, _pad: 0 }],
+            )
+            .unwrap();
+        pipes.encode_raster_strokes(&rs.device, &mut enc, &assets, &scratch, &[normal_stroke, behind_stroke, erase_stroke], &[d_round]).unwrap();
+        rs.queue.submit([enc.finish()]);
+        assert!(health.wait(&rs.device, None), "{:?}", health.fault());
+        assert!(!pipes.has_raster_stroke_blend_compiled(), "Normal/Behind/Erase must stay on fast pipeline and never compile extended blend");
+
+        // Now dispatch Multiply + ColorDodge + Luminosity -> lazily compiles extended blend pipeline!
+        let mul_stroke = GpuStrokeParams { blend_mode: brush_blend_mode_to_u32(BrushBlendMode::Multiply), ..normal_stroke };
+        let dodge_stroke = GpuStrokeParams { blend_mode: brush_blend_mode_to_u32(BrushBlendMode::ColorDodge), ..normal_stroke };
+        let lum_stroke = GpuStrokeParams { blend_mode: brush_blend_mode_to_u32(BrushBlendMode::Luminosity), ..normal_stroke };
+        let mut enc2 = rs.device.create_command_encoder(&Default::default());
+        pipes.encode_raster_strokes(&rs.device, &mut enc2, &assets, &scratch, &[normal_stroke, mul_stroke, dodge_stroke, lum_stroke], &[d_round]).unwrap();
+        rs.queue.submit([enc2.finish()]);
+        assert!(health.wait(&rs.device, None), "{:?}", health.fault());
+        assert!(pipes.has_raster_stroke_blend_compiled(), "extended blend modes must lazily compile extended pipeline");
     }
 
     #[test]
@@ -3356,10 +3566,12 @@ mod tests {
         let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
         let health = photocraft_gpu::DeviceHealth::watch(&rs.device);
 
-        // Build a tiny test compute shader reusing WGSL_COMMON verbatim to verify mix64, hash2,
-        // and world_layer_dither_noise across negative and +/-10^20 i128 world coordinates.
+        // Build a tiny test compute shader reusing WGSL_TILE_CONSTS + WGSL_RNG_64 + WGSL_PACK_HELPERS
+        // verbatim to verify mix64, hash2, and world_layer_dither_noise across negative and +/-10^20 i128 world coordinates.
         let test_wgsl = format!(
-            r#"{WGSL_COMMON}
+            r#"{WGSL_TILE_CONSTS}
+{WGSL_RNG_64}
+{WGSL_PACK_HELPERS}
 struct CaseIn {{
     x: i32,
     y: i32,

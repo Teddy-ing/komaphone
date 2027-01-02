@@ -1685,13 +1685,21 @@ impl WorldGpu {
             if !inline_uploads.is_empty() {
                 self.encode_tile_uploads_into(&mut encoder, inline_uploads)?;
             }
-            if has_gpu_brush {
-                self.encode_gpu_brush_passes_into(&mut encoder, Some(mgr))?;
+            if has_gpu_brush && let Err(err) = self.encode_gpu_brush_passes_into(&mut encoder, Some(mgr)) {
+                if let Some(rt) = self.brush_gpu.as_mut() {
+                    rt.baker.abort_unsubmitted_readbacks(Some(mgr));
+                }
+                return Err(err);
             }
             if !mip_dispatches.is_empty()
                 && let Some(mip_scratch) = self.targets.as_ref().and_then(|t| t.mip_scratch.as_ref())
+                && let Err(err) =
+                    self.pipelines.encode_mip_dyadic_batch(&self.rs.device, &mut encoder, &self.tile_load_bind, mip_scratch, &self.tile_array, mip_dispatches)
             {
-                self.pipelines.encode_mip_dyadic_batch(&self.rs.device, &mut encoder, &self.tile_load_bind, mip_scratch, &self.tile_array, mip_dispatches)?;
+                if let Some(rt) = self.brush_gpu.as_mut() {
+                    rt.baker.abort_unsubmitted_readbacks(Some(mgr));
+                }
+                return Err(err);
             }
             self.rs.queue.submit([encoder.finish()]);
             if let Some(rt) = self.brush_gpu.as_mut() {

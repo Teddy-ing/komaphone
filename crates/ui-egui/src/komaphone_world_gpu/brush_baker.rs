@@ -318,6 +318,25 @@ impl GpuReadbackRing {
         None
     }
 
+    fn abort_pending_unsubmitted(&mut self, mut mgr: Option<&mut WorldTileManager>) {
+        for slot in &mut self.rgba8_slots {
+            if slot.state.load(Ordering::Acquire) == RB_PENDING_SUBMIT {
+                slot.state.store(RB_IDLE, Ordering::Release);
+                if let Some(meta) = slot.meta.take()
+                    && let Some(mgr) = mgr.as_deref_mut()
+                {
+                    mgr.cancel_gpu_tile_inflight(meta.key);
+                }
+            }
+        }
+        for slot in &mut self.rgba16_slots {
+            if slot.state.load(Ordering::Acquire) == RB_PENDING_SUBMIT {
+                slot.state.store(RB_IDLE, Ordering::Release);
+                slot.meta = None;
+            }
+        }
+    }
+
     fn arm_pending_after_submit(&mut self) {
         for slot in &mut self.rgba8_slots {
             if slot.state.load(Ordering::Acquire) == RB_PENDING_SUBMIT {
@@ -500,6 +519,8 @@ impl GpuReadbackRing {
     fn vram_bytes(&self) -> u64 {
         0
     }
+
+    fn abort_pending_unsubmitted(&mut self, _mgr: Option<&mut WorldTileManager>) {}
 
     fn arm_pending_after_submit(&mut self) {}
 
@@ -955,6 +976,14 @@ impl GpuTileBaker {
         Ok(())
     }
 
+    /// Release any readback slots claimed in `RB_PENDING_SUBMIT` when encoding failed before
+    /// `queue.submit()`, cancelling their `WorldTileManager::gpu_inflight` marks so no tile wedges.
+    pub(crate) fn abort_unsubmitted_readbacks(&mut self, mgr: Option<&mut WorldTileManager>) {
+        if let Some(readbacks) = self.readbacks.as_mut() {
+            readbacks.abort_pending_unsubmitted(mgr);
+        }
+    }
+
     /// Arm `map_async(Read)` on all readback slots copied in the just-submitted `CommandEncoder`.
     pub(crate) fn arm_submitted_readbacks(&mut self) {
         if let Some(readbacks) = self.readbacks.as_mut() {
@@ -975,6 +1004,7 @@ impl GpuTileBaker {
         let Some(readbacks) = self.readbacks.as_mut() else {
             return (0, 0);
         };
+        readbacks.abort_pending_unsubmitted(Some(mgr));
         let (done8, done16) = readbacks.poll_and_drain(device, mgr, atlas, current_scope_gen, uploaded_static_for_mip, false);
         self.readback_completed_total = self.readback_completed_total.saturating_add(done8);
         self.checkpoints_ingested_total = self.checkpoints_ingested_total.saturating_add(done16);
@@ -1082,7 +1112,7 @@ mod tests {
     fn gpu_tile_baker_end_to_end_parity_and_async_readback_ingest() {
         let _lock = photocraft_testkit::gpu_lock();
         let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
-        let caps = GpuBrushCapabilities::detect(&rs.device);
+        let caps = GpuBrushCapabilities::detect(&rs.device, &rs.adapter.get_info());
         if !caps.supported {
             return;
         }
