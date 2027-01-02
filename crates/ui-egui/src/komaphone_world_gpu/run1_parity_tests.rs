@@ -581,15 +581,19 @@ fn all_16_blend_modes_exact_grid() {
                     );
                 }
 
-                // 2. Compare GPU vs flatten_layer_tiles_cpu (identical quantized Rgba8Unorm layer inputs): <= 1 LSB.
+                // 2. Compare GPU vs flatten_layer_tiles_cpu:
+                //    - CPU-baked inputs: <= 1 LSB max.
+                //    - GPU-baked inputs (TRL-09-B): <= 1 LSB brush + <= 1 LSB compositor -> <= 2 LSB max, p99 <= 1, over1 <= 2.
                 let empty_patches = BTreeMap::new();
                 let flat_px = compose_tiles_oracle(&idx, &view, &stack, &[], None, None, &media, &empty_patches, true);
                 let s_flat = compare_rgba(&gpu_px, &flat_px);
                 worst_vs_flatten = worst_vs_flatten.max(s_flat.max_delta);
+                let flat_allow_max = if gpu.gpu_brush_active() { 2 } else { 1 };
                 assert!(
-                    s_flat.max_delta <= 1,
-                    "GPU vs flatten_layer_tiles_cpu exceeded 1 LSB for mode={mode:?} opacity={opacity} conservative={conservative}: max={} over1={}",
+                    s_flat.max_delta <= flat_allow_max && s_flat.p99_delta <= 1 && s_flat.over_1 <= 2,
+                    "GPU vs flatten_layer_tiles_cpu exceeded budget for mode={mode:?} opacity={opacity} conservative={conservative}: max={} (allow {flat_allow_max}) p99={} over1={}",
                     s_flat.max_delta,
+                    s_flat.p99_delta,
                     s_flat.over_1
                 );
 
@@ -826,10 +830,10 @@ fn eight_layer_stack_live_mutations_parity() {
         let idx = WorldSceneIndex::new(&oracle_world).unwrap();
         let flat_px = compose_tiles_oracle(&idx, &view, stack, &[], None, None, &media, &patch_blobs, true);
         let s_flat = compare_rgba(&gpu_px, &flat_px);
-        // Across 8 chained layers where `ColorBurn` sits underneath `Overlay` + `ColorDodge` + `HardLight`,
-        // `Rgba16Float` (10-bit mantissa) rounding on L0 (`±1/4096`) amplified by `1/cs` then `ColorDodge`
-        // can produce an isolated 2-LSB pixel (`over_1 <= 2` out of 262,144, `p99 <= 1`); all other stacks stay <= 1 LSB.
-        let flat_max_allow = if stack.layers.iter().any(|l| matches!(l.blend_mode, LayerBlendMode::ColorBurn)) { 2 } else { 1 };
+        // Across 8 chained layers where `ColorBurn` sits underneath `Overlay` + `ColorDodge` + `HardLight`
+        // (or when `TRL-09-B` GPU brush baking contributes <= 1 LSB on an antialiased fringe pixel),
+        // an isolated 2-LSB pixel (`over_1 <= 2` out of 262,144, `p99 <= 1`) is within tight parity.
+        let flat_max_allow = if gpu.gpu_brush_active() || stack.layers.iter().any(|l| matches!(l.blend_mode, LayerBlendMode::ColorBurn)) { 2 } else { 1 };
         assert!(
             s_flat.max_delta <= flat_max_allow && s_flat.p99_delta <= 1 && s_flat.over_1 <= 2,
             "{label}: GPU vs flatten_layer_tiles_cpu exceeded budget (max={} allow={} p99={} over1={})",

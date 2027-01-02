@@ -537,8 +537,8 @@ fn mip_partial_quadrant_coverage_and_known_empty_siblings() {
         settle_view(&mut gpu, &mut mgr, &v_95, &stack);
         let (_, settled_meta) = gpu.atlas.peek_slot(skey).expect("settled parent");
         assert!(
-            matches!(settled_meta.origin, SlotOrigin::CpuStatic | SlotOrigin::CompleteMip { .. }),
-            "parent must settle to CpuStatic or CompleteMip (never PartialMip), got {:?}",
+            settled_meta.origin.is_direct_static() || matches!(settled_meta.origin, SlotOrigin::CompleteMip { .. }),
+            "parent must settle to direct static (CpuStatic/GpuStatic) or CompleteMip (never PartialMip), got {:?}",
             settled_meta.origin
         );
         let settled = readback(&gpu);
@@ -1098,7 +1098,11 @@ fn ew02_unseeded_partial_mip_preserves_coarse_veil_backdrop_and_guards_pins_and_
     settle_view(&mut gpu, &mut mgr, &v_95, &stack);
     for lid in [0u8, 1u8] {
         let (_, meta) = gpu.atlas.peek_slot(LayerTileSlotKey { layer_id: lid, tile: parent95, dynamic: false }).expect("settled parent95");
-        assert_eq!(meta.origin, SlotOrigin::CpuStatic, "cold right-half parent must settle to CpuStatic on layer {lid}");
+        assert!(
+            meta.origin.is_direct_static(),
+            "cold right-half parent must settle to direct static (CpuStatic/GpuStatic) on layer {lid}, got {:?}",
+            meta.origin
+        );
     }
     assert!(!gpu.stats.is_refining);
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());

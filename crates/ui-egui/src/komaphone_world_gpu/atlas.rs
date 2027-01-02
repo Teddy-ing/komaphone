@@ -211,6 +211,8 @@ pub(crate) struct LayerTileSlotKey {
 pub(crate) enum SlotOrigin {
     /// Rasterized directly on the CPU worker pool for `(layer_id, tile)`.
     CpuStatic,
+    /// Rasterized directly on the GPU compute pipeline (`TRL-09-B`) for `(layer_id, tile)`.
+    GpuStatic,
     /// Synthesized on the GPU from 4 valid/empty/untouched dyadic children.
     CompleteMip { mip_depth: u8 },
     /// Synthesized on the GPU with 1..=3 valid/empty children; missing quadrants need CPU backfill.
@@ -219,6 +221,14 @@ pub(crate) enum SlotOrigin {
     Dynamic,
     /// Retained live-stroke handoff slot kept until static tiles catch up.
     PostCommitHandoff,
+}
+
+impl SlotOrigin {
+    /// Returns `true` for directly rasterized static tiles (`CpuStatic` or `GpuStatic`).
+    #[inline]
+    pub(crate) const fn is_direct_static(self) -> bool {
+        matches!(self, Self::CpuStatic | Self::GpuStatic)
+    }
 }
 
 /// Eviction partition class of an atlas slot.
@@ -773,7 +783,7 @@ impl PerLayerTileAtlas {
 
     /// 7-tier LRU eviction:
     /// - Tier `0`: hidden-layer non-pinned slots
-    /// - Tier `1`: visible-layer `Static` (`CpuStatic` / `CompleteMip` / `PostCommitHandoff`)
+    /// - Tier `1`: visible-layer `Static` (`CpuStatic` / `GpuStatic` / `CompleteMip` / `PostCommitHandoff`)
     /// - Tier `2`: `Dynamic` when incoming is `Dynamic` or above reserved quota
     /// - Tier `3`: `CoarseFallback` (`PartialMip` / coarse fallback) when incoming is `CoarseFallback` or above quota
     /// - Tier `4`: reserved `Dynamic`
@@ -925,24 +935,36 @@ pub(crate) struct AtlasTileUpload<'a> {
     pub addr: SlotAddress,
 }
 
+/// Copy one row-aligned (`ALIGNED_ROW_BYTES = 1280 B`, `260` rows) GPU-packed RGBA8 tile
+/// directly from `src_buf` at `src_offset` into `addr` of `atlas_texture` with zero CPU staging.
+pub(crate) fn copy_aligned_buffer_to_atlas_slot(
+    encoder: &mut wgpu::CommandEncoder,
+    src_buf: &wgpu::Buffer,
+    src_offset: u64,
+    atlas_texture: &wgpu::Texture,
+    addr: SlotAddress,
+) {
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: src_buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: src_offset, bytes_per_row: Some(ALIGNED_ROW_BYTES), rows_per_image: Some(TILE_PHYSICAL) },
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: atlas_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: addr.origin_x, y: addr.origin_y, z: addr.slice },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d { width: TILE_PHYSICAL, height: TILE_PHYSICAL, depth_or_array_layers: 1 },
+    );
+}
+
 /// Copy one tightly-packed `260×260×4` premultiplied RGBA8 tile into `upload.addr` of
 /// `upload.atlas_texture` via the shared row-aligned staging ring.
 pub(crate) fn write_tile_to_atlas(encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, upload: AtlasTileUpload<'_>) -> Result<()> {
     pad_tile_rows(upload.tile_rgba8, upload.pad_scratch)?;
     queue.write_buffer(upload.staging_ring, upload.staging_offset, upload.pad_scratch);
-    encoder.copy_buffer_to_texture(
-        wgpu::TexelCopyBufferInfo {
-            buffer: upload.staging_ring,
-            layout: wgpu::TexelCopyBufferLayout { offset: upload.staging_offset, bytes_per_row: Some(ALIGNED_ROW_BYTES), rows_per_image: Some(TILE_PHYSICAL) },
-        },
-        wgpu::TexelCopyTextureInfo {
-            texture: upload.atlas_texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x: upload.addr.origin_x, y: upload.addr.origin_y, z: upload.addr.slice },
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::Extent3d { width: TILE_PHYSICAL, height: TILE_PHYSICAL, depth_or_array_layers: 1 },
-    );
+    copy_aligned_buffer_to_atlas_slot(encoder, upload.staging_ring, upload.staging_offset, upload.atlas_texture, upload.addr);
     Ok(())
 }
 

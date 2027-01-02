@@ -169,7 +169,12 @@ impl LiveTileBrushRing {
         self.entries.iter().map(|(id, _, _)| *id).collect()
     }
 
+    #[cfg(test)]
     pub(super) fn upsert(&mut self, scope_gen: u64, target_lod: u8, spec: &LocalBrushDraftSpec) -> Result<(), String> {
+        self.upsert_with_mode(scope_gen, target_lod, spec, false)
+    }
+
+    pub(super) fn upsert_with_mode(&mut self, scope_gen: u64, target_lod: u8, spec: &LocalBrushDraftSpec, gpu_brush_active: bool) -> Result<(), String> {
         if self.scope_gen != scope_gen {
             self.reset_scope(scope_gen);
         }
@@ -177,7 +182,11 @@ impl LiveTileBrushRing {
             if let Some((_, layer, live)) = self.entries.get_mut(pos) {
                 *layer = spec.layer;
                 live.sync_points(&spec.stroke.points, spec.stroke.samples.as_deref()).map_err(|e| e.to_string())?;
-                live.ensure_lod(target_lod);
+                if gpu_brush_active {
+                    live.ensure_lod_gpu(target_lod);
+                } else {
+                    live.ensure_lod(target_lod);
+                }
             }
             if let Some(tail) = self.entries.get_mut(pos..) {
                 tail.rotate_left(1);
@@ -196,7 +205,12 @@ impl LiveTileBrushRing {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn sync(&mut self, scope_gen: u64, target_lod: u8, specs: &[LocalBrushDraftSpec]) -> Result<(), String> {
+        self.sync_with_mode(scope_gen, target_lod, specs, false)
+    }
+
+    pub(super) fn sync_with_mode(&mut self, scope_gen: u64, target_lod: u8, specs: &[LocalBrushDraftSpec], gpu_brush_active: bool) -> Result<(), String> {
         if self.scope_gen != scope_gen {
             self.reset_scope(scope_gen);
         }
@@ -212,7 +226,7 @@ impl LiveTileBrushRing {
         self.entries.retain(|(id, _, _)| kept.iter().any(|s| s.id == *id));
         // Process lowest priority -> highest priority so `specs[0]` (active draft) lands at MRU.
         for spec in kept.iter().rev() {
-            self.upsert(scope_gen, target_lod, spec)?;
+            self.upsert_with_mode(scope_gen, target_lod, spec, gpu_brush_active)?;
         }
         Ok(())
     }
@@ -263,10 +277,15 @@ impl Presentation {
     pub(crate) fn drop_gpu(&mut self) {
         self.gpu = None;
         self.health = None;
+        if let Some(mgr) = self.tile_manager.as_mut() {
+            mgr.clear_gpu_tiles_inflight();
+        }
         self.output.clear();
         self.texture = None;
         self.stats.gpu_pages = 0;
         self.stats.tile_array_bytes = 0;
+        self.stats.gpu_brush_active = false;
+        self.stats.gpu_brush_vram_bytes = 0;
     }
 
     pub(crate) fn clear_live_blender(&mut self) {
@@ -1211,6 +1230,10 @@ fn paint_inner(app: &mut PhotocraftApp, ui: &egui::Ui, rect: Rect, view: &Viewpo
         tex
     } else {
         if let Some(fault) = mid_frame_fault {
+            if let Some(gpu) = p.gpu.as_mut() {
+                gpu.on_device_fault(mgr);
+            }
+            mgr.clear_gpu_tiles_inflight();
             p.gpu = None;
             p.health = None;
             p.output.clear();
@@ -1586,7 +1609,8 @@ fn sync_local_brush_ring(
     local_brush_drafts: &[LocalBrushDraftSpec],
 ) -> Result<(), String> {
     p.smoothing_string = None;
-    p.live_tile_ring.sync(scope_gen, target_lod, local_brush_drafts)?;
+    let gpu_brush_active = p.gpu.as_deref().is_some_and(crate::komaphone_world_gpu::WorldGpu::gpu_brush_active);
+    p.live_tile_ring.sync_with_mode(scope_gen, target_lod, local_brush_drafts, gpu_brush_active)?;
     if let Some(active) = local_brush_drafts.first()
         && active.drawing
         && active.stroke.brush.as_deref().and_then(|b| b.smoothing.as_ref()).is_some_and(|sm| sm.pulled_string)

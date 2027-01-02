@@ -831,7 +831,7 @@ fn is_layer_tile_empty_fast(
     if atlas.peek_slot(LayerTileSlotKey { layer_id: lkey.layer, tile: lkey.tile, dynamic: false }).is_some_and(|(_, m)| {
         m.scope_gen == scope_gen
             && m.pending_assets == 0
-            && matches!(m.origin, SlotOrigin::CpuStatic | SlotOrigin::CompleteMip { .. })
+            && matches!(m.origin, SlotOrigin::CpuStatic | SlotOrigin::GpuStatic | SlotOrigin::CompleteMip { .. })
             && mgr.is_layer_tile_valid_at(lkey, m.validated_seq)
     }) {
         return false;

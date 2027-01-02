@@ -70,18 +70,19 @@ pub(crate) const fn is_gpu_satisfied(origin: SlotOrigin, pending_assets: usize) 
         return false;
     }
     match origin {
-        SlotOrigin::CpuStatic => true,
+        SlotOrigin::CpuStatic | SlotOrigin::GpuStatic => true,
         SlotOrigin::CompleteMip { mip_depth } => mip_depth <= MAX_AUTHORITATIVE_MIP_DEPTH,
         SlotOrigin::PartialMip { .. } | SlotOrigin::Dynamic | SlotOrigin::PostCommitHandoff => false,
     }
 }
 
-/// Return the effective mip depth of a clean child slot (`0` for `CpuStatic`, `d` for `CompleteMip`).
-/// `PartialMip`, `Dynamic`, and `PostCommitHandoff` slots are never promoted as clean mip inputs.
+/// Return the effective mip depth of a clean child slot (`0` for `CpuStatic` / `GpuStatic`, `d`
+/// for `CompleteMip`). `PartialMip`, `Dynamic`, and `PostCommitHandoff` slots are never promoted
+/// as clean mip inputs.
 #[inline]
 pub(crate) const fn child_mip_depth(origin: SlotOrigin) -> Option<u8> {
     match origin {
-        SlotOrigin::CpuStatic => Some(0),
+        SlotOrigin::CpuStatic | SlotOrigin::GpuStatic => Some(0),
         SlotOrigin::CompleteMip { mip_depth } => Some(mip_depth),
         SlotOrigin::PartialMip { .. } | SlotOrigin::Dynamic | SlotOrigin::PostCommitHandoff => None,
     }
@@ -119,7 +120,7 @@ where
         && meta.pending_assets == 0
     {
         match meta.origin {
-            SlotOrigin::CpuStatic => {
+            SlotOrigin::CpuStatic | SlotOrigin::GpuStatic => {
                 seed_slot = Some(slot);
                 seed_seq = meta.validated_seq;
                 seed_valid_mask = 0b1111;

@@ -174,6 +174,8 @@ fn live_undo_releases_progressively_without_whole_frame_stall_or_white_flash() {
     let mut budget = TileBudget::conservative();
     budget.max_uploads_per_frame = 1;
     let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), budget).unwrap();
+    // Test CPU-worker multi-frame upload barrier when GPU brush baking is inactive (Safe-GPU/WebGL2/FallbackCpu).
+    gpu.set_gpu_brush_enabled_for_test(false);
 
     let canvas = CanvasId::new(&hex(501)).unwrap();
     let author = OwnerId::new(&hex(502)).unwrap();
@@ -2023,7 +2025,7 @@ fn verifier_unedited_zoom_in_keeps_cpu_static_parent_and_erased_tile_propagates_
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(!gpu.stats.is_refining);
-    assert_eq!(gpu.atlas.peek_slot(p94_key).unwrap().1.origin, SlotOrigin::CpuStatic);
+    assert!(gpu.atlas.peek_slot(p94_key).unwrap().1.origin.is_direct_static());
 
     // 2. Zoom in to `fine_view` (`lod 93`) WITHOUT editing: valid `CpuStatic` parent `p94` MUST NOT
     //    be downgraded to `CompleteMip` and must trigger ZERO redundant mip syntheses!
@@ -2035,7 +2037,7 @@ fn verifier_unedited_zoom_in_keeps_cpu_static_parent_and_erased_tile_propagates_
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(!gpu.stats.is_refining);
-    assert_eq!(gpu.atlas.peek_slot(p94_key).unwrap().1.origin, SlotOrigin::CpuStatic, "unedited zoom-in must not downgrade valid CpuStatic parent");
+    assert!(gpu.atlas.peek_slot(p94_key).unwrap().1.origin.is_direct_static(), "unedited zoom-in must not downgrade valid direct-static parent");
     assert_eq!(gpu.stats.mip_syntheses_total, 0, "unedited zoom-in must not waste mip budget on already-valid parents");
 
     // 3. Hide/undo the blue stroke in quadrant (1, 1), emptying `lod 93 (1, 1)` while Layer 0 still has `red`:
@@ -3210,9 +3212,13 @@ fn ew06_mip_dispatch_settling_frame_runs_idle_overview_prefetch_before_zero_pass
     let seq_after_edit = mgr.layer_edit_seq(0);
 
     let deadline_mip = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_mip = false;
     loop {
         present(&mut gpu, &mut mgr, &fine_view, &mut resolve);
-        if !gpu.stats.is_refining && gpu.stats.mip_syntheses_this_frame > 0 {
+        if gpu.stats.mip_syntheses_this_frame > 0 {
+            saw_mip = true;
+        }
+        if saw_mip && !gpu.stats.is_refining {
             break;
         }
         assert!(std::time::Instant::now() < deadline_mip, "waiting for LOD 93 settling frame with mip_dispatches timed out");
@@ -3774,6 +3780,8 @@ fn ew23_08_skips_live_tile_brush_prepare_tiles_on_empty_tiles_under_alpha_lock_o
     let _lock = photocraft_testkit::gpu_lock();
     let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
     let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::conservative()).unwrap();
+    // Test CPU `LiveTileBrush::prepare_tiles` skip path (GPU live brush skips CPU `prepare_tiles` altogether).
+    gpu.set_gpu_brush_enabled_for_test(false);
 
     let cid = CanvasId::new(&hex(9861)).unwrap();
     let author = OwnerId::new(&hex(9862)).unwrap();
@@ -4700,6 +4708,8 @@ fn ls03_and_ls04_commit_promotes_dkey_and_skips_partial_mip_over_cpu_static_skey
     );
 
     // --- LS-03 check: Frame N+1 presents `dkey` (bright green committed stroke, ZERO blink-out, ZERO PartialMip)! ---
+    // Exercise CPU-rebuild wait window (Safe-GPU / FallbackCpu); GPU brush bakes `skey` to `GpuStatic` on Frame N+1.
+    gpu.set_gpu_brush_enabled_for_test(false);
     let stack = LayerStackSpec::from_world(&world, 0, None, None);
     let mut resolve = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
     gpu.has_presented_canvas = true;
@@ -4734,6 +4744,7 @@ fn ls03_and_ls04_commit_promotes_dkey_and_skips_partial_mip_over_cpu_static_skey
         mip_dispatches: Vec::new(),
         mip_dispatched_keys: BTreeSet::new(),
         gpu_satisfied: BTreeSet::new(),
+        gpu_deferred: BTreeSet::new(),
         missing_no_fallback: Vec::new(),
         active_async_set: BTreeSet::new(),
         async_jobs_to_schedule: Vec::new(),
@@ -4748,6 +4759,7 @@ fn ls03_and_ls04_commit_promotes_dkey_and_skips_partial_mip_over_cpu_static_skey
         fallback_child_quads_remaining: 64,
         any_live_blend_tiles: false,
         any_local_brush_tiles: false,
+        gpu_baked_this_frame: false,
     };
     let empty_dyn = DynamicItems { previews: Vec::new(), anim_media: Vec::new() };
     let pass_ctx = TileLayerPassCtx {
@@ -4769,7 +4781,7 @@ fn ls03_and_ls04_commit_promotes_dkey_and_skips_partial_mip_over_cpu_static_skey
     let seq2 = mgr.layer_edit_seq(0);
     assert!(mgr.get_valid_layer_tile(LayerTileKey::new(parent, 0)).is_none());
 
-    let handled = gpu.try_present_static_cpu_or_mip(&mut mgr, &pass_ctx, seq2, parent, &mut frame_state).unwrap();
+    let handled = gpu.try_present_static_cpu_or_mip(&mut mgr, &pass_ctx, seq2, parent, &mut resolve, &mut frame_state).unwrap();
     assert!(!handled, "LS-04: must decline non-authoritative PartialMip over existing CpuStatic skey");
     assert!(frame_state.mip_dispatches.is_empty(), "LS-04: mip_dispatches must stay 0 during CPU rebuild");
     assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.origin, SlotOrigin::CpuStatic, "LS-04: skey must NOT be overwritten by PartialMip");
@@ -4781,6 +4793,8 @@ fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lo
     let _lock = photocraft_testkit::gpu_lock();
     let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
     let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    // Exercise CPU-rebuild fallback/eviction invariants when `parent` is cold (Safe-GPU / FallbackCpu).
+    gpu.set_gpu_brush_enabled_for_test(false);
 
     let cid = CanvasId::new(&hex(9960)).unwrap();
     let author = OwnerId::new(&hex(9959)).unwrap();
@@ -4875,6 +4889,7 @@ fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lo
         mip_dispatches: Vec::new(),
         mip_dispatched_keys: BTreeSet::new(),
         gpu_satisfied: BTreeSet::new(),
+        gpu_deferred: BTreeSet::new(),
         missing_no_fallback: Vec::new(),
         active_async_set: BTreeSet::new(),
         async_jobs_to_schedule: Vec::new(),
@@ -4889,6 +4904,7 @@ fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lo
         fallback_child_quads_remaining: 64,
         any_live_blend_tiles: false,
         any_local_brush_tiles: false,
+        gpu_baked_this_frame: false,
     };
     gpu.layer_quads[0].clear();
 
@@ -4897,7 +4913,8 @@ fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lo
     assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 1, "Phase 2a must NOT stamp ancient pre-zoom dkey to frame 50");
     assert_eq!(gpu.atlas.peek_slot(skey).unwrap().1.last_frame, 1, "Phase 2a must NOT stamp ancient pre-zoom skey to frame 50");
 
-    gpu.present_single_static_tile_alloc_or_fallback(&mut mgr, &pass_ctx_50, seq1, parent, &mut state_50).unwrap();
+    let mut resolve_50 = |_: &MediaFrame| -> photocraft_engine::Result<Option<Arc<RgbaFrame>>> { Ok(None) };
+    gpu.present_single_static_tile_alloc_or_fallback(&mut mgr, &pass_ctx_50, seq1, parent, &mut resolve_50, &mut state_50).unwrap();
     assert!(gpu.atlas.peek_slot(skey).is_none(), "EW24-02 must evict ancient pre-zoom skey at frame 50");
     assert!(gpu.atlas.peek_slot(dkey).is_none(), "ancient pre-zoom stale dkey must be evicted rather than resurrected at frame 50");
     assert_eq!(gpu.layer_quads[0].vertex_count(), 0, "evicted ancient dkey+skey with no valid fallback must not draw stale cutout");
@@ -5009,6 +5026,7 @@ fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lo
         mip_dispatches: Vec::new(),
         mip_dispatched_keys: BTreeSet::new(),
         gpu_satisfied: BTreeSet::new(),
+        gpu_deferred: BTreeSet::new(),
         missing_no_fallback: Vec::new(),
         active_async_set: BTreeSet::new(),
         async_jobs_to_schedule: Vec::new(),
@@ -5023,9 +5041,10 @@ fn ls03_ancient_dkey_does_not_bypass_ew24_02_and_stale_dkey_yields_to_fresher_lo
         fallback_child_quads_remaining: 64,
         any_live_blend_tiles: false,
         any_local_brush_tiles: false,
+        gpu_baked_this_frame: false,
     };
     assert!(!gpu.try_present_static_resident_no_alloc(&mut mgr, &pass_ctx_52, seq1, parent, &mut state_52).unwrap());
-    assert!(!gpu.try_present_static_cpu_or_mip(&mut mgr, &pass_ctx_52, seq1, parent, &mut state_52).unwrap());
+    assert!(!gpu.try_present_static_cpu_or_mip(&mut mgr, &pass_ctx_52, seq1, parent, &mut resolve, &mut state_52).unwrap());
     assert_eq!(gpu.atlas.peek_slot(dkey).unwrap().1.last_frame, 51, "Tier-4 dkey without skey must also yield to fresher LOD-2 children");
     assert!(gpu.health.is_ok(), "{:?}", gpu.health.fault());
 }
@@ -5192,7 +5211,7 @@ fn gpu05_single_encoder_upload_and_composite_pixel_parity() {
         }
     }
     gpu_split.upload_pending_tiles(&uploads).unwrap();
-    gpu_split.render_layer_stack([256, 256], &stack, &[false; LAYER_COUNT], None, &[], &[]).unwrap();
+    gpu_split.render_layer_stack(None, [256, 256], &stack, &[false; LAYER_COUNT], None, &[], &[]).unwrap();
     assert_eq!(gpu_split.last_frame_queue_submits(), 2);
     let split_px = readback(&gpu_split);
 
@@ -5460,6 +5479,8 @@ fn gpu01_rapid_406x_to_4x_depth0_zoom_out_shows_pinned_overview_without_white_cu
     let _lock = photocraft_testkit::gpu_lock();
     let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
     let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    // Exercise pinned LOD-97 fallback during CPU-worker cold zoom-out (GPU baker bakes 1 visible tile on Frame 0).
+    gpu.set_gpu_brush_enabled_for_test(false);
 
     let cid = CanvasId::new(&hex(9998)).unwrap();
     let author = OwnerId::new(&hex(9999)).unwrap();
@@ -5778,6 +5799,8 @@ fn perf09a_batched_parallel_multi_tiles_matches_sequential_bit_exact_and_z_order
     let _lock = photocraft_testkit::gpu_lock();
     let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
     let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    // Exercise PERF-09A CPU parallel multi-tile batching 0-LSB bit-identity (GPU live chaining is verified in `brush_live::tests`).
+    gpu.set_gpu_brush_enabled_for_test(false);
 
     let cid = CanvasId::new(&hex(11031)).unwrap();
     let author = OwnerId::new(&hex(11032)).unwrap();
@@ -5960,6 +5983,8 @@ fn perf09a_multi_tiles_distinct_tile_sids_preserve_per_tile_handoff_exclusion_wi
     let _lock = photocraft_testkit::gpu_lock();
     let rs = egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default());
     let mut gpu = WorldGpu::new_with_budget(&rs, photocraft_gpu::DeviceHealth::watch(&rs.device), TileBudget::desktop()).unwrap();
+    // Exercise PERF-09A CPU multi-tile handoff exclusion 0-LSB bit-identity.
+    gpu.set_gpu_brush_enabled_for_test(false);
 
     let cid = CanvasId::new(&hex(11051)).unwrap();
     let author = OwnerId::new(&hex(11052)).unwrap();

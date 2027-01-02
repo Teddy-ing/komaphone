@@ -10,12 +10,14 @@ use super::atlas::{
     AllocOutcome, AtlasConfig, AtlasTileUpload, PerLayerTileAtlas, SlotAllocRequest, grow_tile_atlas_texture, initialize_tile_atlas_texture,
     write_tile_to_atlas,
 };
+use super::brush_shader::GpuBrushCapabilities;
 use super::compositor_shader::{
     CompositorPipelines, CompositorTargets, LayerBlendPassParams, LayerOverlayInput, LayerStackSpec, MipDyadicDispatch, OverlayPassParams, TilePassParams,
     choose_accum_format,
 };
 use super::geometry::{STAGING_TILE_BYTES, TileQuadBatch};
-use super::{MAX_FALLBACK_COLD_PROBES_PER_FRAME, PendingUpload, Result, Stats, WorldGpu};
+use super::{GpuBrushRuntime, MAX_FALLBACK_COLD_PROBES_PER_FRAME, PendingUpload, Result, Stats, WorldGpu};
+use photocraft_engine::world_tiles::WorldTileManager;
 
 impl WorldGpu {
     pub fn new(rs: &RenderState, health: photocraft_gpu::DeviceHealth) -> Result<Self> {
@@ -43,6 +45,8 @@ impl WorldGpu {
         let pipelines = CompositorPipelines::new(device, initial_accum_fmt);
         let tile_bind = pipelines.create_tile_array_bind_group(device, &array_view);
         let tile_load_bind = pipelines.create_tile_array_load_bind_group(device, &array_view);
+        let brush_caps = GpuBrushCapabilities::detect(device);
+        let brush_gpu = brush_caps.supported.then(|| GpuBrushRuntime::new(device, conservative));
 
         let staging_slots = (budget.staging_ring_bytes as usize / STAGING_TILE_BYTES).max(4);
         let staging_bytes = (staging_slots * STAGING_TILE_BYTES) as u64;
@@ -62,9 +66,11 @@ impl WorldGpu {
             budget,
             conservative,
             tile_array,
+            tile_array_view: array_view,
             tile_bind,
             tile_load_bind,
             pipelines,
+            brush_gpu,
             staging_ring,
             staging_slots,
             pad_scratch: vec![0u8; STAGING_TILE_BYTES],
@@ -120,6 +126,7 @@ impl WorldGpu {
                 self.tile_array = new_tex;
                 self.tile_bind = self.pipelines.create_tile_array_bind_group(&self.rs.device, &new_view);
                 self.tile_load_bind = self.pipelines.create_tile_array_load_bind_group(&self.rs.device, &new_view);
+                self.tile_array_view = new_view;
                 self.atlas.commit_growth(target_pages)?;
                 match self.atlas.allocate(req, false) {
                     AllocOutcome::Ready(slot) => Ok(Some(slot)),
@@ -197,11 +204,37 @@ impl WorldGpu {
         Ok(())
     }
 
-    /// Execute any inline tile uploads (`<= staging_slots`), queued `TRL-09-A` dyadic mip
-    /// dispatches, and all visible layer compositing passes over opaque white paper in a single
-    /// command encoder submission (`GPU-05`).
+    /// Encode queued GPU static tile bakes (`TRL-09-B`) and GPU live brush stamps/composites
+    /// (`PERF-09B`) into the frame's shared `CommandEncoder` (after inline static uploads, before
+    /// `TRL-09-A` dyadic mip synthesis and layer compositing).
+    pub(super) fn encode_gpu_brush_passes_into(&mut self, encoder: &mut wgpu::CommandEncoder, mgr: Option<&mut WorldTileManager>) -> Result<()> {
+        let Some(rt) = self.brush_gpu.as_mut() else {
+            return Ok(());
+        };
+        if !rt.enabled || (!rt.baker.has_queued() && !rt.live.has_queued()) {
+            return Ok(());
+        }
+        let layout = self.atlas.layout();
+        let assets = rt.assets.get_or_insert_with(|| super::brush_assets::GpuBrushAssetPool::new(&self.rs.device, self.conservative));
+        if rt.baker.has_queued()
+            && let Some(mgr) = mgr
+        {
+            rt.baker.encode_queued_into(&self.rs.device, encoder, &rt.pipelines, assets, layout, &self.tile_array, mgr)?;
+        }
+        if rt.live.has_queued() {
+            let scratch = rt.baker.ensure_scratch(&self.rs.device);
+            rt.live.encode_queued_into(&self.rs.device, encoder, &rt.pipelines, assets, scratch, layout, &self.tile_array, &self.tile_array_view)?;
+        }
+        Ok(())
+    }
+
+    /// Execute any inline tile uploads (`<= staging_slots`), queued GPU brush compute passes
+    /// (`TRL-09-B` + `PERF-09B`), queued `TRL-09-A` dyadic mip dispatches, and all visible layer
+    /// compositing passes over opaque white paper in a single command encoder submission (`GPU-05`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_layer_stack(
         &mut self,
+        mgr: Option<&mut WorldTileManager>,
         size: [u32; 2],
         stack: &LayerStackSpec,
         layer_has_overlap: &[bool; LAYER_COUNT],
@@ -239,11 +272,15 @@ impl WorldGpu {
 
         let mut encoder = self.rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world layer composite pass") });
 
-        // 0. Encode inline tile uploads (`<= staging_slots`) before mip/composite passes so the
-        //    entire frame executes in a single `queue.submit()` (`GPU-05`).
+        // 0. Encode inline tile uploads (`<= staging_slots`) before GPU brush / mip / composite
+        //    passes so the entire frame executes in a single `queue.submit()` (`GPU-05`).
         if !inline_uploads.is_empty() {
             self.encode_tile_uploads_into(&mut encoder, inline_uploads)?;
         }
+
+        // 0.5. Encode queued GPU static tile bakes (`TRL-09-B`) and GPU live brush stamps (`PERF-09B`)
+        //      directly into `self.tile_array` before `TRL-09-A` mips and compositing read them.
+        self.encode_gpu_brush_passes_into(&mut encoder, mgr)?;
 
         let targets = self.targets.as_ref().ok_or("Missing GPU compositor targets")?;
 
@@ -397,6 +434,9 @@ impl WorldGpu {
         }
 
         self.rs.queue.submit([encoder.finish()]);
+        if let Some(rt) = self.brush_gpu.as_mut() {
+            rt.baker.arm_submitted_readbacks();
+        }
         #[cfg(test)]
         {
             self.last_frame_queue_submits = self.last_frame_queue_submits.saturating_add(1);
